@@ -82,7 +82,11 @@ fn thread_key() -> usize {
 /// dated by this moment. The motion and its date change together, under the lock the camera's
 /// ask takes, so an ask never sees one without the other.
 pub fn pump_done() {
-    if BASE.load(Ordering::Relaxed) != 0 && INPUT_THREAD.load(Ordering::Relaxed) == thread_key() && even_on() {
+    if BASE.load(Ordering::Relaxed) != 0
+        && (INPUT_THREAD.load(Ordering::Relaxed) == thread_key()
+            || crate::modules::gameinput::raw_mouse_active())
+        && even_on()
+    {
         EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(now_us());
     }
 }
@@ -211,6 +215,19 @@ pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 && mouse::mnk_enabled() {
         INPUT_THREAD.store(thread_key(), Ordering::Relaxed);
         EVEN.lock().unwrap_or_else(|e| e.into_inner()).add(dx, dy);
+    }
+}
+
+/// Raw mouse motion from the dedicated 1000-Hz Raw Input thread: records `(dx, dy)`
+/// and immediately stamps the arrival time under a single `EVEN` lock so packets
+/// never wait for the title's once-per-frame `PeekMessage` pump.
+pub fn add_raw_motion_dated(dx: i32, dy: i32) {
+    if BASE.load(Ordering::Relaxed) != 0 && mouse::mnk_enabled() {
+        let mut even = EVEN.lock().unwrap_or_else(|e| e.into_inner());
+        even.add(dx, dy);
+        if even_on() {
+            even.pump(now_us());
+        }
     }
 }
 

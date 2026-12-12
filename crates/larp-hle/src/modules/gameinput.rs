@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod raw_mouse;
 mod haptics;
 mod taps;
 mod playstation;
@@ -34,6 +35,11 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+/// Whether the dedicated real-time Raw Input mouse thread (`raw_mouse.rs`) is active.
+pub(crate) fn raw_mouse_active() -> bool {
+    raw_mouse::is_active()
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {

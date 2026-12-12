@@ -444,9 +444,11 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+const GUARD_COOLDOWN: Duration = Duration::from_secs(1);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static GUARD_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -468,24 +470,39 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+fn refresh_if_due(last: &Mutex<Option<Instant>>, now: impl FnOnce() -> Instant, sample: impl FnOnce()) {
+    let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now();
+    if guard.is_some_and(|prev| now.saturating_duration_since(prev) < GUARD_COOLDOWN) {
+        return;
+    }
+    *guard = Some(now);
+    sample();
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
+    refresh_if_due(&GUARD_REFRESH, Instant::now, || {
+        if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+            return;
         }
-    }
+        if let Some(commit) = SystemCommit::sample()
+            && drawn_commit_headroom_low(commit.headroom())
+        {
+            DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+            if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    used_mib = commit.used >> 20,
+                    limit_mib = commit.limit >> 20,
+                    headroom_mib = commit.headroom() >> 20,
+                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                    "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                );
+            }
+        }
+    });
 }
 
 fn drawn_before(key: &str) -> bool {
@@ -1396,21 +1413,31 @@ static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 /// Whether one more creation in the world's load may be marked to keep: not
 /// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
 /// same 4 GiB floor that pauses drawn-pipeline retention).
+fn try_mark(marked: &AtomicU64, cap: u64, low: &AtomicBool, refresh: impl FnOnce()) -> bool {
+    let count = marked.load(Ordering::Relaxed);
+    if count >= cap || low.load(Ordering::Relaxed) {
+        return false;
+    }
+    if count.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh();
+        if low.load(Ordering::Relaxed) {
+            return false;
+        }
+    }
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then(|| n + 1))
+        .is_ok()
+}
+
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
-    }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
-        return false;
-    }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    try_mark(&WORLD_LOAD_MARKED, WORLD_LOAD_MAX, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
+#[cfg(test)]
 fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
     kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
 }

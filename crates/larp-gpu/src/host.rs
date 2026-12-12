@@ -280,6 +280,51 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Static adapter facts cached once at device creation so hot admission
+    /// paths never repeat `IDXGIAdapter1::GetDesc1` COM calls (Legend `4f382150`).
+    adapter_info: AdapterInfo,
+}
+
+#[derive(Default)]
+struct AdapterInfo {
+    dedicated: u64,
+    amd: bool,
+    nvidia: bool,
+    blackwell: bool,
+    software: bool,
+}
+
+impl AdapterInfo {
+    fn new(desc: &DXGI_ADAPTER_DESC1) -> Self {
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let nvidia = desc.VendorId == 0x10de;
+        Self {
+            dedicated: desc.DedicatedVideoMemory as u64,
+            amd: desc.VendorId == 0x1002,
+            nvidia,
+            blackwell: !on_wine() && nvidia && is_nvidia_blackwell_description(&name),
+            software: desc.VendorId == 0x1414 || (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0,
+        }
+    }
+
+    fn discrete_nvidia(&self) -> bool {
+        self.nvidia && self.dedicated != 0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn adapter_info_caches_vendor_memory_and_software_flags() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, ..Default::default() };
+    assert!(!AdapterInfo::new(&desc).discrete_nvidia());
+    desc.DedicatedVideoMemory = 16 << 30;
+    let nv = AdapterInfo::new(&desc);
+    assert!(nv.nvidia && nv.discrete_nvidia() && !nv.amd && !nv.software);
+    desc.VendorId = 0x1002;
+    let amd = AdapterInfo::new(&desc);
+    assert!(amd.amd && !amd.discrete_nvidia() && amd.dedicated == (16 << 30));
+    assert_eq!(AdapterInfo::default().dedicated, 0);
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3635,14 +3680,10 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), and opt-in `LARP_HOST_FLOAT` enables
         // bit-exact NVIDIA float forms.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let adapter_info = desc.as_ref().map(AdapterInfo::new).unwrap_or_default();
+        let nvidia = adapter_info.nvidia;
+        let is_amd = adapter_info.amd;
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(is_amd);
         if is_amd {
@@ -3669,12 +3710,7 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        let software_adapter = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| {
-                d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            });
+        let software_adapter = adapter_info.software;
         let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native_fp16 = !software_adapter
             && device
@@ -3724,6 +3760,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            adapter_info,
         })
     }
 }
@@ -20252,54 +20289,23 @@ impl Host {
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        self.adapter_info.dedicated
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+        self.adapter_info.amd
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+        self.adapter_info.discrete_nvidia()
     }
 
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
-        static BLACKWELL: OnceLock<bool> = OnceLock::new();
-        *BLACKWELL.get_or_init(|| {
-            if on_wine() {
-                return false;
-            }
-            let Some(adapter) = self.adapter.as_ref() else {
-                return false;
-            };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-                return false;
-            };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
-            let len = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            is_nvidia_blackwell_description(&name)
-        })
+        self.adapter_info.blackwell
     }
 
     /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.

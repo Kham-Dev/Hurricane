@@ -2102,7 +2102,48 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        maybe_disable_dof(*base);
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+    }
+}
+
+/// Opt-in `LARP_DISABLE_DOF=1` (off by default): neutralizes build 1.0.2.1
+/// `CDepthOfField` runtime mode (`*(i32*)(*(usize*)(base + 0x09E2_4E70) + 0x1B8) = 0`,
+/// Ghidra-verified in `fixafail/Legend` `453b50ef`) so ADS Depth-of-Field blur does
+/// not fight DLSS/FSR Frame Generation optical flow over the foreground character.
+fn disable_dof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DISABLE_DOF").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn maybe_disable_dof(base: usize) {
+    if !disable_dof_enabled() {
+        return;
+    }
+    const DOF_MGR_PTR: usize = 0x09E2_4E70;
+    const DOF_MGR_MODE_OFF: usize = 0x1B8;
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // SAFETY: `VIEWPORTS` is only populated for verified build 1.0.2.1; validate
+    // the heap pointer range before touching `+0x1B8`.
+    unsafe {
+        let mgr = ((base + DOF_MGR_PTR) as *const usize).read_unaligned();
+        if mgr >= 0x10000 && mgr < 0x0000_7FFF_FFFF_0000 && (mgr & 7) == 0 {
+            let mode_ptr = (mgr + DOF_MGR_MODE_OFF) as *mut i32;
+            let prev = mode_ptr.read_unaligned();
+            if prev != 0 {
+                mode_ptr.write_unaligned(0);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        prev_mode = prev,
+                        "dof: CDepthOfField runtime mode disabled (LARP_DISABLE_DOF=1, Legend 453b50ef)"
+                    );
+                }
+            }
+        }
     }
 }
 
