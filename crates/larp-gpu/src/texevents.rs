@@ -4543,7 +4543,7 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mut mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| p.late.unread.load(Ordering::Acquire);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -4592,6 +4592,27 @@ pub(crate) fn take() -> Option<Drained> {
             add(COPIES, f.parts.len() as u64);
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
+    }
+    // Deduplicate mirror handles in first-seen drain order (#5698).
+    if mirrors.len() > 1 {
+        if mirrors.is_sorted() {
+            mirrors.dedup();
+        } else if mirrors.len() <= 8 {
+            let mut seen = [0u64; 8];
+            let mut n = 0usize;
+            mirrors.retain(|&h| {
+                if seen[..n].contains(&h) {
+                    false
+                } else {
+                    seen[n] = h;
+                    n += 1;
+                    true
+                }
+            });
+        } else {
+            let mut seen = crate::host::FastSet::with_capacity_and_hasher(mirrors.len(), Default::default());
+            mirrors.retain(|&h| seen.insert(h));
+        }
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);

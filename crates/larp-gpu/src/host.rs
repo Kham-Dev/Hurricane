@@ -289,6 +289,7 @@ pub(crate) struct Host {
 struct AdapterInfo {
     dedicated: u64,
     amd: bool,
+    amd_rdna4: bool,
     nvidia: bool,
     blackwell: bool,
     software: bool,
@@ -298,10 +299,12 @@ impl AdapterInfo {
     fn new(desc: &DXGI_ADAPTER_DESC1) -> Self {
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let amd = desc.VendorId == 0x1002;
         let nvidia = desc.VendorId == 0x10de;
         Self {
             dedicated: desc.DedicatedVideoMemory as u64,
-            amd: desc.VendorId == 0x1002,
+            amd,
+            amd_rdna4: amd && (desc.DeviceId & 0xFF00) == 0x7500,
             nvidia,
             blackwell: !on_wine() && nvidia && is_nvidia_blackwell_description(&name),
             software: desc.VendorId == 0x1414 || (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0,
@@ -322,8 +325,12 @@ fn adapter_info_caches_vendor_memory_and_software_flags() {
     let nv = AdapterInfo::new(&desc);
     assert!(nv.nvidia && nv.discrete_nvidia() && !nv.amd && !nv.software);
     desc.VendorId = 0x1002;
+    desc.DeviceId = 0x744c;
     let amd = AdapterInfo::new(&desc);
-    assert!(amd.amd && !amd.discrete_nvidia() && amd.dedicated == (16 << 30));
+    assert!(amd.amd && !amd.amd_rdna4 && !amd.discrete_nvidia() && amd.dedicated == (16 << 30));
+    desc.DeviceId = 0x7550;
+    let rdna4 = AdapterInfo::new(&desc);
+    assert!(rdna4.amd && rdna4.amd_rdna4);
     assert_eq!(AdapterInfo::default().dedicated, 0);
 }
 
@@ -2095,6 +2102,15 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
     }
+}
+
+/// Retire a release-only batch after in-flight submissions, charging its total bytes to the reaper (#6291).
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+    debug_assert_eq!(entries, object.len());
+    if object.is_empty() {
+        return;
+    }
+    retire_release(bytes, object);
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -8305,7 +8321,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = larp_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 
@@ -20305,6 +20321,11 @@ impl Host {
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter_info.amd
+    }
+
+    /// Whether the host GPU adapter is an AMD RDNA 4 GPU (`0x1002:0x75xx`, RX 9000 series).
+    pub(crate) fn is_amd_rdna4(&self) -> bool {
+        self.adapter_info.amd_rdna4
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

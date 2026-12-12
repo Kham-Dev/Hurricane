@@ -2073,15 +2073,19 @@ fn worker_count() -> (usize, usize) {
     };
     if asked.is_none()
         && !crate::host::on_wine()
-        && crate::host::host().is_some_and(|h| h.is_amd())
+        && let Some(h) = crate::host::host()
+        && h.is_amd()
     {
-        workers = workers.min(8);
-        while_held = while_held.min(8);
+        let rdna4 = h.is_amd_rdna4();
+        let cap = if rdna4 { 4 } else { 8 };
+        workers = workers.min(cap);
+        while_held = while_held.min(cap);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+            rdna4,
+            "host pipeline workers: AMD default capped at {cap} (amdxc64 parallel compiler safety; LARP_PRELOAD_THREADS wins)"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -3205,6 +3209,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3235,6 +3241,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
         })
     }
 

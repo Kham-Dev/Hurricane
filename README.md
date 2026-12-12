@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v75-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v75)
+[![Build](https://img.shields.io/badge/release-Hurricane--v76-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v76)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 74 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 76 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, and readable settings that respect both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v75`
+## What's Inside `Hurricane-v76`
 
 ### 1. Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -52,7 +52,13 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v75`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v76`)
+- **Zero-Cache-Invalidation Stability, GPU, Input & 8 GB VRAM Polish (`v76`):**
+  - **Mouse Radial Weapon Wheel Overhaul (`#3890`):** Replaces velocity-decay stick emulation on the weapon / equipment / radio wheel with a positional unit-disc selector that holds your chosen slot cleanly while resting the mouse and glides smoothly around all sectors — works under both `direct` and `stick` camera modes.
+  - **8 GB GPU Alias-Pool Edge-Outline Fix (`#1816`, `@hasmangreg` / `funk-larp`):** Constrains alias-pool resource overlaps strictly to the exact bytes shared on the console, eliminating purple/colored object edge outlines on 8 GB cards.
+  - **Sunlight-Squares Sun Shadow Tile Count Fix (`#6164` / `#4602`):** Updates `eae3498e6553afa8` and `b8f3f7979d6bbc50` to read/write the `R32_UINT` tile list as `RWBuffer<uint>` with wave-size-independent counting, preventing 16×16 squares of sunlight across NVIDIA, AMD, and Intel GPUs.
+  - **Queue `PresentX` Wait Scope (`#6286`), Lock-Free GPU Memory Release (`#6276`) & Batched Idle Shadow Pruning (`#6291`):** Scopes `PresentX` forced-wait overrides strictly to the presenting queue so background compute/copy queues keep honoring their fences and memory waits; drops replaced D3D12 slab heaps outside `SLABS` locks; batches idle shadow retirements in 16 MiB chunks without holding `LOOSE` during memory queries.
+  - **ADS Streaming & Multi-GPU Resilience (`#5698`, `#6005`, RDNA 4):** Deduplicates mirror handles per drain, zeroes pooled mip destination tails, caps default DirectStorage decompression workers to 2 on `<=12`-thread non-hybrid CPUs, adds automatic fallback to unreplaced shader translations if any driver refuses a replacement PSO on a healthy device (`#6005`), and tightens default warmup workers to 4 on AMD RX 9000 / RDNA 4 (`0x1002:0x75xx`) to prevent `amdxc64.dll` parallel compiler hangs.
 - **Live F10 FPS Cap, Live Depth of Field Toggle, 1000-Hz Raw Mouse & Audio Anti-Crackle Overhaul (`v75`):**
   - **Live In-Game F10 FPS Cap (`#3563`):** Changing `Frame rate limit` (`Off`, `20`, `30`, `40`, `60`) in `F10 → Frames` now applies **immediately without restarting**, and explicit sub-60 caps (`30` / `40` FPS) properly pace frames even when `LARP_UNLOCK_FRAME_WAIT=1` is active (ideal for locking base FPS to a rock-solid 40 FPS under 2x Frame Generation).
   - **Live In-Game & Launcher Depth of Field Toggle (`depth_of_field = on/off`, ported from `fixafail/Legend` `453b50ef` + live restore):** Toggling **Depth of Field** in `Hurricane.exe` (**Graphics**) or `F10 → Display → Effects` applies and restores `CDepthOfField` live with zero restart, letting players eliminate heavy foreground ADS blur over the character that causes optical-flow wobble with Frame Generation.
@@ -90,7 +96,7 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 
 ## Quick Start (Portable Release)
 
-1. Download **`Hurricane-v75-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v76-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
 2. Double-click **`Hurricane.exe`**.
 3. On the **PLAY** tab, select your unpacked game directory (`game_scarlett_master.exe` folder).
 4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).
@@ -114,7 +120,7 @@ cargo test -p larp-gpu --lib overlay::
 cargo test -p larp-hle --lib settings::
 
 # 2. Build the native Hurricane launcher (embeds Flower-in-a-Hurricane icon + VERSIONINFO)
-$env:LARP_BUILD = "Hurricane-v74"
+$env:LARP_BUILD = "Hurricane-v76"
 $env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"
 cargo build --release -p hurricane-launcher
 
@@ -174,11 +180,11 @@ This project stands completely on the shoulders of the open-source emulation and
 ### Community Contributors, Fork Authors & Testers
 Deep appreciation to everyone across the scene whose PRs, captures, forks, and late-night debugging pushed this layer forward:
 - **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, `@SousaTrashBin`, `@s3lverd`, `@startRED`, `@byburak3525`, and **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA, Community Forks & Linux/SteamOS:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), **`@skuza-oss` (`VODKA`)**, **`@VGLALALA` (`vodka-rdna`)**, **`@fixafail` (`Legend`)**, `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`), `@cadae`, `@r32601366`.
+- **AMD RDNA, Community Forks & Linux/SteamOS:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), **`@skuza-oss` (`VODKA`)**, **`@VGLALALA` (`vodka-rdna`)**, **`@fixafail` (`Legend`)**, **`@funkyraptorzz` (`funk-larp`)**, `@hasmangreg`, `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`), `@cadae`, `@r32601366`.
 - **Controls, First-Person, Input, Ultrawide, UI & Localisation:** `@Stygia`, `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **Community Moderators & Hardware Testers:** **Xinsys**, **NotPecunia**, and our dedicated AMD & NVIDIA playtesters whose real-world `play.log` captures helped squash audio glitches, VRAM edge cases, and AMD/NVIDIA parity issues.
 - **Hurricane Maintainer:** **`-Kham-`**
-- **Engineering Partner:** **Google Gemini** — co-building and profiling `v1 → v73` alongside `-Kham-` to keep the layer fast, clean, and rock-solid.
+- **Engineering Partner:** **Google Gemini** — co-building and profiling `v1 → v76` alongside `-Kham-` to keep the layer fast, clean, and rock-solid.
 
 ### License
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

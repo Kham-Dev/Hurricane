@@ -616,6 +616,10 @@ fn dstorage_worker_plan(
             let base = dstorage_workers_for(ram_gib, parallelism);
             match bg_cpus {
                 Some(bg) => (base.min(bg.max(1)), true),
+                // On smaller non-hybrid CPUs (<= 12 threads), cap default DirectStorage
+                // decompression workers to 2 so ADS/zoom streaming bursts don't starve
+                // title recording and command-list translation (VODKA v0.6.2 / #5698).
+                None if parallelism <= 12 => (base.min(2), false),
                 None => (base, false),
             }
         }
@@ -1787,8 +1791,11 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let whole = request.destination_size as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1807,6 +1814,13 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
