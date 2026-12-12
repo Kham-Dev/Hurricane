@@ -83,6 +83,9 @@ impl Effect {
 
 /// Whether each effect is left out, by its place in [`Effect::ALL`].
 static OFF: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+/// Whether build 1.0.2.1 `CDepthOfField` runtime mode is turned off live in F10
+/// (`depth_of_field = off`, separate from `Effect::ALL`'s postfx variable table).
+static DOF_OFF: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
 
@@ -113,6 +116,16 @@ pub fn set(effect: Effect, off: bool) {
 /// Whether an effect is left out.
 pub fn is_off(effect: Effect) -> bool {
     OFF[effect as usize].load(Ordering::Acquire)
+}
+
+/// Live F10 toggle for build 1.0.2.1 Depth of Field (`off = true` disables `CDepthOfField`).
+pub fn set_dof_off(off: bool) {
+    DOF_OFF.store(off, Ordering::Release);
+}
+
+/// Whether Depth of Field is currently turned off via F10 / `settings.ini`.
+pub fn is_dof_off() -> bool {
+    DOF_OFF.load(Ordering::Acquire)
 }
 
 /// The effects of `off` (by their place in [`Effect::ALL`]) that are left

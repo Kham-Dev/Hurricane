@@ -272,6 +272,8 @@
     "setting.decoration_texture_shift.label": "Scorrimento texture decorative",
     "setting.deepsurface_quality.about": "Qualità delle superfici profonde (neve, fango, sabbia che si deforma).",
     "setting.deepsurface_quality.label": "Qualità delle superfici profonde",
+    "setting.depth_of_field.about": "Sfocatura di messa a fuoco della fotocamera (inclusa la sfocatura del personaggio durante la mira). Off mantiene la mira nitida e riduce le oscillazioni di Frame Generation sul personaggio. Solo build 1.0.2.1.",
+    "setting.depth_of_field.label": "Profondità di campo",
     "setting.desired_fps.about": "Un frame rate che il gioco mantiene accanto al limite; non è stato trovato nessun lettore.",
     "setting.desired_fps.label": "Frame rate desiderato",
     "setting.directional_screen_space_shadow_quality.about": "Qualità delle ombre screen-space del sole.",

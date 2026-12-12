@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v74.1",
+    _ => "Hurricane-v75",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -104,6 +104,7 @@ pub struct LauncherConfig {
     pub mfg_unlocker: bool,
     pub ray_reconstruction: bool, // Experimental NVIDIA DLSS Ray Reconstruction (LARP_RR)
     pub has_dlssd: bool,          // bin\dlss\nvngx_dlssd.dll detected on disk
+    pub depth_of_field: bool,     // On (console default) | Off (crisper ADS / less FG character wobble)
     pub hdr: bool,
     pub ped_density: String,     // "0%" | "25%" | "50%" | "75%" | "100%" | "125%" | "150%" | "200%"
     pub vehicle_density: String, // "0%" | "25%" | "50%" | "75%" | "100%" | "125%" | "150%" | "200%"
@@ -118,6 +119,7 @@ pub struct LauncherConfig {
     pub async_compute_mode: bool,
     pub kept_mips_override: String, // "auto" | "1024" | "2048" | "4096" | "6144"
     pub stream_budget: String,      // "default" | "2000" | "3000" | "4000" | "5000"
+    pub audio_buffer: String,       // "default" | "low" | "normal" | "high" | "safe"
     pub audio_force_stereo: bool,
     pub diagnostics_mode: bool,
     pub pgo_gen_mode: bool,
@@ -282,6 +284,12 @@ impl LauncherConfig {
         };
         let has_dlssd = vendor == GpuVendor::Nvidia
             && root_dir.join("bin").join("dlss").join("nvngx_dlssd.dll").is_file();
+        let depth_of_field = ini_on_off(&set_text, "depth_of_field", true);
+        let audio_buffer = pick_one(
+            ini_get(&set_text, "audio_buffer"),
+            &["default", "low", "normal", "high", "safe"],
+            "default",
+        );
         let amd_anti_lag2 = !ini_get(&set_text, "reflex")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false"));
         let hdr = ini_on_off(&set_text, "hdr", false);
@@ -331,6 +339,7 @@ impl LauncherConfig {
             mfg_unlocker,
             ray_reconstruction,
             has_dlssd,
+            depth_of_field,
             hdr,
             ped_density,
             vehicle_density,
@@ -344,6 +353,7 @@ impl LauncherConfig {
             async_compute_mode,
             kept_mips_override,
             stream_budget,
+            audio_buffer,
             audio_force_stereo,
             diagnostics_mode,
             pgo_gen_mode,
@@ -376,12 +386,14 @@ impl LauncherConfig {
         "frame_generation",
         "frame_generator",
         "ray_reconstruction",
+        "depth_of_field",
         "hdr",
         "ped_density",
         "vehicle_density",
         "reflex",
         "texture_detail",
         "nvapi_cvv",
+        "audio_buffer",
         "language",
     ];
 
@@ -1135,6 +1147,13 @@ impl LauncherConfig {
                 if self.ray_reconstruction { "on" } else { "off" },
             );
         }
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "depth_of_field",
+            if self.depth_of_field { "on" } else { "off" },
+        );
+        set_text = ini_upsert(&set_text, Some("layer"), "audio_buffer", &self.audio_buffer);
         set_text = ini_upsert(&set_text, Some("picture"), "hdr", if self.hdr { "on" } else { "off" });
         set_text = ini_upsert(&set_text, Some("picture"), "ped_density", &self.ped_density);
         set_text = ini_upsert(&set_text, Some("picture"), "vehicle_density", &self.vehicle_density);

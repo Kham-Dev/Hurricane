@@ -271,6 +271,8 @@
     "setting.decoration_texture_shift.label": "Przesunięcie tekstur dekoracji",
     "setting.deepsurface_quality.about": "Jakość głębokich powierzchni (odkształcający się śnieg, błoto, piasek).",
     "setting.deepsurface_quality.label": "Głębokie powierzchnie",
+    "setting.depth_of_field.about": "Rozmycie ostrości kamery (w tym rozmycie postaci na pierwszym planie podczas celowania). Wyłączenie utrzymuje ostry obraz przy celowaniu i zmniejsza drgania Frame Generation na postaci. Tylko wersja gry 1.0.2.1.",
+    "setting.depth_of_field.label": "Głębia ostrości",
     "setting.desired_fps.about": "Liczba klatek przechowywana przez grę obok limitu; nie znaleziono miejsca, w którym jest odczytywana.",
     "setting.desired_fps.label": "Docelowe FPS",
     "setting.directional_screen_space_shadow_quality.about": "Jakość cieni słońca w przestrzeni ekranu.",

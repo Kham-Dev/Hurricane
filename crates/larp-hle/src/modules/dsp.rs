@@ -21,7 +21,7 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
@@ -55,10 +55,23 @@ fn reverb_enabled_value(value: Option<&str>) -> bool {
     })
 }
 
+/// `[layer] audio_reverb` setting from `settings.ini`: 0 = unset/default (on),
+/// 1 = off, 2 = on. Overridden by `LARP_DSP_REVERB`.
+static REVERB_SETTING: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the CPU convolution reverb default from `settings.ini` (`[layer] audio_reverb`).
+/// Must be called before the title submits DSP work; `LARP_DSP_REVERB` wins over it.
+pub fn set_reverb_setting(enabled: bool) {
+    REVERB_SETTING.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        let enabled = match std::env::var("LARP_DSP_REVERB").ok() {
+            Some(v) => reverb_enabled_value(Some(v.as_str())),
+            None => REVERB_SETTING.load(Ordering::Relaxed) != 1,
+        };
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }

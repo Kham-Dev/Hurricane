@@ -76,6 +76,9 @@ pub enum Target {
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    /// The title's depth of field (`CDepthOfField`, `larp_hle::screenfx`):
+    /// 0 off (crisp foreground/ADS with Frame Gen), 1 as the title draws it.
+    DepthOfField,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
@@ -119,7 +122,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("on"),
             Target::PedDensity | Target::VehicleDensity => Some("100%"),
@@ -153,6 +156,7 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
             | Target::Fov(_)
             | Target::Language => false,
         }
@@ -636,6 +640,16 @@ pub const SETTINGS: &[Setting] = &[
         label: "Lens flares",
         about: "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
         target: Target::LensFlares,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Camera focus blur (including foreground character blur when aiming). Off keeps aiming sharp and reduces Frame Generation wobble on the character. Game build 1.0.2.1 only.",
+        target: Target::DepthOfField,
         choices: SWITCH,
         when: When::Now,
         env: None,

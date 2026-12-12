@@ -167,6 +167,7 @@ pub enum RowId {
     FgBackend,
     MfgUnlocker,
     RayReconstruction,
+    DepthOfField,
     Hdr,
     PedDensity,
     VehicleDensity,
@@ -179,6 +180,7 @@ pub enum RowId {
     AsyncCompute,
     KeptMips,
     StreamBudget,
+    AudioBuffer,
     AudioForceStereo,
     DiagnosticsMode,
     PgoGenMode,
@@ -744,6 +746,22 @@ pub fn rows_for_tab_with_update(
             }
             rows.extend([
                 UiRow {
+                    id: RowId::DepthOfField,
+                    label: "Depth of Field".into(),
+                    desc_title: "CAMERA FOCUS & AIMING BLUR (LIVE IN F10)".into(),
+                    desc_body: if adv {
+                        "Controls build 1.0.2.1 CDepthOfField runtime mode (depth_of_field = on/off, Legend 453b50ef). Turning Off removes heavy foreground blur on the character during ADS so Frame Generation optical flow stays crisp.".into()
+                    } else {
+                        "Blurs the foreground character and distant background when aiming or in cutscenes. Turn OFF if aiming feels wobbly or blurry with Frame Generation on. Also toggleable live in F10.".into()
+                    },
+                    impact: Some(if cfg.depth_of_field {
+                        ("CONSOLE STANDARD · ON BY DEFAULT".into(), ImpactLevel::Neutral)
+                    } else {
+                        ("CRISPER AIMING · REDUCES FG CHARACTER WOBBLE".into(), ImpactLevel::Cool)
+                    }),
+                    kind: RowKind::Toggle(cfg.depth_of_field),
+                },
+                UiRow {
                     id: RowId::Hdr,
                     label: "HDR10 Output".into(),
                     desc_title: "HIGH DYNAMIC RANGE (HDR10)".into(),
@@ -970,6 +988,27 @@ pub fn rows_for_tab_with_update(
                     impact: Some(("PREVENTS VRAM CRASHES ON 8 GB CARDS".into(), ImpactLevel::Neutral)),
                     kind: RowKind::Picker {
                         value: if cfg.stream_budget == "default" { "Default".into() } else { format!("{} MB", cfg.stream_budget) },
+                        count: 5,
+                    },
+                },
+                UiRow {
+                    id: RowId::AudioBuffer,
+                    label: "Audio Buffer (Anti-Crackle)".into(),
+                    desc_title: "SPATIAL AUDIO RING BUFFER (ANTI-CRACKLE)".into(),
+                    desc_body: if adv {
+                        "Controls [layer] audio_buffer (256-sample blocks at 48 kHz) alongside MMCSS Pro Audio + inline mix + underrun fix (Legend 45a628a0). Auto selects 85 ms on <=18 GiB RAM or <=12 title threads, else 43 ms.".into()
+                    } else {
+                        "Prevents audio crackling and popping on laptops, Bluetooth headphones, or USB DACs. Auto picks the right buffer for your PC; raise to High (85 ms) or Safe (128 ms) if you still hear crackles.".into()
+                    },
+                    impact: Some(("ZERO GPU/FPS COST · ELIMINATES AUDIO CRACKLE".into(), ImpactLevel::Cool)),
+                    kind: RowKind::Picker {
+                        value: match cfg.audio_buffer.as_str() {
+                            "low" => "Low (21 ms)".into(),
+                            "normal" => "Normal (43 ms)".into(),
+                            "high" => "High (85 ms)".into(),
+                            "safe" => "Safe (128 ms)".into(),
+                            _ => "Auto (Recommended)".into(),
+                        },
                         count: 5,
                     },
                 },
@@ -1773,6 +1812,28 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 current: cur,
             })
         }
+        RowId::AudioBuffer => {
+            let vals = [
+                ("default", "Auto (Recommended)", "43 ms high-spec · 85 ms on <=18 GiB RAM or <=12 title threads", true),
+                ("low", "Low (21 ms)", "Stock console ring (lowest audio latency)", false),
+                ("normal", "Normal (43 ms)", "Balanced anti-crackle buffer", false),
+                ("high", "High (85 ms)", "Anti-crackle for Bluetooth / USB DACs / heavy CPU load", false),
+                ("safe", "Safe (128 ms)", "Maximum headroom for heavily bottlenecked rigs", false),
+            ];
+            let cur = vals.iter().position(|(k, _, _, _)| k.eq_ignore_ascii_case(&cfg.audio_buffer)).unwrap_or(0);
+            let options = vals
+                .iter()
+                .enumerate()
+                .map(|(i, (_, lbl, sub, rec))| opt((*lbl).into(), Some((*sub).into()), rec.then(|| "AUTO".into()), true, i == cur))
+                .collect();
+            Some(PickerMeta {
+                title: "AUDIO BUFFER (ANTI-CRACKLE)".into(),
+                subtitle: "Spatial audio output ring depth (takes effect at next launch)".into(),
+                confirm_label: None,
+                options,
+                current: cur,
+            })
+        }
         _ => None,
     }
 }
@@ -1878,6 +1939,11 @@ pub fn apply_picker_index(
                 cfg.stream_budget = v.to_owned();
             }
         }
+        RowId::AudioBuffer => {
+            if let Some(&v) = ["default", "low", "normal", "high", "safe"].get(idx) {
+                cfg.audio_buffer = v.to_owned();
+            }
+        }
         _ => return Ok((true, None)),
     }
     cfg.save_all()?;
@@ -1970,6 +2036,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         }
         RowId::MfgUnlocker => cfg.mfg_unlocker = !cfg.mfg_unlocker,
         RowId::RayReconstruction => cfg.ray_reconstruction = !cfg.ray_reconstruction,
+        RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::Hdr => cfg.hdr = !cfg.hdr,
         RowId::PedDensity => {
             cfg.ped_density = cycle_str(&cfg.ped_density, crate::config::DENSITY_CHOICES, dir);
@@ -1991,6 +2058,9 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         }
         RowId::StreamBudget => {
             cfg.stream_budget = cycle_str(&cfg.stream_budget, &["default", "2000", "3000", "4000", "5000"], dir);
+        }
+        RowId::AudioBuffer => {
+            cfg.audio_buffer = cycle_str(&cfg.audio_buffer, &["default", "low", "normal", "high", "safe"], dir);
         }
         RowId::AudioForceStereo => cfg.audio_force_stereo = !cfg.audio_force_stereo,
         RowId::DiagnosticsMode => cfg.diagnostics_mode = !cfg.diagnostics_mode,

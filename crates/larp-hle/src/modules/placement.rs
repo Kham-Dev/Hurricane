@@ -388,6 +388,15 @@ fn bound_to() -> Option<usize> {
     masks().0
 }
 
+/// Number of logical processors available to the title's own threads (P-cores on
+/// hybrid CPUs under `LARP_CORES=fast`, or total logical threads otherwise).
+pub fn title_core_count() -> usize {
+    bound_to().map_or_else(
+        || std::thread::available_parallelism().map_or(8, |n| n.get()),
+        |m| m.count_ones() as usize,
+    )
+}
+
 /// The lower-efficiency non-frame processors (E-cores on hybrid CPUs) reserved
 /// for heavy background workers (`dstorage` decompression and XMA audio
 /// decoding) when at least [`BG_MIN_CPUS`] logical processors are available.

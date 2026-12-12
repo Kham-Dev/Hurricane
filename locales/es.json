@@ -273,6 +273,8 @@
     "setting.decoration_texture_shift.label": "Reducción de texturas de decoración",
     "setting.deepsurface_quality.about": "Calidad de superficies profundas (nieve, barro, arena que se deforma).",
     "setting.deepsurface_quality.label": "Calidad de superficies profundas",
+    "setting.depth_of_field.about": "Desenfoque de enfoque de cámara (incluido el desenfoque del personaje al apuntar). Desactivarlo mantiene nítido el apuntado y reduce la vibración de Frame Generation sobre el personaje. Solo compilación 1.0.2.1.",
+    "setting.depth_of_field.label": "Profundidad de campo",
     "setting.desired_fps.about": "Una tasa de fotogramas que el juego guarda junto al límite; no se encontró quién la lee.",
     "setting.desired_fps.label": "Tasa de fotogramas deseada",
     "setting.directional_screen_space_shadow_quality.about": "Calidad de las sombras del sol en espacio de pantalla.",

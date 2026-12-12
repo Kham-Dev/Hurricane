@@ -72,6 +72,12 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
+/// The title's frame-rate cap as its settings last had it, in frames a
+/// second (0: none seen, or no cap), and the interval the title last asked
+/// for. Both are read and written only with the clock locked, so that a
+/// change of one is never overwritten by what was computed before it (PR #3563).
+static CAP: AtomicU32 = AtomicU32::new(0);
+static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static DRAWN_AT_ORIGIN: AtomicU64 = AtomicU64::new(0);
 static LOW_DRAW_STREAK: AtomicU32 = AtomicU32::new(MENU_HYSTERESIS_FRAMES);
@@ -105,6 +111,43 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The interval to pace by: the cap's where there is one, else `asked`.
+/// After a change of the cap in a run, the title goes on asking for the
+/// interval it had (#3556 / PR #3563).
+fn paced(asked: Duration, cap: u32) -> Duration {
+    match cap {
+        0 => asked,
+        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+    }
+}
+
+/// [`paced`] with what is kept; the caller holds the clock's lock.
+fn current_interval() -> Duration {
+    let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
+    paced(asked, CAP.load(Ordering::Relaxed))
+}
+
+/// The title's settings are about to be applied with this cap (PR #3563).
+pub fn set_cap(fps: u32) {
+    let mut clock = clock();
+    if CAP.swap(fps, Ordering::Relaxed) == fps {
+        return;
+    }
+    let interval = current_interval();
+    INTERVAL_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+    if let Some(c) = clock.as_mut() {
+        tracing::info!(fps, ?interval, "frame interval: the title's new live cap (PR #3563)");
+        restart(c, interval);
+    }
+}
+
+/// A new interval starts from now, after the last tick handed out.
+fn restart(c: &mut Clock, interval: Duration) {
+    c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    c.start = Instant::now();
+    c.interval = interval;
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -120,18 +163,16 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
+    let mut clock = clock();
+    ASKED_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+    let interval = current_interval();
     INTERVAL_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
+    let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval,
-        first,
+        first: 0,
     });
+    restart(c, interval);
     S_OK
 }
 
@@ -167,7 +208,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: current_interval(),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -220,12 +261,17 @@ pub(crate) extern "system" fn wait(
         return S_OK;
     }
     // During active gameplay (>= 250 draws/frame), skip the console 60 Hz
-    // blocking flip/vblank sleep (`LARP_UNLOCK_FRAME_WAIT=1`): on PC, Reflex
-    // and DXGI Present pace frames; sleeping to a rigid 16.667 ms tick caps
-    // fast frames and injects up to 16 ms frame-time spikes. Do not advance
-    // `last(kind)` ahead of wall-clock so pausing back to a 60 Hz menu never
-    // oversleeps accumulated ticks.
-    if !origin && limit >= interval_hint && unlock_frame_wait_on() && IN_GAME.load(Ordering::Relaxed) {
+    // blocking flip/vblank sleep (`LARP_UNLOCK_FRAME_WAIT=1`) UNLESS the user
+    // explicitly selected a sub-60 FPS cap (e.g. 30 or 40 FPS in F10 / launcher
+    // for rock-solid Frame Generation pacing or lower temperatures).
+    let active_cap = CAP.load(Ordering::Relaxed);
+    let explicit_low_cap = active_cap > 0 && active_cap < 60;
+    if !origin
+        && !explicit_low_cap
+        && limit >= interval_hint
+        && unlock_frame_wait_on()
+        && IN_GAME.load(Ordering::Relaxed)
+    {
         let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
         static HEARTBEAT: AtomicBool = AtomicBool::new(false);
         if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
@@ -363,5 +409,26 @@ mod tests {
         assert!(note_origin_draws(1820));
         // Fourth consecutive low-draw frame (pause menu / loading) re-engages 60 Hz menu cap.
         assert!(!note_origin_draws(1830));
+    }
+
+    #[test]
+    fn the_cap_paces_in_place_of_a_stale_interval() {
+        let sixtieth = SIXTIETH;
+        assert_eq!(paced(sixtieth, 30), Duration::from_nanos(33_333_333));
+        assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
+        assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        let interval = || clock().as_ref().map(|c| c.interval);
+        set_cap(40);
+        next_tick(ORIGIN);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        set_cap(0);
+        assert_eq!(interval(), Some(Duration::from_micros(33_333)));
+        *clock() = None;
     }
 }

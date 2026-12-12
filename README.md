@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v74.1-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v74)
+[![Build](https://img.shields.io/badge/release-Hurricane--v75-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v75)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v74`
+## What's Inside `Hurricane-v75`
 
 ### 1. Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -52,8 +52,13 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v74`)
-- **First-Class AMD Anti-Lag 2, Stutter & FSR Native/Ultra Quality Overhaul (`v74`):**
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v75`)
+- **Live F10 FPS Cap, Live Depth of Field Toggle, 1000-Hz Raw Mouse & Audio Anti-Crackle Overhaul (`v75`):**
+  - **Live In-Game F10 FPS Cap (`#3563`):** Changing `Frame rate limit` (`Off`, `20`, `30`, `40`, `60`) in `F10 → Frames` now applies **immediately without restarting**, and explicit sub-60 caps (`30` / `40` FPS) properly pace frames even when `LARP_UNLOCK_FRAME_WAIT=1` is active (ideal for locking base FPS to a rock-solid 40 FPS under 2x Frame Generation).
+  - **Live In-Game & Launcher Depth of Field Toggle (`depth_of_field = on/off`, ported from `fixafail/Legend` `453b50ef` + live restore):** Toggling **Depth of Field** in `Hurricane.exe` (**Graphics**) or `F10 → Display → Effects` applies and restores `CDepthOfField` live with zero restart, letting players eliminate heavy foreground ADS blur over the character that causes optical-flow wobble with Frame Generation.
+  - **Dedicated 1000-Hz Raw Input Mouse Thread & GPU Stutter Fixes (`fixafail/Legend` `545d776f`, `ef1bfef5`, `ff73be94`, `4f382150`):** Polls USB HID mouse packets on an isolated `TIME_CRITICAL` thread with immediate timestamping into Hurricane's even-clock hand-out (`#3706`), moves mipmap read-buffer allocation off the render thread, defaults `LARP_SEND_AS_PREPARED` off, caches DXGI `AdapterInfo`, and throttles PSO commit-headroom polling.
+  - **Binary-Verified Audio Anti-Crackle Overhaul (`fixafail/Legend` `45a628a0` + `053771d5`):** Configurable **Audio Buffer** (`Default` / `Low` / `Normal` / `High` / `Safe`) in `Hurricane.exe` (**Engine**) and `settings.ini`, MMCSS `"Pro Audio"` + EcoQoS opt-out on audio/XMA threads, non-blocking `RwLock` audio heap with auto-locked small DMA rings (`<=4 MiB`), non-blocking haptics try-lock, and `LARP_DSP_REVERB` control.
+- **First-Class AMD Anti-Lag 2, Stutter & FSR Native/Ultra Quality Overhaul (`v74` / `v74.1`):**
   - **Official AMD Radeon Anti-Lag 2.0 DX12 SDK Integration (`amdxc64.dll` `IAmdExtAntiLagApi`):** Replaces NVIDIA Reflex on AMD GPUs with AMD's official low-latency driver pacer before each game tick (`Update`), end-of-frame rendering signal (`MarkEndOfFrameRendering`), and FSR Frame Generation interpolated-frame tagging (`SetFrameGenFrameType`). Configurable in both `Hurricane.exe` (**Engine → AMD Anti-Lag 2**) and in-game (`F10 → Frames → AMD Anti-Lag 2`).
   - **Zero NVIDIA Clutter on AMD & Intel:** Automatically hides NVIDIA Shader Heap, NVAPI CVV, Streamline pacing, MFG Unlocker, DLSS Ray Reconstruction, DLSS upscaler/FG choices, and Reflex Boost from both `Hurricane.exe` and the in-game `F10` menu (Studio & Classic styles) when running on AMD or Intel hardware.
   - **Pipeline Priority-Inversion Freeze Fix & AMD 2x FG Midframe Pacer:** Deserializes already-warmed disk-blob graphics pipelines inline (`~0.4 ms`) instead of stalling behind `HIGHEST` game threads, raises pipeline worker priority inheritance to `THREAD_PRIORITY_HIGHEST`, enforces `frame_generator = fsr` on AMD (eliminating stale `mvfg` warp), and defaults the 2x FG midframe pacer ON for AMD & Wine (`LARP_FG_MIDFRAME=0` to disable).
@@ -85,7 +90,7 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 
 ## Quick Start (Portable Release)
 
-1. Download **`Hurricane-v74-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v75-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
 2. Double-click **`Hurricane.exe`**.
 3. On the **PLAY** tab, select your unpacked game directory (`game_scarlett_master.exe` folder).
 4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).

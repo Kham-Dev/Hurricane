@@ -275,6 +275,8 @@
     "setting.decoration_texture_shift.label": "Réduction textures déco",
     "setting.deepsurface_quality.about": "Qualité des surfaces profondes (neige, boue, sable déformable).",
     "setting.deepsurface_quality.label": "Surfaces profondes",
+    "setting.depth_of_field.about": "Flou de mise au point de la caméra (y compris le flou du personnage en visée). Désactivé garde la visée nette et réduit le tremblement de Frame Generation sur le personnage. Build du jeu 1.0.2.1 uniquement.",
+    "setting.depth_of_field.label": "Profondeur de champ",
     "setting.desired_fps.about": "Fréquence d'images conservée par le titre hors plafond ; aucun lecteur trouvé.",
     "setting.desired_fps.label": "IPS souhaités",
     "setting.directional_screen_space_shadow_quality.about": "Qualité des ombres solaires en espace écran.",
