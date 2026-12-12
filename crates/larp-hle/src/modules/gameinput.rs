@@ -750,7 +750,10 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     }
     let taken = menu::input_with_state(held, pad_buttons, &raw_vks);
     menu::sync_pause_dock(LAST_PAD.load(Ordering::Relaxed));
-    larp_gpu::frame::set_menu_or_map_active(crate::vehicle::is_pause_or_map_active());
+    larp_gpu::frame::set_ui_state(
+        crate::vehicle::is_pause_menu_active(),
+        crate::mapmouse::is_map_active(),
+    );
     taken
 }
 
