@@ -14,7 +14,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "-Kham-"
-            VALUE "FileDescription", "Hurricane Runtime"
+            VALUE "FileDescription", "Hurricane"
             VALUE "FileVersion", "0.75.0.0"
             VALUE "InternalName", "larp-hurricane"
             VALUE "OriginalFilename", "larp-hurricane.exe"

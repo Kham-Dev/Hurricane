@@ -151,6 +151,13 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn is_hurricane_build() -> bool {
+    option_env!("LARP_BUILD").is_some_and(|b| {
+        let b = b.trim();
+        b.len() >= 9 && b[..9].eq_ignore_ascii_case("hurricane")
+    })
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -166,6 +173,11 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let name = if parent.is_null() && is_hurricane_build() {
+        windows_sys::w!("Hurricane")
+    } else {
+        name
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -192,6 +204,11 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let name = if parent.is_null() && is_hurricane_build() {
+        c"Hurricane".as_ptr().cast()
+    } else {
+        name
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(

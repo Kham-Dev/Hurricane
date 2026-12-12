@@ -17631,9 +17631,19 @@ impl Meter {
         let b = build_name();
         let bl = b.to_ascii_lowercase();
         let is_custom = bl.starts_with("hurricane") || bl.starts_with("khamcity");
+        if is_custom {
+            // Keep the window title cleanly as "Hurricane" (no "Vice |" or live
+            // FPS/draw telemetry appended) so Discord Activity and window switchers
+            // display simply "Hurricane", and only post SetWindowTextW once per HWND.
+            static CUSTOM_HWND: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if CUSTOM_HWND.swap(hwnd.0 as usize, Ordering::Relaxed) == hwnd.0 as usize {
+                return;
+            }
+        }
         if self.caption.is_none() {
             let caption: Vec<u16> = if is_custom {
-                "Vice".encode_utf16().collect()
+                "Hurricane".encode_utf16().collect()
             } else {
                 // The window's own text, read without a message.
                 let mut buffer = vec![0u16; 512];
@@ -17645,12 +17655,12 @@ impl Meter {
             self.caption = Some(caption);
         }
         let Some(caption) = &self.caption else { return };
-        let text = if is_custom {
-            format!(" | {b} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+        let mut text: Vec<u16> = if is_custom {
+            caption.clone()
         } else {
-            format!(" | LarpCity {b} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+            let suffix = format!(" | LarpCity {b} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+            caption.iter().copied().chain(suffix.encode_utf16()).collect()
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and

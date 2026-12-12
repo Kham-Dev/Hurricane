@@ -233,7 +233,11 @@ impl LauncherConfig {
             }
         };
 
-        let frame_rate = pick_one(ini_get(&opts_text, "frame_rate"), &["60", "40", "30"], "60");
+        let frame_rate = pick_one(
+            ini_get(&set_text, "frame_rate").or_else(|| ini_get(&opts_text, "frame_rate")),
+            &["60", "40", "30"],
+            "60",
+        );
         let stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
 
         let console = pick_one(ini_get(&menu_text, "console"), &["series-x", "series-s"], "series-x");
@@ -381,6 +385,7 @@ impl LauncherConfig {
     /// hidden F10 engine overrides back to authentic Xbox Series X / Series S defaults).
     const LAUNCHER_SETTINGS_KEYS: &[&str] = &[
         "resolution",
+        "frame_rate",
         "upscaler",
         "upscaler_mode",
         "frame_generation",
@@ -1119,6 +1124,7 @@ impl LauncherConfig {
         let set_path = data_dir.join("settings.ini");
         let mut set_text = fs::read_to_string(&set_path).unwrap_or_else(|_| "[picture]\r\n".to_owned());
         set_text = ini_upsert(&set_text, Some("picture"), "resolution", &self.resolution);
+        set_text = ini_upsert(&set_text, Some("picture"), "frame_rate", &self.frame_rate);
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler", &self.upscaler);
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler_mode", &self.upscaler_mode);
         set_text = ini_upsert(&set_text, Some("picture"), "frame_generation", &self.frame_generation);
@@ -1326,7 +1332,8 @@ impl LauncherConfig {
 
         cmd.env("LARP_CACHE_DIR", &cache_dir)
             .env("LARP_DATA_DIR", &data_dir)
-            .env("LARP_FRAME_RATE", &self.frame_rate)
+            // Leave LARP_FRAME_RATE unset (saved to settings.ini instead) so F10 -> Frames ->
+            // Frame-rate cap stays unlocked and applies live without restarting (#3563).
             .env("LARP_FSR_PATH", bin_dir.join("fsr"))
             .env("LARP_DISPLAY_MODE", &self.display_mode)
             // Keep exact monitor height on native-resolution displays so Windows 11 uses
@@ -1341,7 +1348,8 @@ impl LauncherConfig {
             // pipeline wait budget so new area PSOs compile asynchronously on workers
             // instead of stalling the draw thread; NVIDIA keeps 8 ms.
             .env("LARP_PIPELINE_WAIT_MS", if is_nvidia { "8" } else { "4" })
-            .env("LARP_AUDIO_LOCK", "1")
+            // Leave LARP_AUDIO_LOCK unset so Legend's AutoSmallRings policy locks small
+            // non-cached DMA rings (<=4 MiB, capped at 64/128 MiB) without pinning 1 GiB RAM.
             // Keep XMA audio decoder at +2 HIGHEST (or +1 in Capture Mode so Discord/OBS
             // capture & audio encoder threads never starve on Windows).
             .env("LARP_XMA_PRIORITY", if self.capture_mode { "1" } else { "2" })
@@ -1395,9 +1403,8 @@ impl LauncherConfig {
         if is_nvidia && self.mfg_unlocker {
             cmd.env("LARP_MFG_UNLOCKER", "1");
         }
-        if is_nvidia {
-            cmd.env("LARP_RR", if self.ray_reconstruction { "1" } else { "0" });
-        }
+        // Leave LARP_RR unset (saved to settings.ini instead) so F10 -> Upscaling ->
+        // Ray reconstruction stays unlocked.
         if self.hdr {
             cmd.env("LARP_HDR", "1");
         }
