@@ -3411,19 +3411,21 @@ impl Module {
     /// [`Self::merge`] and [`Self::hoist_table_reads_to_lca`] keep two such indices apart.
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
-        for inst in &self.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
-                continue;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { continue };
+                if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                    continue;
+                }
+                // (opcode, index, samplerHeap, nonUniformIndex)
+                let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                    continue;
+                };
+                kinds[index as usize] |= match self.int_k(flag) {
+                    Some((_, 0)) => UNIFORM_INDEX,
+                    _ => NON_UNIFORM_INDEX,
+                };
             }
-            // (opcode, index, samplerHeap, nonUniformIndex)
-            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
-                continue;
-            };
-            kinds[index as usize] |= match self.int_k(flag) {
-                Some((_, 0)) => UNIFORM_INDEX,
-                _ => NON_UNIFORM_INDEX,
-            };
         }
         kinds
     }

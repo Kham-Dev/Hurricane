@@ -10460,8 +10460,13 @@ mod tests {
 
     #[test]
     fn with_host_signature_returns_none_without_host_device() {
-        assert!(!has_host_signature(0, 16));
-        assert!(with_host_signature(0, 16, |_| ()).is_none());
+        if crate::host::host().is_some() {
+            assert!(has_host_signature(0, 16));
+            assert_eq!(with_host_signature(0, 16, |_| 42u32), Some(42));
+        } else {
+            assert!(!has_host_signature(0, 16));
+            assert!(with_host_signature(0, 16, |_| ()).is_none());
+        }
     }
 
     #[test]
