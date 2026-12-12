@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -153,6 +153,8 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
+    PIECES_EPOCH.fetch_add(1, Ordering::Release);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -243,13 +245,125 @@ impl Piece {
     }
 }
 
+/// Size-bucketed exact first-fit free-run allocator for a large piece buffer.
+/// Bucket `b = bucket_of(len)` holds start offsets of runs with `len` in
+/// `[2^b, 2^(b+1))` (capped at `FREE_BUCKETS - 1`). Guarantees exact
+/// lowest-offset first-fit placement in O(log N) without linear scans over
+/// fragmented small holes.
+const FREE_BUCKETS: usize = 21;
+
+struct FreeRuns {
+    by_start: BTreeMap<u32, u32>,
+    buckets: [BTreeSet<u32>; FREE_BUCKETS],
+    non_empty: u32,
+}
+
+impl FreeRuns {
+    fn new(total: u32) -> Self {
+        let mut s = Self {
+            by_start: BTreeMap::new(),
+            buckets: std::array::from_fn(|_| BTreeSet::new()),
+            non_empty: 0,
+        };
+        if total > 0 {
+            s.insert_run(0, total);
+        }
+        s
+    }
+
+    #[inline]
+    fn bucket_of(len: u32) -> usize {
+        debug_assert!(len > 0);
+        (31 - len.leading_zeros()).min(FREE_BUCKETS as u32 - 1) as usize
+    }
+
+    #[inline]
+    fn insert_run(&mut self, first: u32, len: u32) {
+        self.by_start.insert(first, len);
+        let b = Self::bucket_of(len);
+        self.buckets[b].insert(first);
+        self.non_empty |= 1u32 << b;
+    }
+
+    #[inline]
+    fn remove_run(&mut self, first: u32, len: u32) {
+        self.by_start.remove(&first);
+        let b = Self::bucket_of(len);
+        self.buckets[b].remove(&first);
+        if self.buckets[b].is_empty() {
+            self.non_empty &= !(1u32 << b);
+        }
+    }
+
+    /// `n` units from the lowest-offset free run with `len >= n`.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n == 0 || self.non_empty == 0 {
+            return None;
+        }
+        static HB: std::sync::Once = std::sync::Once::new();
+        HB.call_once(|| {
+            tracing::info!(
+                buckets = FREE_BUCKETS,
+                "pieces: size-bucketed O(log N) exact first-fit FreeRuns allocator active"
+            );
+        });
+        let b_min = Self::bucket_of(n);
+        let mut best: Option<u32> = None;
+        if b_min + 1 < FREE_BUCKETS {
+            let mut mask = self.non_empty >> (b_min + 1);
+            let mut b = b_min + 1;
+            while mask != 0 {
+                let step = mask.trailing_zeros() as usize;
+                b += step;
+                if let Some(&first) = self.buckets[b].first() {
+                    best = Some(best.map_or(first, |cur| cur.min(first)));
+                }
+                mask >>= step + 1;
+                b += 1;
+            }
+        }
+        if (self.non_empty & (1u32 << b_min)) != 0 {
+            let upper = best.unwrap_or(u32::MAX);
+            for &first in self.buckets[b_min].range(..upper) {
+                if self.by_start.get(&first).copied().unwrap_or(0) >= n {
+                    best = Some(first);
+                    break;
+                }
+            }
+        }
+        let first = best?;
+        let len = *self.by_start.get(&first)?;
+        self.remove_run(first, len);
+        if len > n {
+            self.insert_run(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.by_start.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove_run(a, len);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = self.by_start.get(&(first + n)) {
+            self.remove_run(first + n, len);
+            n += len;
+        }
+        self.insert_run(first, n);
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units: exact first-fit, size-bucketed.
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -321,6 +435,85 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// Bumped on every mutation to [`SHADOWS`] to invalidate per-thread `answer_kept` caches.
+static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Bumped on every invalidating mutation to `State::pieces` (`release`, `gpu_written`,
+/// `reset`) to invalidate per-thread `readable`/`readable_unwritten`/`system` piece caches.
+/// Disjoint insertions (`make`) do not invalidate existing cached live pieces.
+static PIECES_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(feature = "diagnostics"))]
+const TLS_SHADOW_SLOTS: usize = 64;
+#[cfg(not(feature = "diagnostics"))]
+const TLS_PIECE_SETS: usize = 64;
+#[cfg(not(feature = "diagnostics"))]
+const TLS_PIECE_WAYS: usize = 4;
+#[cfg(not(feature = "diagnostics"))]
+const TLS_PIECE_SLOTS: usize = TLS_PIECE_SETS * TLS_PIECE_WAYS;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+struct CachedPiece {
+    start: u64,
+    end: u64,
+    system: usize,
+    written: bool,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+struct TlsShadowCache {
+    epoch: u64,
+    slots: [Option<(u32, std::rc::Rc<Arc<Shadow>>)>; TLS_SHADOW_SLOTS],
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl TlsShadowCache {
+    const fn new() -> Self {
+        Self { epoch: 0, slots: [const { None }; TLS_SHADOW_SLOTS] }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+struct TlsPieceCache {
+    epoch: u64,
+    last: Option<CachedPiece>,
+    sets: [[Option<CachedPiece>; TLS_PIECE_WAYS]; TLS_PIECE_SETS],
+    next_way: [u8; TLS_PIECE_SETS],
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl TlsPieceCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            last: None,
+            sets: [[None; TLS_PIECE_WAYS]; TLS_PIECE_SETS],
+            next_way: [0; TLS_PIECE_SETS],
+        }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+thread_local! {
+    static TLS_SHADOWS: std::cell::RefCell<TlsShadowCache> = const { std::cell::RefCell::new(TlsShadowCache::new()) };
+    static TLS_PIECES: std::cell::RefCell<TlsPieceCache> = const { std::cell::RefCell::new(TlsPieceCache::new()) };
+}
+
+#[cfg(not(feature = "diagnostics"))]
+static TLS_CACHE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn note_tls_cache_active() {
+    if !TLS_CACHE_LOGGED.load(Relaxed) && !TLS_CACHE_LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            shadow_slots = TLS_SHADOW_SLOTS,
+            piece_slots = TLS_PIECE_SLOTS,
+            piece_ways = TLS_PIECE_WAYS,
+            "pieces (v57): lock-free 64-slot answer_kept + 256-slot 4-way TLS readable/system/gpu_written caches active (no epoch wipe on make, header gated)"
+        );
+    }
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -374,6 +567,7 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -453,9 +647,10 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeRuns::new(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -517,6 +712,7 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        PIECES_EPOCH.fetch_add(1, Ordering::Release);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -625,29 +821,13 @@ fn upload(len: u64) -> Option<Cut> {
 }
 
 /// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
+    free.take(n)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
+fn give(free: &mut FreeRuns, first: u32, n: u32) {
+    free.give(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -739,6 +919,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bound: false,
             },
         );
+        // Note: inserting a disjoint new piece at a free address does not
+        // invalidate any live cached entry in `TLS_PIECES` (negative misses
+        // are never cached, and any replaced piece already bumped `PIECES_EPOCH`
+        // in `s.release(old)`).
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
@@ -928,9 +1112,52 @@ pub(crate) fn released(system: usize, len: usize) {
     }
 }
 
+/// Lock-free thread-local fast path for [`answer`]: returns a thread-local
+/// `Rc<Arc<Shadow>>` so `shadow::found` avoids both the global `SHADOWS`
+/// `RwLock` and cross-core `Arc` refcount bounces on hot geometry piece binds.
+#[track_caller]
+pub(crate) fn answer_kept(address: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
+    if !holds(address, 1) {
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        return answer(address).map(std::rc::Rc::new);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        note_tls_cache_active();
+        let slot = slot_of(address);
+        let idx = (slot as usize) & (TLS_SHADOW_SLOTS - 1);
+        let epoch = SHADOWS_EPOCH.load(Ordering::Acquire);
+        if let Some(hit) = TLS_SHADOWS.with_borrow_mut(|c| {
+            if c.epoch != epoch {
+                c.epoch = epoch;
+                c.slots = [const { None }; TLS_SHADOW_SLOTS];
+                return None;
+            }
+            match &c.slots[idx] {
+                Some((s, rc)) if *s == slot => Some(std::rc::Rc::clone(rc)),
+                _ => None,
+            }
+        }) {
+            return Some(hit);
+        }
+        let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize)?.clone()?;
+        let rc = std::rc::Rc::new(shadow);
+        TLS_SHADOWS.with_borrow_mut(|c| {
+            if c.epoch == epoch {
+                c.slots[idx] = Some((slot, std::rc::Rc::clone(&rc)));
+            }
+        });
+        Some(rc)
+    }
+}
+
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
@@ -968,9 +1195,23 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        note_tls_cache_active();
+        if let Some(p) = tls_piece_lookup(address) {
+            return Some(p.system as u64 + (address - p.start));
+        }
+    }
+    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
-    let (a, p) = g.as_ref()?.at(address)?;
-    Some(p.system as u64 + (address - a))
+    let (&a, p) = g.as_ref()?.at(address)?;
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: p.written };
+    drop(g);
+    #[cfg(not(feature = "diagnostics"))]
+    tls_piece_insert(epoch, address, cached);
+    #[cfg(feature = "diagnostics")]
+    let _ = epoch;
+    Some(cached.system as u64 + (address - a))
 }
 
 /// Who reads at an address it was given ([`readable`]).
@@ -997,20 +1238,91 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// piece's system copy for a piece's address (counted by reader, and apart
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn tls_piece_lookup(at: u64) -> Option<CachedPiece> {
+    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
+    TLS_PIECES.with_borrow_mut(|c| {
+        if c.epoch != epoch {
+            c.epoch = epoch;
+            c.last = None;
+            c.sets = [[None; TLS_PIECE_WAYS]; TLS_PIECE_SETS];
+            c.next_way = [0; TLS_PIECE_SETS];
+            return None;
+        }
+        if let Some(p) = c.last
+            && at >= p.start
+            && at < p.end
+        {
+            return Some(p);
+        }
+        let set = ((at >> 12) as usize) & (TLS_PIECE_SETS - 1);
+        for slot in &c.sets[set] {
+            if let Some(p) = *slot
+                && at >= p.start
+                && at < p.end
+            {
+                c.last = Some(p);
+                return Some(p);
+            }
+        }
+        None
+    })
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn tls_piece_insert(epoch: u64, at: u64, piece: CachedPiece) {
+    let set = ((at >> 12) as usize) & (TLS_PIECE_SETS - 1);
+    TLS_PIECES.with_borrow_mut(|c| {
+        if c.epoch != epoch {
+            c.epoch = epoch;
+            c.last = None;
+            c.sets = [[None; TLS_PIECE_WAYS]; TLS_PIECE_SETS];
+            c.next_way = [0; TLS_PIECE_SETS];
+        }
+        c.last = Some(piece);
+        let ways = &mut c.sets[set];
+        for slot in ways.iter_mut() {
+            if slot.is_none() || slot.is_some_and(|p| p.start == piece.start) {
+                *slot = Some(piece);
+                return;
+            }
+        }
+        let way = usize::from(c.next_way[set]) & (TLS_PIECE_WAYS - 1);
+        ways[way] = Some(piece);
+        c.next_way[set] = ((way + 1) & (TLS_PIECE_WAYS - 1)) as u8;
+    });
+}
+
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        note_tls_cache_active();
+        if let Some(p) = tls_piece_lookup(at) {
+            return p.system as u64 + (at - p.start);
+        }
+    }
+    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((&a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return at;
     };
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: p.written };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    drop(g);
+    #[cfg(not(feature = "diagnostics"))]
+    tls_piece_insert(epoch, at, cached);
+    #[cfg(feature = "diagnostics")]
+    let _ = (epoch, cached);
+    cached.system as u64 + (at - a)
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1020,16 +1332,33 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        note_tls_cache_active();
+        if let Some(p) = tls_piece_lookup(at) {
+            return (!p.written).then_some(p.system as u64 + (at - p.start));
+        }
+    }
+    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((&a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if p.written {
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: p.written };
+    let written = p.written;
+    if !written {
+        add(READS + reader as usize, 1);
+    }
+    drop(g);
+    #[cfg(not(feature = "diagnostics"))]
+    tls_piece_insert(epoch, at, cached);
+    #[cfg(feature = "diagnostics")]
+    let _ = (epoch, cached);
+    if written {
         return None;
     }
-    add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    Some(cached.system as u64 + (at - a))
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -1037,6 +1366,16 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        note_tls_cache_active();
+        if let Some(p) = tls_piece_lookup(address)
+            && p.written
+        {
+            return;
+        }
+    }
+    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
@@ -1044,7 +1383,12 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         return;
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    let mut new_epoch = epoch;
+    if !p.written {
+        p.written = true;
+        new_epoch = PIECES_EPOCH.fetch_add(1, Ordering::Release) + 1;
+    }
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: true };
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1054,9 +1398,14 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         drop(g);
         let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
         *binds.entry(bind).or_default() += 1;
+        let _ = (new_epoch, cached);
     }
     #[cfg(not(feature = "diagnostics"))]
-    let _ = len;
+    {
+        let _ = len;
+        drop(g);
+        tls_piece_insert(new_epoch, address, cached);
+    }
 }
 
 /// A write the layer would make itself at a piece's address.
@@ -1138,17 +1487,24 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
 /// piece's and the header lies outside that piece (the format's header is
 /// shorter than the input reads).
 pub(crate) fn header(header: u64, vb: u64) {
-    if !holds(vb, 1) {
-        return;
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = (header, vb);
     }
-    let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let same = match (s.at(header), s.at(vb)) {
-        (Some((a, _)), Some((b, _))) => a == b,
-        _ => false,
-    };
-    if !same {
-        add(HEADER_OUTSIDE, 1);
+    #[cfg(feature = "diagnostics")]
+    {
+        if !holds(vb, 1) {
+            return;
+        }
+        let g = state();
+        let Some(s) = g.as_ref() else { return };
+        let same = match (s.at(header), s.at(vb)) {
+            (Some((a, _)), Some((b, _))) => a == b,
+            _ => false,
+        };
+        if !same {
+            add(HEADER_OUTSIDE, 1);
+        }
     }
 }
 
@@ -1189,6 +1545,7 @@ mod at {
     pub(super) const OURS: usize = 42; // by kind, 2
     pub(super) const ALIAS_NO_PIECE: usize = 44;
     pub(super) const ALIAS_PAST_END: usize = 45;
+    #[cfg(feature = "diagnostics")]
     pub(super) const HEADER_OUTSIDE: usize = 46;
     #[cfg(feature = "diagnostics")]
     pub(super) const VERTEX_CONSTANT: usize = 47;
@@ -1548,5 +1905,75 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod free_runs_tests {
+    use super::*;
+
+    fn ref_take(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+        let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+        free.remove(&first);
+        if len > n {
+            free.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    fn ref_give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = free.range(..first).next_back()
+            && a + len == first
+        {
+            free.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = free.get(&(first + n)) {
+            free.remove(&(first + n));
+            n += len;
+        }
+        free.insert(first, n);
+    }
+
+    #[test]
+    fn size_bucketed_matches_naive_first_fit_fuzz() {
+        let mut fast = FreeRuns::new(UNITS);
+        let mut naive = BTreeMap::from([(0u32, UNITS)]);
+        let mut live: Vec<(u32, u32)> = Vec::new();
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for step in 0..5000 {
+            if live.is_empty() || (next() % 100) < 60 {
+                // Mix tiny, medium, and large requests across all bucket classes.
+                let shift = next() % 14;
+                let n = 1 + (next() % (1u32 << shift).max(1));
+                let a = fast.take(n);
+                let b = ref_take(&mut naive, n);
+                assert_eq!(a, b, "step {step} take({n}) mismatch");
+                if let Some(off) = a {
+                    live.push((off, n));
+                }
+            } else {
+                let idx = (next() as usize) % live.len();
+                let (off, n) = live.swap_remove(idx);
+                fast.give(off, n);
+                ref_give(&mut naive, off, n);
+            }
+            if step % 100 == 0 {
+                assert_eq!(fast.by_start, naive, "step {step} map divergence");
+            }
+        }
+        // Return everything and confirm full coalescing back to [0..UNITS).
+        for (off, n) in live {
+            fast.give(off, n);
+            ref_give(&mut naive, off, n);
+        }
+        assert_eq!(fast.by_start, naive);
+        assert_eq!(fast.by_start.len(), 1);
+        assert_eq!(fast.by_start.get(&0), Some(&UNITS));
     }
 }

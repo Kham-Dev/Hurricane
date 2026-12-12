@@ -44,9 +44,73 @@ pub(crate) fn counts() -> (u64, u64) {
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+fn build_hash_with(
+    limit: u32,
+    view_heap_limit: u32,
+    view_title_limit: u32,
+    wave32: bool,
+    w32_opt: bool,
+    nvidia: bool,
+    native_fp16: bool,
+    bvh_fences: bool,
+    heap_first_lane: bool,
+    coherent_views: bool,
+    no_live_quads: Option<&str>,
+    host_float_bits: u32,
+    shader_opt: u32,
+    mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&limit.to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    hash.update(&view_heap_limit.to_le_bytes());
+    hash.update(&view_title_limit.to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then), whether Wave32 barrier optimization is active, whether
+    // the host is NVIDIA's (whose graphics stages read user data at rows + USER_ZERO),
+    // whether native SM 6.2 FP16 lowering is active, AMD-specific lowering modes,
+    // and the host float-lowering bits (`LARP_HOST_FLOAT`).
+    hash.update(&[
+        u8::from(wave32),
+        u8::from(w32_opt),
+        u8::from(nvidia),
+        u8::from(native_fp16),
+        u8::from(bvh_fences),
+        u8::from(heap_first_lane),
+        u8::from(coherent_views),
+    ]);
+    if let Some(nlq) = no_live_quads {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(nlq.as_bytes());
+        hash.update(&[0]);
+    }
+    hash.update(&host_float_bits.to_le_bytes());
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = env_var(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&shader_opt.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -57,40 +121,24 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        let nlq = larp_shader::emit::no_live_quads_key();
+        build_hash_with(
+            limit,
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::view_title_limit(),
+            larp_shader::emit::host_uses_wave32(),
+            larp_shader::emit::w32_barrier_opt(),
+            larp_shader::emit::host_nvidia(),
+            larp_shader::emit::native_fp16_enabled(),
+            larp_shader::emit::bvh_fences_enabled(),
+            larp_shader::emit::heap_first_lane_enabled(),
+            larp_shader::emit::coherent_views_enabled(),
+            nlq.as_deref(),
+            larp_shader::emit::host_float_bits(),
+            larp_shader::emit::shader_opt(),
+            |name| std::env::var_os(name),
+        )
     })
 }
 
@@ -422,6 +470,35 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
+#[test]
+fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
+    use std::ffi::OsString;
+
+    let env_unset = |_: &str| -> Option<OsString> { None };
+    let env_w32_on = |name: &str| -> Option<OsString> {
+        (name == "LARP_W32_BARRIER_OPT").then(|| OsString::from("1"))
+    };
+
+    // Wave64 host: w32_barrier_opt() is effectively false even when LARP_W32_BARRIER_OPT=1,
+    // and raw LARP_W32_BARRIER_OPT is not in crate::SWITCHES, so the build key must stay identical.
+    let w64_unset = build_hash_with(4096, 999_999, 606_782, false, false, false, false, false, false, false, None, 0, 0x7f, env_unset);
+    let w64_env1 = build_hash_with(4096, 999_999, 606_782, false, false, false, false, false, false, false, None, 0, 0x7f, env_w32_on);
+    assert_eq!(
+        w64_unset, w64_env1,
+        "Wave64 cache key must not miss when LARP_W32_BARRIER_OPT=1 is set"
+    );
+
+    // Wave32 host: effective activation bit flips between 0 and 1, splitting the cache key.
+    let w32_off = build_hash_with(4096, 999_999, 606_782, true, false, false, false, false, false, false, None, 0, 0x7f, env_unset);
+    let w32_on = build_hash_with(4096, 999_999, 606_782, true, true, false, false, false, false, false, None, 0, 0x7f, env_w32_on);
+    assert_ne!(
+        w32_off, w32_on,
+        "Wave32 cache key must differ when LARP_W32_BARRIER_OPT is active"
+    );
+    assert_ne!(w32_off, w64_unset);
+}
+
+#[cfg(test)]
 #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
 
@@ -465,4 +542,77 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    };
+
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+        }
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
+    }
+
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }

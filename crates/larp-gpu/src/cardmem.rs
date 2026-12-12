@@ -82,6 +82,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -100,6 +101,12 @@ pub fn ask(budget: Option<u64>) {
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+}
+
+/// The launch's `--card-budget` override, if any.
+pub(crate) fn asked() -> Option<u64> {
+    let b = ASKED.load(Relaxed);
+    (b != 0).then_some(b)
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -333,7 +340,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::base_block()),
             mb(all.saturating_sub(pooled))
         )
     });

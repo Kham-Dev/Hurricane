@@ -23,18 +23,18 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -284,6 +284,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    generation: u64,
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
@@ -302,7 +303,14 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        File {
+            generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+        }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -324,6 +332,10 @@ impl File {
                 tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
             }
             return None;
+        }
+        static REOPEN_LOGGED: AtomicBool = AtomicBool::new(false);
+        if !REOPEN_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!("dstorage: per-worker reopened archive file handles active (#3951)");
         }
         // SAFETY: a handle we just opened and nobody else owns.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
@@ -506,7 +518,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -515,16 +527,16 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory and our own objects; file sources
+// and status arrays count their references atomically, and title buffers stay
+// valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -561,8 +573,13 @@ fn total_ram_gib() -> Option<u64> {
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// `THREAD_PRIORITY_BELOW_NORMAL`. On hybrid CPUs where background core
+/// isolation is active (`placement::background_cpus()`), the unset default is
+/// further capped 1:1 to those isolated lower-efficiency cores (opt out via
+/// `LARP_BG_CORES=free`). Explicit `LARP_DSTORAGE_WORKERS` /
+/// `DARNER_DSTORAGE_WORKERS` stays uncapped (`clamp(1, 64)`); if an explicit
+/// count exceeds the isolated background CPU count, workers stay unpinned so
+/// they are not oversubscribed onto the smaller background pool.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -576,6 +593,33 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+/// Resolves `(worker_count, pin_to_bg)` from system RAM, total logical CPUs,
+/// optional explicit `LARP_DSTORAGE_WORKERS`, and optional isolated background
+/// CPU count. Unset defaults cap 1:1 to `bg_cpus` and pin to `bg`; an explicit
+/// override larger than `bg_cpus` leaves workers unpinned instead of
+/// oversubscribing the smaller background pool.
+fn dstorage_worker_plan(
+    ram_gib: Option<u64>,
+    parallelism: usize,
+    explicit: Option<usize>,
+    bg_cpus: Option<usize>,
+) -> (usize, bool) {
+    match explicit {
+        Some(n) => {
+            let count = n.clamp(1, 64);
+            let pin_bg = bg_cpus.is_some_and(|bg| count <= bg);
+            (count, pin_bg)
+        }
+        None => {
+            let base = dstorage_workers_for(ram_gib, parallelism);
+            match bg_cpus {
+                Some(bg) => (base.min(bg.max(1)), true),
+                None => (base, false),
+            }
+        }
+    }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -606,22 +650,35 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let (workers, pin_bg) = dstorage_worker_plan(
+            total_ram_gib(),
+            parallelism,
+            explicit,
+            crate::modules::placement::background_cpus(),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if pin_bg {
+                            crate::modules::placement::background_thread();
+                        }
+                        work(scheduler, pin_bg);
+                    })
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            pinned_bg = pin_bg,
+            priority = if pin_bg { "normal" } else { "below_normal" },
+            "dstorage: workers"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -654,14 +711,19 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, pin_bg: bool) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if !pin_bg {
+        // When unpinned, keep decompression below title threads on shared P-cores.
+        // When pinned to isolated E-cores (`pin_bg`), stay at NORMAL so synchronous mip
+        // detiling under the global MIPS lock is not starved beneath ABOVE_NORMAL XMA workers.
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -691,6 +753,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Release the file handle before taking the scheduler lock and before
+        // `Lanes::finish` publishes status completion.
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -917,6 +982,7 @@ fn close_lane(id: u64) {
         return;
     };
     let mut dropped = Vec::new();
+    let mut dropped_requests = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -926,6 +992,7 @@ fn close_lane(id: u64) {
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
             destinations.remove(r.address_destination());
+            dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
             }
@@ -933,6 +1000,7 @@ fn close_lane(id: u64) {
     }
     for (_, r, _, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
+        dropped_requests.push(r);
         if let Some(into) = into {
             dropped.push(into);
         }
@@ -947,6 +1015,7 @@ fn close_lane(id: u64) {
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
     drop(lanes);
+    drop(dropped_requests);
     for into in dropped {
         larp_gpu::mips::landed(into, false);
     }
@@ -980,6 +1049,52 @@ impl Request {
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+    }
+
+    /// Our file object for a file-backed request (`None` for memory sources,
+    /// unsupported options that never dereference `source`, or null).
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+            .then(|| self.source.cast_mut().cast())
+    }
+}
+
+/// A queued read request, holding a reference on its file source (if any) so
+/// releasing an `IDStorageFile` after enqueueing cannot free it while the
+/// request is still queued or running.
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    /// Releases the held file reference early (outside the scheduler lock and
+    /// before status completion is published).
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -1015,7 +1130,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -1049,7 +1164,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1221,10 +1336,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            let mut data = ScratchBuf::take(ScratchSlot::Source, size);
+            read_into(request, data.as_mut_slice()).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
-        } else { None };
+        } else {
+            None
+        };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
@@ -1234,6 +1351,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+    }
+    if let Some(result) = inflate_cache::serve(request) {
+        let data = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = data.len().min(out.len());
+                out[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Decoded);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1286,23 +1414,219 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
         .as_ref()
 }
 
+/// Largest per-worker scratch buffer retained per slot between requests
+/// (4 MiB per slot). Larger outlier requests allocate and free immediately
+/// without evicting the warm thread-local buffer.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Process-wide ceiling on total retained scratch capacity across all workers
+/// combined (64 MiB). Even with `LARP_DSTORAGE_WORKERS` set up to its max (64),
+/// total retained scratch across all threads cannot exceed this budget.
+const PROCESS_SCRATCH_BUDGET: usize = 64 << 20;
+
+/// Total `Vec::capacity()` bytes currently retained inside all threads'
+/// [`WORKER_SCRATCH`] slots.
+static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_in(counter: &AtomicUsize, bytes: usize, budget: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > budget {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_retained(bytes: usize) {
+    if bytes > 0 {
+        RETAINED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScratchSlot {
+    /// Compressed or plain file read bounce buffer.
+    Source,
+    /// Intermediate buffer between zlib inflate and BCPack decode.
+    Intermediate,
+}
+
+struct WorkerScratch {
+    source: Vec<u8>,
+    intermediate: Vec<u8>,
+}
+
+impl WorkerScratch {
+    const fn new() -> Self {
+        Self {
+            source: Vec::new(),
+            intermediate: Vec::new(),
+        }
+    }
+
+    fn slot_mut(&mut self, slot: ScratchSlot) -> &mut Vec<u8> {
+        match slot {
+            ScratchSlot::Source => &mut self.source,
+            ScratchSlot::Intermediate => &mut self.intermediate,
+        }
+    }
+}
+
+impl Drop for WorkerScratch {
+    fn drop(&mut self) {
+        release_retained(self.source.capacity() + self.intermediate.capacity());
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: std::cell::RefCell<WorkerScratch> =
+        const { std::cell::RefCell::new(WorkerScratch::new()) };
+}
+
+/// Reusable per-worker byte buffer checked out from [`WORKER_SCRATCH`] and
+/// returned on drop (subject to both [`SCRATCH_RETAIN_CAP`] and the
+/// process-wide [`PROCESS_SCRATCH_BUDGET`]).
+///
+/// The backing `Vec<u8>` keeps its high-water initialized length so repeat
+/// requests avoid per-request `VirtualAlloc`/`VirtualFree` TLB shootdowns and
+/// redundant zero-fills while remaining 100% safe Rust.
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: vec![0; len],
+                len,
+                slot,
+            };
+        }
+        let mut buf = WORKER_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut scratch| {
+                    let taken = std::mem::take(scratch.slot_mut(slot));
+                    if taken.capacity() > 0 {
+                        static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+                        if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                per_slot_cap_mb = SCRATCH_RETAIN_CAP >> 20,
+                                process_budget_mb = PROCESS_SCRATCH_BUDGET >> 20,
+                                "dstorage: per-worker thread-local scratch buffer reuse active"
+                            );
+                        }
+                    }
+                    release_retained(taken.capacity());
+                    taken
+                })
+                .unwrap_or_default()
+        });
+        if buf.len() < len {
+            if buf.capacity() < len {
+                // Allocate fresh power-of-two capacity clamped to `SCRATCH_RETAIN_CAP`
+                // so requests near the cap stay retainable and never memcpy stale bytes.
+                let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
+                buf = Vec::with_capacity(target);
+            }
+            buf.resize(len, 0);
+        }
+        Self { buf, len, slot }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        let cap = buf.capacity();
+        if cap > 0 && cap <= SCRATCH_RETAIN_CAP {
+            let slot = self.slot;
+            let _ = WORKER_SCRATCH.try_with(|cell| {
+                if let Ok(mut scratch) = cell.try_borrow_mut() {
+                    let retained = scratch.slot_mut(slot);
+                    let old_cap = retained.capacity();
+                    if cap > old_cap || (cap == old_cap && buf.len() > retained.len()) {
+                        let delta = cap - old_cap;
+                        if try_reserve_in(&RETAINED_BYTES, delta, PROCESS_SCRATCH_BUDGET) {
+                            *retained = buf;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Source bytes for the decode stage: either borrowed directly from a memory
+/// source or backed by a reusable per-worker [`ScratchBuf`].
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(ScratchSlot::Intermediate, request.intermediate_size as usize);
+        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1394,18 +1718,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a reusable per-worker scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = ScratchBuf::take(ScratchSlot::Source, size);
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1420,7 +1744,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
@@ -1555,6 +1880,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: 0,
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1635,6 +1961,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: 0,
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1723,6 +2050,22 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
+    #[test]
+    fn dstorage_worker_plan_caps_default_and_unpins_oversized_explicit() {
+        // Hybrid 24-LP / 64 GiB with 8 isolated E-cores: default caps to 8 and pins.
+        assert_eq!(dstorage_worker_plan(Some(64), 24, None, Some(8)), (8, true));
+        // Smaller RAM cap still wins when below bg count.
+        assert_eq!(dstorage_worker_plan(Some(16), 24, None, Some(8)), (4, true));
+        // Explicit count fitting within bg stays pinned.
+        assert_eq!(dstorage_worker_plan(Some(64), 24, Some(6), Some(8)), (6, true));
+        assert_eq!(dstorage_worker_plan(Some(64), 24, Some(8), Some(8)), (8, true));
+        // Explicit count exceeding bg skips background pinning to avoid oversubscription.
+        assert_eq!(dstorage_worker_plan(Some(64), 24, Some(24), Some(8)), (24, false));
+        // No background pool (e.g. LARP_BG_CORES=free or homogeneous CPU).
+        assert_eq!(dstorage_worker_plan(Some(64), 24, None, None), (16, false));
+        assert_eq!(dstorage_worker_plan(Some(64), 24, Some(8), None), (8, false));
+    }
+
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
@@ -1766,7 +2109,7 @@ mod queue_tests {
             for item in 0..4 {
                 let mut request = test_req(16, 0);
                 request.tag = (batch * 4 + item) as u64;
-                lane.unsubmitted.push(Command::Read(request, None));
+                lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), None));
             }
             if id == 1 {
                 let held = *capacity.get_or_insert(lane.unsubmitted.capacity());
@@ -1812,9 +2155,9 @@ mod queue_tests {
         lanes.lanes.insert(1, Lane::new(0, 8));
         for _ in 0..3 {
             let lane = lanes.lanes.get_mut(&1).unwrap();
-            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
             lane.unsubmitted.push(test_status(array, 0));
-            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
             lane.unsubmitted.push(test_status(array, 1));
             lanes.submit(1);
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
@@ -1854,7 +2197,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
     }
 
@@ -2170,5 +2513,333 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn worker_scratch_reuses_buffers_keeps_slots_disjoint_and_drops_outliers() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Run on a fresh thread so TLS starts completely empty.
+        std::thread::spawn(|| {
+            // 1. Initial take allocates power-of-two capacity and returns on drop.
+            let ptr_64k = {
+                let mut s = ScratchBuf::take(ScratchSlot::Source, 64 << 10);
+                assert_eq!(s.len(), 64 << 10);
+                s.as_mut_slice()[0] = 0xAA;
+                s.as_ptr()
+            };
+
+            // 2. Smaller subsequent request reuses the exact allocation without reallocation.
+            {
+                let mut s = ScratchBuf::take(ScratchSlot::Source, 32 << 10);
+                assert_eq!(s.len(), 32 << 10);
+                assert_eq!(s.as_ptr(), ptr_64k);
+                s.truncate(12 << 10);
+                assert_eq!(s.len(), 12 << 10);
+                assert_eq!(s.buf.len(), 64 << 10);
+            }
+
+            // 3. Zero-length request must not evict the retained buffer.
+            {
+                let z = ScratchBuf::take(ScratchSlot::Source, 0);
+                assert!(z.is_empty());
+            }
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 48 << 10);
+                assert_eq!(s.as_ptr(), ptr_64k);
+            }
+
+            // 4. Growth near SCRATCH_RETAIN_CAP (2.5 MiB -> 3.5 MiB) stays within cap and reuses buffer.
+            let ptr_4m = {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2_560 << 10);
+                assert_eq!(s.len(), 2_560 << 10);
+                assert!(s.buf.capacity() <= SCRATCH_RETAIN_CAP);
+                s.as_ptr()
+            };
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 3_584 << 10);
+                assert_eq!(s.len(), 3_584 << 10);
+                assert_eq!(s.as_ptr(), ptr_4m);
+            }
+
+            // 5. Outlier above SCRATCH_RETAIN_CAP allocates independently and leaves warm buffer intact.
+            {
+                let big = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP + (1 << 20));
+                assert_eq!(big.len(), SCRATCH_RETAIN_CAP + (1 << 20));
+                assert_ne!(big.as_ptr(), ptr_4m);
+            }
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2 << 20);
+                assert_eq!(s.as_ptr(), ptr_4m);
+            }
+
+            // 6. Source and Intermediate slots can be held simultaneously (two-stage zlib -> BCPack).
+            {
+                let src = ScratchBuf::take(ScratchSlot::Source, 128 << 10);
+                let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, 256 << 10);
+                assert_eq!(src.as_ptr(), ptr_4m);
+                assert_ne!(src.as_ptr(), mid.as_ptr());
+                mid.as_mut_slice()[0] = 0x55;
+                mid.truncate(100);
+                assert_eq!(mid.len(), 100);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    static SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = RETAINED_BYTES.load(Ordering::Acquire);
+        // 1. A failed read (returning Err mid-use) returns the scratch buffer safely via Drop,
+        // and oversized requests never retain or increment RETAINED_BYTES.
+        std::thread::spawn(move || {
+            fn simulated_read(fail: bool, size: usize) -> Result<(*const u8, usize), ()> {
+                let mut scratch = ScratchBuf::take(ScratchSlot::Source, size);
+                let ptr = scratch.as_ptr();
+                let cap = scratch.buf.capacity();
+                scratch.as_mut_slice().fill(if fail { 0xCC } else { 0x42 });
+                if fail {
+                    return Err(());
+                }
+                Ok((ptr, cap))
+            }
+
+            let (ptr1, cap1) = simulated_read(false, 256 << 10).unwrap();
+            assert!(RETAINED_BYTES.load(Ordering::Acquire) >= baseline + cap1);
+            // Failed read checks out the warm buffer, dirties it, and returns Err -> Drop returns it cleanly.
+            assert!(simulated_read(true, 256 << 10).is_err());
+            let (ptr2, _) = simulated_read(false, 256 << 10).unwrap();
+            assert_eq!(ptr2, ptr1, "failed read must return the scratch buffer safely for reuse");
+
+            // Oversized request (> SCRATCH_RETAIN_CAP) is never retained and leaves retained bytes unchanged.
+            let retained_before = RETAINED_BYTES.load(Ordering::Acquire);
+            assert!(simulated_read(true, SCRATCH_RETAIN_CAP + (512 << 10)).is_err());
+            assert!(simulated_read(false, SCRATCH_RETAIN_CAP + (512 << 10)).is_ok());
+            assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_before);
+        })
+        .join()
+        .unwrap();
+
+        // 2. Process-wide byte budget caps total retained memory across many worker threads
+        // even when workers * 2 * SCRATCH_RETAIN_CAP (20 * 8 MiB = 160 MiB) exceeds the 64 MiB budget.
+        let threads = 20usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                {
+                    let mut src = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, SCRATCH_RETAIN_CAP);
+                    src.as_mut_slice()[0] = 1;
+                    mid.as_mut_slice()[0] = 2;
+                }
+                // Wait while all 20 threads hold whatever fit under PROCESS_SCRATCH_BUDGET.
+                b.wait();
+                assert!(
+                    RETAINED_BYTES.load(Ordering::Acquire) <= PROCESS_SCRATCH_BUDGET,
+                    "retained bytes {} exceeded process budget {}",
+                    RETAINED_BYTES.load(Ordering::Acquire),
+                    PROCESS_SCRATCH_BUDGET
+                );
+                b.wait();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // After all worker threads exit, WorkerScratch::drop releases their retained bytes back to baseline.
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), baseline);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_worker_scratch_vs_fresh_alloc() {
+        use std::time::Instant;
+
+        let sizes = [512 << 10, 1 << 20, 2 << 20, 768 << 10];
+        let threads = 8usize;
+        let iters = 250usize;
+
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut sum = 0u64;
+                    for i in 0..iters {
+                        let size = sizes[i & 3];
+                        let mut buf = vec![0u8; size];
+                        buf[0] = i as u8;
+                        buf[size - 1] = (i >> 2) as u8;
+                        sum = sum.wrapping_add(u64::from(buf[0]) + u64::from(buf[size - 1]));
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut sum = 0u64;
+                    for i in 0..iters {
+                        let size = sizes[i & 3];
+                        let mut buf = ScratchBuf::take(ScratchSlot::Source, size);
+                        let slice = buf.as_mut_slice();
+                        slice[0] = i as u8;
+                        slice[size - 1] = (i >> 2) as u8;
+                        sum = sum.wrapping_add(u64::from(slice[0]) + u64::from(slice[size - 1]));
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let new_dt = t1.elapsed();
+
+        eprintln!(
+            "8T x {iters} scratch buffers (512 KiB–2 MiB): old(vec![0; size])={:.2} ms -> new(ScratchBuf TLS)={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
+    }
+
+    fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), S_OK);
+        raw.cast()
+    }
+
+    #[test]
+    fn file_read_completes_after_title_releases_file_handle() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!("larp-dstorage-file-addref-{}", std::process::id()));
+        let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
+        std::fs::write(&path, &expected).unwrap();
+
+        let file = open_file_for_test(&path);
+        // SAFETY: newly created file with refcount 1.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        let q = queue_for_test();
+        let array = status_array_for_test(1);
+        let mut out = [0u8; 32];
+        let req = Request {
+            options: 0,
+            destination: out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: out.len() as u32,
+            source: file.cast(),
+            offset: 16,
+            source_size: out.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        // SAFETY: queue now holds a second reference on `file`.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+
+        // Title drops its own reference immediately after enqueueing, before Submit.
+        assert_eq!(release::<File>(file), 1);
+
+        enqueue_status(q, array, 0);
+        submit(q);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !is_complete(array, 0) {
+            assert!(std::time::Instant::now() < deadline, "file read did not complete in time");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(status_result(array, 0), S_OK);
+        assert_eq!(&out[..], &expected[16..48]);
+        // `open_file` opens without `FILE_SHARE_DELETE`; immediate removal proves
+        // the worker released the last `IDStorageFile` reference and closed its
+        // OS handles before publishing status completion.
+        std::fs::remove_file(&path).unwrap();
+
+        release(array);
+        release(q);
+    }
+
+    #[test]
+    fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-file-close-{}", std::process::id()));
+        std::fs::write(&path, [0x5Au8; 64]).unwrap();
+        let file = open_file_for_test(&path);
+
+        let make_req = |options: u64, source_size: u32| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: file.cast(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+
+        // 1. Unsubmitted file read dropped by `close(q)` releases its reference.
+        let q1 = queue_for_test();
+        enqueue_request(q1, &make_req(0, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+        close(q1);
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        release(q1);
+
+        // 2. Submitted-but-unstarted file read dropped by `close(q)` releases its reference.
+        let q2 = queue_for_test();
+        let scheduler = scheduler().unwrap();
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+        enqueue_request(q2, &make_req(0, source_size));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: test holds `q2` until `release(q2)`.
+            let q_id = unsafe { (*q2).state.id };
+            lanes.submit(q_id);
+            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+        }
+        close(q2);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        release(q2);
+
+        // 3. Enqueueing onto an already-closed queue releases its reference immediately.
+        let q3 = queue_for_test();
+        close(q3);
+        enqueue_request(q3, &make_req(0, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        // 4. Memory-source and unsupported-option requests do not touch `file`'s refcount.
+        let q4 = queue_for_test();
+        enqueue_request(q4, &make_req(MEMORY_SOURCE, 16));
+        enqueue_request(q4, &make_req(PAGE_DESTINATION, 16));
+        enqueue_request(q4, &make_req(1 << 23, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        close(q4);
+        release(q3);
+        release(q4);
+
+        assert_eq!(release::<File>(file), 0);
+        std::fs::remove_file(&path).unwrap();
     }
 }

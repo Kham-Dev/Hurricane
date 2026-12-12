@@ -123,12 +123,18 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{
+    bvh_fences_enabled, coherent_views_enabled, fast_legacy_mul_mode, heap_first_lane_enabled, host_float_bits,
+    host_is_amd, host_nvidia, host_uses_wave32, native_fp16_enabled, set_host_amd, set_host_max_wave,
+    set_host_native_fp16, set_host_nvidia,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_INDEX_MASK, SLOT_MEMORY, SLOT_SHIFT_BITS, SLOT_SHIFT_MASK, SLOT_SHIFTS,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
+    pack_table_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -172,6 +178,56 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+fn parse_bool_switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => default,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
+/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
+/// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
+/// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
+/// returnless commutative atomic run coalescing in `lds_left_out`, two-value
+/// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
+/// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
+/// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
+/// Keyed in the shader cache via the effective activation bit in
+/// `shader_cache::build` (not via raw `crate::SWITCHES`, so Wave64 hosts with
+/// `LARP_W32_BARRIER_OPT=1` keep the same cache key as unset).
+pub fn w32_barrier_opt() -> bool {
+    if !host_uses_wave32() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W32_BARRIER_OPT").ok().as_deref(), false))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -324,9 +380,44 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Whether this process runs under Wine (ntdll exports `wine_get_version`).
+pub(super) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
+    // that does not translate for 64 lanes is translated once more with the forms for 32
+    // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() {
+        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+            return Ok(shader);
+        }
+    }
+    first
+}
+
+/// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
+/// asks for).
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -423,13 +514,114 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// What `LARP_NO_LIVE_QUADS` says of pixel programs whose killed lanes go on with their
+/// quad (#353, #430): on Windows AMD drivers (`amdxc64`), live-quad kills cause `0x887A0006`
+/// device removal seconds into gameplay. Default on for Windows AMD only (off on NVIDIA/Wine).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    ByHost,
+    None,
+    All,
+    Named(Vec<u64>),
+}
+
+const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (NoLiveQuads::ByHost, Vec::new());
+    }
+    if NO_LIVE_QUADS_NONE.contains(&word.as_str()) {
+        return (NoLiveQuads::None, Vec::new());
+    }
+    if NO_LIVE_QUADS_ALL.contains(&word.as_str()) {
+        return (NoLiveQuads::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if NO_LIVE_QUADS_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        NoLiveQuads::All
+    } else if named.is_empty() || !unread.is_empty() {
+        NoLiveQuads::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        NoLiveQuads::Named(named)
+    };
+    (asked, unread)
+}
+
+impl NoLiveQuads {
+    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    fn key(&self, host_amd: bool) -> Option<String> {
+        match self {
+            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::None => None,
+            NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::Named(named) => {
+                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    &no_live_quads_read().0
+}
+
+/// Unreadable entries of `LARP_NO_LIVE_QUADS`, for startup diagnostics.
+pub fn no_live_quads_unread() -> &'static [String] {
+    &no_live_quads_read().1
+}
+
+/// Effective `LARP_NO_LIVE_QUADS` key for the translation cache and startup log.
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads().key(live_quads_host())
+}
+
+fn live_quads_host() -> bool {
+    lower::host_is_amd() && !on_wine()
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
+/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -1223,4 +1415,51 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod w32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn w32_barrier_opt_defaults_off_and_honors_enable_values() {
+        assert!(!parse_bool_switch(None, false));
+        assert!(!parse_bool_switch(Some(""), false));
+        assert!(!parse_bool_switch(Some("0"), false));
+        assert!(!parse_bool_switch(Some("off"), false));
+        assert!(!parse_bool_switch(Some("FALSE"), false));
+        assert!(!parse_bool_switch(Some(" no "), false));
+        assert!(!parse_bool_switch(Some("invalid"), false));
+        assert!(parse_bool_switch(Some("1"), false));
+        assert!(parse_bool_switch(Some("on"), false));
+        assert!(parse_bool_switch(Some("TRUE"), false));
+        assert!(parse_bool_switch(Some(" yes "), false));
+
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_W32_BARRIER_OPT.set(self.0);
+                lower::TEST_HOST_WAVE32.set(self.1);
+            }
+        }
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get(), lower::TEST_HOST_WAVE32.get());
+
+        // On Wave32 hosts, the switch honors false/true.
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(w32_barrier_opt());
+
+        // On Wave64 hosts, the pass stays disabled even when opted in.
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+
+        // Raw env var must not be hashed unconditionally via crate::SWITCHES;
+        // shader_cache::build hashes the effective w32_barrier_opt() bit instead.
+        assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
+    }
 }

@@ -33,7 +33,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, open_from_pause_dock, set_pause_dock_hover, sync_pause_dock,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -111,9 +111,15 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
+                    Target::Upscaler | Target::FrameGenerator => match larp_gpu::host_vendor() {
+                        larp_gpu::HostVendor::Amd | larp_gpu::HostVendor::Intel | larp_gpu::HostVendor::Other => {
+                            "FSR".to_owned()
+                        }
+                        larp_gpu::HostVendor::Nvidia => "DLSS".to_owned(),
+                        larp_gpu::HostVendor::Unknown => {
+                            larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
+                        }
+                    },
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -163,10 +169,18 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The key of the option whose value the world LOD scale is held at
+/// ([`lod_scale_once`]): `object_detail_distance`, `lod_scale` before #2309
+/// renamed it (the file's old key is read as this one,
+/// `larp_game::settings`).
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
-/// [`lod_scale_once`] puts the asked value back.
+/// [`lod_scale_once`] puts the asked value back. Set at each of the title's
+/// applies ([`applying`]) and when a live change is handed over
+/// ([`asking`]), which the title's set may take as no change (no apply
+/// follows then).
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
@@ -175,9 +189,15 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether settings [`State`] has been initialized for this run (lock-free read).
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
+}
+
+pub(super) fn is_installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
 }
 
 pub(super) fn set_menu_open(open: bool) {
@@ -189,8 +209,24 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
     set_menu_open(open);
 }
 
+/// The settings of this run, locked.
+///
+/// For test authors: a test that installs or changes [`STATE`] (through this,
+/// or through [`applying`], [`asking`] or the menu's input), or reads or writes
+/// [`LOD_WANT`], [`LOD_SCALE_AT`] or [`QUEUED`], must hold `test_globals()`
+/// for its whole run. The harness runs tests on parallel threads, and this
+/// lock alone does not keep another test's state from replacing its own.
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by every test that installs [`STATE`] or reads or writes the LOD
+/// hold's globals ([`LOD_WANT`], [`LOD_SCALE_AT`], [`QUEUED`]): the test
+/// harness runs tests on parallel threads, and these are the process's.
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: Mutex<()> = Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -283,7 +319,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -308,11 +344,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
-        },
+        Target::NvapiCvv
+        | Target::HdrOutput
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares
+        | Target::WeatherFix
+        | Target::RayReconstruction => switch_value(&text),
+        // Population density: percentage ("50%", "150%") or float multiplier ("0.5", "1.5") in 0.0..=2.0.
+        Target::PedDensity | Target::VehicleDensity => density_value(&text),
+        // Nits, any number of the variable's range (`larp_gpu::hdr`).
+        Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
+        Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -333,6 +376,33 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
+/// `1`, `on`, `true`, `yes`, any case, the spaces around it left out.
+fn switch_value(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// A variable's number of nits, brought within `least` to `most` (as
+/// `larp_gpu::hdr` always took these variables); none if it is no number.
+fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
+}
+
+/// Population density scale from env (`"50%"` or `"0.5"` / `"1.5"`), clamped to `0.0..=2.0`.
+fn density_value(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let v = pct.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+        return Some((v / 100.0).clamp(0.0, 2.0));
+    }
+    let v = t.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some(v.clamp(0.0, 2.0))
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -349,13 +419,24 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+        Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::PedDensity => crate::density::set_ped(value.map(|v| v as f32)),
+        Target::VehicleDensity => crate::density::set_vehicle(value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -404,12 +485,26 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::WeatherFix => crate::weather::status(),
+        Target::PedDensity => crate::density::ped_status(),
+        Target::VehicleDensity => crate::density::vehicle_status(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::Vignette
+        | Target::FilmGrain
+        | Target::LensFlares
+        | Target::HdrOutput
+        | Target::HdrPaperWhite
+        | Target::HdrPeakNits
+        | Target::Fov(_)
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -605,7 +700,7 @@ pub fn load(path: PathBuf) {
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
-                    path.display()
+                    larp_core::logging::redact_path(&path)
                 ),
                 Err(e) => tracing::warn!(
                     "settings: {} not written ({e}), the defaults are used",
@@ -696,9 +791,9 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
+    let safe_path = larp_core::logging::redact_path(&path);
     println!(
-        "settings       {}: {}{}",
-        path.display(),
+        "settings       {safe_path}: {}{}",
         if set.is_empty() {
             "every option at default (the title's own values)".to_owned()
         } else {
@@ -722,7 +817,7 @@ pub fn load(path: PathBuf) {
         }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, Some(i)) => format!("{} from {safe_path}", o.def.choices[i].text),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -736,6 +831,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    INSTALLED.store(true, Ordering::Release);
     larp_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
@@ -780,10 +876,18 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the [`LOD_KEY`] option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
-    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+    static ARMED_HB: AtomicBool = AtomicBool::new(false);
+    let bits = want.map_or(0, |v| (v as f32).to_bits());
+    LOD_WANT.store(bits, Ordering::Relaxed);
+    if bits != 0 && !ARMED_HB.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            object_detail_distance = f32::from_bits(bits),
+            "settings (#4079): world LOD scale hold armed for object_detail_distance"
+        );
+    }
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -974,14 +1078,25 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
+            | Target::PedDensity
+            | Target::VehicleDensity
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
+            | Target::Fov(_)
             | Target::Language => None,
         }
     }
@@ -1020,14 +1135,25 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
+            | Target::PedDensity
+            | Target::VehicleDensity
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::LensFlares
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
+            | Target::Fov(_)
             | Target::Language => {}
         }
     }
@@ -1047,7 +1173,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
@@ -1161,6 +1287,9 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == LOD_KEY {
+            lod_want(pick.map(|i| o.def.choices[i].value));
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1171,6 +1300,7 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
+    lod_scale_once();
     if given.is_empty() {
         return;
     }
@@ -1221,8 +1351,8 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env, file, get,
+        legacy_ui_size, lod_hold, lod_say, menu, parse, put, state, test_globals,
     };
 
     #[test]
@@ -1280,13 +1410,147 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
     }
 
+    struct LodGlobals {
+        want: u32,
+        at: usize,
+        queued: bool,
+    }
+
+    impl LodGlobals {
+        fn save() -> Self {
+            Self {
+                want: LOD_WANT.load(Ordering::Relaxed),
+                at: LOD_SCALE_AT.load(Ordering::Relaxed),
+                queued: QUEUED.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl Drop for LodGlobals {
+        fn drop(&mut self) {
+            let _ = state().take();
+            LOD_WANT.store(self.want, Ordering::Relaxed);
+            LOD_SCALE_AT.store(self.at, Ordering::Relaxed);
+            QUEUED.store(self.queued, Ordering::Relaxed);
+        }
+    }
+
+    fn lod_def() -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == LOD_KEY).expect("object_detail_distance setting exists")
+    }
+
+    fn lod_choice(text: &str) -> usize {
+        lod_def()
+            .choices
+            .iter()
+            .position(|c| c.text == text)
+            .unwrap_or_else(|| panic!("choice {text} exists"))
+    }
+
+    fn lod_opt(pick: Pick) -> Opt {
+        Opt { def: lod_def(), wanted: pick, running: pick, queued: None, title: None, env: None }
+    }
+
+    fn install_test_state(opts: Vec<Opt>, manager: Option<&'static larp_game::hooks::SettingsManager>) {
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager,
+            live: manager.is_some(),
+            applied: false,
+        });
+    }
+
+    static FAKE_SETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "system" fn fake_set(_manager: usize, _block: usize) -> u8 {
+        FAKE_SETS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    #[test]
+    fn lod_hold_follows_object_detail_distance_on_apply_and_live_edit() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+
+        // First: applying() must arm LOD_WANT for object_detail_distance (regression test for #4079).
+        install_test_state(vec![lod_opt(Some(lod_choice("2")))], None);
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        // SAFETY: local aligned test block.
+        unsafe {
+            put(block, lod_def().target, 1.0);
+            applying(block);
+        }
+        assert_eq!(f32::from_bits(LOD_WANT.load(Ordering::Relaxed)), 2.0);
+
+        // Second: live F10 edits via asking() update LOD_WANT and apply immediately,
+        // including reverting 1 -> default where manager->set() skips applying().
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr() as usize;
+        // SAFETY: aligned test manager block.
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
+        let scale: &'static std::sync::atomic::AtomicU32 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())));
+        LOD_SCALE_AT.store(scale.as_ptr() as usize, Ordering::Relaxed);
+        let held = || f32::from_bits(scale.load(Ordering::Relaxed));
+        let want = || LOD_WANT.load(Ordering::Relaxed);
+        let queue = |pick: Pick| {
+            state().as_mut().unwrap().opts[0].queued = Some(pick);
+            QUEUED.store(true, Ordering::Release);
+        };
+        let frame = || unsafe { asking(at) };
+
+        let mut opt = lod_opt(Some(lod_choice("1.5")));
+        opt.title = Some(1.0);
+        install_test_state(vec![opt], Some(m));
+        QUEUED.store(false, Ordering::Release);
+        super::lod_want(Some(1.5));
+        frame();
+        assert_eq!(held(), 1.5);
+
+        queue(Some(lod_choice("2")));
+        busy(true);
+        scale.store(1.0f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 1.5, "busy frame still holds previous LOD scale");
+        busy(false);
+        let sets_before = FAKE_SETS.load(Ordering::Relaxed);
+        frame();
+        assert_eq!(FAKE_SETS.load(Ordering::Relaxed), sets_before + 1);
+        assert_eq!(want(), 2.0f32.to_bits());
+        assert_eq!(held(), 2.0, "transition frame holds new LOD scale immediately");
+
+        queue(None);
+        frame();
+        assert_eq!(want(), 0, "default releases LOD hold");
+        scale.store(1.0f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 1.0);
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first.
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _held = test_globals();
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1349,6 +1613,79 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    /// The option `key` read from a variable of this test's own.
+    fn from_env(key: &str, var: &'static str, value: &str) -> Option<f64> {
+        let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+        assert!(def.env.is_some(), "{key} has no variable");
+        let s = Setting { env: Some(var), ..*def };
+        // SAFETY: only the one test that names this variable reads or writes it.
+        unsafe { std::env::set_var(var, value) };
+        let got = env(&s).map(|(_, v)| v);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(var) };
+        got
+    }
+
+    #[test]
+    fn the_effect_rows_and_motion_blur_have_no_variable() {
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.env, None, "{key}");
+            assert!(env(def).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_hdr_switch_takes_off_and_on_from_its_variable() {
+        {
+            let key = "hdr";
+            const VAR: &str = "LARP_TEST_CAMERA_SWITCH";
+            for off in ["0", "off", " OFF ", "false", "no"] {
+                assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
+            }
+            for on in ["1", "on", "True", " yes\t"] {
+                assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
+            }
+            for junk in ["", "2", "maybe", "0.5"] {
+                assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_field_keeps_its_variables_range() {
+        // `LARP_FRAME_RATE` is a field too, and no switch.
+        const VAR: &str = "LARP_TEST_CAMERA_FRAME_RATE";
+        assert_eq!(from_env("frame_rate", VAR, "144"), Some(144.0));
+        assert_eq!(from_env("frame_rate", VAR, "off"), None);
+        assert_eq!(from_env("frame_rate", VAR, "0"), None);
+    }
+
+    #[test]
+    fn the_hdr_nits_variables_take_any_number_within_their_range() {
+        const VAR: &str = "LARP_TEST_CAMERA_NITS";
+        assert_eq!(from_env("hdr_paper_white", VAR, " 203 "), Some(203.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "175.5"), Some(175.5));
+        assert_eq!(from_env("hdr_paper_white", VAR, "20"), Some(80.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "5000"), Some(500.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "bright"), None);
+        assert_eq!(from_env("hdr_paper_white", VAR, "NaN"), None);
+        assert_eq!(from_env("hdr_peak_nits", VAR, "1450"), Some(1450.0));
+        assert_eq!(from_env("hdr_peak_nits", VAR, "50"), Some(200.0));
+        assert_eq!(from_env("hdr_peak_nits", VAR, "99999"), Some(10_000.0));
+    }
+
+    #[test]
+    fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
+        // Nothing is asked of the title or the layer until a player says so.
+        let file = file::File::parse(&file::default_text());
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
+            assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
+        }
     }
 
     #[test]

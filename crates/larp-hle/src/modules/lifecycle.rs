@@ -462,8 +462,41 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    #[cfg(feature = "pgo-flush")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> core::ffi::c_int;
+        }
+        // SAFETY: `pgo-flush` is only enabled alongside `-C profile-generate=...`,
+        // which links LLVM's profile runtime. `TerminateProcess` skips CRT `atexit`,
+        // so `.profraw` must be flushed explicitly here before ending the process.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed llvm profile before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// The title's message pump, the host's own. When it finds nothing the queue is empty and every
+/// message before it has been dispatched: the mouse camera dates the motion those brought by
+/// that moment (`mouse::peek_found_nothing`).
+pub extern "system" fn PeekMessageA(message: *mut wm::MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32 {
+    // SAFETY: the title's own arguments, forwarded.
+    let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
+    if found == 0 {
+        crate::modules::gameinput::mouse::peek_found_nothing(hwnd as usize, min, max);
+    }
+    found
+}
+
+/// The one export the title's ANSI message API set is answered for: the rest of that set stays
+/// the host's, and no other DLL name is answered with it.
+pub(crate) fn message_module() -> HleModule {
+    HleModule {
+        name: "lifecycle-message",
+        dlls: &["ext-ms-win-rtcore-ntuser-message-ansi-*"],
+        exports: vec![hle_export!(PeekMessageA)],
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -481,6 +514,37 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use crate::registry::lookup;
+
+    #[test]
+    fn the_message_api_set_is_answered_for_the_pump_alone() {
+        let message = "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll";
+        let window = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
+        let notify = "api-ms-win-core-psm-appnotify-l1-1-0.dll";
+        assert_eq!(lookup(message, "PeekMessageA"), Some(super::PeekMessageA as *const () as usize));
+        // Nothing else of ours answers under the message set's name: the host's own does.
+        for name in [
+            "CreateWindowExA",
+            "CreateWindowExW",
+            "RegisterAppStateChangeNotification",
+            "UnregisterAppStateChangeNotification",
+            "RegisterAppConstrainedChangeNotification",
+            "UnregisterAppConstrainedChangeNotification",
+            "DispatchMessageA",
+            "GetMessageA",
+        ] {
+            assert_eq!(lookup(message, name), None, "{name}");
+        }
+        // And the pump is not answered under the names the window and notification exports have.
+        assert_eq!(lookup(window, "PeekMessageA"), None);
+        assert_eq!(lookup(notify, "PeekMessageA"), None);
+        assert!(lookup(window, "CreateWindowExA").is_some());
+        assert!(lookup(notify, "RegisterAppStateChangeNotification").is_some());
     }
 }
 

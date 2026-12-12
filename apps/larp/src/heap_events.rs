@@ -867,16 +867,35 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// (`gbuf_material_copy_param_q`, which takes texture slot references
 /// before it runs the texture-index setter, itself counted) passes a
 /// material placed, cloned or made in the same call.
-struct Setters {
+/// Cache-line-aligned shard of active material setters so a setter on one
+/// material never forces unrelated concurrent `material_binding` draws onto a
+/// single global mutex.
+#[repr(align(64))]
+struct SetterShard {
+    setting: AtomicUsize,
+    waiters: AtomicUsize,
     materials: Mutex<Vec<usize>>,
     done: Condvar,
 }
 
-static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
+impl SetterShard {
+    const fn new() -> Self {
+        Self {
+            setting: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            materials: Mutex::new(Vec::new()),
+            done: Condvar::new(),
+        }
+    }
+}
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
-static SETTING: AtomicUsize = AtomicUsize::new(0);
+const SETTER_SHARDS: usize = 64;
+static SETTERS: [SetterShard; SETTER_SHARDS] = [const { SetterShard::new() }; SETTER_SHARDS];
+
+#[inline]
+fn setter_shard(material: usize) -> &'static SetterShard {
+    &SETTERS[((material >> 6) ^ (material >> 13)) & (SETTER_SHARDS - 1)]
+}
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
@@ -887,9 +906,10 @@ impl Setting {
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        let shard = setter_shard(material);
+        let mut materials = shard.materials.lock().unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        shard.setting.fetch_add(1, Ordering::SeqCst);
         Setting(material)
     }
 }
@@ -897,28 +917,35 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        let shard = setter_shard(self.0);
+        let mut materials = shard.materials.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = materials.iter().position(|&m| m == self.0) {
             materials.swap_remove(i);
         }
-        SETTING.fetch_sub(1, Ordering::SeqCst);
+        shard.setting.fetch_sub(1, Ordering::SeqCst);
+        let wake = shard.waiters.load(Ordering::Acquire) > 0;
         drop(materials);
-        SETTERS.done.notify_all();
+        if wake {
+            shard.done.notify_all();
+        }
     }
 }
 
-/// At the end of a bind of `material`, with a setter in flight somewhere:
+/// At the end of a bind of `material`, with a setter in flight in its shard:
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
     seen(BIND_WHILE_SETTING, 1);
-    let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+    let shard = setter_shard(material);
+    let mut materials = shard.materials.lock().unwrap_or_else(PoisonError::into_inner);
     if !materials.contains(&material) {
         return;
     }
     seen(BIND_WAITED, 1);
+    shard.waiters.fetch_add(1, Ordering::Release);
     while materials.contains(&material) {
-        materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
+        materials = shard.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
+    shard.waiters.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// The instances of the material at `material`, as its writer left them.
@@ -1106,7 +1133,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     let result = original(material, ctx, descriptor);
     fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
+    if setter_shard(material).setting.load(Ordering::Relaxed) != 0 {
         setters_done(material);
     }
     result
@@ -1569,5 +1596,36 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    tracing::info!(
+        setter_shards = SETTER_SHARDS,
+        "hook: heap events active (64-way sharded material SETTERS, waiter-guarded notify)"
+    );
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod setter_shard_tests {
+    use super::*;
+
+    #[test]
+    fn sharded_setters_block_same_material_and_leave_other_shards_lock_free() {
+        let mat_a = 0x1000_0040usize;
+        let mat_b = 0x1000_0080usize;
+        assert_ne!(
+            std::ptr::from_ref(setter_shard(mat_a)),
+            std::ptr::from_ref(setter_shard(mat_b))
+        );
+        let guard = Setting::new(mat_a);
+        assert_eq!(setter_shard(mat_a).setting.load(Ordering::Relaxed), 1);
+        assert_eq!(setter_shard(mat_b).setting.load(Ordering::Relaxed), 0);
+        let waiter = std::thread::spawn(move || {
+            setters_done(mat_a);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!waiter.is_finished(), "waiter must block while Setting(mat_a) is live");
+        drop(guard);
+        waiter.join().unwrap();
+        assert_eq!(setter_shard(mat_a).setting.load(Ordering::Relaxed), 0);
+        assert_eq!(setter_shard(mat_a).waiters.load(Ordering::Relaxed), 0);
+    }
 }

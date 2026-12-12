@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -251,27 +251,180 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL (Xbox / GameSir / standard pad).
+    Pad,
+    /// A DualSense or DualShock 4/3 read over native HID or SDL3.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+/// Live prompt icon override controlled from F10 -> Controls -> Button icons
+/// (or initialized from `LARP_PROMPTS` at startup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePromptOverride {
+    Auto,
+    Xbox,
+    KeyCaps,
+    PlayStation,
+}
+
+static LIVE_PROMPT_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LIVE_PROMPTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the live multi-style Scaleform prompt hook is active this run.
+pub fn set_live_prompts_active(active: bool) {
+    LIVE_PROMPTS_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Whether changing `Button icons` in F10 takes effect live immediately.
+pub fn live_prompts_active() -> bool {
+    LIVE_PROMPTS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Sets the live button prompt override (`"auto"`, `"xbox"`, `"keys"`, `"playstation"`).
+pub fn set_live_prompt_override(spec: &str) {
+    let code = match spec.trim().to_ascii_lowercase().as_str() {
+        "xbox" => 1,
+        "keys" | "keycaps" | "keyboard" | "kb" => 2,
+        "playstation" | "ps" | "dualsense" => 3,
+        _ => 0,
+    };
+    LIVE_PROMPT_OVERRIDE.store(code, Ordering::Release);
+}
+
+/// Returns the current live button prompt override (`Auto` follows `last_input()`).
+pub fn live_prompt_override() -> LivePromptOverride {
+    match LIVE_PROMPT_OVERRIDE.load(Ordering::Acquire) {
+        1 => LivePromptOverride::Xbox,
+        2 => LivePromptOverride::KeyCaps,
+        3 => LivePromptOverride::PlayStation,
+        _ => LivePromptOverride::Auto,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_prompt_override_roundtrips_all_modes() {
+    set_live_prompt_override("xbox");
+    assert_eq!(live_prompt_override(), LivePromptOverride::Xbox);
+    set_live_prompt_override("keys");
+    assert_eq!(live_prompt_override(), LivePromptOverride::KeyCaps);
+    set_live_prompt_override("playstation");
+    assert_eq!(live_prompt_override(), LivePromptOverride::PlayStation);
+    set_live_prompt_override("auto");
+    assert_eq!(live_prompt_override(), LivePromptOverride::Auto);
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+struct PadActivity {
+    until: [AtomicU64; PADS],
+    /// Whether this host slot has ever reported real physical pad activity while connected.
+    /// Phantom devices such as analog-keyboard virtual gamepads stay `false`, so an active
+    /// physical pad in another slot can safely mirror onto them if the title bound Player 1
+    /// to the phantom slot via keyboard input.
+    ever_pressed: [AtomicBool; PADS],
+    /// Most recently active physical pad slot (`usize::MAX` if none).
+    active_slot: AtomicUsize,
+}
 
 impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
-
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+    const fn new() -> Self {
+        Self {
+            until: [const { AtomicU64::new(0) }; PADS],
+            ever_pressed: [const { AtomicBool::new(false) }; PADS],
+            active_slot: AtomicUsize::new(usize::MAX),
         }
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        if slot < PADS && pad.pressed() {
+            self.until[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+            self.ever_pressed[slot].store(true, Ordering::Relaxed);
+            self.active_slot.store(slot, Ordering::Relaxed);
+        }
+    }
 
-    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+    fn gone(&self, slot: usize) {
+        if slot < PADS {
+            self.until[slot].store(0, Ordering::Relaxed);
+            self.ever_pressed[slot].store(false, Ordering::Relaxed);
+            let _ = self.active_slot.compare_exchange(
+                slot,
+                usize::MAX,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// If `slot` is an idle phantom slot that has never reported real physical input,
+    /// returns the most recently active physical pad slot to mirror from (and route rumble to).
+    fn mirror_source(&self, slot: usize) -> Option<usize> {
+        if slot >= PADS || self.ever_pressed[slot].load(Ordering::Relaxed) {
+            return None;
+        }
+        let active = self.active_slot.load(Ordering::Relaxed);
+        (active < PADS && active != slot).then_some(active)
+    }
+
+    fn rumble_target(&self, slot: usize) -> usize {
+        self.mirror_source(slot).unwrap_or(slot)
+    }
+
+    fn maps_keys(&self, mode: mouse::ControlsMode, mnk_on: bool, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Auto => {
+                mnk_on && !self.until.iter().any(|until| now < until.load(Ordering::Relaxed))
+            }
+            mouse::ControlsMode::Mnk => mnk_on,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -280,8 +433,13 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
-fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+pub(crate) fn maps_keys() -> bool {
+    ACTIVITY.maps_keys(
+        mouse::controls_mode(),
+        mouse::mnk_enabled(),
+        HOST_PAD_USED.load(Ordering::Relaxed),
+        now(),
+    )
 }
 
 #[cfg(test)]
@@ -291,20 +449,53 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
-    assert!(activity.maps_keys(Auto, false, 10));
+    assert!(activity.maps_keys(Auto, true, false, 10));
+    assert!(!activity.maps_keys(Auto, false, false, 10));
+    assert!(!activity.maps_keys(Mnk, false, false, 10));
     activity.observe(0, &pressed, 100);
-    assert!(!activity.maps_keys(Auto, true, 101));
-    assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(!activity.maps_keys(Auto, true, true, 101));
+    assert!(activity.maps_keys(Mnk, true, true, 101));
     // Polling a held, unchanged packet renews its priority.
     activity.observe(0, &pressed, 290_100);
     activity.observe(1, &pressed, 300_000);
     activity.gone(0);
-    assert!(!activity.maps_keys(Auto, true, 599_999));
-    assert!(activity.maps_keys(Auto, true, 600_000));
+    assert!(!activity.maps_keys(Auto, true, true, 599_999));
+    assert!(activity.maps_keys(Auto, true, true, 600_000));
     activity.observe(1, &pressed, 610_000);
     activity.gone(1);
-    assert!(activity.maps_keys(Auto, true, 610_001));
-    assert!(!activity.maps_keys(Pad, true, 610_001));
+    assert!(activity.maps_keys(Auto, true, true, 610_001));
+    assert!(!activity.maps_keys(Pad, false, true, 610_001));
+    assert!(activity.maps_keys(Pad, false, false, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn phantom_slot_mirrors_active_physical_pad_and_routes_rumble_until_independently_pressed() {
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+    // No physical pad used yet: nothing mirrored.
+    assert_eq!(activity.mirror_source(0), None);
+    assert_eq!(activity.rumble_target(0), 0);
+    // Slot 1 (real controller) becomes active while Slot 0 (e.g. analog keyboard virtual pad) stays idle.
+    activity.observe(1, &pressed, 100);
+    assert_eq!(activity.mirror_source(0), Some(1));
+    assert_eq!(activity.rumble_target(0), 1);
+    assert_eq!(activity.mirror_source(1), None);
+    assert_eq!(activity.rumble_target(1), 1);
+    // If Slot 0 ever reports real physical input (second real controller), stop mirroring immediately.
+    activity.observe(0, &pressed, 200);
+    assert_eq!(activity.mirror_source(0), None);
+    assert_eq!(activity.mirror_source(1), None);
+    assert_eq!(activity.rumble_target(0), 0);
+    assert_eq!(activity.rumble_target(1), 1);
+    // Disconnecting Slot 0 resets its phantom state cleanly.
+    activity.gone(0);
+    activity.observe(1, &pressed, 300);
+    assert_eq!(activity.mirror_source(0), Some(1));
+    // Disconnecting the active Slot 1 clears mirroring.
+    activity.gone(1);
+    assert_eq!(activity.mirror_source(0), None);
+    assert_eq!(activity.rumble_target(0), 0);
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -331,6 +522,11 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        self.read_kind(slot, packet, down, pad, LastInput::Pad);
+    }
+
+    /// Like [`Packets::read`], tagging live prompt detection with `kind`.
+    fn read_kind(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, kind: LastInput) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -351,6 +547,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            note_input(kind);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -535,12 +734,17 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
+    static LAST_PAD: AtomicBool = AtomicBool::new(false);
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
-        menu::from_pad(pad_pressed && keys.is_empty());
+        let is_pad = pad_pressed && keys.is_empty();
+        LAST_PAD.store(is_pad, Ordering::Relaxed);
+        menu::from_pad(is_pad);
     }
-    menu::input_with_state(held, pad_buttons, &raw_vks)
+    let taken = menu::input_with_state(held, pad_buttons, &raw_vks);
+    menu::sync_pause_dock(LAST_PAD.load(Ordering::Relaxed));
+    taken
 }
 
 #[cfg(test)]
@@ -1006,12 +1210,49 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
+        }
+        if !blocked {
+            if pads.iter().flatten().any(PadState::pressed) {
+                #[cfg(windows)]
+                crate::mapmouse::clear_cursor_active();
+                mouse::release_capture();
+            }
+            // If an idle phantom slot (e.g. an analog keyboard's virtual XInput pad in
+            // Slot 0) is connected alongside an active physical pad in another slot, mirror
+            // the physical pad onto the phantom slot so a title that bound Player 1 to the
+            // phantom slot via keyboard never strands the real controller.
+            let snapshot = pads;
+            for slot in 0..PADS {
+                if let Some(current) = snapshot[slot]
+                    && !current.pressed()
+                    && let Some(active) = ACTIVITY.mirror_source(slot)
+                    && let Some(src) = snapshot[active]
+                {
+                    static LOGGED_MIRROR: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_MIRROR.load(Ordering::Relaxed) && !LOGGED_MIRROR.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            from_slot = active,
+                            onto_slot = slot,
+                            "gameinput: mirroring active physical controller onto idle phantom pad slot"
+                        );
+                    }
+                    pads[slot] = Some(src);
+                }
+            }
+        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
+            if !mapped && !blocked {
+                mouse::release_capture();
+                #[cfg(windows)]
+                crate::mapmouse::clear_cursor_active();
+            }
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
@@ -1528,7 +1769,18 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let target = ACTIVITY.rumble_target(device.index);
+    if target != device.index {
+        static LOGGED_RUMBLE_ROUTE: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_RUMBLE_ROUTE.load(Ordering::Relaxed) && !LOGGED_RUMBLE_ROUTE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                from_slot = device.index,
+                to_slot = target,
+                "gameinput: routing rumble from idle phantom pad slot to active physical controller"
+            );
+        }
+    }
+    device.hub().rumble[target].store(wanted, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
 
@@ -1821,6 +2073,13 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
+                if !HOST_PAD_USED.load(Ordering::Relaxed) && ps_pad.pressed() {
+                    HOST_PAD_USED.store(true, Ordering::Relaxed);
+                    tracing::debug!(slot, "input: first activity on a PlayStation HID pad");
+                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

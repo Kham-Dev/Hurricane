@@ -49,8 +49,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -60,8 +60,26 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// A zeroed heap's size ([`Kind::Zeroed`]), and its largest piece. Smaller
+/// than the others because a piece is never taken twice, so one live copy
+/// retains its heap until every piece cut from that heap drops.
+const ZEROED_HEAP: u64 = 16 << 20;
+const ZEROED_MOST: u64 = 4 << 20;
+/// Never-used room maintained ahead by [`refill_zeroed`]; refilled whenever
+/// available never-used room falls below half of this target.
+const ZEROED_ROOM: u64 = 128 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+#[inline]
+fn heap_size(kind: Kind) -> u64 {
+    if kind == Kind::Zeroed { ZEROED_HEAP } else { HEAP }
+}
+
+#[inline]
+fn max_piece(kind: Kind) -> u64 {
+    if kind == Kind::Zeroed { ZEROED_MOST } else { MOST }
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,12 +94,21 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory, for buffers that must start zeroed (host copies of
+    /// title memory, `Host::zeroed_uav_buffer`): created without
+    /// `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` so D3D12 guarantees zeroed bytes,
+    /// and a cut piece is never reused (`dead` until the heap empties).
+    Zeroed = 4,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if matches!(self, Kind::Card | Kind::Zeroed) {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        }
     }
 }
 
@@ -91,6 +118,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Bytes of pieces given back that are never taken again ([`Kind::Zeroed`]).
+    dead: u64,
 }
 
 impl Heap {
@@ -109,7 +138,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; 5]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -119,9 +149,100 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Zeroed heaps released since the start (all cut pieces back), and zeroed
+/// buffers placed.
+static ZEROED_RELEASED: AtomicU64 = AtomicU64::new(0);
+static ZEROED_PLACED: AtomicU64 = AtomicU64::new(0);
+/// A background thread making zeroed heaps ahead is running ([`refill_zeroed`]).
+static ZEROED_REFILLING: AtomicBool = AtomicBool::new(false);
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `LARP_ZEROED_COPIES` allows placing zero-initialized host copies
+/// (`Shadow::uploaded_copy`, `card_for`) in pooled 16 MiB zeroed heaps
+/// (default ON; `0`/`off`/`false`/`no` opts out).
+fn zeroed_switch(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub(crate) fn zeroed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_ZEROED_COPIES").ok();
+        let on = zeroed_switch(raw.as_deref());
+        tracing::info!(
+            enabled = on,
+            heap_mb = ZEROED_HEAP >> 20,
+            max_piece_mb = ZEROED_MOST >> 20,
+            headroom_mb = ZEROED_ROOM >> 20,
+            "heaps (v60): zeroed 16 MiB pooled heaps for host buffer copies (LARP_ZEROED_COPIES)"
+        );
+        on
+    })
+}
+
+/// Pure lifecycle rule for [`Kind::Zeroed`] heap release: a zeroed heap is
+/// released once every byte ever cut from it has returned (`dead >= cut`) and
+/// less than one quarter of the heap remains unused.
+#[inline]
+fn should_release_zeroed(heap_bytes: u64, free_bytes: u64, dead: u64) -> bool {
+    let cut = heap_bytes.saturating_sub(free_bytes);
+    dead >= cut && free_bytes < heap_bytes / 4
+}
+
+/// Never-used bytes currently available across all [`Kind::Zeroed`] heaps.
+fn zeroed_room() -> u64 {
+    pools()[Kind::Zeroed as usize].heaps.iter().flatten().map(|h| h.free_bytes).sum()
+}
+
+/// Keeps [`ZEROED_ROOM`] of never-used zeroed heap headroom prepared off the
+/// hot recording thread whenever remaining room drops below half, gated on
+/// `cardmem::may_place` so smaller-VRAM GPUs stay within their budget.
+fn refill_zeroed() {
+    if ZEROED_REFILLING.load(Ordering::Relaxed) || zeroed_room() >= ZEROED_ROOM / 2 {
+        return;
+    }
+    if pools()[Kind::Zeroed as usize].refused {
+        return;
+    }
+    if ZEROED_REFILLING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-zeroed-refill".into()).spawn(|| {
+        let started = std::time::Instant::now();
+        let mut made = 0usize;
+        while zeroed_room() < ZEROED_ROOM && made < 16 {
+            if !crate::cardmem::may_place(ZEROED_HEAP) {
+                break;
+            }
+            let Some(host) = crate::host::host() else { break };
+            if make(&host.device, Kind::Zeroed, 0).is_none() {
+                break;
+            }
+            made += 1;
+        }
+        ZEROED_REFILLING.store(false, Ordering::Release);
+        if made > 0 {
+            let held = pools()[Kind::Zeroed as usize].heaps.iter().flatten().count();
+            tracing::info!(
+                heaps = made,
+                ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1e3),
+                held,
+                held_mb = held as u64 * (ZEROED_HEAP >> 20),
+                placed = ZEROED_PLACED.load(Ordering::Relaxed),
+                released = ZEROED_RELEASED.load(Ordering::Relaxed),
+                "heaps (v60): zeroed heaps pre-warmed in background (LARP_ZEROED_COPIES)"
+            );
+        }
+    });
+    if spawned.is_err() {
+        ZEROED_REFILLING.store(false, Ordering::Release);
+    }
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -130,13 +251,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
-/// heap is then installed under the lock, in a free number looked for again
-/// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// that a creation (a driver call) never holds up the buffers the
+/// host gives back ([`put_back`]) or another take that finds room.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
@@ -166,10 +282,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    make(device, kind, len)
+}
+
+/// Creates a new heap of `kind` outside `POOLS`, optionally cutting its first
+/// `len` bytes (`0` for background pre-warming), and installs it under `POOLS`.
+#[track_caller]
+fn make(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if pools()[kind as usize].refused {
+        return None;
+    }
+    let size = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Zeroed => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -180,6 +307,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             },
         },
         Alignment: 0,
+        // Note: `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` is deliberately omitted so
+        // D3D12 guarantees zero-initialized memory for `Kind::Zeroed`.
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
@@ -194,19 +323,29 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        match kind {
+            Kind::Card => crate::residency::Priority::Critical,
+            Kind::Zeroed => crate::residency::Priority::Elevated,
+            _ => crate::residency::Priority::Low,
+        },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    crate::host::name(&heap, || {
+        if kind == Kind::Zeroed {
+            "a zeroed heap of placed copies".into()
+        } else {
+            "a heap of placed buffers".into()
+        }
+    });
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: size - len, dead: 0 };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -230,8 +369,30 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// "Heaps go back"). For [`Kind::Zeroed`], freed pieces are never reused; the
+/// heap is released once every cut piece returns and under a quarter remains
+/// unused.
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    if kind == Kind::Zeroed as usize {
+        let released = {
+            let mut pools = pools();
+            let pool = &mut pools[kind];
+            let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+            h.dead += len;
+            if should_release_zeroed(ZEROED_HEAP, h.free_bytes, h.dead) {
+                pool.heaps[heap].take()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = released {
+            crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, ZEROED_HEAP);
+            ZEROED_RELEASED.fetch_add(1, Ordering::Relaxed);
+            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            drop(h);
+        }
+        return;
+    }
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -341,10 +502,13 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > max_piece(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
+    if kind == Kind::Zeroed {
+        refill_zeroed();
+    }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -396,6 +560,16 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if kind == Kind::Zeroed {
+        ZEROED_PLACED.fetch_add(1, Ordering::Relaxed);
+        static HB_ZEROED: AtomicBool = AtomicBool::new(false);
+        if !HB_ZEROED.load(Ordering::Relaxed) && !HB_ZEROED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                first_size = len,
+                "heaps (v60): first zeroed host buffer copy placed from pooled 16 MiB heap"
+            );
+        }
+    }
     Some(buffer)
 }
 
@@ -463,4 +637,40 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+pub(crate) fn zeroed_released_count() -> u64 {
+    ZEROED_RELEASED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_switch_defaults_on_and_honors_opt_out() {
+        assert!(zeroed_switch(None));
+        assert!(zeroed_switch(Some("1")));
+        assert!(zeroed_switch(Some("on")));
+        assert!(!zeroed_switch(Some("0")));
+        assert!(!zeroed_switch(Some("off")));
+        assert!(!zeroed_switch(Some("false")));
+        assert!(!zeroed_switch(Some("NO")));
+    }
+
+    #[test]
+    fn zeroed_heap_release_rule_requires_all_cut_dead_and_under_quarter_unused() {
+        // 16 MiB heap, 4 MiB unused (exactly 1/4) -> stay alive to drain remaining 4 MiB.
+        assert!(!should_release_zeroed(ZEROED_HEAP, ZEROED_HEAP / 4, 12 << 20));
+        // 16 MiB heap, 3 MiB unused (< 1/4), 13 MiB cut:
+        // - 12 MiB dead -> 1 MiB still live -> MUST NOT release.
+        assert!(!should_release_zeroed(ZEROED_HEAP, 3 << 20, 12 << 20));
+        // - 13 MiB dead -> all cut pieces back -> MUST release.
+        assert!(should_release_zeroed(ZEROED_HEAP, 3 << 20, 13 << 20));
+        // 16 MiB heap, 0 MiB unused, all 16 MiB dead -> MUST release.
+        assert!(should_release_zeroed(ZEROED_HEAP, 0, ZEROED_HEAP));
+        // Fresh untouched heap (16 MiB unused, 0 cut, 0 dead) -> MUST NOT release.
+        assert!(!should_release_zeroed(ZEROED_HEAP, ZEROED_HEAP, 0));
+    }
 }

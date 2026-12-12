@@ -35,14 +35,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, LastInput, MENU, PADS, Packets,
+    PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
-/// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
-/// a snapshot is at most this much older than SDL's state when a poll
-/// reads it.
-const TICK: Duration = Duration::from_millis(1);
+/// The thread's period (250 Hz / 4 ms — 2x faster than `super::POLL`'s 8 ms
+/// read cadence, avoiding 1,000 Hz wakeups on hybrid/P-core hosts).
+const TICK: Duration = Duration::from_millis(4);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -81,9 +80,19 @@ const BUTTONS: [(c_int, u32); 15] = [
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
+/// `SDL_GamepadType` values from `<SDL3/SDL_gamepad.h>` (SDL 3.4):
+/// 0=UNKNOWN, 1=STANDARD, 2=XBOX360, 3=XBOXONE, 4=PS3, 5=PS4, 6=PS5.
+const SDL_GAMEPAD_TYPE_PS3: c_int = 4;
+const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+
+fn is_playstation_gamepad_type(ty: c_int) -> bool {
+    matches!(ty, SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5)
+}
+
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
-const HINTS: [(&CStr, &CStr); 3] = [
+const HINTS: [(&CStr, &CStr); 7] = [
     // SDL would set the system timer to 1 ms for the process: the title's
     // timing would then differ with SDL3.dll there or not.
     (c"SDL_TIMER_RESOLUTION", c"0"),
@@ -93,6 +102,13 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
+    // Enable SDL3 HIDAPI + GameSir + Windows.Gaming.Input + enhanced reports so
+    // GameSir G7 Pro (GIP / dongle / Bluetooth / HID), DualSense, DS4, and
+    // Xbox pads all enumerate cleanly with live prompt auto-detection.
+    (c"SDL_JOYSTICK_HIDAPI", c"1"),
+    (c"SDL_JOYSTICK_HIDAPI_GAMESIR", c"1"),
+    (c"SDL_JOYSTICK_WGI", c"1"),
+    (c"SDL_JOYSTICK_ENHANCED_REPORTS", c"1"),
 ];
 
 type Gamepad = *mut c_void;
@@ -135,6 +151,9 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -215,6 +234,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// PlayStation gamepad archetype (PS3/PS4/PS5) reported by SDL3, for live prompts.
+    playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -237,7 +258,12 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        let kind = if pad.playstation {
+            LastInput::PlayStationPad
+        } else {
+            LastInput::Pad
+        };
+        self.packets.read_kind(slot, pad.changes, pad.down, &pad.state, kind);
         Some(pad.state)
     }
 
@@ -321,6 +347,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    playstation: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -401,6 +428,9 @@ struct Thread<'a> {
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+    // Isolate SDL3's HIDAPI/WGI polling thread onto background/E-cores on
+    // hybrid CPUs so 250 Hz gamepad polling never wakes or preempts P-cores.
+    crate::modules::placement::background_thread();
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
@@ -476,14 +506,30 @@ impl Thread<'_> {
                 self.refused.push(id);
                 continue;
             }
-            // SAFETY: an open gamepad; its name or null.
-            let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad; its name (or null), type, and USB VID/PID.
+            let (name, gamepad_type, vid, pid) = unsafe {
+                (
+                    text((self.api.get_gamepad_name)(gamepad)),
+                    (self.api.get_gamepad_type)(gamepad),
+                    (self.api.get_gamepad_vendor)(gamepad),
+                    (self.api.get_gamepad_product)(gamepad),
+                )
+            };
+            let playstation = is_playstation_gamepad_type(gamepad_type);
+            tracing::info!(
+                slot,
+                vid = format_args!("{vid:#06x}"),
+                pid = format_args!("{pid:#06x}"),
+                gamepad_type,
+                playstation,
+                "host pads: connected: {name}"
+            );
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                playstation,
                 raw,
                 rumble: None,
             });
@@ -492,6 +538,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                playstation,
             });
         }
     }
@@ -511,6 +558,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    playstation: pad.playstation,
                 });
             }
         }
@@ -615,5 +663,17 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn sdl_gamepad_type_distinguishes_xbox_and_gamesir_from_playstation() {
+        // 0=UNKNOWN, 1=STANDARD, 2=XBOX360, 3=XBOXONE (including GameSir G7 Pro), 7=Switch Pro
+        for ty in [0, 1, 2, 3, 7, 11, 12] {
+            assert!(!is_playstation_gamepad_type(ty), "type {ty} should not be PlayStation");
+        }
+        // 4=PS3, 5=PS4, 6=PS5
+        for ty in [4, 5, 6] {
+            assert!(is_playstation_gamepad_type(ty), "type {ty} should be PlayStation");
+        }
     }
 }

@@ -40,6 +40,10 @@ const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+const UI_HUD_MGR: usize = 0x0999_abd8;
+const HUD_STD_STATE_VFN: usize = 0x04df_8430;
+const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
+const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// The follow camera's call to its auto-center update
 /// (`0x1407c5ee1: call 0x140b69900`).
@@ -196,6 +200,16 @@ pub fn keyboard_driving() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        tracing::warn!(
+            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+        );
+        return;
+    }
+    // Always record the known 1.0.2.1 base so pause-menu and gameplay state
+    // queries (`is_pause_menu_active`, `playing`) work for both KB+M and controller players.
+    BASE.store(base, Ordering::Release);
+
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
@@ -204,13 +218,6 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
-        return;
-    }
-    BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -356,8 +363,107 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Lets [`seat`], [`playing`] and [`is_cinematic_camera_active`] read the
+/// image at `base` for a reader that is not one of this module's options
+/// (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// The title is in play: no front end, pause or map.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
+/// Checks whether a HUD component (`joaat` hash) is visible in `UI_HUD_MGR`
+/// (build 1.0.2.1).
+unsafe fn hud_comp_visible(base: usize, target_hash: u32) -> bool {
+    // SAFETY: `base` is the validated 1.0.2.1 image; every pointer is checked before dereference.
+    unsafe {
+        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
+        if !ptr_ok(mgr) {
+            return false;
+        }
+        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
+        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
+        if !(1..=4096).contains(&count) || !ptr_ok(entries) {
+            return false;
+        }
+        let (mut lo, mut hi) = (0usize, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let entry = entries + (mid * 16) as u64;
+            let entry_hash = (entry as *const u32).read_unaligned();
+            match entry_hash.cmp(&target_hash) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let comp = ((entry + 8) as *const u64).read_unaligned();
+                    if !ptr_ok(comp) {
+                        return false;
+                    }
+                    let vtbl = (comp as *const u64).read_unaligned();
+                    if !ptr_ok(vtbl)
+                        || ((vtbl + 0x28) as *const u64).read_unaligned()
+                            != (base + HUD_STD_STATE_VFN) as u64
+                    {
+                        return false;
+                    }
+                    if ((comp + 0x3a) as *const u8).read() != 2
+                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
+                    {
+                        return false;
+                    }
+                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
+                    return (vis & 2) != 0 || (vis & 1) == 0;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the title's in-game native ESC / Start pause menu is open
+/// (requires a loaded local player and excludes the world map and shop UI so
+/// only the pause sidebar shows the `KHAMCITY SETTINGS` dock).
+pub fn is_pause_menu_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || crate::mapmouse::is_map_active() {
+        return false;
+    }
+    // SAFETY: `.data` globals of the validated 1.0.2.1 image.
+    let (active, frontend, hud_pause, user_pause, menu_pause) = unsafe {
+        let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if local_player == 0 || hud_comp_visible(base, HUD_SHOP_MENU) {
+            return false;
+        }
+        let frontend = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0;
+        let hud_pause = hud_comp_visible(base, HUD_PAUSE_MENU);
+        let user_pause = *((base + USER_PAUSE) as *const u8) != 0;
+        let menu_pause = *((base + MENU_PAUSE) as *const u8) != 0;
+        (frontend || hud_pause || user_pause || menu_pause, frontend, hud_pause, user_pause, menu_pause)
+    };
+    if active {
+        static PAUSE_HB: AtomicBool = AtomicBool::new(false);
+        if !PAUSE_HB.load(Ordering::Relaxed) && !PAUSE_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                frontend,
+                hud_pause,
+                user_pause,
+                menu_pause,
+                "settings: native ESC pause menu detected; KhamCity Settings dock active"
+            );
+        }
+    }
+    active
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);

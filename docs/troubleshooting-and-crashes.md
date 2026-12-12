@@ -90,6 +90,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
+### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
+- **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
+- **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool larp gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
+- **Fix:** Fixed in builds after v1.3.1-rc.2: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
@@ -154,7 +159,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
-  - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
+  - It's a saved setting, not your save file: press **F7** (or use the in-game camera prompt) to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
   - Try in order: in-game RT Local Shadows on **Low**, `series-s.cmd` (its shadow setup differs), and F10 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
   - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
@@ -175,5 +180,34 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
+
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### What the first lines of `play.log` say
+
+Each run starts its log with which larp it is and what it runs on, so a report can be read without asking:
+
+```
+larp           build v1.3.0-amd (AMD build), commit 0123456789ab
+exe            larp.exe 41234432 bytes, SHA-256 <64 hex digits>
+os             Windows 10.0 build 26100
+cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
+memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
+launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> ...
+```
+
+- `larp`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
+- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `larp.exe`.
+- `os`: under Wine or Proton it names Wine's version and the host's kernel.
+- `launch`: the options of `larp run` and every `LARP_*` variable set. A variable whose value is a path is listed by name only.
+- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
+
+No computer name, account name or serial number is written.
+
+### "does not translate" lines
+
+`shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.

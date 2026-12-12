@@ -109,6 +109,34 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 
+/// Low 28 bits of a [`SLOT_TABLES`] word holding a host view-heap slot when
+/// bit 31 ([`BYTES_IN_HEAP`] / [`CONSTANTS_IN_HEAP`]) is clear. Host view
+/// heaps never exceed `SLOT_STRIDES_COUNT` (`2^21`), leaving bits 28..29 free.
+pub const SLOT_INDEX_MASK: u32 = 0x0fff_ffff;
+/// Bit position of the 2-bit raw-view alignment shift `(shift >> 2)` (`0..=3`,
+/// for byte shifts `0, 4, 8, 12`) packed into non-`IN_HEAP` [`SLOT_TABLES`]
+/// words so translated shaders read table-buffer shifts inline without issuing
+/// a global VRAM load from `t<SLOT_SHIFTS>`.
+pub const SLOT_SHIFT_BITS: u32 = 28;
+/// Bitmask of the 2-bit inline alignment shift field in a non-`IN_HEAP`
+/// [`SLOT_TABLES`] word.
+pub const SLOT_SHIFT_MASK: u32 = 3 << SLOT_SHIFT_BITS;
+
+/// Packs a host view-heap `slot` and its raw-view byte `shift` (`0, 4, 8, 12`;
+/// anything else such as [`SHIFT_STRUCTURE`] packs as `0`) into a
+/// [`SLOT_TABLES`] word. When `shift == 0`, returns `slot & SLOT_INDEX_MASK`
+/// unchanged.
+#[inline]
+pub const fn pack_table_slot(slot: u32, shift: u32) -> u32 {
+    let clean = slot & SLOT_INDEX_MASK;
+    let s = if shift <= 12 && (shift & 3) == 0 {
+        shift >> 2
+    } else {
+        0
+    };
+    clean | (s << SLOT_SHIFT_BITS)
+}
+
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
@@ -231,6 +259,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -330,6 +360,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV globally coherent (`Lower`: AMD WGP cross-CU barrier coherence, #1119).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -419,6 +451,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -708,6 +741,40 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_with_first_lane(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            super::lower::heap_first_lane_enabled(),
+        )
+    }
+
+    fn heap_handle_with_first_lane(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+    ) -> V {
+        // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
+        // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
+        // non-constant, uniform pixel-shader index ahead of the clamp keeps the
+        // handle load scalar and prevents out-of-bounds view-heap page faults.
+        let index = if first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -751,6 +818,12 @@ impl Shader {
             props.0 | 0x2000
         } else {
             props.0
+        };
+        // (bit 14: globally coherent)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
         };
         self.annotate(block, h, props0, props.1)
     }
@@ -801,6 +874,12 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A native DXIL half, declaring support in the container metadata.
+    pub fn half(&mut self) -> Ty {
+        self.flags |= flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT;
+        self.m.half()
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -808,13 +887,17 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            if super::host_uses_wave32() && super::w32_barrier_opt() {
+                passes |= super::bitcode::opt::BARRIERS;
+            }
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT, used.native_low_precision),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1167,6 +1250,9 @@ impl Shader {
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
         }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
@@ -1337,6 +1423,116 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn w32_barrier_opt_finish_is_noop_on_wave64_host() {
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::TEST_W32_BARRIER_OPT.set(self.0);
+                super::super::lower::TEST_HOST_WAVE32.set(self.1);
+            }
+        }
+        let _guard = Reset(
+            super::super::TEST_W32_BARRIER_OPT.get(),
+            super::super::lower::TEST_HOST_WAVE32.get(),
+        );
+
+        let build = |wave32: bool, opt_on: bool| {
+            super::super::lower::TEST_HOST_WAVE32.set(Some(wave32));
+            super::super::TEST_W32_BARRIER_OPT.set(Some(opt_on));
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let mode9 = s.m.i32(9);
+            let voidt = s.t.void;
+            // Consecutive TGSM barriers before ret: BARRIERS eliminates them on Wave32,
+            // while Wave64 must leave the emitted DXIL bit-identical to opt_on=false.
+            s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
+            s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+
+        let w64_off = build(false, false);
+        let w64_on = build(false, true);
+        let w32_off = build(true, false);
+        let w32_on = build(true, true);
+
+        assert_eq!(
+            w64_on, w64_off,
+            "LARP_W32_BARRIER_OPT=1 must be a bit-exact no-op on Wave64 hosts"
+        );
+        assert_eq!(w32_off, w64_off);
+        assert!(
+            w32_on.len() < w32_off.len(),
+            "LARP_W32_BARRIER_OPT=1 should still run BARRIERS on Wave32 hosts"
+        );
+    }
+
+    #[test]
+    fn heap_first_lane_decision_table() {
+        use crate::emit::lower::heap_first_lane_for;
+        let cases = [
+            (true, false, None, true),
+            (true, true, None, false),
+            (false, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(""), true),
+            (true, false, Some("0"), false),
+            (true, true, Some("1"), true),
+            (false, false, Some("1"), true),
+            (false, false, Some("0"), false),
+        ];
+        for (is_amd, on_wine, override_val, expected) in cases {
+            assert_eq!(
+                heap_first_lane_for(is_amd, on_wine, override_val),
+                expected,
+                "is_amd={is_amd} on_wine={on_wine} override={override_val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_handle_first_lane_pixel_only() {
+        use crate::emit::lower::with_lane_pairs;
+        let mut ps = Shader::new(true);
+        let entry = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(entry, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        ps.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        assert_ne!(ps.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_off = Shader::new(true);
+        let entry = ps_off.entry;
+        let zero = ps_off.m.i32(0);
+        let dyn_idx = ps_off.op(entry, "threadId.i32", Attr::ReadNone, ps_off.t.i32, 93, &[zero]);
+        ps_off.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false);
+        assert_eq!(ps_off.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_nu = Shader::new(true);
+        let entry = ps_nu.entry;
+        let zero = ps_nu.m.i32(0);
+        let dyn_idx = ps_nu.op(entry, "threadId.i32", Attr::ReadNone, ps_nu.t.i32, 93, &[zero]);
+        ps_nu.heap_handle_with_first_lane(entry, dyn_idx, false, true, (11, 0), true);
+        assert_eq!(ps_nu.flags & flags::WAVE_OPS, 0);
+
+        let mut cs = Shader::new(false);
+        let entry = cs.entry;
+        let zero = cs.m.i32(0);
+        let dyn_idx = cs.op(entry, "threadId.i32", Attr::ReadNone, cs.t.i32, 93, &[zero]);
+        cs.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+
+        let mut ps_lp = Shader::new(true);
+        let entry = ps_lp.entry;
+        let zero = ps_lp.m.i32(0);
+        let dyn_idx = ps_lp.op(entry, "threadId.i32", Attr::ReadNone, ps_lp.t.i32, 93, &[zero]);
+        with_lane_pairs(|| {
+            ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        });
+        assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
     }
 }
 

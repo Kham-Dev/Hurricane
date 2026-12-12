@@ -294,7 +294,18 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    kept.and_then(|k| {
+        if o.key == "sensitivity"
+            && let Ok(kv) = k.trim().parse::<f32>()
+        {
+            o.values
+                .iter()
+                .position(|(v, _)| v.parse::<f32>().is_ok_and(|pv| (pv - kv).abs() < 1e-3))
+        } else {
+            o.values.iter().position(|(v, _)| *v == k)
+        }
+    })
+    .unwrap_or_else(|| default_of(o))
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -330,6 +341,34 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
+    if o.key == "sensitivity" {
+        if let Ok(sens) = value.parse::<f32>() {
+            let _ = crate::modules::gameinput::mouse::set_sensitivity(sens);
+        }
+        println!("settings       menu: sensitivity -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "invert_y" {
+        let _ = crate::modules::gameinput::mouse::set_invert_y(value == "1");
+        println!("settings       menu: invert_y -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "wheel_invert" {
+        let _ = crate::modules::gameinput::mouse::set_wheel_invert(value == "1");
+        println!("settings       menu: wheel_invert -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "vehicle_auto_center" {
+        use crate::modules::gameinput::mouse::AutoCenterMode;
+        let mode = match value {
+            "0" => AutoCenterMode::Off,
+            "1" => AutoCenterMode::On,
+            _ => AutoCenterMode::Auto,
+        };
+        let _ = crate::modules::gameinput::mouse::set_vehicle_auto_center_mode(mode);
+        println!("settings       menu: vehicle_auto_center -> {}", name(o.values[to].1));
+        return;
+    }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
@@ -337,6 +376,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
+    }
+    if o.key == "prompts" {
+        crate::modules::gameinput::set_live_prompt_override(value);
+        let live = crate::modules::gameinput::live_prompts_active();
+        println!(
+            "settings       menu: prompts -> {}{}",
+            name(o.values[to].1),
+            if live { "" } else { " at the next start" }
+        );
+        return;
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.

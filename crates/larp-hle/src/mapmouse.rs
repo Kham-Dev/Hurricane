@@ -127,14 +127,18 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
 
 static MODE: LazyLock<MapMouse> =
     LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
-/// Whether mouse cursor/clicks/drag/wheel drive the world map.
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
+/// Whether mouse cursor/clicks/drag/wheel drive the world map right now.
+fn mouse_map_on() -> bool {
+    *MODE != MapMouse::Off && crate::modules::gameinput::mouse::mnk_enabled()
+}
+
 /// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
-/// on map, or PlayStation capacitive touchpad map pan/pinch-zoom).
+/// on map unless locked to pad mode, or PlayStation capacitive touchpad map pan/pinch-zoom).
 static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
     *MODE != MapMouse::Off
-        && (*ON || crate::modules::gameinput::playstation_touchpad_map_enabled())
+        && (crate::modules::gameinput::mouse::controls_mode()
+            != crate::modules::gameinput::mouse::ControlsMode::Pad
+            || crate::modules::gameinput::playstation_touchpad_map_enabled())
 });
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
@@ -142,7 +146,12 @@ const TOUCHPAD_MAP_PX: f32 = 1280.0;
 /// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
-    *ON && *MODE == MapMouse::Wheel
+    mouse_map_on() && *MODE == MapMouse::Wheel
+}
+
+/// Releases mouse control of the map cursor so controller stick navigation takes over immediately.
+pub(crate) fn clear_cursor_active() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
@@ -399,7 +408,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if crate::settings::is_open() || !mouse_map_on() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -592,7 +601,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
-    if !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
+    if !LOGGED_ACTIVE.load(Ordering::Relaxed) && !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
         tracing::info!("mouse and keyboard: the world map is open (mouse cursor, click, drag and wheel on it)");
     }
     // While the map is still opening, keep what was queued.
@@ -601,7 +610,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    let mouse_cursor = mouse_map_on() && CURSOR_ACTIVE.load(Ordering::Relaxed);
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
     }
@@ -639,7 +648,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     let add_delta: AddTargetDeltaFn = std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
                     let _ = add_delta(rax, &delta.0);
                     after_pan_or_zoom(base, rax, handler);
-                    if !LOGGED_DRAG.swap(true, Ordering::Relaxed) {
+                    if !LOGGED_DRAG.load(Ordering::Relaxed) && !LOGGED_DRAG.swap(true, Ordering::Relaxed) {
                         tracing::info!(
                             dx_px = drag.dx_px,
                             dy_px = drag.dy_px,
@@ -680,7 +689,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                         let zoom_step: ZoomStepPivotFn = std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
                         let _ = zoom_step(rax, factor, &pivot.0);
                         after_pan_or_zoom(base, rax, handler);
-                        if !LOGGED_ZOOM.swap(true, Ordering::Relaxed) {
+                        if !LOGGED_ZOOM.load(Ordering::Relaxed) && !LOGGED_ZOOM.swap(true, Ordering::Relaxed) {
                             tracing::info!(wheel_delta, factor, nx, ny, "mouse and keyboard: map zoomed at the cursor");
                         }
                     }
@@ -885,7 +894,7 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
 
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !mouse_map_on() || BASE.load(Ordering::Relaxed) == 0 {
         return;
     }
     let mut ui = lock(&UI);
@@ -1003,7 +1012,7 @@ pub(crate) fn on_focus_lost() {
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !mouse_map_on() || BASE.load(Ordering::Relaxed) == 0 {
         return pad;
     }
     let mut ui = lock(&UI);

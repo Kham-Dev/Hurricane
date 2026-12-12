@@ -227,8 +227,8 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -508,8 +508,17 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (result, evicted) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let result = f(m);
+        let evicted = std::mem::take(&mut m.store.evicted);
+        (result, evicted)
+    };
+    // Drop evicted `Stored` (`Arc<Hosted>`) outside the global `MIPS` mutex so GPU texture
+    // retirement never blocks concurrent streaming or render threads waiting on `MIPS`.
+    drop(evicted);
+    result
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -534,14 +543,24 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS_NON_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    queued.extend(ops);
+    if !queued.is_empty() {
+        OPS_NON_EMPTY.store(true, Ordering::Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !OPS_NON_EMPTY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    OPS_NON_EMPTY.store(false, Ordering::Release);
+    std::mem::take(&mut *queued)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -726,8 +745,17 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
+    static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !HEARTBEAT.load(Relaxed) && !HEARTBEAT.swap(true, Relaxed) {
+        tracing::info!("mips: lock-free Memory::zeroed allocation in read_into active");
+    }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocate and zero the DirectStorage staging buffer outside the global
+    // `MIPS` mutex so concurrent storage worker threads never serialize on
+    // multi-MB page faults while holding `MIPS`.
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,8 +807,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
@@ -1082,6 +1108,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1125,6 +1154,174 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload (`Host::mips_send`), which would otherwise make it on the submit
+/// thread in the middle of recording its list: tens of microseconds each,
+/// thousands at once while the city streams in. Made on one thread of its
+/// own ([`Ahead`]), not here: the threads that detile reads are the
+/// storage threads, sixteen of them, and all making textures at once they
+/// wait on the allocator's lock (`crate::texheap`) about five times as
+/// long as one alone.
+///
+/// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
+/// wait for their drain once made early; past that, and if there is no
+/// thread, it is left to the drain. One not made yet when the drain needs
+/// it is made (or waited for) there, as before. A making early that the
+/// host has no memory for is not kept: the drain tries again.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| {
+        let started = Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early);
+        if started.is_some() {
+            tracing::info!(
+                queue_cap = EARLY_MOST,
+                byte_cap_mb = early_bytes_most() >> 20,
+                "mips (v63): async host texture pre-creation thread active (larp-mips-textures, ABOVE_NORMAL, VRAM-scaled cap)"
+            );
+        }
+        started
+    });
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        hosted.not_given_early();
+    }
+}
+
+/// Makes the texture of one given to [`made_ahead`], on its thread.
+fn make_early(hosted: Arc<Hosted>) {
+    use crate::texevents::MadeEarly;
+    // (Given once, the queue held one reference: one no change or op holds
+    // any more needs none.)
+    if Arc::strong_count(&hosted) <= 1 {
+        add(EARLY_UNHELD, 1);
+        hosted.early_dealt_with();
+        return;
+    }
+    // (As many, or as many bytes, made early wait for their drain already,
+    // or its size is not known: the drain makes this one, as it would
+    // with none made early. Only this thread adds to them: what it lets
+    // in stays within both.)
+    let byte_cap = early_bytes_most();
+    let room = hosted
+        .bytes_estimate()
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, byte_cap));
+    if !room {
+        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with();
+}
+
+/// Textures that wait to be made early, or made early wait for their
+/// drain, at most ([`made_ahead`]): bounds what making early puts on the
+/// card ahead of the drain. The drive that streamed the city in drained
+/// about 56 a frame.
+const EARLY_MOST: u64 = 1024;
+
+/// Minimum and maximum VRAM-scaled byte caps (~2% of dedicated VRAM) for
+/// mip textures pre-created ahead of their drain (`made_ahead`).
+const EARLY_BYTES_MIN: u64 = 64 << 20;
+const EARLY_BYTES_MAX: u64 = 512 << 20;
+
+fn early_bytes_most_for(dedicated_vram: u64) -> u64 {
+    (dedicated_vram / 50).clamp(EARLY_BYTES_MIN, EARLY_BYTES_MAX)
+}
+
+fn early_bytes_most() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+        early_bytes_most_for(vram)
+    })
+}
+
+/// What [`Ahead::give`] did with a thing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    /// It is done after what was given before it.
+    Queued,
+    /// As many as the queue holds wait already: not taken.
+    Full,
+    /// The thread is not running: not taken.
+    Stopped,
+}
+
+/// Work given from any thread and done on one thread of its own, in the
+/// order given, with at most a set number waiting ([`made_ahead`]).
+struct Ahead<T> {
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    /// It was said that the thread stopped.
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    /// The thread, named `name`, doing `work` with each thing given, at
+    /// most `most` waiting; `None`, said once, if it could not be started.
+    /// A panic in `work` is said once and counted, and the thread goes on
+    /// to the next thing.
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                    add(EARLY_PANICKED, 1);
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    /// `thing` is done after what was given before it, if it was taken.
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1533,6 +1730,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        OPS_NON_EMPTY.store(true, Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1602,6 +1802,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Evicted entries parked until [`with_mips`] drops the `MIPS` lock.
+    evicted: Vec<Stored>,
 }
 
 impl Store {
@@ -1651,7 +1853,9 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(prev) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes }) {
+            self.evicted.push(prev);
+        }
         true
     }
 
@@ -1665,7 +1869,9 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(old) = self.by_name.remove(&name) {
+                self.evicted.push(old);
+            }
             return;
         };
         self.tick += 1;
@@ -1731,13 +1937,15 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.evicted.push(s);
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((crate::host::started(), frame, bytes));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        Some(bytes)
     }
 }
 
@@ -1767,6 +1975,102 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{Ahead, Given};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    /// What threads give is done on the one thread, each giver's in the
+    /// order it gave them, none lost: the storage threads hand the mip
+    /// handles' textures to be made there, off the allocator's lock they
+    /// would otherwise all wait on at once.
+    #[test]
+    fn work_given_from_many_threads_is_done_on_one_in_each_givers_order() {
+        let done: Arc<Mutex<Vec<(std::thread::ThreadId, usize, usize)>>> = Arc::default();
+        let (finished, all_done) = mpsc::channel();
+        let ahead = {
+            let done = done.clone();
+            Ahead::start("ahead-test", 16 * 500, move |(giver, n): (usize, usize)| {
+                let mut done = done.lock().unwrap();
+                done.push((std::thread::current().id(), giver, n));
+                if done.len() == 16 * 500 {
+                    finished.send(()).unwrap();
+                }
+            })
+            .expect("a thread")
+        };
+        let ahead = Arc::new(ahead);
+        let givers: Vec<_> = (0..16)
+            .map(|giver| {
+                let ahead = ahead.clone();
+                std::thread::spawn(move || {
+                    for n in 0..500 {
+                        assert_eq!(ahead.give((giver, n)), Given::Queued);
+                    }
+                    std::thread::current().id()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        all_done.recv_timeout(std::time::Duration::from_secs(10)).expect("all done");
+        let done = done.lock().unwrap();
+        assert_eq!(done.len(), 16 * 500);
+        let worker = done[0].0;
+        assert!(done.iter().all(|&(t, _, _)| t == worker), "all on one thread");
+        assert!(!givers.contains(&worker) && worker != std::thread::current().id(), "not a giver's thread");
+        for giver in 0..16 {
+            let order: Vec<usize> = done.iter().filter(|d| d.1 == giver).map(|d| d.2).collect();
+            assert_eq!(order, (0..500).collect::<Vec<_>>(), "giver {giver} in order");
+        }
+    }
+
+    /// No more than the most given wait: past that a thing is not taken
+    /// (the drain makes its texture), and what was taken is still done.
+    #[test]
+    fn past_the_most_waiting_a_thing_is_not_taken() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-most", 2, move |n: u32| {
+            wait.lock().unwrap().recv().unwrap();
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        let given: Vec<Given> = (0..8).map(|n| ahead.give(n)).collect();
+        // One may be taken off the queue already: at most 3 in all.
+        let queued = given.iter().filter(|&&g| g == Given::Queued).count();
+        assert!((2..=3).contains(&queued), "{given:?}");
+        assert!(given[queued..].iter().all(|&g| g == Given::Full), "{given:?}");
+        for _ in 0..queued {
+            go.send(()).unwrap();
+        }
+        let ten = std::time::Duration::from_secs(10);
+        let got: Vec<u32> = (0..queued).map(|_| all_done.recv_timeout(ten).unwrap()).collect();
+        assert_eq!(got, (0..queued as u32).collect::<Vec<_>>());
+    }
+
+    /// A panic in the work is not the thread's end: it goes on with the
+    /// next thing, and takes more.
+    #[test]
+    fn a_panic_in_the_work_does_not_stop_the_thread() {
+        let (done, all_done) = mpsc::channel();
+        let ahead = Ahead::start("ahead-test-panic", 4, move |n: u32| {
+            if n == 0 {
+                panic!("the work panics");
+            }
+            done.send(n).unwrap();
+        })
+        .expect("a thread");
+        assert_eq!(ahead.give(0), Given::Queued);
+        assert_eq!(ahead.give(1), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 1);
+        assert_eq!(ahead.give(2), Given::Queued);
+        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -1801,6 +2105,17 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn early_precreate_cap_scales_with_vram() {
+        use super::{EARLY_BYTES_MAX, EARLY_BYTES_MIN, early_bytes_most_for};
+        assert_eq!(early_bytes_most_for(0), EARLY_BYTES_MIN);
+        assert_eq!(early_bytes_most_for(2u64 << 30), EARLY_BYTES_MIN);
+        assert_eq!(early_bytes_most_for(8u64 << 30), (8u64 << 30) / 50);
+        assert_eq!(early_bytes_most_for(16u64 << 30), (16u64 << 30) / 50);
+        assert_eq!(early_bytes_most_for(24u64 << 30), (24u64 << 30) / 50);
+        assert_eq!(early_bytes_most_for(48u64 << 30), EARLY_BYTES_MAX);
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
@@ -1808,10 +2123,79 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// Last title frame + 1 checked by [`submission`] (0 before the first check).
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame. New kept
+/// textures enforce the same limit in `Store::release`. Repeated submissions
+/// within the same frame take the lock-free fast path; concurrent callers
+/// recheck the frame under `MIPS` while evicted textures still drop outside
+/// the `MIPS` lock.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+}
+
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let evicted = {
+        let mut g = mips.lock().unwrap_or_else(|e| e.into_inner());
+        let checked = frame() + 1;
+        if trimmed.load(Relaxed) < checked {
+            let m = g.get_or_insert_with(Mips::default);
+            trim(&mut m.store);
+            trimmed.store(checked, Relaxed);
+            std::mem::take(&mut m.store.evicted)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(evicted);
+}
+
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+    }
+    assert_eq!(checks, 3);
+}
+
+#[test]
+fn concurrent_mip_submissions_recheck_under_the_store_lock() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let frame = AtomicU64::new(0);
+    let checks = AtomicU64::new(0);
+    let ready = std::sync::Barrier::new(3);
+    let wait = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                ready.wait();
+                wait.wait();
+                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                    checks.fetch_add(1, Relaxed);
+                });
+            });
+        }
+        ready.wait();
+        frame.store(1, Relaxed);
+        wait.wait();
+    });
+
+    assert_eq!(checks.load(Relaxed), 1);
+    assert_eq!(trimmed.load(Relaxed), 2);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1882,6 +2266,11 @@ pub struct Loaded {
     pub row_prefix_len: usize,
 }
 
+/// Count of live loaded handles whose upload has not yet been marked sent
+/// (`Loading::sent == false`). When zero (nearly all gameplay/combat frames),
+/// `sent_batch()` skips locking the global `MIPS` mutex completely.
+static LOADED_PENDING_SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A loaded handle's own part of its record.
 struct Loading {
     /// The texture's memory field names the handle ([`field_names`]), and
@@ -1900,6 +2289,29 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+}
+
+impl Loading {
+    fn new(row_prefix: Option<Arc<[u8]>>) -> Self {
+        LOADED_PENDING_SENT.fetch_add(1, Ordering::Release);
+        Self { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false }
+    }
+
+    fn mark_sent(&mut self) {
+        self.unsent = None;
+        if !self.sent {
+            self.sent = true;
+            LOADED_PENDING_SENT.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        if !self.sent {
+            LOADED_PENDING_SENT.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -1967,13 +2379,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading::new(row_prefix))),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() {
+                made_ahead(hosted);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2016,6 +2431,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            if !queued.is_empty() {
+                OPS_NON_EMPTY.store(true, Ordering::Release);
+            }
         }
         handle
     });
@@ -2255,13 +2673,33 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
+#[allow(dead_code)]
 pub(crate) fn sent(handle: u64) {
+    if LOADED_PENDING_SENT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
-            l.unsent = None;
-            l.sent = true;
+            l.mark_sent();
+        }
+    });
+}
+
+/// Marks a batch of shown handles sent in at most one `MIPS` lock, or zero
+/// locks when no loaded handles are pending (`LOADED_PENDING_SENT == 0`).
+pub(crate) fn sent_batch(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() || LOADED_PENDING_SENT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    with_mips(|m| {
+        for &(handle, _) in shows {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.mark_sent();
+            }
         }
     });
 }
@@ -2678,7 +3116,16 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const EARLY_MADE: usize = 44;
+const EARLY_NOT_MADE: usize = 45;
+const EARLY_ALREADY: usize = 46;
+const EARLY_UNHELD: usize = 47;
+const EARLY_HELD_BACK: usize = 48;
+const EARLY_FULL: usize = 49;
+const EARLY_NO_THREAD: usize = 50;
+const EARLY_PANICKED: usize = 51;
+const EARLY_HELD_BYTES: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2750,6 +3197,34 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
+        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
+        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
+            let u = crate::texevents::early_undrained();
+            tracing::debug!(
+                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
+                 for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
+                 early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
+                 made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
+                c[EARLY_MADE],
+                c[EARLY_NOT_MADE],
+                c[EARLY_ALREADY],
+                c[EARLY_UNHELD],
+                c[EARLY_HELD_BACK],
+                early_bytes_most() >> 20,
+                c[EARLY_HELD_BYTES],
+                c[EARLY_FULL],
+                c[EARLY_NO_THREAD],
+                c[EARLY_PANICKED],
+                u.count,
+                u.bytes as f64 / 1048576.0,
+                u.count_most,
+                u.bytes_most as f64 / 1048576.0,
+                waits as f64 / frames,
+                wait_ns as f64 / 1e3 / waits.max(1) as f64,
+                wait_most_ns as f64 / 1e3,
+            );
+        }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
@@ -2805,5 +3280,26 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod loading_pending_tests {
+    use super::{LOADED_PENDING_SENT, Loading};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn loading_pending_sent_tracks_mark_and_early_drop() {
+        let base = LOADED_PENDING_SENT.load(Ordering::Acquire);
+        let mut a = Loading::new(None);
+        let b = Loading::new(None);
+        assert_eq!(LOADED_PENDING_SENT.load(Ordering::Acquire), base + 2);
+        a.mark_sent();
+        a.mark_sent(); // idempotent
+        assert_eq!(LOADED_PENDING_SENT.load(Ordering::Acquire), base + 1);
+        drop(a);
+        assert_eq!(LOADED_PENDING_SENT.load(Ordering::Acquire), base + 1);
+        drop(b);
+        assert_eq!(LOADED_PENDING_SENT.load(Ordering::Acquire), base);
     }
 }

@@ -157,6 +157,11 @@ pub(crate) struct Object {
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
+    /// True once `direct_dirty_4k` observed `Dirty4k::Unwatched` for this
+    /// object's backing memory so `Host::submit` skips pointless failing
+    /// `GetWriteWatch` syscalls inside `ask_direct_4k`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    watch_unwatched: AtomicBool,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
     chain: [u64; crate::writers::DEPTH],
@@ -192,6 +197,7 @@ impl Object {
             by_api,
             borrowed,
             used: AtomicBool::new(false),
+            watch_unwatched: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
@@ -200,13 +206,27 @@ impl Object {
     }
 
     /// Whether it is in the class still.
+    #[inline]
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
     }
 
     /// Whether a write lock on it is open now.
+    #[inline]
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_watch_unwatched(&self) -> bool {
+        self.watch_unwatched.load(Relaxed)
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline]
+    pub(crate) fn mark_watch_unwatched(&self) {
+        self.watch_unwatched.store(true, Relaxed);
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -916,6 +936,7 @@ pub(crate) fn lock_opened(object: &Object) {
 /// open and noted the use (`crate::host::HostList::note_open_use`). This
 /// is how a table's entry of an object's copy is asked once per list and
 /// again only after a lock opens (`crate::draw`'s `Seen`).
+#[inline]
 pub(crate) fn opened() -> u64 {
     OPENED.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -927,6 +948,17 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
+    }
+    seen
+}
+
+/// Closes a write lock that was opened on `object` before it left the class.
+/// Returns `true` if an open lock count was decremented, or `false` if none
+/// was open (so the unlock belongs to a lock opened after the object left).
+pub(crate) fn lock_closing_left(object: &Object) -> bool {
+    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        object.events.fetch_add(1, Relaxed);
     }
     seen
 }

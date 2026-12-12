@@ -225,6 +225,43 @@ struct Kepts {
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
 
+/// Lock-free 2-bit Bloom filter + count mirroring `KEPT.by_resource`, letting
+/// `HostList::uses` skip locking `deferred().wrote` on ~99% of render-target,
+/// depth, and UAV writes (only ~2-10 CPU-read textures exist in `by_resource`).
+/// Any texture read-mapped after a write was already recorded is covered by
+/// `Kepts::first` when `make_kept` sees `host_copy_made(this).is_some()`.
+static TRACKED_BLOOM: AtomicU64 = AtomicU64::new(0);
+static TRACKED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn bloom_bits(resource: usize) -> u64 {
+    let mut h = (resource as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63))
+}
+
+fn recompute_tracked_bloom(by_resource: &HashMap<usize, Arc<Kept>>) {
+    let mut mask = 0u64;
+    for &resource in by_resource.keys() {
+        mask |= bloom_bits(resource);
+    }
+    TRACKED_BLOOM.store(mask, std::sync::atomic::Ordering::Release);
+    TRACKED_COUNT.store(by_resource.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// Lock-free filter: returns `false` if `resource` is definitely NOT tracked
+/// by `copyback::buffers`. May return `true` on Bloom collision (~0.5% for 5
+/// tracked textures), which is then filtered accurately by `written()`.
+#[inline]
+pub(crate) fn maybe_tracked(resource: usize) -> bool {
+    if TRACKED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let bits = bloom_bits(resource);
+    (TRACKED_BLOOM.load(std::sync::atomic::Ordering::Acquire) & bits) == bits
+}
+
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -353,14 +390,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             Some(&raw mut total),
         )
     };
-    if total == 0 || total == u64::MAX {
-        return Err("no copyable footprint");
-    }
-    // Every row whole, the last's padding included: a reader may read the
-    // last row at the row pitch.
-    let total = total.max(
-        u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)),
-    );
+    let total = footprint_bytes(&footprint, rows, total).ok_or("no copyable footprint")?;
     // The readers find texels in the console's plain layout, rows at its
     // pitch of level 0: the buffer's rows must be at the same.
     let console = crate::resource::texture_layout(&desc).and_then(|texture| {
@@ -403,6 +433,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
+        recompute_tracked_bloom(&kepts.by_resource);
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
@@ -432,6 +463,7 @@ pub(crate) fn forget(resource: usize) {
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
+        recompute_tracked_bloom(&kepts.by_resource);
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
@@ -451,13 +483,13 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
             return work;
         }
         for run in runs {
-            for (resource, copy) in run.wrote() {
+            run.visit_wrote(|resource, copy| {
                 if let Some(k) = kepts.by_resource.get(&resource)
                     && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push((k.clone(), copy));
+                    work.push((k.clone(), copy.clone()));
                 }
-            }
+            });
         }
         !kepts.first.is_empty()
     };
@@ -550,6 +582,73 @@ pub fn card_written(resource: usize) -> bool {
         && crate::resource::host_copy(this).is_some()
 }
 
+/// Computes and bounds-checks the D3D12 subresource index for an item readback
+/// at `(level, slice)`. Rejects out-of-range mip levels and array slices (#5681).
+fn item_subresource(desc: &D3D12_RESOURCE_DESC, level: u32, slice: u32) -> Option<u32> {
+    let mips = u32::from(desc.MipLevels).max(1);
+    if level >= mips {
+        return None;
+    }
+    match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(level),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D | D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            let array_size = u32::from(desc.DepthOrArraySize).max(1);
+            if slice >= array_size {
+                return None;
+            }
+            slice.checked_mul(mips)?.checked_add(level)
+        }
+        _ => None,
+    }
+}
+
+/// Validates the output of `ID3D12Device::GetCopyableFootprints` for one
+/// subresource — rejecting zeroed outputs and D3D12's `UINT_MAX`/`UINT64_MAX`
+/// failure sentinels (#5681) — and returns the whole-row padded byte size.
+fn footprint_bytes(
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    total: u64,
+) -> Option<u64> {
+    let f = &footprint.Footprint;
+    if total == 0
+        || total == u64::MAX
+        || footprint.Offset == u64::MAX
+        || f.RowPitch == 0
+        || f.RowPitch == u32::MAX
+        || f.Depth == u32::MAX
+        || rows == 0
+        || rows == u32::MAX
+    {
+        return None;
+    }
+    let padded = u64::from(f.RowPitch)
+        .checked_mul(u64::from(rows))?
+        .checked_mul(u64::from(f.Depth.max(1)))?;
+    let bytes = total.max(padded);
+    (bytes <= isize::MAX as u64).then_some(bytes)
+}
+
+/// Applies the item's requested row `pitch` to a validated `footprint` when the
+/// host copy can write it (`>= host row pitch`, 256-byte aligned, non-overflowing).
+fn apply_item_pitch(
+    footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    total: u64,
+    pitch: u32,
+) -> Option<u64> {
+    if pitch < footprint.Footprint.RowPitch
+        || !pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+    {
+        return None;
+    }
+    let mut candidate = *footprint;
+    candidate.Footprint.RowPitch = pitch;
+    let bytes = footprint_bytes(&candidate, rows, total)?;
+    footprint.Footprint.RowPitch = pitch;
+    Some(bytes)
+}
+
 /// A block for an item over card-written texture `resource`
 /// ([`card_written`]) of the title's level `level` and slice `slice`,
 /// rows at the item's pitch `pitch`, at least `size` bytes: its address.
@@ -560,27 +659,33 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
-    let mips = u32::from(d.MipLevels).max(1);
-    let subresource =
-        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
+    let subresource = item_subresource(&d, level, slice).ok_or("readback item subresource is out of range")?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
+    let mut total = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
+        host.device.GetCopyableFootprints(
+            &d,
+            subresource,
+            1,
+            0,
+            Some(&raw mut footprint),
+            Some(&raw mut rows),
+            None,
+            Some(&raw mut total),
+        )
     };
-    if footprint.Footprint.RowPitch == 0 || rows == 0 {
-        return Err("no copyable footprint of the item's level");
-    }
+    let mut bytes = footprint_bytes(&footprint, rows, total)
+        .ok_or("no copyable footprint of the item's level")?;
     // Rows in order at the item's pitch, which its getter reads with; a
     // pitch the host's copy cannot write is said, and the host's taken.
-    if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
-        footprint.Footprint.RowPitch = pitch;
+    if let Some(custom_bytes) = apply_item_pitch(&mut footprint, rows, total, pitch) {
+        bytes = custom_bytes;
     } else {
         add(ITEM_PITCH, 1);
         once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
     }
-    let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
     let data = block.data;
     add(MADE_BY + Case::Item as usize, 1);
@@ -603,7 +708,12 @@ pub fn item_copy(list: usize, block: usize) -> bool {
     if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
-        add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
+        add(
+            COPY_BYTES_BY + Case::Item as usize,
+            u64::from(footprint.Footprint.RowPitch)
+                .saturating_mul(u64::from(rows))
+                .saturating_mul(u64::from(footprint.Footprint.Depth.max(1))),
+        );
     } else {
         add(ITEM_NOT_COPIED, 1);
         once!(resource, "a readback item's copy into its block was not recorded");
@@ -768,4 +878,87 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod bloom_tests {
+    use super::*;
+
+    #[test]
+    fn bloom_bits_sets_one_or_two_bits_and_filters_empty_and_non_members() {
+        assert!(!maybe_tracked(0x1000_0000));
+        let tracked = [0x1234_0000usize, 0x5678_0100, 0x9ABC_0200, 0xDEF0_0300];
+        let mut mask = 0u64;
+        for &r in &tracked {
+            let b = bloom_bits(r);
+            assert!(b.count_ones() >= 1 && b.count_ones() <= 2);
+            mask |= b;
+        }
+        for &r in &tracked {
+            let b = bloom_bits(r);
+            assert_eq!(mask & b, b, "tracked resource {r:#x} must always match Bloom mask");
+        }
+        let mut rejected = 0usize;
+        for i in 0..1000usize {
+            let addr = 0x2000_0000usize + i * 0x1000;
+            let b = bloom_bits(addr);
+            if (mask & b) != b {
+                rejected += 1;
+            }
+        }
+        assert!(rejected > 950, "expected >95% rejection for 4 tracked keys, got {rejected}/1000");
+    }
+
+    fn tex_desc(dimension: D3D12_RESOURCE_DIMENSION, mips: u16, depth_or_array: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: dimension,
+            MipLevels: mips,
+            DepthOrArraySize: depth_or_array,
+            ..Default::default()
+        }
+    }
+
+    fn placed_footprint(row_pitch: u32, depth: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                RowPitch: row_pitch,
+                Depth: depth,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn item_subresource_validates_bounds_and_dimensions() {
+        let tex2d = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4, 3);
+        assert_eq!(item_subresource(&tex2d, 0, 0), Some(0));
+        assert_eq!(item_subresource(&tex2d, 3, 2), Some(11));
+        assert_eq!(item_subresource(&tex2d, 4, 0), None);
+        assert_eq!(item_subresource(&tex2d, 0, 3), None);
+        assert_eq!(item_subresource(&tex2d, 1, 0x4000_0000), None);
+
+        let tex3d = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 3, 16);
+        assert_eq!(item_subresource(&tex3d, 2, 0), Some(2));
+        assert_eq!(item_subresource(&tex3d, 3, 0), None);
+
+        let buf = tex_desc(D3D12_RESOURCE_DIMENSION_BUFFER, 1, 1);
+        assert_eq!(item_subresource(&buf, 0, 0), None);
+    }
+
+    #[test]
+    fn footprint_bytes_and_apply_item_pitch_reject_sentinels_and_overflow() {
+        let valid = placed_footprint(512, 1);
+        assert_eq!(footprint_bytes(&valid, 4, 0), None);
+        assert_eq!(footprint_bytes(&valid, 4, u64::MAX), None);
+        assert_eq!(footprint_bytes(&valid, u32::MAX, 2048), None);
+        assert_eq!(footprint_bytes(&placed_footprint(u32::MAX, 1), 4, 2048), None);
+        assert_eq!(footprint_bytes(&valid, 4, 512 * 3 + 64), Some(2048));
+
+        let mut fp = placed_footprint(512, 2);
+        assert_eq!(apply_item_pitch(&mut fp, 4, 512 * 7 + 64, 1024), Some(8192));
+        assert_eq!(fp.Footprint.RowPitch, 1024);
+        assert_eq!(apply_item_pitch(&mut fp, 4, 512 * 7 + 64, 512), None);
+        assert_eq!(fp.Footprint.RowPitch, 1024);
+    }
 }

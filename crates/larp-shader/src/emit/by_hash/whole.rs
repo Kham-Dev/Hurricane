@@ -13,33 +13,6 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
-    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
-    // `CS_ShadowRenderTiledCascadesAlpha*`): two or four console waves to a group, no LDS, no
-    // `s_barrier`, and like MiscCB no code that moves values between lanes (no DPP rows, no
-    // `v_permlanex16_b32`, `v_readlane_b32` or `v_writelane_b32`). Their wave-wide values are
-    // MiscCB's kinds: the first lane's tile word, and `s_bcnt1_i32_b64` counts of the wave's
-    // lanes: "some lane's sample is below 0" before the extra depth samples (`65de` 0x2aac /
-    // 0x4cc0, `31d7` 0x40b4 / 0x788c, `ab54` 0x4ec4, `b4b0` 0x4214 / 0x7fc8 / 0xb840 /
-    // 0xf5e0, `d7db` 0x4f84), "every lane's weights are 1.0" in the see-through ones (`31d7`
-    // 0x16bc / 0x4e94, `ab54` 0x17d0, `d7db` 0x1860), and "some lane has it set" before the
-    // first lane sets bit 14 of the tile's word (`ab54` 0x9c08, `d7db` 0x13308). Without the
-    // rule three of them (`b4b0`, `abd7`, `d7db`) come out as approximate local waves, each
-    // half-wave counting its own 32 lanes, and the other seven in MiscCB's stripped form.
-    // For the three of see-through casters without PPPC (`ab54`, `31d7`, `1d44`) that form
-    // stands on an RTX 4070 SUPER (Proton) as 16 x 16-pixel stair steps where their tiles
-    // meet the others' (an arm against a deck, the edge of a head), gone in lane pairs
-    // (#2549). All ten stay in `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse
-    // one, its stripped form keeps its marks.
-    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
-    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
-    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
-    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
-    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
-    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
-    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
@@ -258,4 +231,16 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint and glass, #2935). Both run in their stripped forms on a host of
+    // 32-lane waves ([`STRIPPED_GONE`]: 54 and 20 skips left out), and their masks came out in
+    // 4x4 stair-steps that showed as small square blocks in the reflections on paint and glass,
+    // with #3251's reciprocal fix in. Run as the console runs them, every skip kept and the two
+    // host waves exchanging, the squares were gone in every capture (RTX 4080, native Windows
+    // D3D12, 1968x1104 drawn, DLSS to 2560x1440); with both passes left out the squares went
+    // too and so did nearly every reflection, and with the ray-traced reflection traces left out
+    // instead the squares stayed. The idle-LDS-read rule they also carry still holds for the
+    // forms tried after this one.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

@@ -252,9 +252,15 @@ struct OwnedSnapshot {
 /// the live pool/taken bounding boxes), falling back to `table.read()` only
 /// when an address falls inside a multi-entry range or during a concurrent
 /// update.
+/// Global strictly-monotonic generation counter for every [`OwnedIndex`]
+/// publication, guaranteeing zero ABA collisions across stack-allocated test
+/// indices and the process-wide `OWNED` table.
+static OWNED_GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
+
 #[repr(align(64))]
 struct OwnedFast {
     seq: AtomicU64,
+    epoch: AtomicU64,
     pool_count: AtomicUsize,
     pool_min: AtomicUsize,
     pool_max: AtomicUsize,
@@ -267,6 +273,7 @@ impl OwnedFast {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             pool_count: AtomicUsize::new(0),
             pool_min: AtomicUsize::new(usize::MAX),
             pool_max: AtomicUsize::new(0),
@@ -288,6 +295,8 @@ impl OwnedFast {
         self.taken_min.store(table.taken_min, Relaxed);
         self.taken_max.store(table.taken_max, Relaxed);
         self.seq.store(s.wrapping_add(2), Release);
+        let next_epoch = OWNED_GLOBAL_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.epoch.store(next_epoch, Release);
     }
 
     #[inline]
@@ -320,6 +329,24 @@ struct OwnedIndex {
     fast: OwnedFast,
 }
 
+struct OwnedTls {
+    epoch: u64,
+    ranges: Vec<(usize, usize, Owner)>,
+    /// Strictly disjoint, sorted `Owner::Taken` intervals alone (16-byte tuples,
+    /// zero `Owner::Pool` entries) so `touches_taken` / `in_taken` / `taken_meeting`
+    /// binary-search only the compact taken set in a single O(log T) lookup.
+    taken: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    /// Per-thread sorted copy of the last-seen [`OwnedIndex`] publication,
+    /// eliminating global `RwLock` traffic and `BTreeMap` pointer-chasing when
+    /// multiple taken buffers coexist (typical open-world gameplay).
+    static OWNED_TLS: std::cell::RefCell<OwnedTls> = const {
+        std::cell::RefCell::new(OwnedTls { epoch: 0, ranges: Vec::new(), taken: Vec::new() })
+    };
+}
+
 impl OwnedIndex {
     const fn new() -> Self {
         Self {
@@ -334,6 +361,63 @@ impl OwnedIndex {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, OwnedTable> {
         self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn with_tls<R>(&self, f: impl FnOnce(&OwnedTls) -> R) -> R {
+        static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let cur_epoch = self.fast.epoch.load(Acquire);
+        if cur_epoch == 0 {
+            let guard = self.read();
+            let mut ranges = Vec::with_capacity(guard.map.len());
+            let mut taken = Vec::with_capacity(guard.taken_count);
+            for (&s, &(e, o)) in &guard.map {
+                ranges.push((s, e, o));
+                if o == Owner::Taken {
+                    taken.push((s, e));
+                }
+            }
+            drop(guard);
+            let tmp = OwnedTls { epoch: 0, ranges, taken };
+            return f(&tmp);
+        }
+        OWNED_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            if tls.epoch != cur_epoch {
+                let guard = self.read();
+                let stable_epoch = self.fast.epoch.load(Acquire);
+                tls.ranges.clear();
+                tls.ranges.reserve(guard.map.len());
+                tls.taken.clear();
+                tls.taken.reserve(guard.taken_count);
+                for (&s, &(e, o)) in &guard.map {
+                    tls.ranges.push((s, e, o));
+                    if o == Owner::Taken {
+                        tls.taken.push((s, e));
+                    }
+                }
+                tls.epoch = stable_epoch;
+                drop(guard);
+                if !HEARTBEAT.load(Relaxed) && !HEARTBEAT.swap(true, Relaxed) {
+                    tracing::info!(
+                        entries = tls.ranges.len(),
+                        taken = tls.taken.len(),
+                        "regions: lock-free TLS OwnedIndex sorted + compact taken snapshot active"
+                    );
+                }
+            }
+            f(&tls)
+        })
+    }
+
+    #[inline]
+    fn with_sorted<R>(&self, f: impl FnOnce(&[(usize, usize, Owner)]) -> R) -> R {
+        self.with_tls(|tls| f(&tls.ranges))
+    }
+
+    #[inline]
+    fn with_taken<R>(&self, f: impl FnOnce(&[(usize, usize)]) -> R) -> R {
+        self.with_tls(|tls| f(&tls.taken))
     }
 
     #[inline]
@@ -352,7 +436,10 @@ impl OwnedIndex {
                 return false;
             }
         }
-        self.read().map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
+        self.with_sorted(|ranges| {
+            let i = ranges.partition_point(|r| r.0 <= at);
+            i > 0 && end <= ranges[i - 1].1
+        })
     }
 
     #[inline]
@@ -371,7 +458,10 @@ impl OwnedIndex {
                 return false;
             }
         }
-        meeting(&self.read().map, at, end).next().is_some()
+        self.with_sorted(|ranges| {
+            let i = ranges.partition_point(|r| r.0 < end);
+            i > 0 && ranges[i - 1].1 > at
+        })
     }
 
     #[inline]
@@ -385,7 +475,10 @@ impl OwnedIndex {
                 return true;
             }
         }
-        meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
+        self.with_taken(|taken| {
+            let i = taken.partition_point(|r| r.0 < end);
+            i > 0 && taken[i - 1].1 > at
+        })
     }
 
     #[inline]
@@ -399,11 +492,10 @@ impl OwnedIndex {
                 return true;
             }
         }
-        self.read()
-            .map
-            .range(..=at)
-            .next_back()
-            .is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
+        self.with_taken(|taken| {
+            let i = taken.partition_point(|r| r.0 <= at);
+            i > 0 && end <= taken[i - 1].1
+        })
     }
 
     fn taken_meeting(&self, at: usize, len: usize) -> Vec<usize> {
@@ -416,10 +508,18 @@ impl OwnedIndex {
                 return vec![snap.taken_min];
             }
         }
-        meeting(&self.read().map, at, end)
-            .filter(|r| r.2 == Owner::Taken)
-            .map(|r| r.0)
-            .collect()
+        self.with_taken(|taken| {
+            let mut out = Vec::new();
+            let mut i = taken.partition_point(|r| r.0 < end);
+            while i > 0 {
+                i -= 1;
+                if taken[i].1 <= at {
+                    break;
+                }
+                out.push(taken[i].0);
+            }
+            out
+        })
     }
 
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
@@ -449,12 +549,11 @@ impl OwnedIndex {
                 return Some((snap.pool_min, snap.pool_max));
             }
         }
-        self.read()
-            .map
-            .range(..=address)
-            .next_back()
-            .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
-            .map(|(&s, v)| (s, v.0))
+        self.with_sorted(|ranges| {
+            let i = ranges.partition_point(|r| r.0 <= address);
+            (i > 0 && ranges[i - 1].2 == Owner::Pool && address < ranges[i - 1].1)
+                .then(|| (ranges[i - 1].0, ranges[i - 1].1))
+        })
     }
 }
 

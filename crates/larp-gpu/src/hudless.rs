@@ -190,7 +190,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
+    if !ONCE.load(Ordering::Relaxed) && !ONCE.swap(true, Ordering::Relaxed) {
         // SAFETY: a live texture.
         let desc = unsafe { texture.GetDesc() };
         tracing::info!(

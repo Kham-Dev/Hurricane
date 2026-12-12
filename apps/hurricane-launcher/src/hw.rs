@@ -1,0 +1,429 @@
+//! Hardware detection (DXGI GPU + CPU cores + system RAM) and universal rig
+//! tuning profiles for Hurricane (8 GB laptops through 24 GB RTX 4090/5090s).
+
+use std::path::Path;
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+impl GpuVendor {
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuVendor::Nvidia => "NVIDIA",
+            GpuVendor::Amd => "AMD",
+            GpuVendor::Intel => "Intel",
+            GpuVendor::Other => "GPU",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HardwareInfo {
+    pub gpu_name: String,
+    pub vendor: GpuVendor,
+    pub vram_mb: u64,
+    pub cpu_threads: u32,
+    pub ram_gb: u32,
+    pub commit_gb: u32,
+    pub monitor_w: u32,
+    pub monitor_h: u32,
+}
+
+impl HardwareInfo {
+    pub fn vram_gb(&self) -> f32 {
+        self.vram_mb as f32 / 1024.0
+    }
+
+    pub fn monitor_res_str(&self) -> String {
+        format!("{}x{}", self.monitor_w.max(640), self.monitor_h.max(480))
+    }
+
+    pub fn commit_ok(&self) -> bool {
+        self.commit_gb >= 48
+    }
+
+    pub fn recommended_profile(&self) -> RigTier {
+        if self.vram_mb >= 18_000 {
+            RigTier::Enthusiast
+        } else if self.vram_mb >= 11_000 {
+            RigTier::Balanced
+        } else {
+            RigTier::LowVram
+        }
+    }
+
+    pub fn summary_chip(&self) -> String {
+        let short_gpu = shorten_gpu(&self.gpu_name);
+        format!(
+            "{}  ·  {:.0} GB  ·  {}x{}  ·  {}T  ·  {} GB RAM",
+            short_gpu,
+            self.vram_gb().round(),
+            self.monitor_w,
+            self.monitor_h,
+            self.cpu_threads,
+            self.ram_gb
+        )
+    }
+}
+
+fn shorten_gpu(name: &str) -> String {
+    let s = name
+        .replace("NVIDIA GeForce ", "")
+        .replace("AMD Radeon ", "")
+        .replace("Intel(R) ", "")
+        .replace("(TM)", "")
+        .trim()
+        .to_owned();
+    if s.chars().count() > 26 {
+        let cut: String = s.chars().take(25).collect();
+        format!("{cut}…")
+    } else if s.is_empty() {
+        "Unknown GPU".to_owned()
+    } else {
+        s
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RigTier {
+    Enthusiast,
+    Balanced,
+    LowVram,
+}
+
+impl RigTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            RigTier::Enthusiast => "Enthusiast (20–24 GB)",
+            RigTier::Balanced => "Balanced (12–16 GB)",
+            RigTier::LowVram => "Low-VRAM (8–10 GB)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProfileChoice {
+    Auto,
+    Enthusiast,
+    Balanced,
+    LowVram,
+}
+
+impl ProfileChoice {
+    pub const ALL: [ProfileChoice; 4] = [
+        ProfileChoice::Auto,
+        ProfileChoice::Enthusiast,
+        ProfileChoice::Balanced,
+        ProfileChoice::LowVram,
+    ];
+
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            ProfileChoice::Auto => "auto",
+            ProfileChoice::Enthusiast => "enthusiast",
+            ProfileChoice::Balanced => "balanced",
+            ProfileChoice::LowVram => "low-vram",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "enthusiast" => ProfileChoice::Enthusiast,
+            "balanced" => ProfileChoice::Balanced,
+            "low-vram" | "low_vram" | "low" => ProfileChoice::LowVram,
+            _ => ProfileChoice::Auto,
+        }
+    }
+
+    pub fn label(self, hw: &HardwareInfo) -> String {
+        match self {
+            ProfileChoice::Auto => format!("Auto ({})", hw.recommended_profile().name()),
+            ProfileChoice::Enthusiast => RigTier::Enthusiast.name().to_owned(),
+            ProfileChoice::Balanced => RigTier::Balanced.name().to_owned(),
+            ProfileChoice::LowVram => RigTier::LowVram.name().to_owned(),
+        }
+    }
+
+    pub fn resolved(self, hw: &HardwareInfo) -> RigTier {
+        match self {
+            ProfileChoice::Auto => hw.recommended_profile(),
+            ProfileChoice::Enthusiast => RigTier::Enthusiast,
+            ProfileChoice::Balanced => RigTier::Balanced,
+            ProfileChoice::LowVram => RigTier::LowVram,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TuningPlan {
+    pub kept_mips_mb: u32,
+    pub defer_threads: u32,
+    pub dstorage_staging_mb: u32,
+    pub descriptor_stripes: u32,
+    pub w32_barrier_opt: bool,
+    pub stream_budget_hint_mb: Option<u32>,
+}
+
+pub fn compute_tuning(tier: RigTier, hw: &HardwareInfo) -> TuningPlan {
+    // Cap larp-list workers at 8 (thin.rs empirically measured 8 as optimal;
+    // >8 increases translation lock contention and spills onto E-cores on 8P+4E CPUs).
+    let defer_threads = match hw.cpu_threads {
+        0..=8 => 4,
+        9..=12 => 6,
+        _ => 8,
+    };
+    let w32_barrier_opt = matches!(hw.vendor, GpuVendor::Nvidia | GpuVendor::Amd);
+    match tier {
+        RigTier::Enthusiast => TuningPlan {
+            kept_mips_mb: 6144,
+            defer_threads,
+            dstorage_staging_mb: 128,
+            descriptor_stripes: 2,
+            w32_barrier_opt,
+            stream_budget_hint_mb: None,
+        },
+        RigTier::Balanced => TuningPlan {
+            kept_mips_mb: 2560,
+            defer_threads,
+            dstorage_staging_mb: 96,
+            descriptor_stripes: 2,
+            w32_barrier_opt,
+            stream_budget_hint_mb: None,
+        },
+        RigTier::LowVram => TuningPlan {
+            kept_mips_mb: 1024,
+            defer_threads: defer_threads.min(6),
+            dstorage_staging_mb: 64,
+            descriptor_stripes: 1,
+            w32_barrier_opt,
+            stream_budget_hint_mb: Some(3000),
+        },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeapStatus {
+    Checking,
+    NotNvidia,
+    Ok(u32),
+    Low(u32),
+    Unknown,
+}
+
+impl HeapStatus {
+    pub fn pill_text(self, vendor: GpuVendor) -> String {
+        match self {
+            HeapStatus::Checking => "NV HEAP: CHECKING…".to_owned(),
+            HeapStatus::NotNvidia => match vendor {
+                GpuVendor::Amd => "AMD FSR + ANTI-LAG 2".to_owned(),
+                GpuVendor::Intel => "INTEL / FSR 3.1 READY".to_owned(),
+                _ => "UNIVERSAL READY".to_owned(),
+            },
+            HeapStatus::Ok(mb) => format!("NV HEAP: {mb} MiB OK"),
+            HeapStatus::Low(mb) => format!("NV HEAP: {mb} MiB — FIX"),
+            HeapStatus::Unknown => "NV HEAP: DEFAULT".to_owned(),
+        }
+    }
+}
+
+pub fn detect_hardware() -> HardwareInfo {
+    let cpu_threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(8);
+    let (ram_gb, commit_gb) = query_memory_gb();
+    let (gpu_name, vendor, vram_mb) = query_dxgi_gpu();
+    let (monitor_w, monitor_h) = query_monitor_size();
+    HardwareInfo { gpu_name, vendor, vram_mb, cpu_threads, ram_gb, commit_gb, monitor_w, monitor_h }
+}
+
+fn query_monitor_size() -> (u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: read-only primary display dimensions (Per-Monitor V2 DPI aware in main()).
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if w >= 640 && h >= 480 {
+        (w as u32, h as u32)
+    } else {
+        (1920, 1080)
+    }
+}
+
+fn query_memory_gb() -> (u32, u32) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: properly sized MEMORYSTATUSEX struct.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+    if ok != 0 && mem.ullTotalPhys > 0 {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let ram = ((mem.ullTotalPhys as f64) / gib).round() as u32;
+        let commit = ((mem.ullTotalPageFile as f64) / gib).round() as u32;
+        (ram, commit.max(ram))
+    } else {
+        (16, 32)
+    }
+}
+
+fn query_dxgi_gpu() -> (String, GpuVendor, u64) {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // SAFETY: standard read-only DXGI adapter enumeration.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return ("Unknown GPU".to_owned(), GpuVendor::Other, 8192);
+        };
+        let mut best: Option<(String, GpuVendor, u64)> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let nul = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..nul]).trim().to_owned();
+            let vendor = match desc.VendorId {
+                0x10DE => GpuVendor::Nvidia,
+                0x1002 => GpuVendor::Amd,
+                0x8086 => GpuVendor::Intel,
+                _ => GpuVendor::Other,
+            };
+            let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+            let replace = match &best {
+                None => true,
+                Some((_, _, prev_mb)) => vram_mb > *prev_mb,
+            };
+            if replace {
+                best = Some((name, vendor, vram_mb));
+            }
+        }
+        best.unwrap_or_else(|| ("Unknown GPU".to_owned(), GpuVendor::Other, 8192))
+    }
+}
+
+/// Inspects NVIDIA shader heap by invoking `bin\larp-hurricane.exe nv-profile` without showing a console.
+pub fn probe_nvidia_heap(larp_exe: &Path, vendor: GpuVendor) -> HeapStatus {
+    if vendor != GpuVendor::Nvidia {
+        return HeapStatus::NotNvidia;
+    }
+    if !larp_exe.is_file() {
+        return HeapStatus::Unknown;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new(larp_exe)
+        .arg("nv-profile")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = out else {
+        return HeapStatus::Unknown;
+    };
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let exe_name = larp_exe.file_name().and_then(|s| s.to_str()).unwrap_or("larp-hurricane.exe");
+    parse_nv_profile_for_exe(&text, exe_name)
+}
+
+pub fn parse_nv_profile_for_exe(text: &str, exe_name: &str) -> HeapStatus {
+    let prefix = format!("{}:", exe_name.to_ascii_lowercase());
+    let matched: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim_start().to_ascii_lowercase().starts_with(&prefix))
+        .collect();
+    if !matched.is_empty() {
+        return parse_nv_profile_output(&matched.join("\n"));
+    }
+    parse_nv_profile_output(text)
+}
+
+pub fn parse_nv_profile_output(text: &str) -> HeapStatus {
+    let lower = text.to_ascii_lowercase();
+    for line in lower.lines() {
+        if line.contains("2048") && (line.contains("mib") || line.contains("mb") || line.contains("heap")) {
+            return HeapStatus::Ok(2048);
+        }
+        if line.contains("1024") && (line.contains("mib") || line.contains("mb") || line.contains("heap")) {
+            return HeapStatus::Ok(1024);
+        }
+    }
+    if lower.contains("not set") || lower.contains("512") || lower.contains("default") || lower.contains("no profile") {
+        return HeapStatus::Low(512);
+    }
+    HeapStatus::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuning_scales_across_vram_tiers() {
+        let hw24 = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4090".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_mb: 24_564,
+            cpu_threads: 20,
+            ram_gb: 64,
+            commit_gb: 96,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        assert_eq!(hw24.recommended_profile(), RigTier::Enthusiast);
+        let plan24 = compute_tuning(RigTier::Enthusiast, &hw24);
+        assert_eq!(plan24.kept_mips_mb, 6144);
+        assert_eq!(plan24.defer_threads, 8);
+
+        let hw16 = HardwareInfo {
+            gpu_name: "AMD Radeon RX 9060 XT".into(),
+            vendor: GpuVendor::Amd,
+            vram_mb: 16_191,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 64,
+            monitor_w: 1920,
+            monitor_h: 1080,
+        };
+        let plan16 = compute_tuning(RigTier::Balanced, &hw16);
+        assert_eq!(plan16.defer_threads, 8);
+
+        let hw8 = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_mb: 8_188,
+            cpu_threads: 12,
+            ram_gb: 16,
+            commit_gb: 32,
+            monitor_w: 1920,
+            monitor_h: 1080,
+        };
+        assert!(!hw8.commit_ok());
+        assert!(hw16.commit_ok());
+        assert_eq!(hw8.recommended_profile(), RigTier::LowVram);
+        let plan8 = compute_tuning(RigTier::LowVram, &hw8);
+        assert_eq!(plan8.kept_mips_mb, 1024);
+        assert_eq!(plan8.stream_budget_hint_mb, Some(3000));
+    }
+
+    #[test]
+    fn nv_profile_parser_recognizes_2048_and_default() {
+        assert_eq!(parse_nv_profile_output("Larp (shader heap): 2048 MiB (larp.exe)"), HeapStatus::Ok(2048));
+        assert_eq!(parse_nv_profile_output("shader heap: not set (driver default 512 MiB)"), HeapStatus::Low(512));
+        let dual = "larp.exe: profile \"Larp (shader heap)\", shader heap 2048 MiB (0x80000000)\nlarp-hurricane.exe: in no profile, shader heap not set (the driver's 512 MiB)\n";
+        assert_eq!(parse_nv_profile_for_exe(dual, "larp-hurricane.exe"), HeapStatus::Low(512));
+        assert_eq!(parse_nv_profile_for_exe(dual, "larp.exe"), HeapStatus::Ok(2048));
+    }
+}

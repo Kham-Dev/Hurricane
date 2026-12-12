@@ -18,10 +18,14 @@ pub(super) fn scale(height: u32) -> f32 {
 /// generation the rate shown), then unless hidden the frame time and the 1 % low.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
-    let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("{:.0}", s.fps), 600, O_WHITE),
-        ("FPS".into(), 400, O_LABEL),
-    ];
+    let mut parts: Vec<(String, i32, [u8; 3])> = Vec::with_capacity(11);
+    let build = crate::host::build_name();
+    let has_brand = build != "dev";
+    if has_brand {
+        parts.push((build.to_owned(), 500, O_CYAN));
+    }
+    parts.push((format!("{:.0}", s.fps), 600, O_WHITE));
+    parts.push(("FPS".into(), 400, O_LABEL));
     if s.generation.0 > 1 {
         parts.push(("FG".into(), 400, O_LABEL));
         parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
@@ -33,6 +37,10 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push(("1%".into(), 400, O_LABEL));
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
         }
+        if let Some(gpu) = s.gpu_busy {
+            parts.push(("GPU".into(), 400, O_LABEL));
+            parts.push((format!("{gpu:.0}%"), 600, O_WHITE));
+        }
     }
     let size = 18.0;
     let pad = 14.0;
@@ -42,10 +50,12 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         .map(|(i, p)| {
             if i == 0 {
                 0.0
-            } else if p.1 == 600
-                && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
-                && parts[i - 1].0 != "1%"
+            } else if (has_brand && i == 1)
+                || matches!(p.0.as_str(), "FG" | "1%" | "GPU")
+                || (p.1 == 600
+                    && parts[i - 1].1 == 400
+                    && !matches!(parts[i - 1].0.as_str(), "FG" | "1%" | "GPU"))
+                || (p.1 == 600 && parts[i - 1].1 == 600)
             {
                 14.0
             } else {

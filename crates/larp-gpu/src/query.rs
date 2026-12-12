@@ -569,6 +569,29 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
     }
 }
 
+/// Ends any active occlusion query segment at a coalesced list boundary without
+/// emitting `ResolveQueryData` (the single host `HostList::close` resolves all
+/// segments `0..used` once).
+pub(crate) fn coalesce_boundary(list: &crate::host::HostList) {
+    if !list.queries().open() {
+        return;
+    }
+    let mut q = list.queries().state();
+    if q.open.is_empty() && q.segment.is_none() {
+        return;
+    }
+    q.end_segment(list);
+    list.queries().open.store(false, Ordering::Relaxed);
+    drain_open(&mut q.open, |o| {
+        count(C_OPEN_AT_CLOSE, 1);
+        list.defer_write(
+            o.answers.answer(o.index) as *mut u8,
+            crate::queue::Written::Own(OLD),
+            8,
+        );
+    });
+}
+
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {

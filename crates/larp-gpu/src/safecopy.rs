@@ -48,26 +48,68 @@ std::arch::global_asm!(
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
     "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    ".globl larp_read_in_place_at",
-    "larp_read_in_place_at:",
-    "rep movsb",
+    ".globl larp_read_in_place_start",
+    "larp_read_in_place_start:",
+    "cmp r8, 64",
+    "jb 2f",
+    "1:",
+    "movups xmm0, xmmword ptr [rdx]",
+    "movups xmm1, xmmword ptr [rdx + 16]",
+    "movups xmm2, xmmword ptr [rdx + 32]",
+    "movups xmm3, xmmword ptr [rdx + 48]",
+    "movups xmmword ptr [rcx], xmm0",
+    "movups xmmword ptr [rcx + 16], xmm1",
+    "movups xmmword ptr [rcx + 32], xmm2",
+    "movups xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "2:",
+    "cmp r8, 16",
+    "jb 3f",
+    "movups xmm0, xmmword ptr [rdx]",
+    "movups xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "jmp 2b",
+    "3:",
+    "cmp r8, 8",
+    "jb 4f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "4:",
+    "cmp r8, 4",
+    "jb 5f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "5:",
+    "test r8, r8",
+    "jz 7f",
+    "6:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 6b",
+    "7:",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
 );
@@ -77,8 +119,10 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
-    static larp_read_in_place_at: u8;
+    /// Half-open instruction range `[start, end)` covered by the VEH fault
+    /// handler, and where any fault in it returns.
+    static larp_read_in_place_start: u8;
+    static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
 }
 
@@ -98,7 +142,10 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let rip = context.Rip as usize;
+            let start = std::ptr::addr_of!(larp_read_in_place_start) as usize;
+            let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+            if rip < start || rip >= end {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             // Not expected (the source is known readable, the destination
@@ -109,9 +156,13 @@ fn install() {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
+    // faulted inside `[larp_read_in_place_start, larp_read_in_place_end)` to
+    // that routine's failure return.
+    ONCE.call_once(|| {
+        unsafe {
+            AddVectoredExceptionHandler(1, Some(on_fault));
+        }
+        tracing::info!("safecopy: VEH-guarded 64B SSE2 fast copy active (larp_read_in_place)");
     });
 }
 
@@ -364,5 +415,39 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::copy_known;
+
+    #[test]
+    fn fast_sse2_copy_matches_across_lengths_and_alignments() {
+        let mut src_buf = vec![0u8; 4200];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8;
+        }
+        let mut dst_buf = vec![0xAAu8; 4200];
+        let mut lengths: Vec<usize> = (0..=160).collect();
+        lengths.extend([191, 192, 193, 255, 256, 257, 511, 512, 4095, 4096, 4097]);
+        for &len in &lengths {
+            for &(s_off, d_off) in &[(0usize, 0usize), (1, 3), (7, 13), (15, 1)] {
+                dst_buf[d_off..d_off + len + 4].fill(0xCC);
+                let ok = copy_known(unsafe { src_buf.as_ptr().add(s_off) }, unsafe { dst_buf.as_mut_ptr().add(d_off) }, len);
+                assert!(ok, "copy_known failed for len={len} s_off={s_off} d_off={d_off}");
+                assert_eq!(&dst_buf[d_off..d_off + len], &src_buf[s_off..s_off + len], "mismatch at len={len}");
+                assert_eq!(&dst_buf[d_off + len..d_off + len + 4], &[0xCC; 4], "overrun at len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_sse2_copy_veh_catches_fault_cleanly() {
+        let mut dst = [0x55u8; 128];
+        // Test faults across 64B loop, 16B loop, 8B, 4B, and 1B tail paths.
+        for &len in &[1usize, 4, 8, 16, 64, 128] {
+            assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), len), "null read len={len} must return false");
+        }
     }
 }

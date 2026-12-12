@@ -20,13 +20,15 @@ pub(crate) struct Canvas {
     pub k: f32,
 }
 
-/// A text's face: Segoe UI, or Windows' own Bahnschrift, semibold and a little narrow (Segoe UI
-/// where Windows has not got it).
+/// A text's face: Verdana (plain), Segoe UI (modern UI), Bahnschrift condensed (headings/figures),
+/// or Microsoft YaHei UI for CJK strings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Face {
     #[default]
     Plain,
+    Ui,
     Names,
+    Cjk,
 }
 
 impl Face {
@@ -34,7 +36,9 @@ impl Face {
     fn name(self) -> &'static str {
         match self {
             Face::Plain => "Verdana",
+            Face::Ui => "Segoe UI",
             Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Cjk => "Microsoft YaHei UI",
         }
     }
 }
@@ -142,6 +146,170 @@ impl Canvas {
                             a * f32::from(m) / 255.0,
                         );
                     }
+                }
+            }
+        }
+        w as f32
+    }
+
+    /// Filled rectangle with subpixel edge anti-aliasing, premultiplied over the canvas.
+    pub fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 3], alpha: f32) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            for x in ix0..ix1 {
+                let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                self.put(x, y, color, alpha * cx * cy);
+            }
+        }
+    }
+
+    /// Horizontal gradient rectangle with subpixel edge anti-aliasing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rect_grad_x(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        left: [u8; 3],
+        right: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let span = (x1 - x0).max(1.0);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for x in ix0..ix1 {
+            let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(left[0]) + (f32::from(right[0]) - f32::from(left[0])) * t).round() as u8,
+                (f32::from(left[1]) + (f32::from(right[1]) - f32::from(left[1])) * t).round() as u8,
+                (f32::from(left[2]) + (f32::from(right[2]) - f32::from(left[2])) * t).round() as u8,
+            ];
+            for y in iy0..iy1 {
+                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                self.put(x, y, col, alpha * cx * cy);
+            }
+        }
+    }
+
+    /// Vertical gradient rectangle with subpixel edge anti-aliasing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rect_grad_y(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        top: [u8; 3],
+        bottom: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let span = (y1 - y0).max(1.0);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let t = ((y as f32 + 0.5 - y0) / span).clamp(0.0, 1.0);
+            let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(top[0]) + (f32::from(bottom[0]) - f32::from(top[0])) * t).round() as u8,
+                (f32::from(top[1]) + (f32::from(bottom[1]) - f32::from(top[1])) * t).round() as u8,
+                (f32::from(top[2]) + (f32::from(bottom[2]) - f32::from(top[2])) * t).round() as u8,
+            ];
+            for x in ix0..ix1 {
+                let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                self.put(x, y, col, alpha * cx * cy);
+            }
+        }
+    }
+
+    /// Crisp rectangular stroke outline inside `[x0..x1, y0..y1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let t = thickness.max(1.0);
+        self.fill_rect(x0, y0, x1, y0 + t, color, alpha);
+        self.fill_rect(x0, y1 - t, x1, y1, color, alpha);
+        self.fill_rect(x0, y0 + t, x0 + t, y1 - t, color, alpha);
+        self.fill_rect(x1 - t, y0 + t, x1, y1 - t, color, alpha);
+    }
+
+    /// Measures `text` rasterized with `face`, `size`, `weight`.
+    pub fn measure(face: Face, size: f32, weight: i32, text: &str) -> (f32, f32) {
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(face);
+            g.cached(size, weight, text)
+                .map_or((0.0, 0.0), |f| (f.0 as f32, f.1 as f32))
+        })
+    }
+
+    /// Draws clean anti-aliased `text` (no outer drop-halo) vertically centered around `mid_y`.
+    /// Returns the drawn width in pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_clean(
+        &mut self,
+        x: f32,
+        mid_y: f32,
+        face: Face,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        text: &str,
+    ) -> f32 {
+        let Some(found) = GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(face);
+            g.cached(size, weight, text)
+        }) else {
+            return 0.0;
+        };
+        let (w, h, mask) = (found.0, found.1, &found.2);
+        let x0 = x.round() as i32;
+        let lift = if face == Face::Names && narrow_here(Face::Names) {
+            size * 0.04
+        } else {
+            0.0
+        };
+        let y0 = (mid_y - h as f32 * 0.5 + lift).round() as i32;
+        for yy in 0..h {
+            for xx in 0..w {
+                let m = mask[(yy * w + xx) as usize];
+                if m > 0 {
+                    self.put(
+                        x0 + xx as i32,
+                        y0 + yy as i32,
+                        color,
+                        alpha * f32::from(m) / 255.0,
+                    );
                 }
             }
         }
@@ -364,8 +532,8 @@ impl Gdi {
         // SAFETY: our DC, its DIB's memory (bw x bh x 4 bytes), the string and its length.
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
-            let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+            let places = (matches!(self.face, Face::Plain | Face::Ui) && tabular(weight, &wide))
+                .then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }

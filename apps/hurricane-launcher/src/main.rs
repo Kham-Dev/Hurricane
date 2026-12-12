@@ -1,0 +1,1389 @@
+//! `Hurricane.exe`: Native zero-bloat Vice-styled desktop launcher (by -Kham-).
+//! Zero Electron, zero PowerShell console flash, DPI-aware Win32/GDI UI.
+
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod config;
+mod hw;
+mod render;
+mod updater;
+
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON,
+    IsIconic, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO,
+    MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SM_CXICON,
+    SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CAPTION,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+};
+
+use config::{BUILD_TAG, LauncherConfig, restore_pgo_binary};
+use hw::{HardwareInfo, HeapStatus, detect_hardware, probe_nvidia_heap};
+use render::{
+    Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PickerState, RowId, RowKind, Tab, UiState,
+    apply_picker_index, apply_row_action, picker_meta, rows_for_tab_with_update,
+};
+use updater::{ApplyResult, CheckOutcome, ReleaseInfo, UpdateState};
+
+const WM_APP_REFRESH: u32 = WM_APP + 1;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_CAPTION_COLOR: u32 = 35;
+const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+const MIN_CLIENT_W: f32 = 760.0;
+const MIN_CLIENT_H: f32 = 480.0;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_cmd: i32,
+    ) -> isize;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
+fn recommended_nv_heap_mb(vram_mb: u64) -> u32 {
+    if vram_mb < 11_000 { 1024 } else { 2048 }
+}
+
+#[derive(Default)]
+struct AsyncUpdates {
+    heap_status: Option<HeapStatus>,
+    child_exit: Option<i32>,
+    update_check: Option<(CheckOutcome, bool)>,
+    update_progress: Option<String>,
+    update_applied: Option<Result<ApplyResult, String>>,
+}
+
+struct App {
+    hwnd: HWND,
+    cfg: LauncherConfig,
+    hw: HardwareInfo,
+    ui: UiState,
+    canvas: Canvas,
+    hits: Vec<HitRect>,
+    updates: Arc<Mutex<AsyncUpdates>>,
+    nv_heap_prompted: bool,
+}
+
+impl App {
+    fn repaint(&mut self) {
+        self.hits = self.canvas.paint(&self.cfg, &self.hw, &self.ui);
+        unsafe {
+            InvalidateRect(self.hwnd, std::ptr::null(), 0);
+        }
+    }
+
+    fn resize_canvas(&mut self, w: u32, h: u32) {
+        let (w, h) = (w.max(320), h.max(240));
+        if self.canvas.size() == (w, h) {
+            return;
+        }
+        if let Some(fresh) = Canvas::new(w, h) {
+            self.canvas = fresh;
+            self.repaint();
+        }
+    }
+
+    fn drain_updates(&mut self) {
+        let mut changed = false;
+        let (heap, exit_code, upd_check, upd_prog, upd_done) = {
+            let mut u = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                u.heap_status.take(),
+                u.child_exit.take(),
+                u.update_check.take(),
+                u.update_progress.take(),
+                u.update_applied.take(),
+            )
+        };
+        if let Some(h) = heap {
+            self.ui.heap_status = h;
+            changed = true;
+        }
+        if let Some((outcome, manual)) = upd_check {
+            match outcome {
+                CheckOutcome::UpdateAvailable(rel) => {
+                    let tag = rel.tag.clone();
+                    self.ui.update_state = UpdateState::Available(rel);
+                    self.ui.status_text = format!("Update available on GitHub: {tag} — open BUILDS & SAVES or click the mint UPDATE pill");
+                    self.ui.status_is_error = false;
+                }
+                CheckOutcome::UpToDate(tag) => {
+                    self.ui.update_state = UpdateState::UpToDate(tag.clone());
+                    if manual {
+                        self.ui.status_text = format!("Up to date — running {BUILD_TAG} (latest on GitHub: {tag})");
+                        self.ui.status_is_error = false;
+                    }
+                }
+                CheckOutcome::Unavailable(msg) => {
+                    if manual {
+                        self.ui.update_state = UpdateState::Error(msg.clone());
+                        self.ui.status_text = format!("Update check: {msg}");
+                        self.ui.status_is_error = true;
+                    } else {
+                        self.ui.update_state = UpdateState::Idle;
+                    }
+                }
+            }
+            changed = true;
+        }
+        if let Some(prog) = upd_prog {
+            self.ui.update_state = UpdateState::Downloading(prog.clone());
+            self.ui.status_text = prog;
+            self.ui.status_is_error = false;
+            changed = true;
+        }
+        if let Some(applied) = upd_done {
+            match applied {
+                Ok(res) => {
+                    self.cfg.scan_builds();
+                    self.ui.update_state = UpdateState::Installed(res.message.clone());
+                    self.ui.status_text = res.message;
+                    self.ui.status_is_error = false;
+                    if let Some(relaunch) = res.relaunch_exe {
+                        let _ = std::process::Command::new(&relaunch).spawn();
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
+                        return;
+                    }
+                }
+                Err(e) => {
+                    self.ui.update_state = UpdateState::Error(e.clone());
+                    self.ui.status_text = format!("Update failed: {e}");
+                    self.ui.status_is_error = true;
+                }
+            }
+            changed = true;
+        }
+        if let Some(code) = exit_code {
+            self.ui.running_pid = None;
+            if code == 0 {
+                self.ui.status_text = format!("{BUILD_TAG} exited cleanly (0) — ready to launch again");
+                self.ui.status_is_error = false;
+            } else {
+                self.ui.status_text = config::diagnose_exit_log(&self.cfg.logs_dir(), code);
+                self.ui.status_is_error = true;
+            }
+            unsafe {
+                if IsIconic(self.hwnd) != 0 {
+                    ShowWindow(self.hwnd, SW_RESTORE);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.repaint();
+        }
+    }
+
+    fn handle_action(&mut self, action: Action) {
+        match action {
+            Action::SelectTab(tab) => {
+                self.ui.picker = None;
+                if self.ui.tab != tab {
+                    self.ui.tab = tab;
+                    self.ui.selected = 0;
+                    self.ui.hover_row = None;
+                    if tab == Tab::Graphics {
+                        self.cfg.scan_console_overrides();
+                    } else if tab == Tab::Mods {
+                        self.cfg.scan_mods();
+                    } else if tab == Tab::Builds {
+                        self.cfg.scan_builds();
+                        self.cfg.scan_saves();
+                        self.cfg.scan_save_backups();
+                        self.cfg.scan_cache();
+                    }
+                    self.repaint();
+                }
+            }
+            Action::RowClick(row, delta) => {
+                self.ui.selected = row;
+                match apply_row_action(self.ui.tab, row, delta, &mut self.cfg, &self.hw) {
+                    Ok(Some(msg)) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::OpenPicker(row_id, row_idx) => {
+                self.ui.selected = row_idx;
+                if row_id == RowId::SelectArchivedBuild {
+                    self.cfg.scan_builds();
+                } else if row_id == RowId::SelectSaveBackup {
+                    self.cfg.scan_save_backups();
+                }
+                if let Some(meta) = picker_meta(row_id, &self.cfg, &self.hw) {
+                    self.ui.picker = Some(PickerState::new(row_id, meta.current, meta.options.len()));
+                    self.ui.hover_action = None;
+                    self.repaint();
+                }
+            }
+            Action::ClosePicker => {
+                if self.ui.picker.take().is_some() {
+                    self.ui.hover_action = None;
+                    self.repaint();
+                }
+            }
+            Action::PickerScroll(delta) => {
+                if delta != 0
+                    && let Some(mut picker) = self.ui.picker
+                    && let Some(meta) = picker_meta(picker.row_id, &self.cfg, &self.hw)
+                {
+                    picker.scroll_by(delta, meta.options.len());
+                    self.ui.picker = Some(picker);
+                    self.repaint();
+                }
+            }
+            Action::PickerPick(idx) => {
+                let Some(mut picker) = self.ui.picker else {
+                    return;
+                };
+                picker.focused = idx;
+                let row_id = picker.row_id;
+                match apply_picker_index(row_id, idx, &mut self.cfg, &self.hw) {
+                    Ok((close, msg)) => {
+                        if let Some(m) = msg {
+                            self.ui.status_text = m;
+                            self.ui.status_is_error = false;
+                        }
+                        if close {
+                            self.ui.picker = None;
+                            self.ui.hover_action = None;
+                        } else {
+                            if let Some(meta) = picker_meta(row_id, &self.cfg, &self.hw) {
+                                picker.ensure_visible(meta.options.len());
+                            }
+                            self.ui.picker = Some(picker);
+                        }
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::PickerConfirm => {
+                let Some(picker) = self.ui.picker else {
+                    return;
+                };
+                match picker.row_id {
+                    RowId::SelectArchivedBuild => {
+                        if picker.focused < self.cfg.archived_builds.len() {
+                            self.cfg.selected_build = picker.focused;
+                        }
+                        self.ui.picker = None;
+                        self.ui.hover_action = None;
+                        self.handle_action(Action::SwitchArchivedBuild);
+                    }
+                    RowId::SelectSaveBackup => {
+                        if picker.focused < self.cfg.save_backups.len() {
+                            self.cfg.selected_backup = picker.focused;
+                        }
+                        self.ui.picker = None;
+                        self.ui.hover_action = None;
+                        self.handle_action(Action::RestoreSaveBackup);
+                    }
+                    _ => {
+                        self.handle_action(Action::PickerPick(picker.focused));
+                    }
+                }
+            }
+            Action::BrowseGameDir => {
+                let start = (!self.cfg.game_dir.trim().is_empty()).then(|| PathBuf::from(self.cfg.game_dir.trim()));
+                if let Some(picked) = pick_folder(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Select Game Folder (contains game_scarlett_master.exe)",
+                ) {
+                    self.cfg.game_dir = picked.to_string_lossy().into_owned();
+                    let _ = self.cfg.save_all();
+                    if self.cfg.game_dir_valid() {
+                        if let Some(snatched) = self.cfg.auto_snatch_if_empty() {
+                            self.ui.status_text = format!("Game folder verified · {snatched}");
+                        } else {
+                            self.ui.status_text = format!("Game folder verified: {}", self.cfg.game_dir);
+                        }
+                        self.ui.status_is_error = false;
+                    } else {
+                        self.ui.status_text = "Selected folder is missing game_scarlett_master.exe".to_owned();
+                        self.ui.status_is_error = true;
+                    }
+                    self.repaint();
+                }
+            }
+            Action::SnatchSavesAuto => {
+                match self.cfg.snatch_saves_auto() {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::ImportSavesFolder => {
+                let start = self.cfg.root_dir.parent().map(Path::to_path_buf);
+                if let Some(picked) = pick_folder(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Select Other Build Folder or Saves Folder",
+                ) {
+                    match self.cfg.import_saves_from(&picked) {
+                        Ok(msg) => {
+                            self.cfg.scan_save_backups();
+                            self.ui.status_text = msg;
+                            self.ui.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.ui.status_text = e;
+                            self.ui.status_is_error = true;
+                        }
+                    }
+                    self.repaint();
+                }
+            }
+            Action::ImportBuildFile => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before importing a build".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                let start = self.cfg.root_dir.parent().map(Path::to_path_buf);
+                if let Some(picked) = pick_build_file(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Select Build Package (.zip) or Engine Binary (.exe)",
+                ) {
+                    match self.cfg.import_build_from_file(&picked) {
+                        Ok(msg) => {
+                            self.ui.status_text = msg;
+                            self.ui.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.ui.status_text = e;
+                            self.ui.status_is_error = true;
+                        }
+                    }
+                    self.repaint();
+                }
+            }
+            Action::SwitchArchivedBuild => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before switching builds".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match self.cfg.switch_to_selected_build() {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::BackupSavesNow => {
+                match self.cfg.backup_saves_now() {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::RestoreSaveBackup => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before restoring saves".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match self.cfg.restore_selected_backup() {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::ExportSavesZip => {
+                let start = self.cfg.root_dir.parent().map(Path::to_path_buf);
+                if let Some(dest) = save_zip_file(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Export Game Saves Backup (.zip)",
+                    "Hurricane-Saves.zip",
+                ) {
+                    match self.cfg.export_saves_zip(&dest) {
+                        Ok(msg) => {
+                            self.ui.status_text = msg;
+                            self.ui.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.ui.status_text = e;
+                            self.ui.status_is_error = true;
+                        }
+                    }
+                    self.repaint();
+                }
+            }
+            Action::ClearShaderCache => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before clearing shader cache".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match self.cfg.clear_shader_pipeline_cache() {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::ResetConsoleDefaults => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before resetting console graphics defaults".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match self.cfg.reset_graphics_to_console_standard() {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::Launch => {
+                if self.ui.running_pid.is_some() {
+                    return;
+                }
+                self.maybe_auto_fix_nvidia_heap();
+                match self.cfg.spawn_game(&self.hw) {
+                    Ok((mut child, swapped_pgo)) => {
+                        let pid = child.id();
+                        self.ui.running_pid = Some(pid);
+                        self.ui.status_text = if swapped_pgo {
+                            format!("Running PGO-Gen capture (PID {pid}) — close game after 2–3 min to flush")
+                        } else {
+                            format!("Running {BUILD_TAG} (PID {pid}) — logging to logs\\play.log")
+                        };
+                        self.ui.status_is_error = false;
+                        self.repaint();
+                        // Grant larp.exe foreground activation rights and yield focus cleanly
+                        // so the game owns GetForegroundWindow() on boot (fixes F9/keyboard until Alt+Tab).
+                        unsafe {
+                            AllowSetForegroundWindow(pid);
+                            ShowWindow(self.hwnd, SW_MINIMIZE);
+                        }
+
+                        let hwnd_raw = self.hwnd as usize;
+                        let updates = Arc::clone(&self.updates);
+                        let root = self.cfg.root_dir.clone();
+                        std::thread::spawn(move || {
+                            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                            if swapped_pgo {
+                                restore_pgo_binary(&root);
+                            }
+                            {
+                                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                                u.child_exit = Some(code);
+                            }
+                            unsafe {
+                                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                        self.repaint();
+                    }
+                }
+            }
+            Action::OpenLogs => {
+                let d = self.cfg.logs_dir();
+                let _ = std::fs::create_dir_all(&d);
+                shell_open(self.hwnd, &d);
+            }
+            Action::OpenMods => {
+                let d = self.cfg.mods_dir();
+                let _ = std::fs::create_dir_all(&d);
+                shell_open(self.hwnd, &d);
+            }
+            Action::OpenRoot => {
+                shell_open(self.hwnd, &self.cfg.root_dir);
+            }
+            Action::ViewPlayLog => {
+                let log = self.cfg.logs_dir().join("play.log");
+                if log.is_file() {
+                    shell_open(self.hwnd, &log);
+                } else {
+                    self.ui.status_text = "No logs\\play.log yet — launch the game first".to_owned();
+                    self.ui.status_is_error = false;
+                    self.repaint();
+                }
+            }
+            Action::FixNvidiaHeap => {
+                let exe = self.cfg.bin_larp_exe();
+                if exe.is_file() {
+                    let mb = recommended_nv_heap_mb(self.hw.vram_mb);
+                    let args = format!("nv-profile --mb {mb}");
+                    self.ui.status_text = format!("Waiting for Windows Admin prompt to set NVIDIA {mb} MiB shader heap…");
+                    self.ui.status_is_error = false;
+                    self.ui.heap_status = HeapStatus::Checking;
+                    self.repaint();
+                    let hwnd_raw = self.hwnd as usize;
+                    let vendor = self.hw.vendor;
+                    let updates = Arc::clone(&self.updates);
+                    std::thread::spawn(move || {
+                        let _ = shell_runas_wait(hwnd_raw as HWND, &exe, &args);
+                        let status = probe_nvidia_heap(&exe, vendor);
+                        {
+                            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                            u.heap_status = Some(status);
+                        }
+                        unsafe {
+                            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+                        }
+                    });
+                }
+            }
+            Action::RefreshMods => {
+                self.cfg.scan_mods();
+                self.ui.status_text = format!("Found {} .asi mod(s) in mods\\", self.cfg.mods.len());
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::OpenUpdateTab => {
+                self.ui.picker = None;
+                self.ui.tab = Tab::Builds;
+                self.ui.selected = 0;
+                self.ui.hover_row = None;
+                self.cfg.scan_builds();
+                self.cfg.scan_saves();
+                self.cfg.scan_save_backups();
+                self.cfg.scan_cache();
+                self.repaint();
+            }
+            Action::CheckUpdates => {
+                if matches!(self.ui.update_state, UpdateState::Checking | UpdateState::Downloading(_)) {
+                    return;
+                }
+                self.ui.update_state = UpdateState::Checking;
+                self.ui.status_text = format!(
+                    "Checking github.com/{}/{} for newer releases...",
+                    updater::GITHUB_OWNER,
+                    updater::GITHUB_REPO
+                );
+                self.ui.status_is_error = false;
+                self.repaint();
+                spawn_update_check(self.hwnd, Arc::clone(&self.updates), true);
+            }
+            Action::InstallUpdate => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before installing updates".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                let UpdateState::Available(rel) = self.ui.update_state.clone() else {
+                    return;
+                };
+                self.ui.update_state = UpdateState::Downloading(format!("Downloading {}...", rel.tag));
+                self.ui.status_text = format!("Downloading {} from GitHub Releases...", rel.tag);
+                self.ui.status_is_error = false;
+                self.repaint();
+                spawn_update_install(self.hwnd, self.cfg.root_dir.clone(), rel, Arc::clone(&self.updates));
+            }
+            Action::OpenHurricaneGitHub => {
+                let url = format!("https://github.com/{}/{}", updater::GITHUB_OWNER, updater::GITHUB_REPO);
+                shell_open_url(self.hwnd, &url);
+                self.ui.status_text = format!("Opened {url}");
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::OpenUpstreamGitHub => {
+                let url = "https://github.com/larpcity/larp";
+                shell_open_url(self.hwnd, url);
+                self.ui.status_text = format!("Opened {url}");
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+        }
+    }
+
+    /// Automatic one-time NVIDIA driver shader-heap setup on Launch:
+    /// if the user has an NVIDIA GPU still on the 512 MiB driver default, prompt once
+    /// in plain English, run elevated `nv-profile --mb <1024|2048>` silently, wait for
+    /// completion, verify the upgraded heap, and proceed directly into launching the game.
+    fn maybe_auto_fix_nvidia_heap(&mut self) {
+        if self.hw.vendor != hw::GpuVendor::Nvidia || self.nv_heap_prompted {
+            return;
+        }
+        if !self.cfg.game_dir_valid() || !self.cfg.larp_exe_valid() {
+            return;
+        }
+        let exe = self.cfg.bin_larp_exe();
+        if self.ui.heap_status == HeapStatus::Checking {
+            self.ui.heap_status = probe_nvidia_heap(&exe, self.hw.vendor);
+            self.repaint();
+        }
+        let HeapStatus::Low(cur_mb) = self.ui.heap_status else {
+            return;
+        };
+        self.nv_heap_prompted = true;
+        let target_mb = recommended_nv_heap_mb(self.hw.vram_mb);
+        let title = wide("Hurricane — One-Time NVIDIA Stability Setup");
+        let body = wide(&format!(
+            "Your NVIDIA driver shader heap is currently at {cur_mb} MiB (driver default), which can cause random Device Lost (0x887A0005) crashes in-game.\n\n\
+             Hurricane can automatically raise it to {target_mb} MiB right now (one-time Windows Admin prompt), then launch the game.\n\n\
+             Apply automatic fix and launch?"
+        ));
+        let answer = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                body.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            )
+        };
+        if answer != IDYES {
+            self.ui.status_text = "Skipped NVIDIA heap fix — launching Hurricane…".to_owned();
+            self.ui.status_is_error = false;
+            self.repaint();
+            return;
+        }
+        self.ui.status_text = format!("Applying one-time NVIDIA {target_mb} MiB shader-heap fix (Admin prompt)…");
+        self.ui.status_is_error = false;
+        self.ui.heap_status = HeapStatus::Checking;
+        self.repaint();
+
+        let args = format!("nv-profile --mb {target_mb}");
+        let ran = shell_runas_wait(self.hwnd, &exe, &args);
+        self.ui.heap_status = probe_nvidia_heap(&exe, self.hw.vendor);
+        match self.ui.heap_status {
+            HeapStatus::Ok(got) => {
+                self.ui.status_text = format!("NVIDIA shader heap upgraded to {got} MiB — launching Hurricane!");
+                self.ui.status_is_error = false;
+            }
+            _ => {
+                self.ui.status_text = if ran {
+                    "NVIDIA heap did not update — launching Hurricane anyway…".to_owned()
+                } else {
+                    "Admin prompt cancelled — launching Hurricane anyway…".to_owned()
+                };
+                self.ui.status_is_error = false;
+            }
+        }
+        self.repaint();
+    }
+}
+
+fn spawn_update_check(hwnd: HWND, updates: Arc<Mutex<AsyncUpdates>>, manual: bool) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let outcome = updater::check_latest_release(BUILD_TAG);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.update_check = Some((outcome, manual));
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_update_install(hwnd: HWND, root_dir: PathBuf, rel: ReleaseInfo, updates: Arc<Mutex<AsyncUpdates>>) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let result = updater::download_and_apply_update(&root_dir, &rel, |msg| {
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.update_progress = Some(msg);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        });
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.update_progress = None;
+            u.update_applied = Some(result);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_heap_probe(hwnd: HWND, larp_exe: PathBuf, vendor: hw::GpuVendor, updates: Arc<Mutex<AsyncUpdates>>, delay_ms: u64) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let status = probe_nvidia_heap(&larp_exe, vendor);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.heap_status = Some(status);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn shell_open(hwnd: HWND, path: &Path) {
+    let op = wide("open");
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(hwnd, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+    }
+}
+
+fn shell_open_url(hwnd: HWND, url: &str) {
+    let op = wide("open");
+    let target = wide(url);
+    unsafe {
+        ShellExecuteW(hwnd, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+    }
+}
+
+/// Launches `exe` with `args` elevated via UAC (`runas`), hidden console window,
+/// and waits up to 15 seconds for the helper to exit before returning `true`.
+fn shell_runas_wait(hwnd: HWND, exe: &Path, args: &str) -> bool {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::core::PCWSTR;
+
+    let op = wide("runas");
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params = wide(args);
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd = WinHwnd(hwnd);
+    sei.lpVerb = PCWSTR(op.as_ptr());
+    sei.lpFile = PCWSTR(file.as_ptr());
+    sei.lpParameters = PCWSTR(params.as_ptr());
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) }.is_ok();
+    if !ok {
+        return false;
+    }
+    if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
+        unsafe {
+            WaitForSingleObject(sei.hProcess.0, 15_000);
+            CloseHandle(sei.hProcess.0);
+        }
+    }
+    true
+}
+
+fn pick_folder(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)?;
+            let wtitle = wide(title);
+            dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
+            if let Some(st) = start
+                && st.is_dir()
+            {
+                let wpath: Vec<u16> = st.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wpath.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            let parent = (!owner.is_null()).then_some(WinHwnd(owner));
+            dialog.Show(parent)?;
+            let item = dialog.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok(path)
+        })()
+        .ok();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+fn pick_build_file(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
+            let wtitle = wide(title);
+            dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
+            let f_name = wide("Build Packages & Binaries (*.zip; *.exe)");
+            let f_spec = wide("*.zip;*.exe");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(f_name.as_ptr()),
+                pszSpec: PCWSTR(f_spec.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            if let Some(st) = start
+                && st.is_dir()
+            {
+                let wpath: Vec<u16> = st.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wpath.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            let parent = (!owner.is_null()).then_some(WinHwnd(owner));
+            dialog.Show(parent)?;
+            let item = dialog.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok(path)
+        })()
+        .ok();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+fn save_zip_file(owner: HWND, start: Option<&Path>, title: &str, default_name: &str) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR)?;
+            let wtitle = wide(title);
+            dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
+            let wname = wide(default_name);
+            let _ = dialog.SetFileName(PCWSTR(wname.as_ptr()));
+            let wext = wide("zip");
+            let _ = dialog.SetDefaultExtension(PCWSTR(wext.as_ptr()));
+            let f_name = wide("ZIP Archive (*.zip)");
+            let f_spec = wide("*.zip");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(f_name.as_ptr()),
+                pszSpec: PCWSTR(f_spec.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            if let Some(st) = start
+                && st.is_dir()
+            {
+                let wpath: Vec<u16> = st.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wpath.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            let parent = (!owner.is_null()).then_some(WinHwnd(owner));
+            dialog.Show(parent)?;
+            let item = dialog.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok(path)
+        })()
+        .ok();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App };
+    match msg {
+        WM_CREATE => 0,
+        WM_ERASEBKGND => 1,
+        WM_GETMINMAXINFO => {
+            if lparam != 0 {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let scale = (dpi as f32 / 96.0).clamp(1.0, 2.5);
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (MIN_CLIENT_W * scale).round() as i32,
+                    bottom: (MIN_CLIENT_H * scale).round() as i32,
+                };
+                unsafe {
+                    AdjustWindowRectEx(&mut rc, WINDOW_STYLE, 0, 0);
+                    let mmi = &mut *(lparam as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = rc.right - rc.left;
+                    mmi.ptMinTrackSize.y = rc.bottom - rc.top;
+                }
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            // Per-Monitor V2 DPI change when dragging between monitors with
+            // different scale factors: apply Windows' suggested window rect so
+            // WM_SIZE re-creates the backing canvas cleanly with zero clipping.
+            if lparam != 0 {
+                let suggested = unsafe { &*(lparam as *const RECT) };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(320),
+                        (suggested.bottom - suggested.top).max(240),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if !app_ptr.is_null() {
+                let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                unsafe { GetClientRect(hwnd, &mut client) };
+                let cw = (client.right - client.left).max(0) as u32;
+                let ch = (client.bottom - client.top).max(0) as u32;
+                if cw >= 320 && ch >= 240 {
+                    unsafe { (*app_ptr).resize_canvas(cw, ch) };
+                }
+            }
+            0
+        }
+        WM_SIZE => {
+            if !app_ptr.is_null() && wparam as u32 != SIZE_MINIMIZED {
+                let cw = (lparam & 0xFFFF) as u32;
+                let ch = ((lparam >> 16) & 0xFFFF) as u32;
+                if cw >= 320 && ch >= 240 {
+                    unsafe { (*app_ptr).resize_canvas(cw, ch) };
+                }
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !app_ptr.is_null() {
+                let app = unsafe { &*app_ptr };
+                app.canvas.blit_to(hdc);
+            }
+            unsafe { EndPaint(hwnd, &ps) };
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let x = (lparam & 0xFFFF) as i16 as f32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                let hit = app.hits.iter().find(|h| h.contains(x, y));
+                let next_act = hit.map(|h| h.action);
+                let next_row = hit.and_then(|h| h.row_idx);
+                if next_act != app.ui.hover_action || next_row != app.ui.hover_row {
+                    app.ui.hover_action = next_act;
+                    app.ui.hover_row = next_row;
+                    app.repaint();
+                }
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if !app_ptr.is_null() && (lparam & 0xFFFF) == 1 {
+                let app = unsafe { &*app_ptr };
+                let id = if app.ui.hover_action.is_some() { IDC_HAND } else { IDC_ARROW };
+                unsafe {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), id));
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_LBUTTONDOWN => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let x = (lparam & 0xFFFF) as i16 as f32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                if let Some(act) = app.hits.iter().find(|h| h.contains(x, y)).map(|h| h.action) {
+                    app.handle_action(act);
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let wheel_delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+                let step = if wheel_delta > 0 { -3 } else { 3 };
+                if app.ui.picker.is_some() {
+                    app.handle_action(Action::PickerScroll(step));
+                }
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let vk = wparam as u32;
+                if let Some(mut picker) = app.ui.picker {
+                    let total = picker_meta(picker.row_id, &app.cfg, &app.hw)
+                        .map(|m| m.options.len())
+                        .unwrap_or(0);
+                    let page = (PICKER_VISIBLE_ROWS as i32 - 1).max(1);
+                    match vk {
+                        0x1B => app.handle_action(Action::ClosePicker), // VK_ESCAPE
+                        0x26 => {
+                            // VK_UP
+                            picker.move_focus(-1, total);
+                            app.ui.picker = Some(picker);
+                            app.repaint();
+                        }
+                        0x28 => {
+                            // VK_DOWN
+                            picker.move_focus(1, total);
+                            app.ui.picker = Some(picker);
+                            app.repaint();
+                        }
+                        0x21 => {
+                            // VK_PRIOR (PgUp)
+                            picker.move_focus(-page, total);
+                            app.ui.picker = Some(picker);
+                            app.repaint();
+                        }
+                        0x22 => {
+                            // VK_NEXT (PgDn)
+                            picker.move_focus(page, total);
+                            app.ui.picker = Some(picker);
+                            app.repaint();
+                        }
+                        0x0D => app.handle_action(Action::PickerConfirm), // VK_RETURN
+                        _ => {}
+                    }
+                    return 0;
+                }
+                let rows = rows_for_tab_with_update(app.ui.tab, &app.cfg, &app.hw, &app.ui.update_state);
+                let row_count = rows.len().max(1);
+                match vk {
+                    0x26 => {
+                        // VK_UP
+                        app.ui.selected = (app.ui.selected + row_count - 1) % row_count;
+                        app.repaint();
+                    }
+                    0x28 => {
+                        // VK_DOWN
+                        app.ui.selected = (app.ui.selected + 1) % row_count;
+                        app.repaint();
+                    }
+                    0x25 => app.handle_action(Action::RowClick(app.ui.selected, -1)), // VK_LEFT
+                    0x27 => app.handle_action(Action::RowClick(app.ui.selected, 1)),  // VK_RIGHT
+                    0x0D => {
+                        // VK_RETURN: dispatch cleanly by RowKind
+                        if let Some(row) = rows.get(app.ui.selected) {
+                            match &row.kind {
+                                RowKind::Picker { count, .. } if *count > 0 => {
+                                    app.handle_action(Action::OpenPicker(row.id, app.ui.selected));
+                                }
+                                RowKind::Path { .. } => app.handle_action(Action::BrowseGameDir),
+                                RowKind::ActionButton { action, .. } => app.handle_action(*action),
+                                _ => app.handle_action(Action::RowClick(app.ui.selected, 1)),
+                            }
+                        }
+                    }
+                    0x09 => {
+                        // VK_TAB
+                        let next = (app.ui.tab as usize + 1) % Tab::ALL.len();
+                        app.handle_action(Action::SelectTab(Tab::ALL[next]));
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_APP_REFRESH => {
+            if !app_ptr.is_null() {
+                unsafe { (*app_ptr).drain_updates() };
+            }
+            0
+        }
+        WM_DESTROY => {
+            if !app_ptr.is_null() {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(app_ptr));
+                }
+            }
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn main() {
+    // Per-Monitor V2 DPI awareness (-4) so typography is crisp on 1440p/4K displays.
+    unsafe {
+        SetProcessDpiAwarenessContext(-4isize);
+    }
+
+    let root = LauncherConfig::resolve_root();
+    updater::cleanup_old_launcher(&root);
+    let hw = detect_hardware();
+    let mut cfg = LauncherConfig::load(root, &hw);
+    let auto_snatched = cfg.auto_snatch_if_empty();
+    let mut ui = UiState::new(&cfg, &hw);
+    if let Some(msg) = auto_snatched {
+        if !ui.status_is_error {
+            ui.status_text = format!("{msg} · Ready to launch {BUILD_TAG}");
+        } else {
+            ui.status_text = format!("{msg} — select your game folder to play");
+        }
+    }
+
+    let class_name = wide("HurricaneLauncherWindow");
+    let title = wide(&format!("Hurricane  —  {BUILD_TAG}  ·  -Kham-"));
+    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let icon_big = unsafe {
+        LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+    };
+    let icon_small = unsafe {
+        LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+    };
+
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: icon_big,
+        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let style = WINDOW_STYLE;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            BASE_W as i32,
+            BASE_H as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon_big as isize);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_small as isize);
+        }
+    }
+
+    // Scale window cleanly to monitor DPI and center on screen.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let scale = (dpi as f32 / 96.0).clamp(1.0, 2.0);
+    let cw = (BASE_W as f32 * scale).round() as i32;
+    let ch = (BASE_H as f32 * scale).round() as i32;
+    let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    unsafe {
+        AdjustWindowRectEx(&mut rc, style, 0, 0);
+        let win_w = rc.right - rc.left;
+        let win_h = rc.bottom - rc.top;
+        let sx = GetSystemMetrics(SM_CXSCREEN);
+        let sy = GetSystemMetrics(SM_CYSCREEN);
+        let x = ((sx - win_w) / 2).max(20);
+        let y = ((sy - win_h) / 2).max(20);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(hwnd, std::ptr::null_mut(), x, y, win_w, win_h, 0x0004);
+
+        // Native dark Hurricane Obsidian-Plum title bar (Windows 11 22H2+).
+        let dark: u32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const u32).cast(), size_of::<u32>() as u32);
+        let caption_bgr: u32 = 0x001C_0812; // #12081C (BAR_TOP) in COLORREF (0x00BBGGRR)
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&caption_bgr as *const u32).cast(), size_of::<u32>() as u32);
+    }
+
+    let mut client = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    unsafe {
+        GetClientRect(hwnd, &mut client);
+    }
+    let real_w = (client.right - client.left).max(320) as u32;
+    let real_h = (client.bottom - client.top).max(240) as u32;
+    let Some(canvas) = Canvas::new(real_w, real_h) else {
+        return;
+    };
+
+    let updates = Arc::new(Mutex::new(AsyncUpdates::default()));
+    let larp_exe = cfg.bin_larp_exe();
+    let vendor = hw.vendor;
+    let mut app = Box::new(App {
+        hwnd,
+        cfg,
+        hw,
+        ui,
+        canvas,
+        hits: Vec::new(),
+        updates: Arc::clone(&updates),
+        nv_heap_prompted: false,
+    });
+    app.repaint();
+    let ptr = Box::into_raw(app);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        ShowWindow(hwnd, SW_SHOW);
+    }
+
+    if vendor == hw::GpuVendor::Nvidia {
+        spawn_heap_probe(hwnd, larp_exe, vendor, Arc::clone(&updates), 0);
+    }
+    spawn_update_check(hwnd, updates, false);
+
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe {
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recommended_nv_heap_mb;
+
+    #[test]
+    fn recommended_nv_heap_scales_safely_by_vram() {
+        assert_eq!(recommended_nv_heap_mb(8_192), 1024);
+        assert_eq!(recommended_nv_heap_mb(10_240), 1024);
+        assert_eq!(recommended_nv_heap_mb(12_288), 2048);
+        assert_eq!(recommended_nv_heap_mb(24_576), 2048);
+    }
+}

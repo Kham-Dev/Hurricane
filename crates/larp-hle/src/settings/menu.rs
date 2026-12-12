@@ -207,9 +207,10 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic bitmap panel is shown: defaults to the native GTA
+/// painted menu unless the menu file explicitly selects `"classic"`.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    value(s, "style").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -254,6 +255,54 @@ pub(super) fn switch_style(s: &mut State) {
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
+/// Active host GPU vendor (returns `Unknown` in headless unit tests before D3D12 init).
+pub(super) fn current_vendor() -> larp_gpu::HostVendor {
+    larp_gpu::host_vendor()
+}
+
+/// Whether a settings layout key (`*heap`, `+fg_backend`, `+mfg_unlocker`,
+/// `nvapi_cvv`, `ray_reconstruction`, `reflex`, etc.) applies to `vendor`.
+pub(super) fn key_visible_for_vendor(vendor: larp_gpu::HostVendor, key: &str) -> bool {
+    let non_nvidia = matches!(
+        vendor,
+        larp_gpu::HostVendor::Amd | larp_gpu::HostVendor::Intel | larp_gpu::HostVendor::Other
+    );
+    match key {
+        "*heap" | "nvapi_cvv" | "+fg_backend" | "+mfg_unlocker" | "ray_reconstruction" => !non_nvidia,
+        // NVIDIA gets Reflex, AMD gets Radeon Anti-Lag 2; Intel/Other has neither driver SDK.
+        "reflex" => !matches!(vendor, larp_gpu::HostVendor::Intel | larp_gpu::HostVendor::Other),
+        _ => true,
+    }
+}
+
+/// Visible `Pick` values (`None` = default, `Some(i)` = `def.choices[i]`) for `def` on `vendor`.
+pub(super) fn visible_picks_for_vendor(
+    vendor: larp_gpu::HostVendor,
+    def: &larp_game::settings::Setting,
+) -> Vec<Pick> {
+    let non_nvidia = matches!(
+        vendor,
+        larp_gpu::HostVendor::Amd | larp_gpu::HostVendor::Intel | larp_gpu::HostVendor::Other
+    );
+    let mut picks = Vec::with_capacity(def.choices.len() + 1);
+    picks.push(None);
+    for (i, ch) in def.choices.iter().enumerate() {
+        let hide = match def.key {
+            "upscaler" | "frame_generator" => {
+                (non_nvidia && ch.text.eq_ignore_ascii_case("dlss"))
+                    || (ch.text.eq_ignore_ascii_case("dittosr") && !larp_gpu::dlss::dittosr_ready())
+            }
+            // AMD Anti-Lag 2 is Off / On (no NVIDIA Boost clock-lock mode).
+            "reflex" => vendor == larp_gpu::HostVendor::Amd && ch.text.eq_ignore_ascii_case("boost"),
+            _ => false,
+        };
+        if !hide {
+            picks.push(Some(i));
+        }
+    }
+    picks
+}
+
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     let target = match page {
@@ -261,8 +310,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         TAB_UNTESTED => Page::Untested,
         _ => return Vec::new(),
     };
+    let vendor = current_vendor();
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && key_visible_for_vendor(vendor, s.opts[i].def.key))
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -295,6 +345,50 @@ pub(super) fn pick(index: usize) -> Pick {
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
 pub fn is_open() -> bool {
     super::menu_open()
+}
+
+static PAUSE_DOCK_HOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps the ESC pause menu untouched (F10 / View + Menu opens KhamCity Settings).
+pub fn sync_pause_dock(_pad: bool) {
+    use std::sync::atomic::Ordering;
+    PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
+    overlay::hide_pause_dock();
+}
+
+/// Immediately updates the mouse hover highlight of the ESC pause-menu
+/// `KHAMCITY SETTINGS` dock button from the window message handler.
+pub fn set_pause_dock_hover(hovered: bool) {
+    use std::sync::atomic::Ordering;
+    let prev = PAUSE_DOCK_HOVERED.swap(hovered, Ordering::Relaxed);
+    if prev != hovered && overlay::pause_dock_visible() && !super::menu_open() {
+        overlay::show_pause_dock(hovered, false);
+    }
+}
+
+/// Opens the KhamCity Settings overlay directly from a click on the ESC
+/// pause-menu `KHAMCITY SETTINGS` dock button.
+pub fn open_from_pause_dock() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if s.menu.open {
+        return false;
+    }
+    PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
+    overlay::hide_pause_dock();
+    s.menu.look.pad = false;
+    s.menu.open = true;
+    super::set_menu_open(true);
+    s.menu.swallow = None;
+    show(s);
+    static OPENED_HB: AtomicBool = AtomicBool::new(false);
+    if !OPENED_HB.swap(true, Ordering::Relaxed) {
+        tracing::info!("settings: KhamCity Settings opened from native ESC pause-menu dock");
+    }
+    true
 }
 
 fn nearest_sens_idx(sens: f32) -> usize {
@@ -446,7 +540,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             "controls       rebound {} -> {} (written to {})",
                             meta.key,
                             name,
-                            path.display()
+                            larp_core::logging::redact_path(&path)
                         );
                         s.menu.note = Some(format!(
                             "Bound {} -> {name} (saved to {}).",
@@ -479,6 +573,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
+    if let Some(live_fp) = crate::firstperson::take_native_sync()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Keep the live menu row and F7 toggle aligned with the title's native 1P/3P prompt
+        // without rewriting the startup preference in `settings.ini`.
+        let pick = Some(usize::from(live_fp));
+        s.opts[o].wanted = pick;
+        s.opts[o].running = pick;
+        if s.menu.open {
+            show(s);
+        }
+    }
+
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -494,6 +601,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
+            PAUSE_DOCK_HOVERED.store(false, std::sync::atomic::Ordering::Relaxed);
+            overlay::hide_pause_dock();
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
@@ -594,14 +703,16 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
-        let n = s.opts[o].def.choices.len() + 1;
+        let picks = visible_picks_for_vendor(current_vendor(), s.opts[o].def);
+        let n = picks.len().max(1);
+        let e = e.min(n - 1);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            change(s, o, picks[e]);
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -620,7 +731,11 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => {
+                let picks = visible_picks_for_vendor(current_vendor(), s.opts[o].def);
+                let cur = picks.iter().position(|&p| p == s.opts[o].wanted).unwrap_or(0);
+                s.menu.edit = Some(cur);
+            }
         }
     } else if act & BACK != 0 {
         close(s);
@@ -880,8 +995,8 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+        Ok(()) => format!("written to {}", larp_core::logging::redact_path(&s.path)),
+        Err(e) => format!("not written to {} ({e})", larp_core::logging::redact_path(&s.path)),
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
@@ -989,14 +1104,53 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+pub(super) fn setting_label_for_vendor(
+    vendor: larp_gpu::HostVendor,
+    def: &larp_game::settings::Setting,
+) -> &str {
+    if vendor == larp_gpu::HostVendor::Amd && def.key == "reflex" {
+        return larp_core::i18n::lookup("setting.antilag2.label").unwrap_or("AMD Anti-Lag 2");
+    }
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
-pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+pub(super) fn setting_about_for_vendor(
+    vendor: larp_gpu::HostVendor,
+    def: &larp_game::settings::Setting,
+) -> &str {
+    let non_nvidia = matches!(
+        vendor,
+        larp_gpu::HostVendor::Amd | larp_gpu::HostVendor::Intel | larp_gpu::HostVendor::Other
+    );
+    if vendor == larp_gpu::HostVendor::Amd && def.key == "reflex" {
+        return larp_core::i18n::lookup("setting.antilag2.about").unwrap_or(def.about);
+    }
+    if non_nvidia {
+        let amd_key = match def.key {
+            "upscaler" => Some("setting.upscaler.about_amd"),
+            "upscaler_mode" => Some("setting.upscaler_mode.about_amd"),
+            "upscaler_sharpening" => Some("setting.upscaler_sharpening.about_amd"),
+            "frame_generation" => Some("setting.frame_generation.about_amd"),
+            "frame_generator" => Some("setting.frame_generator.about_amd"),
+            _ => None,
+        };
+        if let Some(k) = amd_key
+            && let Some(text) = larp_core::i18n::lookup(k)
+        {
+            return text;
+        }
+    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
+}
+
+pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+    setting_label_for_vendor(current_vendor(), def)
+}
+
+pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    setting_about_for_vendor(current_vendor(), def)
 }
 
 fn title_row(page: usize) -> Row {
@@ -1298,9 +1452,11 @@ fn show_classic(s: &State) {
                 ));
             }
             (None, Some(e)) => {
+                let picks = visible_picks_for_vendor(current_vendor(), opt.def);
+                let chosen = picks.get(e).copied().flatten();
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
+                    format!("< {} >", opt.display_text(chosen)),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
@@ -1525,6 +1681,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _held = super::super::test_globals();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();

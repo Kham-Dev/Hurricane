@@ -1,0 +1,48 @@
+//! Embeds the multi-resolution "Flower in a Hurricane" application icon (`assets/hurricane.ico`)
+//! into `Hurricane.exe` on MSVC Windows builds via Windows SDK `rc.exe`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_rc_exe() -> Option<PathBuf> {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(kits)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("x64").join("rc.exe"))
+        .filter(|p| p.is_file())
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/hurricane.rc");
+    println!("cargo:rerun-if-changed=assets/hurricane.ico");
+
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    let Some(rc_exe) = find_rc_exe() else {
+        println!("cargo:warning=Windows SDK rc.exe not found; Hurricane.exe will be built without embedded icon");
+        return;
+    };
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let rc_src = manifest_dir.join("assets").join("hurricane.rc");
+    let res_out = out_dir.join("hurricane.res");
+
+    let status = Command::new(&rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_out)
+        .arg(&rc_src)
+        .status()
+        .expect("failed to execute rc.exe");
+    assert!(status.success(), "rc.exe failed to compile {}", rc_src.display());
+    println!("cargo:rustc-link-arg-bin=Hurricane={}", res_out.display());
+}

@@ -191,6 +191,48 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+/// Returns `true` unless `LARP_HALF_MS_TIMER` is explicitly turned off (`0`, `off`, `false`, `no`).
+fn half_ms_timer_switch(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Requests Windows 0.5 ms (`5000` * 100ns) per-process timer resolution via
+/// `ntdll!NtSetTimerResolution` so `Sleep(1)` / `Sleep(2)` and short
+/// `WaitOnAddress` waits don't oversleep by 1.5–3.2 ms on a 1.0 ms tick.
+fn try_half_ms_timer() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    if !half_ms_timer_switch(std::env::var("LARP_HALF_MS_TIMER").ok().as_deref()) {
+        tracing::info!("timers: 0.5 ms NtSetTimerResolution disabled via LARP_HALF_MS_TIMER");
+        return;
+    }
+    type NtSetTimerResolution = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+    type Procedure = unsafe extern "system" fn() -> isize;
+    // SAFETY: `ntdll.dll` is always loaded in every Win32 process; function signature matches
+    // `NTSTATUS NtSetTimerResolution(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution)`.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        if ntdll.is_null() {
+            return;
+        }
+        let Some(proc_fn) = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast()) else {
+            return;
+        };
+        let nt_set: NtSetTimerResolution = std::mem::transmute::<Procedure, NtSetTimerResolution>(proc_fn);
+        let mut actual_100ns = 0u32;
+        let status = nt_set(5_000, 1, &raw mut actual_100ns);
+        tracing::info!(
+            status = format_args!("{status:#x}"),
+            requested_us = 500,
+            actual_us = actual_100ns as f64 / 10.0,
+            "timers: per-process NtSetTimerResolution(0.5 ms) active"
+        );
+    }
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
@@ -218,5 +260,22 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+    }
+    try_half_ms_timer();
+}
+
+#[cfg(test)]
+mod timer_switch_tests {
+    use super::half_ms_timer_switch;
+
+    #[test]
+    fn half_ms_timer_defaults_on_and_respects_opt_out() {
+        assert!(half_ms_timer_switch(None));
+        assert!(half_ms_timer_switch(Some("1")));
+        assert!(half_ms_timer_switch(Some("on")));
+        assert!(!half_ms_timer_switch(Some("0")));
+        assert!(!half_ms_timer_switch(Some("off")));
+        assert!(!half_ms_timer_switch(Some("FALSE")));
+        assert!(!half_ms_timer_switch(Some("no")));
     }
 }

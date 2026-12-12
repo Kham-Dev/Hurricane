@@ -775,6 +775,16 @@ fn log_memory() {
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
     let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
+    let ahead: Vec<u64> = crate::host::AHEAD_COUNTS.iter().map(|a| a.load(Relaxed)).collect();
+    if ahead.iter().any(|&n| n > 0) {
+        tracing::debug!(
+            "memory, scratch chunks made ahead (LARP_SCRATCH_AHEAD), since the start: {} made by the thread, {} made by a list \
+             that found none kept, {} made ahead and freed (the kept bytes full)",
+            ahead[0],
+            ahead[1],
+            ahead[2]
+        );
+    }
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = OWN.iter().map(|o| o.load(Relaxed)).collect();

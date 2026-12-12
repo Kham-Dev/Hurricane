@@ -91,6 +91,7 @@ enum TypeDef {
     Void,
     Int(u32),
     Float,
+    Half,
     Double,
     /// Pointee and address space.
     Ptr(Ty, u32),
@@ -344,6 +345,10 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
             return t;
@@ -426,6 +431,105 @@ impl Module {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits)
+                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
+                        {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether `v` is provably a finite, non-subnormal, non-negative-zero `f32`
+    /// (specifically an integer-to-float cast `UiToFp`/`SiToFp`, whose output is
+    /// either `+0.0` or has magnitude `>= 1.0` and `<= 2^32`).
+    pub fn is_exact_int_float(&self, mut v: V) -> bool {
+        loop {
+            match v {
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => return true,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether `v` may be `Inf` or `NaN` because it is a non-finite constant or
+    /// fed (within `depth` ALU hops) by a division or transcendental (`rcp`,
+    /// `rsq`, `sqrt`, `log`, `exp`, `tan`, `asin`, `acos`). Used by
+    /// `LARP_FAST_LEGACY_MUL=1` ("smart") to preserve exact D3D9 `0 * Inf = 0`
+    /// semantics on reciprocal/pow/mask expressions while collapsing normal
+    /// finite multiplies and MADs into native `FMUL`/`FFMA`.
+    pub fn may_be_nonfinite_f32(&self, mut v: V, depth: u32) -> bool {
+        loop {
+            match v {
+                V::Const(_) => return self.float_k(v).is_some_and(|k| !k.is_finite()),
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = *inner,
+                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => return false,
+                    Op::Bin(Bin::SDiv, _, _) => return true,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32"
+                            && let Some(op) = args.first().and_then(|&a| self.int_value(a))
+                        {
+                            return match op {
+                                // Saturate always yields a finite value in [0, 1].
+                                7 => false,
+                                // Tan, Acos, Asin, Exp, Log, Sqrt, Rsqrt can yield Inf or NaN.
+                                14 | 15 | 16 | 21 | 23 | 24 | 25 => true,
+                                // FAbs preserves finiteness.
+                                6 if depth > 0 => args
+                                    .get(1)
+                                    .is_some_and(|&x| self.may_be_nonfinite_f32(x, depth - 1)),
+                                _ => false,
+                            };
+                        }
+                        if name == "dx.op.tertiary.f32"
+                            && depth > 0
+                            && let Some(op) = args.first().and_then(|&a| self.int_value(a))
+                            && op == 46
+                        {
+                            return args[1..]
+                                .iter()
+                                .any(|&x| self.may_be_nonfinite_f32(x, depth - 1));
+                        }
+                        return false;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if depth > 0 => {
+                        let (a, b) = (*a, *b);
+                        return self.may_be_nonfinite_f32(a, depth - 1)
+                            || self.may_be_nonfinite_f32(b, depth - 1);
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        let (t, f) = (*t, *f);
+                        return self.may_be_nonfinite_f32(t, depth - 1)
+                            || self.may_be_nonfinite_f32(f, depth - 1);
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
         }
     }
 
@@ -674,6 +778,64 @@ impl Module {
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    /// Moves the last instruction of `block`'s body to index `0` so it
+    /// dominates every instruction already emitted into `block`.
+    pub(crate) fn move_last_to_front(&mut self, block: usize) {
+        let body = &mut self.blocks[block].body;
+        if let Some(last) = body.pop() {
+            body.insert(0, last);
+        }
+    }
+
+    /// Takes the phis, body instructions and terminator of entry block `0`,
+    /// retargets any phi incoming references from `0` to `to`, and retargets
+    /// any branch targeting `0` to `to`.
+    pub(crate) fn take_entry_with_phis(&mut self, to: usize) -> (Vec<u32>, Vec<u32>, Option<Term>) {
+        let phis = std::mem::take(&mut self.blocks[0].phis);
+        let body = std::mem::take(&mut self.blocks[0].body);
+        let mut term = self.blocks[0].term.take();
+        let retarget_term = |t: &mut Option<Term>| match t {
+            Some(Term::Br(dst)) if *dst == 0 => *dst = to,
+            Some(Term::CondBr(_, t_bb, f_bb)) => {
+                if *t_bb == 0 {
+                    *t_bb = to;
+                }
+                if *f_bb == 0 {
+                    *f_bb = to;
+                }
+            }
+            _ => {}
+        };
+        retarget_term(&mut term);
+        for blk in &mut self.blocks[1..] {
+            retarget_term(&mut blk.term);
+        }
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for (_, blk) in inc {
+                    if *blk == 0 {
+                        *blk = to;
+                    }
+                }
+            }
+        }
+        (phis, body, term)
+    }
+
+    /// Appends `phis`, `body` instructions and sets `term` on `block`.
+    pub(crate) fn append_block_with_phis(
+        &mut self,
+        block: usize,
+        phis: Vec<u32>,
+        body: Vec<u32>,
+        term: Option<Term>,
+    ) {
+        debug_assert!(self.blocks[block].term.is_none());
+        self.blocks[block].phis.extend(phis);
+        self.blocks[block].body.extend(body);
+        self.blocks[block].term = term;
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -952,6 +1114,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),

@@ -44,6 +44,8 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Flush LLVM `.profraw` before `TerminateProcess` (use only with `-C profile-generate`).
+pgo-flush = ["larp-hle/pgo-flush"]
 
 [lints]
 workspace = true

@@ -105,6 +105,22 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
+/// budget under 10 GiB) are tagged [`Priority::Critical`], as the committed
+/// render targets and depth buffers they stand for are
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+/// `LARP_RESIDENCY_PRIORITY` on). Prevents WDDM evicting the 512 MiB alias
+/// pool off 8 GB GPUs under pressure (upstream #4650).
+#[inline]
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
+        on
+    })
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.

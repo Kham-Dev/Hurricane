@@ -894,6 +894,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -907,7 +908,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }

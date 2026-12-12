@@ -61,6 +61,47 @@ const STAGES: [(&str, ShaderKind); 4] = [
     ("mesh", ShaderKind::Mesh),
 ];
 
+/// Non-upstream hand-written graphics-stage replacements that read root CBV `b0`
+/// at constant rows, bypassing upstream `larpcity/larp#2811` (`USER_ZERO` dynamic
+/// row offset on NVIDIA graphics stages) and missing quad-mask variants.
+/// Skipped in both [`folder_identity`] and [`read`] so the translator's #2811-safe
+/// DXIL runs instead even if stale `.dxil` files remain in `bin/shader-replace`.
+const RETIRED_GRAPHICS: [&str; 19] = [
+    // 6 mesh shaders
+    "5bd95fdec765c0d6.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "adc5c689b0552cc2.mesh",
+    "b7a81f5b96f4ca93.mesh",
+    "f841ad74ec6e7367.mesh",
+    // 8 pixel shaders (upstream `7c649c422f6208e4.pixel` and `c3f65a5eb6b8cbb3.pixel` stay active)
+    "1cd9bc634417a981.pixel",
+    "2d0cace65bc05bb2.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af1f70920f1.pixel",
+    "456f02b52910aabc.pixel",
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "78a7a69c077ecfdc.pixel",
+    // 5 vertex shaders
+    "1d7b30217b395cd8.vertex",
+    "23f70fe3863757dc.vertex",
+    "25ebc92075b62822.vertex",
+    "72c739b61097456d.vertex",
+    "e732a8b4bea4c0dd.vertex",
+];
+
+/// Whether `name` (file name with `.dxil`, `.views`, or `.interface` suffix)
+/// belongs to [`RETIRED_GRAPHICS`].
+fn is_retired(name: &str) -> bool {
+    let stem = name
+        .strip_suffix(".dxil")
+        .or_else(|| name.strip_suffix(".views"))
+        .or_else(|| name.strip_suffix(".interface"))
+        .unwrap_or(name);
+    RETIRED_GRAPHICS.contains(&stem)
+}
+
 /// The layer's name of a translated program's stage.
 pub fn stage_name(stage: HwStage) -> Option<&'static str> {
     match stage {
@@ -223,8 +264,12 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
             part(format!("{sub}: none").as_bytes());
             continue;
         };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        let mut names: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name())
+            .filter(|n| !n.to_str().is_some_and(is_retired))
+            .collect();
         names.sort();
         part(format!("{sub}: {}", names.len()).as_bytes());
         for name in names {
@@ -426,6 +471,23 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    let mut retired = 0u64;
+    paths.retain(|p| {
+        if p.file_name().and_then(|n| n.to_str()).is_some_and(is_retired) {
+            retired += 1;
+            false
+        } else {
+            true
+        }
+    });
+    static RETIRED_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !RETIRED_HB.load(Relaxed) && !RETIRED_HB.swap(true, Relaxed) {
+        tracing::info!(
+            retired_count = RETIRED_GRAPHICS.len(),
+            skipped_on_disk = retired,
+            "shader replacements: #2811 graphics-stage retirement filter active"
+        );
+    }
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -502,6 +564,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
+        retired,
         "shader replacements: folder read"
     );
     if let Some(why) = nothing_usable(files.len(), &names) {
@@ -1042,7 +1105,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1055,6 +1118,23 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Translated shaders read table-entry shifts inline from bits 28..29 of
+    // `SLOT_TABLES` and may omit `t<SLOT_SHIFTS>`; precompiled HLSL
+    // replacements still bind `t<SLOT_SHIFTS>`, so grant it when the program
+    // uses table lists or heap strides.
+    let wants_shifts = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && !b.structure
+            && b.space == ROOT_CBV_SPACE
+            && b.lower <= u32::from(SLOT_SHIFTS)
+            && u32::from(SLOT_SHIFTS) <= b.upper
+    });
+    if wants_shifts
+        && !with.root_srvs.contains(&SLOT_SHIFTS)
+        && (with.root_srvs.contains(&SLOT_TABLES) || with.root_srvs.contains(&SLOT_STRIDES))
+    {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1466,5 +1546,43 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+
+    #[test]
+    fn retired_graphics_replacements_are_skipped_without_affecting_upstream_pixels_or_compute() {
+        use super::{RETIRED_GRAPHICS, folder_identity, is_retired, read};
+        assert_eq!(RETIRED_GRAPHICS.len(), 19);
+        for stem in RETIRED_GRAPHICS {
+            assert!(is_retired(&format!("{stem}.dxil")), "{stem}.dxil should be retired");
+            assert!(is_retired(&format!("{stem}.views")), "{stem}.views should be retired");
+            assert!(is_retired(&format!("{stem}.interface")), "{stem}.interface should be retired");
+        }
+        // Upstream pixel replacements and compute replacements must remain active.
+        assert!(!is_retired("7c649c422f6208e4.pixel.dxil"));
+        assert!(!is_retired("c3f65a5eb6b8cbb3.pixel.dxil"));
+        assert!(!is_retired("002e93a6cc2aa355.compute.dxil"));
+
+        let dir_clean = std::env::temp_dir().join(format!("larp-retired-clean-{}", std::process::id()));
+        let dir_stale = std::env::temp_dir().join(format!("larp-retired-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_clean);
+        let _ = std::fs::remove_dir_all(&dir_stale);
+        std::fs::create_dir_all(&dir_clean).unwrap();
+        std::fs::create_dir_all(&dir_stale).unwrap();
+        std::fs::write(dir_stale.join("adc5c689b0552cc2.mesh.dxil"), b"not-dxil").unwrap();
+        std::fs::write(dir_stale.join("64ea0f3428db6a24.pixel.dxil"), b"not-dxil").unwrap();
+        std::fs::write(dir_stale.join("e732a8b4bea4c0dd.vertex.dxil"), b"not-dxil").unwrap();
+
+        // Retired files are skipped silently (zero refused warnings, zero loaded).
+        let files = read(&dir_stale).expect("readable folder");
+        assert!(files.is_empty());
+        // Adding/removing retired files inside the same folder preserves folder_identity.
+        let id_with_retired = folder_identity(&dir_stale);
+        std::fs::remove_file(dir_stale.join("adc5c689b0552cc2.mesh.dxil")).unwrap();
+        std::fs::remove_file(dir_stale.join("64ea0f3428db6a24.pixel.dxil")).unwrap();
+        std::fs::remove_file(dir_stale.join("e732a8b4bea4c0dd.vertex.dxil")).unwrap();
+        assert_eq!(id_with_retired, folder_identity(&dir_stale));
+
+        let _ = std::fs::remove_dir_all(&dir_clean);
+        let _ = std::fs::remove_dir_all(&dir_stale);
     }
 }

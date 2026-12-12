@@ -23,7 +23,7 @@
 //! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::core::Interface;
 
@@ -52,6 +52,21 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: selects a specific AMD FidelityFX
+/// provider by its `version_id` from [`versions`]. AMD runtime only.
+pub const OVERRIDE_VERSION: u64 = 5;
+
+/// `ffxOverrideVersion` (`ffx_api.h`): optional chained header passed to
+/// `ffxCreateContext` to pin an AMD FidelityFX provider version.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<OverrideVersion>() == 24);
+};
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -269,10 +284,25 @@ impl Library {
 }
 
 static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+/// Serializes FidelityFX context creation and destruction across threads
+/// (title frame reset, host retirement `larp-land`, and `dlssfg` pacer) so
+/// non-thread-safe AMD/DittoSR DLLs never run `ffxDestroyContext` concurrently
+/// with `ffxCreateContext`.
+pub(crate) fn lifecycle_lock() -> MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
+}
+
+/// Whether the host device is removed. FidelityFX is not called once removed
+/// to prevent null-pointer access violations inside the FFX DLL.
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
@@ -392,15 +422,16 @@ fn load(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
     let path = library_path(library)?;
+    let safe_path = larp_core::logging::redact_path(std::path::Path::new(&path));
     if !std::path::Path::new(&path).is_file() {
-        return Err(format!("no {path}"));
+        return Err(format!("no {safe_path}"));
     }
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
+        return Err(format!("{safe_path} could not be loaded"));
     }
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (
@@ -429,10 +460,10 @@ fn load(library: Library) -> Result<String, String> {
     match library {
         Library::Amd => {
             let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+            Ok(format!("FidelityFX loader {safe_path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
         }
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+        Library::Ditto => Ok(format!("DittoSR {safe_path}; upscaler versions {upscaler}")),
     }
 }

@@ -227,7 +227,7 @@ pub fn load_mfg() {
             path = %proxy.display(),
             "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
         );
-        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", larp_core::logging::redact_path(&proxy));
         warn_ampere_external_unlocker_dlss();
         return;
     }
@@ -252,7 +252,7 @@ pub fn load_mfg() {
                 );
             }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", larp_core::logging::redact_path(&dll));
             warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
@@ -397,7 +397,7 @@ pub fn load_mods() {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-            eprintln!("Mod {name} loaded ({}).", dll.display());
+            eprintln!("Mod {name} loaded ({}).", larp_core::logging::redact_path(&dll));
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);

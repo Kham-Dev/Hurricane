@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub(crate) mod loading_bg;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -144,15 +145,17 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), and the
+/// bottom-left ESC pause menu dock ([`show_pause_dock`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    PauseDock = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::PauseDock];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +176,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -219,12 +222,24 @@ pub fn hide() {
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
+    CORNER_FORCE_TOP_RIGHT.store(false, Ordering::Release);
     put_content(Place::Corner, Content::Painted(painter));
 }
 
+/// Shows in the top-right corner, from the next present on, the picture `painter` paints
+/// (used by the compact 2nd F9 telemetry card).
+pub(crate) fn show_painted_top_right(painter: Painter) {
+    CORNER_FORCE_TOP_RIGHT.store(true, Ordering::Release);
+    put_content(Place::Corner, Content::Painted(painter));
+}
+
+static CORNER_FORCE_TOP_RIGHT: AtomicBool = AtomicBool::new(false);
+
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
+    CORNER_FORCE_TOP_RIGHT.store(false, Ordering::Release);
     put(Place::Corner, panel);
 }
 
@@ -235,8 +250,20 @@ pub(crate) fn hide_corner() {
 
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
+}
+
+/// Shows in the middle of the top, from the next present on, the picture
+/// `painter` paints (blended over the output when the blend pass is ready).
+pub(crate) fn show_painted_at_top(painter: Painter) {
+    put_content(Place::Top, Content::Painted(painter));
+}
+
+/// Shows the Studio-styled startup pipeline progress card at the top.
+pub(crate) fn show_pipeline_progress(title: String, made: u64, of: u64) {
+    show_painted_at_top(painted::progress::painter(title, made, of));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -244,9 +271,42 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Whether a panel is to be drawn.
+/// Cached visual state of the ESC pause-menu `HURRICANE SETTINGS` dock:
+/// `0` = hidden, otherwise `1 | ((hovered as u8) << 1) | ((pad as u8) << 2)`.
+static PAUSE_DOCK_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Shows the Studio-styled `HURRICANE SETTINGS` dock button while the native ESC
+/// pause menu is open. No-op when `(shown, hovered, pad)` did not change.
+pub fn show_pause_dock(hovered: bool, pad: bool) {
+    let want = 1u8 | (u8::from(hovered) << 1) | (u8::from(pad) << 2);
+    if PAUSE_DOCK_STATE.swap(want, Ordering::AcqRel) == want {
+        return;
+    }
+    put_content(Place::PauseDock, Content::Painted(painted::pause_dock::painter(hovered, pad)));
+}
+
+/// Hides the ESC pause-menu `HURRICANE SETTINGS` dock button.
+pub fn hide_pause_dock() {
+    if PAUSE_DOCK_STATE.swap(0, Ordering::AcqRel) == 0 {
+        return;
+    }
+    take_away(Place::PauseDock);
+}
+
+/// Whether the ESC pause-menu `HURRICANE SETTINGS` dock button is currently shown.
+pub fn pause_dock_visible() -> bool {
+    PAUSE_DOCK_STATE.load(Ordering::Acquire) != 0
+}
+
+/// Whether client pixel `(x, y)` hits the ESC pause-menu `HURRICANE SETTINGS`
+/// dock button for a surface of `width` x `height`.
+pub fn pause_dock_contains(x: i32, y: i32, width: u32, height: u32) -> bool {
+    painted::pause_dock::contains(x, y, width, height)
+}
+
+/// Whether a panel (or the startup animated loading backdrop) is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || loading_bg::active()
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -945,7 +1005,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -971,11 +1031,29 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        // Composite the animated startup loading backdrop FIRST (after all title
+        // planes, before our overlay panels) so no game plane can overwrite it
+        // while Hurricane progress / F9 / F10 always draw crisply on top.
+        if super::loading_bg::active()
+            && let Some(bg) = super::loading_bg::composite_back(host, list, back, format, width, height)
+        {
+            buffers.extend(bg);
+        }
+        let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+        buffers.extend(
+            PLACES
+                .iter()
+                .filter(|&&place| {
+                    // Suppress the top pipeline progress banner and ESC pause dock while
+                    // the fullscreen F10 Settings menu is open so nothing overlaps the tab bar.
+                    if menu_open && matches!(place, Place::Top | Place::PauseDock) {
+                        return false;
+                    }
+                    SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)
+                })
+                .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place)),
+        );
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -1006,7 +1084,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::PauseDock => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1071,6 +1149,8 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::PauseDock => super::painted::pause_dock::rect(width, height)
+                .map_or((inset, height.saturating_sub(f.Height + inset)), |(rx, ry, _, _)| (rx, ry)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1108,8 +1188,20 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Corner => {
+                let margin = (14 * height).div_ceil(941);
+                if super::CORNER_FORCE_TOP_RIGHT.load(std::sync::atomic::Ordering::Acquire) {
+                    super::panels::place_sides((f.Width, f.Height), (width, height), margin, true, false)
+                } else {
+                    super::panels::place((f.Width, f.Height), (width, height), margin)
+                }
+            }
+            Place::Top => ((width - f.Width) / 2, (26 * height).div_ceil(1080).min(height.saturating_sub(f.Height))),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::PauseDock => super::painted::pause_dock::rect(width, height)
+                .map_or((0, height.saturating_sub(f.Height)), |(rx, ry, _, _)| {
+                    (rx.min(width.saturating_sub(f.Width)), ry.min(height.saturating_sub(f.Height)))
+                }),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

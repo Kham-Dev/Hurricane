@@ -150,6 +150,17 @@ pub fn set(key: &str, value: &str) -> bool {
 /// `margin` from its edges (at the edge where it does not fit).
 pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
     let (right, bottom) = sides();
+    place_sides((w, h), (width, height), margin, right, bottom)
+}
+
+/// Same as [`place`], with explicit `(right, bottom)` corner selection.
+pub(crate) fn place_sides(
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    margin: u32,
+    right: bool,
+    bottom: bool,
+) -> (u32, u32) {
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };

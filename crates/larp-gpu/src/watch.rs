@@ -17,7 +17,7 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -30,8 +30,18 @@ const KERNEL_PAGE: usize = 4096;
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
-    /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    /// Page number → `(last_any_asking, last_coarse_only_asking)`.
+    /// Coarse callers (`writes`, `ask_kernel`, `wrote`) advance both fields;
+    /// 4 KiB direct queries (`ask_direct_4k`, `direct_dirty_4k`) advance only
+    /// `.0` and record exact 4 KiB pages in `written_4k`.
+    written: BTreeMap<usize, (u64, u64)>,
+    /// Exact 4 KiB kernel page number → last asking that found it dirty on the
+    /// direct write-watch path (`ask_direct_4k` / `direct_dirty_4k`).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    written_4k: BTreeMap<usize, u64>,
+    /// Askings at or below this watermark may have been pruned from `written_4k`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    floor_4k: u64,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -43,16 +53,80 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// 64 KiB page boundaries where a previous multi-piece `GetWriteWatch`
+    /// cluster failed across separate `VirtualAlloc` reservations (or a gap
+    /// holding non-watched memory). Splitting clusters at these cuts is 100%
+    /// conservative (every piece is still queried) while eliminating repeated
+    /// failing kernel syscalls and recursive halving on every submission.
+    bridge_cuts: BTreeSet<usize>,
+    /// 4 KiB page boundaries where `ask_direct_4k` failed to bridge separate
+    /// reservations.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    bridge_cuts_4k: BTreeSet<usize>,
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    written_4k: BTreeMap::new(),
+    floor_4k: 0,
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    bridge_cuts: BTreeSet::new(),
+    bridge_cuts_4k: BTreeSet::new(),
 });
+
+thread_local! {
+    /// Per-thread batched 4 KiB ranges queried by [`ask_direct_4k`] and the
+    /// asking number they stand for. Kept thread-local so [`ask_direct_4k_end`]
+    /// is 100% lock-free and [`direct_dirty_4k`] avoids `JOURNAL.read()` on
+    /// threads that did not call [`ask_direct_4k`].
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    static AHEAD_4K: std::cell::RefCell<(u64, Vec<(usize, usize)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Cap on cached cross-reservation split boundaries.
+const MAX_BRIDGE_CUTS: usize = 512;
+
+/// Per-window `ask_once` / `ask_direct_4k` kernel query telemetry:
+/// `[0] = ask_once ok calls`, `[1] = ask_once failed calls`,
+/// `[2] = ask_once bridge cuts avoided`, `[3] = ask_direct_4k bridge cuts avoided`.
+static ASK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn take_ask_once_stats() -> [u64; 4] {
+    std::array::from_fn(|i| ASK_STATS[i].swap(0, Ordering::Relaxed))
+}
+
+#[inline]
+fn has_bridge_cut(cuts: &BTreeSet<usize>, prev_end: usize, next_start: usize) -> bool {
+    !cuts.is_empty() && cuts.range(prev_end..=next_start).next().is_some()
+}
+
+/// Deduplicates and merges *strictly overlapping* sorted page spans `(first, last)`
+/// in place. Merely touching spans (`f == prev.1`) are kept separate because
+/// Windows `VirtualAlloc` frequently places two distinct `MEM_WRITE_WATCH`
+/// reservations back-to-back, and `ask_run` / `ask_direct_run_4k` must be able
+/// to split across their boundary and record it in `bridge_cuts`.
+fn merge_sorted_pieces(pieces: &mut Vec<(usize, usize)>) {
+    if pieces.len() <= 1 {
+        return;
+    }
+    pieces.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..pieces.len() {
+        let (f, l) = pieces[r];
+        if f < pieces[w].1 {
+            pieces[w].1 = pieces[w].1.max(l);
+        } else {
+            w += 1;
+            pieces[w] = (f, l);
+        }
+    }
+    pieces.truncate(w + 1);
+}
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
@@ -100,7 +174,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if pieces.len() < 2 {
         return;
     }
-    pieces.sort_unstable();
+    merge_sorted_pieces(&mut pieces);
+    if pieces.len() < 2 {
+        return;
+    }
     let mut j = journal_write();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
@@ -120,10 +197,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
+            if has_bridge_cut(&j.bridge_cuts, last, pieces[k].0) {
+                ASK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(j, &pieces[i..k]);
+        ask_run(j, &pieces[i..k], false);
         i = k;
     }
     #[cfg(feature = "diagnostics")]
@@ -157,6 +238,7 @@ fn normalize_ahead(ahead: &mut Vec<(usize, usize)>) {
 /// Inserts `[first, last)` into an already-normalized (sorted, disjoint,
 /// non-adjacent) `ahead` vector, merging any overlapping or adjacent runs in
 /// place so `ahead_covers` remains valid immediately after every insert.
+#[cfg(test)]
 fn insert_ahead_run(ahead: &mut Vec<(usize, usize)>, mut first: usize, mut last: usize) {
     if first >= last {
         return;
@@ -192,6 +274,7 @@ fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 /// so later ranges covered by the union of earlier asks in the same batch do
 /// not trigger redundant kernel calls. Returns the raw `(first, last)` page
 /// pairs passed to `ask` for `calls::covering` diagnostics.
+#[cfg(test)]
 fn ask_once_uncovered(
     ahead: &mut Vec<(usize, usize)>,
     ranges: &[(usize, usize)],
@@ -273,41 +356,70 @@ pub(crate) fn ask_ahead_done() {
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
-    ask_once_end();
-    ask_ahead(ranges);
+    if ranges.is_empty() {
+        ask_once_end();
+        return;
+    }
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        ask_once_end();
+        return;
+    }
+    // Acquire GUARDS once for the entire submission to drop known views before
+    // clustering or taking JOURNAL.write().
+    {
+        let g = guards();
+        let before = pieces.len();
+        pieces.retain(|p| !known_view(&g, p.0));
+        for _ in pieces.len()..before {
+            crate::vmcalls::spared();
+        }
+    }
+    if pieces.is_empty() {
+        ask_once_end();
+        return;
+    }
+    merge_sorted_pieces(&mut pieces);
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
-    }
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    let mut ahead = std::mem::take(&mut j.ahead);
-    let added = ask_once_uncovered(
-        &mut ahead,
-        ranges,
-        |first| {
-            if known_view(&guards(), first) {
-                crate::vmcalls::spared();
-                true
-            } else {
-                false
+    j.kept = false;
+    KEPT.store(false, Ordering::Release);
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    j.ahead.clear();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            if has_bridge_cut(&j.bridge_cuts, last, pieces[k].0) {
+                ASK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                static CUT_HB: AtomicBool = AtomicBool::new(false);
+                if !CUT_HB.load(Ordering::Relaxed) && !CUT_HB.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        cuts = j.bridge_cuts.len(),
+                        "write watch: single-pass ask_once + bridge_cuts reservation split cache active"
+                    );
+                }
+                break;
             }
-        },
-        |first, last| ask_kernel(j, first, last),
-    );
-    j.ahead = ahead;
-    #[cfg(feature = "diagnostics")]
-    if !added.is_empty() {
-        calls::covering(&added, ranges);
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        ask_run(j, &pieces[i..k], true);
+        i = k;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = added;
+    #[cfg(feature = "diagnostics")]
+    calls::covering(&j.ahead, ranges);
+    normalize_ahead(&mut j.ahead);
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
 }
@@ -341,26 +453,35 @@ pub(crate) fn wrote(at: usize, len: usize) {
     let now = j.asked;
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        j.written.insert(page, (now, now));
     }
 }
 
-/// One kernel asking for `pieces` (page ranges in order); by halves if it
-/// fails, as a run across two reservations or into memory that is not
-/// write-watched does. A piece alone is left to [`writes`].
-fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
-    if pieces.len() < 2 {
-        return;
+/// One kernel asking for `pieces` (sorted, disjoint page ranges); by halves if
+/// it fails across two reservations or non-write-watched memory, recording the
+/// failed boundary in `j.bridge_cuts` so subsequent submissions cluster cleanly
+/// per reservation without repeating failing kernel calls.
+fn ask_run(j: &mut Journal, pieces: &[(usize, usize)], allow_single: bool) -> bool {
+    if pieces.is_empty() || (!allow_single && pieces.len() < 2) {
+        return false;
     }
     let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    let last = pieces[pieces.len() - 1].1;
     if ask_kernel(j, first, last) {
         j.ahead.push((first, last));
-        return;
+        return true;
     }
-    let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(j, a);
-    ask_run(j, b);
+    if pieces.len() == 1 {
+        return false;
+    }
+    let mid = pieces.len() / 2;
+    let (a, b) = pieces.split_at(mid);
+    let left_ok = ask_run(j, a, allow_single);
+    let right_ok = ask_run(j, b, allow_single);
+    if (left_ok || right_ok) && j.bridge_cuts.len() < MAX_BRIDGE_CUTS {
+        j.bridge_cuts.insert(b[0].0);
+    }
+    left_ok || right_ok
 }
 
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
@@ -392,8 +513,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
     if failed {
+        ASK_STATS[1].fetch_add(1, Ordering::Relaxed);
         return false;
     }
+    ASK_STATS[0].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -401,6 +524,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
     }
+    // Record dirty 64 KiB pages into `written` (advancing both `.0` and coarse
+    // `.1`) without flooding `written_4k` or bumping `floor_4k`: any overlapping
+    // `direct_dirty_4k` query still soundly observes coarse resets via Source A
+    // while `bufobj` 4 KiB tracking stays intact and free of BTreeMap thrash.
     let now = j.ahead_asked;
     let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
@@ -408,59 +535,340 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            written.insert(page, (now, now));
         }
     }
     true
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// What [`direct_dirty_4k`] reports for a direct-written buffer range since
+/// its last sync asking `since`:
+/// - `Unwatched`: memory is not `MEM_WRITE_WATCH` (or is a known physical view);
+///   no page-guard traps are installed.
+/// - `Full(now)`: caller must sync the whole range (first sync or journal pruned)
+///   and advance `watch_since` to `now`.
+/// - `Ranges(now, offsets)`: exact byte-offset ranges `(lo, hi)` relative to
+///   `start` covering every 4 KiB page modified since `since` (plus any 64 KiB
+///   page whose kernel bit was reset by a coarse `writes`/`ask_once` caller).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) enum Dirty4k {
+    Unwatched,
+    Full(u64),
+    Ranges(u64, Vec<(usize, usize)>),
+}
+
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const DIRECT_4K_GAP: usize = (8 << 20) / KERNEL_PAGE;
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const DIRECT_4K_MAX: usize = (256 << 20) / KERNEL_PAGE;
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const DIRECT_4K_PRUNE_CAP: usize = 65_536;
+
+/// Queries `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` over 4 KiB pages `[first, last)`
+/// without installing page guards, updating both `j.written_4k` (exact 4 KiB)
+/// and `j.written.0` (64 KiB shared journal for overlapping `Shadow::update`).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn ask_kernel_4k(j: &mut Journal, first: usize, last: usize, now: u64) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let mut count = last.saturating_sub(first);
+    if count == 0 {
+        return true;
+    }
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    // SAFETY: `j.found` holds at least `count` entries.
+    let failed = crate::vmcalls::timed(
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * KERNEL_PAGE) as *const _,
+                count * KERNEL_PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        },
+        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+    ) != 0;
+    if failed {
+        return false;
+    }
+    let Journal { found, written, written_4k, .. } = j;
+    let mut last_64k = usize::MAX;
+    for &at in &found[..count] {
+        written_4k.insert(at / KERNEL_PAGE, now);
+        let p64 = at / PAGE;
+        if p64 != last_64k {
+            last_64k = p64;
+            written
+                .entry(p64)
+                .and_modify(|e| e.0 = now)
+                .or_insert((now, 0));
+        }
+    }
+    true
+}
+
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn ask_direct_run_4k(
+    j: &mut Journal,
+    ahead_4k: &mut Vec<(usize, usize)>,
+    pieces: &[(usize, usize)],
+    now: u64,
+) -> bool {
+    if pieces.is_empty() {
+        return false;
+    }
+    let first = pieces[0].0;
+    let last = pieces[pieces.len() - 1].1;
+    if ask_kernel_4k(j, first, last, now) {
+        ahead_4k.push((first, last));
+        return true;
+    }
+    if pieces.len() == 1 {
+        return false;
+    }
+    let mid = pieces.len() / 2;
+    let (a, b) = pieces.split_at(mid);
+    let left_ok = ask_direct_run_4k(j, ahead_4k, a, now);
+    let right_ok = ask_direct_run_4k(j, ahead_4k, b, now);
+    if (left_ok || right_ok) && j.bridge_cuts_4k.len() < MAX_BRIDGE_CUTS {
+        j.bridge_cuts_4k.insert(b[0].0);
+    }
+    left_ok || right_ok
+}
+
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn prune_written_4k(j: &mut Journal, now: u64) {
+    if j.written_4k.len() > DIRECT_4K_PRUNE_CAP {
+        let cutoff = now.saturating_sub(1);
+        j.written_4k.retain(|_, ts| *ts > cutoff);
+        j.floor_4k = j.floor_4k.max(cutoff);
+    }
+}
+
+/// Batches `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` queries across `ranges`
+/// (`(start, end)` byte spans of direct `bufobj` uploads in `Host::submit`)
+/// into minimal contiguous clusters so every `direct_dirty_4k` call on this
+/// thread hits the journal with zero extra kernel calls until [`ask_direct_4k_end`].
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn ask_direct_4k(ranges: &[(usize, usize)]) {
+    AHEAD_4K.with(|cell| {
+        let mut local = cell.borrow_mut();
+        local.1.clear();
+    });
+    if ranges.is_empty() {
+        return;
+    }
+    static TLS_4K_HB: AtomicBool = AtomicBool::new(false);
+    if !TLS_4K_HB.load(Ordering::Relaxed) && !TLS_4K_HB.swap(true, Ordering::Relaxed) {
+        tracing::info!("write watch: thread-local ahead_4k + unwatched bufobj skip active");
+    }
+    let _zone = larp_tracy::zone!("write watch: direct 4k batch");
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / KERNEL_PAGE, end.div_ceil(KERNEL_PAGE)))
+        .collect();
+    {
+        let g = guards();
+        pieces.retain(|&(f4, _)| !known_view(&g, (f4 * KERNEL_PAGE) / PAGE));
+    }
+    if pieces.is_empty() {
+        return;
+    }
+    merge_sorted_pieces(&mut pieces);
+    let mut covered = Vec::with_capacity(pieces.len());
+    let now = {
+        let mut j = journal_write();
+        let j = &mut *j;
+        j.asked += 1;
+        let now = j.asked;
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + DIRECT_4K_GAP
+                && last.max(pieces[k].1) - first <= DIRECT_4K_MAX
+            {
+                if has_bridge_cut(&j.bridge_cuts_4k, last, pieces[k].0) {
+                    ASK_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    static CUT4_HB: AtomicBool = AtomicBool::new(false);
+                    if !CUT4_HB.load(Ordering::Relaxed) && !CUT4_HB.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            cuts = j.bridge_cuts_4k.len(),
+                            "write watch: direct 4 KiB bridge_cuts reservation split cache active"
+                        );
+                    }
+                    break;
+                }
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            ask_direct_run_4k(j, &mut covered, &pieces[i..k], now);
+            i = k;
+        }
+        prune_written_4k(j, now);
+        now
+    };
+    normalize_ahead(&mut covered);
+    AHEAD_4K.with(|cell| {
+        let mut local = cell.borrow_mut();
+        local.0 = now;
+        local.1 = covered;
+    });
+}
+
+/// Ends the calling thread's batched 4 KiB direct write-watch window (lock-free).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn ask_direct_4k_end() {
+    AHEAD_4K.with(|cell| {
+        cell.borrow_mut().1.clear();
+    });
+}
+
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn collect_dirty_4k_offsets(
+    j: &Journal,
+    start: usize,
+    end: usize,
+    since: u64,
+    now: u64,
+) -> Dirty4k {
+    if since == 0 || since <= j.floor_4k {
+        return Dirty4k::Full(now);
+    }
+    if now <= since {
+        return Dirty4k::Ranges(since, Vec::new());
+    }
+    let (f4, l4) = (start / KERNEL_PAGE, end.div_ceil(KERNEL_PAGE));
+    let (f64, l64) = (start / PAGE, end.div_ceil(PAGE));
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    // Source A: coarse 64 KiB resets from `writes`/`ask_once`/`wrote` since `since`.
+    for (&p64, &(_, coarse)) in j.written.range(f64..l64) {
+        if coarse > since {
+            let lo = (p64 * PAGE).max(start) - start;
+            let hi = ((p64 + 1) * PAGE).min(end) - start;
+            if lo < hi {
+                raw.push((lo, hi));
+            }
+        }
+    }
+    // Source B: exact 4 KiB dirty pages from direct queries since `since`.
+    for (&p4, &ts) in j.written_4k.range(f4..l4) {
+        if ts > since {
+            let lo = (p4 * KERNEL_PAGE).max(start) - start;
+            let hi = ((p4 + 1) * KERNEL_PAGE).min(end) - start;
+            if lo < hi {
+                raw.push((lo, hi));
+            }
+        }
+    }
+    if raw.len() > 1 {
+        raw.sort_unstable();
+        let mut w = 0usize;
+        for r in 1..raw.len() {
+            let (lo, hi) = raw[r];
+            if lo <= raw[w].1 {
+                raw[w].1 = raw[w].1.max(hi);
+            } else {
+                w += 1;
+                raw[w] = (lo, hi);
+            }
+        }
+        raw.truncate(w + 1);
+    }
+    Dirty4k::Ranges(now, raw)
+}
+
+/// Returns the byte-offset subranges of `[start, end)` modified since `since`
+/// using non-guarding 4 KiB `GetWriteWatch` queries (reusing `ask_direct_4k`
+/// when called on the batching thread).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn direct_dirty_4k(start: usize, end: usize, since: u64) -> Dirty4k {
+    if start >= end {
+        return Dirty4k::Ranges(since, Vec::new());
+    }
+    let (f4, l4) = (start / KERNEL_PAGE, end.div_ceil(KERNEL_PAGE));
+    let local_asked = AHEAD_4K.with(|cell| {
+        let local = cell.borrow();
+        (!local.1.is_empty() && ahead_covers(&local.1, f4, l4)).then_some(local.0)
+    });
+    if let Some(asked) = local_asked {
+        let j = journal_read();
+        return collect_dirty_4k_offsets(&j, start, end, since, asked);
+    }
+    if known_view(&guards(), start / PAGE) {
+        return Dirty4k::Unwatched;
+    }
+    let mut j = journal_write();
+    let j = &mut *j;
+    let now = j.asked + 1;
+    if !ask_kernel_4k(j, f4, l4, now) {
+        return Dirty4k::Unwatched;
+    }
+    j.asked = now;
+    prune_written_4k(j, now);
+    collect_dirty_4k_offsets(j, start, end, since, now)
+}
+
+#[inline]
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &(w, _))| pred(p, w)))
+}
+
+#[inline]
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if ahead_covers(&j.ahead, first, last) {
+        out.extend(j.written.range(first..last).map(|(&p, &(w, _))| (p, w)));
+        Some(j.ahead_asked)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation check of whether any page written in `[start, end)` matches
+/// `pred` when the submission's ahead asking covers the range. Returns `None`
+/// if the kernel would have to be asked.
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    asked_any_in(&j, first, last, pred)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// written since tracking began: fills `out` (cleared first) with
+/// `(page number, asking)` in page order and returns this asking's number,
+/// which is higher than any in the list but those the kernel just reported.
+/// `None` if the memory is neither write-watched nor view memory, which is
+/// guarded.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+            return Some(asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+        return Some(asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -517,19 +925,14 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            written.insert(page, (now, now));
         }
     }
     for page in guarded {
-        written.insert(page, now);
+        written.insert(page, (now, now));
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &(w, _))| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -2493,5 +2896,224 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn direct_4k_write_watch_tracks_pages_and_preserves_shared_journal() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        const LEN: usize = 2 * PAGE; // 128 KiB = 32 x 4 KiB pages
+        // SAFETY: allocates a standalone 128 KiB write-watched region owned by this test.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!ptr.is_null());
+        let start = ptr as usize;
+        let end = start + LEN;
+
+        // 1. Initial sync (since = 0) yields Full(ts) and clears dirty bits.
+        let since = match direct_dirty_4k(start, end, 0) {
+            Dirty4k::Full(ts) => ts,
+            Dirty4k::Unwatched => panic!("expected write-watched allocation"),
+            Dirty4k::Ranges(..) => panic!("since=0 must return Full"),
+        };
+
+        // 2. Clean batched query with zero writes returns empty ranges.
+        ask_direct_4k(&[(start, end)]);
+        let since = match direct_dirty_4k(start, end, since) {
+            Dirty4k::Ranges(ts, ranges) => {
+                assert!(ranges.is_empty(), "expected 0 dirty ranges, got {ranges:?}");
+                ts
+            }
+            _ => panic!("expected empty Dirty4k::Ranges"),
+        };
+        ask_direct_4k_end();
+
+        // 3. Touch 4 KiB page 3 and page 19 -> only those two 4 KiB pages reported.
+        unsafe {
+            ptr.add(3 * KERNEL_PAGE + 17).write_volatile(0xA5);
+            ptr.add(19 * KERNEL_PAGE + 512).write_volatile(0x5A);
+        }
+        ask_direct_4k(&[(start, end)]);
+        let since = match direct_dirty_4k(start, end, since) {
+            Dirty4k::Ranges(ts, ranges) => {
+                assert_eq!(
+                    ranges,
+                    vec![
+                        (3 * KERNEL_PAGE, 4 * KERNEL_PAGE),
+                        (19 * KERNEL_PAGE, 20 * KERNEL_PAGE),
+                    ]
+                );
+                ts
+            }
+            _ => panic!("expected 2 exact 4 KiB dirty ranges"),
+        };
+        ask_direct_4k_end();
+
+        // 4. Overlapping coarse `writes_into()` must STILL see 64 KiB page 0 and page 1 dirty from step 3!
+        let mut coarse_pages = Vec::new();
+        let coarse_ts = writes_into(start, end, &mut coarse_pages).expect("coarse writes");
+        assert!(coarse_pages.iter().any(|&(p, w)| p == start / PAGE && w >= since));
+        assert!(coarse_pages.iter().any(|&(p, w)| p == start / PAGE + 1 && w >= since));
+
+        // 5. Touch page 5, let coarse `writes_into()` reset the kernel bit, then verify `direct_dirty_4k` catches it via coarse journal!
+        unsafe {
+            ptr.add(5 * KERNEL_PAGE + 8).write_volatile(0x33);
+        }
+        let after_coarse = writes_into(start, end, &mut coarse_pages).expect("coarse writes 2");
+        assert!(after_coarse > coarse_ts);
+        match direct_dirty_4k(start, end, since) {
+            Dirty4k::Ranges(_, ranges) => {
+                assert!(
+                    ranges.iter().any(|&(lo, hi)| lo <= 5 * KERNEL_PAGE && hi >= 6 * KERNEL_PAGE),
+                    "coarse reset must still be caught by direct_dirty_4k, got {ranges:?}"
+                );
+            }
+            _ => panic!("expected Dirty4k::Ranges catching coarse reset"),
+        }
+
+        // 6. Regular heap memory returns Unwatched without installing guards.
+        let heap = vec![0u8; 8192];
+        assert!(matches!(
+            direct_dirty_4k(heap.as_ptr() as usize, heap.as_ptr() as usize + heap.len(), 0),
+            Dirty4k::Unwatched
+        ));
+
+        // SAFETY: releases the test's VirtualAlloc region.
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    #[test]
+    fn ask_once_caches_cross_reservation_bridge_cuts_and_preserves_4k_soundness() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 2 * PAGE;
+        // Reserve two distinct MEM_WRITE_WATCH regions that lie within AHEAD_GAP (8 MiB)
+        // of one another if Windows places them close, and always verify coarse 64 KiB
+        // overlap soundness plus zero floor_4k invalidation.
+        // SAFETY: reserves and commits write-watched test regions.
+        let p1 = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        let p2 = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!p1.is_null() && !p2.is_null());
+        let (s1, e1) = (p1 as usize, p1 as usize + len);
+        let (s2, e2) = (p2 as usize, p2 as usize + len);
+
+        // 1. Baseline 4 KiB sync on region 1.
+        ask_direct_4k(&[(s1, e1)]);
+        let since = match direct_dirty_4k(s1, e1, 0) {
+            Dirty4k::Full(ts) => ts,
+            _ => panic!("expected initial Full"),
+        };
+        ask_direct_4k_end();
+
+        // 2. Touch page 2 of block 0 in region 1 and page 0 of block 0 in region 2.
+        unsafe {
+            p1.add(2 * KERNEL_PAGE + 64).write_volatile(0x77);
+            p2.add(32).write_volatile(0x88);
+        }
+        let _ = take_ask_once_stats();
+        let floor_before = journal_read().floor_4k;
+        ask_once(&[(s1, e1), (s2, e2)]);
+        let stats1 = take_ask_once_stats();
+        assert!(stats1[0] >= 2, "both write-watched reservations must be queried");
+        assert!(asked_any(s1, e1, |_, _| true).is_some() && asked_any(s2, e2, |_, _| true).is_some());
+        ask_once_end();
+        assert_eq!(
+            journal_read().floor_4k,
+            floor_before,
+            "ask_once must never advance floor_4k or invalidate bufobj watermarks"
+        );
+
+        // 3. Overlapping direct_dirty_4k still soundly catches the coarse 64 KiB reset from ask_once.
+        ask_direct_4k(&[(s1, e1)]);
+        match direct_dirty_4k(s1, e1, since) {
+            Dirty4k::Ranges(_, ranges) => {
+                assert!(
+                    ranges.iter().any(|&(lo, hi)| lo <= 2 * KERNEL_PAGE && hi >= 3 * KERNEL_PAGE),
+                    "overlapping direct_dirty_4k must observe ask_once coarse reset, got {ranges:?}"
+                );
+            }
+            _ => panic!("expected Dirty4k::Ranges catching coarse reset"),
+        }
+        ask_direct_4k_end();
+
+        // 4. If the two reservations were within AHEAD_GAP, a second ask_once must incur
+        //    ZERO failed GetWriteWatch calls because bridge_cuts split them up front.
+        let (lo, hi) = if s1 < s2 { ((s1, e1), (s2, e2)) } else { ((s2, e2), (s1, e1)) };
+        let gap_pages = (hi.0 / PAGE).saturating_sub(lo.1.div_ceil(PAGE));
+        if gap_pages <= AHEAD_GAP {
+            let _ = take_ask_once_stats();
+            ask_once(&[lo, hi]);
+            let stats2 = take_ask_once_stats();
+            ask_once_end();
+            assert_eq!(stats2[1], 0, "second ask_once must avoid cross-reservation failure via bridge_cuts");
+            assert!(stats2[2] >= 1, "expected bridge_cuts split counter to increment");
+        }
+
+        // SAFETY: releases the test VirtualAlloc regions.
+        unsafe {
+            VirtualFree(p1.cast(), 0, MEM_RELEASE);
+            VirtualFree(p2.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
+        let mut j = Journal {
+            asked: 42,
+            written: BTreeMap::new(),
+            written_4k: BTreeMap::new(),
+            floor_4k: 0,
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 42,
+            bridge_cuts: BTreeSet::new(),
+            bridge_cuts_4k: BTreeSet::new(),
+            kept: false,
+        };
+        j.written.insert(12, (39, 39));
+        j.written.insert(15, (42, 42));
+        j.written.insert(35, (41, 41));
+
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert!(out.is_empty());
+
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
+
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        assert_eq!(out, vec![(12, 39), (15, 42)]);
+        out.clear();
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(out, vec![(35, 41)]);
+        assert_eq!(out.capacity(), cap_before);
     }
 }

@@ -1,3 +1,12 @@
 /target
+/target-*
+/pgo-data
+/pgo-data-*
 **/*.rs.bk
+**/*.profraw
+**/*.profdata
+/*.zip
+/*.log
+/loading
+
 

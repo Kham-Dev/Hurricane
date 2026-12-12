@@ -946,6 +946,9 @@ pub(super) fn rumble_report_with_lightbar(
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
         48
+    } else if pad == Sony::DualSense {
+        // `common = 1` + left trigger effect writes `r[common + 21..common + 32]` (`22..33`).
+        33
     } else {
         32
     };
@@ -2358,6 +2361,11 @@ mod tests {
         assert_eq!(r[1], 0x03 | 0x04 | 0x08);
         assert_eq!(&r[11..22], &triggers.right);
         assert_eq!(&r[22..33], &triggers.left);
+
+        // Short USB output length (e.g. 32 or 0) must still size the DualSense buffer to at least 33 bytes.
+        let r_short = rumble_report(Sony::DualSense, false, 32, 0, 0, triggers);
+        assert!(r_short.len() >= 33);
+        assert_eq!(&r_short[22..33], &triggers.left);
 
         // Bluetooth moves the shared part three bytes in, so the effects do
         // too.

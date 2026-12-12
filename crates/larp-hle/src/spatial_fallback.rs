@@ -7,7 +7,7 @@
 //! completely silent.
 //!
 //! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return (zero overhead and zero behavior change on working
+//! on non-zero return, with one log line (no behavior change on working
 //! setups).
 //!
 //! Failure path (`ret == 0`):
@@ -27,6 +27,7 @@
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
@@ -170,6 +171,25 @@ where
     ret
 }
 
+/// Parses `LARP_AUDIO_FORCE_STEREO` value (`1`/`true`/`on`/`yes` => `true`).
+pub fn parse_force_stereo_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// Returns `true` when `LARP_AUDIO_FORCE_STEREO` is enabled in the environment.
+fn force_stereo_env_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("LARP_AUDIO_FORCE_STEREO").ok();
+        parse_force_stereo_env(val.as_deref())
+    })
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -185,10 +205,44 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
-    // Fast path (99% of users): run the title's initializer untouched.
+    // Optional user override (`LARP_AUDIO_FORCE_STEREO=1`): set the title's own
+    // `force_stereo` flag (`title+0x9AE_A534`) before `orig` runs so `0x1E7_F580`
+    // forces 2-channel stereo (`nChannels = 2`, output mode `0`, surround off)
+    // instead of multi-object surround/spatial output on USB DACs/interfaces.
+    let forced_by_env = force_stereo_env_enabled();
+    let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
+    if forced_by_env && !force_stereo_ptr.is_null() {
+        // SAFETY: `FORCE_STEREO_ADDR` is the title's writable `u8` flag verified
+        // from `game_scarlett_master.exe` disassembly at `0x1E7_F739` / `0x1E7_F760`.
+        unsafe { force_stereo_ptr.write_volatile(1) };
+    }
+
+    // Fast path (99% of users): run the title's initializer untouched (or with
+    // `force_stereo = 1` when `LARP_AUDIO_FORCE_STEREO=1` is set).
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
+        // Said each time (the start, and each change of playback device): a
+        // report of missing sounds otherwise cannot tell this path from the
+        // fallback below (#3794).
+        // SAFETY: the title's own flag byte in its mapped image, or null.
+        let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
+        if forced_by_env {
+            tracing::info!(
+                headphones,
+                device_changed,
+                force_stereo = ?force_stereo,
+                forced_by_env = true,
+                "audio: LARP_AUDIO_FORCE_STEREO=1 forced 2-channel stereo output on the default endpoint (no fallback)"
+            );
+        } else {
+            tracing::info!(
+                headphones,
+                device_changed,
+                force_stereo = ?force_stereo,
+                "audio: the title set up its spatial output on the default endpoint (no fallback)"
+            );
+        }
         return ret;
     }
 
@@ -690,5 +744,19 @@ mod tests {
         assert!(step.contains("unavailable"));
         assert!(SpatialStep::PostFormatStage { format_count: 4 }.ready());
         assert!(!SpatialStep::EmptyFormats.ready());
+    }
+
+    #[test]
+    fn parse_force_stereo_env_handles_truthy_and_falsy_values() {
+        assert!(parse_force_stereo_env(Some("1")));
+        assert!(parse_force_stereo_env(Some("true")));
+        assert!(parse_force_stereo_env(Some("TRUE")));
+        assert!(parse_force_stereo_env(Some(" on ")));
+        assert!(parse_force_stereo_env(Some("yes")));
+        assert!(!parse_force_stereo_env(Some("0")));
+        assert!(!parse_force_stereo_env(Some("false")));
+        assert!(!parse_force_stereo_env(Some("off")));
+        assert!(!parse_force_stereo_env(Some("")));
+        assert!(!parse_force_stereo_env(None));
     }
 }

@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,50 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Parses `LARP_COMPUTE_QUEUE` (default `direct` uses the stable single-style
+/// `DIRECT` queue; opt-in `compute` / `async` / `1` uses hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`).
+fn parse_compute_async(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("compute" | "async" | "1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether host queue [`COMPUTE`] runs on a real hardware D3D12 Async Compute
+/// queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) instead of a serialized second
+/// `DIRECT` queue.
+pub(crate) fn compute_is_async() -> bool {
+    static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASYNC.get_or_init(|| {
+        let on = parse_compute_async(std::env::var("LARP_COMPUTE_QUEUE").ok().as_deref());
+        tracing::info!(
+            real_async_compute = on,
+            queue_type = if on { "COMPUTE" } else { "DIRECT" },
+            "host queues (v56): compute queue command list type selected (LARP_COMPUTE_QUEUE)"
+        );
+        on
+    })
+}
+
+/// The D3D12 command list / queue type of host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if compute_is_async() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// Allocator kind (`crate::allocators`) for a host command list targeting
+/// host queue `queue` (`GRAPHICS` or `COMPUTE`).
+pub(crate) fn allocator_kind(queue: usize) -> usize {
+    if queue == COMPUTE && compute_is_async() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -287,13 +325,11 @@ pub(crate) fn settled() {
 /// other touches, one writing a range of a host copy the other touches,
 /// both naming a copy of memory the GPU owns or a buffer object
 /// (diagnostics).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn unordered(queue: usize, pairs: [u64; 3]) {
-    #[cfg(feature = "diagnostics")]
     for (c, n) in UNORDERED[queue].iter().zip(pairs) {
         c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, pairs);
 }
 
 /// Kinds of the title's bottom-of-pipe writes ([`write`]): a value of 32
@@ -457,7 +493,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_compute_async, parse_one_queue};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +502,17 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn compute_async_defaults_direct_and_allows_opt_in() {
+        assert!(!parse_compute_async(None));
+        assert!(parse_compute_async(Some("compute")));
+        assert!(parse_compute_async(Some(" async ")));
+        assert!(parse_compute_async(Some("1")));
+        assert!(!parse_compute_async(Some("direct")));
+        assert!(!parse_compute_async(Some("DIRECT")));
+        assert!(!parse_compute_async(Some("0")));
+        assert!(!parse_compute_async(Some("off")));
     }
 }

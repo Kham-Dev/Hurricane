@@ -191,6 +191,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hurricane-launcher"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "iced-x86"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -265,6 +273,7 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+ "larp-gpu",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",

@@ -19,7 +19,8 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -60,13 +61,31 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static BLEND_LATCH: Mutex<(usize, u64, f32, f32)> = Mutex::new((0, 0, 0.0, 0.0));
+/// The thread that last dispatched the captured window's raw input ([`thread_key`]; 0: none yet):
+/// only its message pump dates the motion.
+static INPUT_THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// A value of this thread's own, not 0.
+fn thread_key() -> usize {
+    thread_local! {
+        static KEY: u8 = const { 0 };
+    }
+    KEY.with(|key| std::ptr::from_ref(key) as usize)
+}
+
+/// The thread that dispatches the captured window's raw input found its message queue empty
+/// (`PeekMessageA` returned nothing): the motion its messages brought since the pump before is
+/// dated by this moment. The motion and its date change together, under the lock the camera's
+/// ask takes, so an ask never sees one without the other.
+pub fn pump_done() {
+    if BASE.load(Ordering::Relaxed) != 0 && INPUT_THREAD.load(Ordering::Relaxed) == thread_key() && even_on() {
+        EVEN.lock().unwrap_or_else(|e| e.into_inner()).pump(now_us());
+    }
+}
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -77,10 +96,11 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
-/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// Direct 1:1 mouse camera is installed unless locked to pad mode or opted out via
+/// `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`; live F10 MnK toggles gate it dynamically.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+    mouse::controls_mode() != mouse::ControlsMode::Pad
+        && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -90,6 +110,48 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
+/// Extra multiplier while the title reports a non-hipfire zoom scale
+/// (`LARP_MOUSE_CAMERA_AIM_SENS`, default `1.0`). Applied after normalizing
+/// the block's zoom fields so ADS/scope feel can be tuned without touching hipfire.
+static AIM_SENS: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_MOUSE_CAMERA_AIM_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.05..=4.0).contains(v))
+        .unwrap_or(1.0)
+});
+
+/// Turns the title's look-block zoom fields into a mouse scale factor.
+///
+/// Values in `(0, 1]` are treated as FOV/hipfire ratios (already screen-constant).
+/// Values in `(1, 50]` are treated as magnification and inverted (`1/z`), so a
+/// 3x scope no longer triples world rotation. Out-of-range / non-finite -> `1.0`.
+fn normalize_zoom_scale(z: f32) -> f32 {
+    if !z.is_finite() {
+        return 1.0;
+    }
+    if (0.02..=1.0).contains(&z) {
+        z
+    } else if (1.0..=50.0).contains(&z) {
+        if (z - 1.0).abs() < f32::EPSILON {
+            1.0
+        } else {
+            1.0 / z
+        }
+    } else {
+        1.0
+    }
+}
+
+/// Hipfire uses the raw scale; when zoomed, also apply [`AIM_SENS`].
+fn zoom_mouse_scale(z: f32) -> f32 {
+    let scale = normalize_zoom_scale(z);
+    if (scale - 1.0).abs() < 0.02 {
+        1.0
+    } else {
+        scale * *AIM_SENS
+    }
+}
 
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
@@ -146,43 +208,187 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    if BASE.load(Ordering::Relaxed) != 0 && mouse::mnk_enabled() {
+        INPUT_THREAD.store(thread_key(), Ordering::Relaxed);
+        EVEN.lock().unwrap_or_else(|e| e.into_inner()).add(dx, dy);
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// Drops motion not yet given to the camera (the mouse was let go). Under the lock every other
+/// change of the motion takes: nothing from before it is left in anybody's hands.
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    EVEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
+/// Whether the mouse turns the camera directly now: the hook is in, MnK is active,
+/// the title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
+    if BASE.load(Ordering::Relaxed) == 0
+        || !mouse::mnk_enabled()
+        || !crate::modules::gameinput::maps_keys()
+        || mouse::right_stick_mouse_active()
+    {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// How strongly the even hand-out's clock is pulled to where it should be, per ask.
+const EVEN_PULL: f64 = 0.125;
+/// How fast the even hand-out's delay shrinks again, in ask intervals per ask.
+const EVEN_DELAY_DECAY: f64 = 0.02;
+/// An ask interval this many times the smoothed one is a hitch, not the asks' pace.
+const EVEN_LONG: f64 = 1.75;
+/// Behind its place by this many ask intervals, the hand-out catches up at once.
+const EVEN_BEHIND: f64 = 0.75;
+
+/// The mouse motion not yet given to the camera, and its even hand-out
+/// (`LARP_MOUSE_CAMERA_EVEN=1`; off unless asked for).
+#[derive(Clone, Default)]
+struct Even {
+    /// Motion that messages brought and no finished pump has dated yet (counts).
+    pending: (i32, i32),
+    /// Motion by when it arrived: `(from, to, dx, dy)`, microseconds and counts.
+    lumps: VecDeque<(f64, f64, f32, f32)>,
+    /// When a pump last emptied the queue (0: never seen): the motion up to it is in `lumps`.
+    pumped: u64,
+    /// The last ask (0: none yet).
+    last_ask: u64,
+    /// The mouse time handed out so far; never past `pumped`.
+    tau: f64,
+    /// The asks' interval, smoothed.
+    step: f64,
+    /// How far behind the ask the hand-out runs.
+    delay: f64,
+    /// Motion was waiting for its pump at the last ask and no pump has ended since.
+    waiting: bool,
+}
+
+impl Even {
+    /// A message brought motion.
+    fn add(&mut self, dx: i32, dy: i32) {
+        self.pending = (self.pending.0.saturating_add(dx), self.pending.1.saturating_add(dy));
+    }
+
+    /// The pump at `now` emptied the queue: what its messages brought came since the pump before.
+    /// Motion gathered while the camera was not asked for (menus, the map) is dropped.
+    fn pump(&mut self, now: u64) {
+        let now = now.max(self.pumped + 1);
+        let (dx, dy) = std::mem::take(&mut self.pending);
+        if self.last_ask == 0 || now.saturating_sub(self.last_ask) >= LIVE_US {
+            self.lumps.clear();
+        } else if (dx, dy) != (0, 0) {
+            let to = now as f64;
+            let from = (self.pumped as f64).max(to - 4.0 * self.step).min(to - 1.0);
+            self.lumps.push_back((from, to, dx as f32, dy as f32));
+        }
+        self.pumped = now;
+        self.waiting = false;
+    }
+
+    /// Drops the motion not yet handed out.
+    fn clear(&mut self) {
+        self.pending = (0, 0);
+        self.lumps.clear();
+    }
+
+    /// An ask at `now` with the mouse let go: no motion is kept, and the camera counts as asked
+    /// for, so the first ask with the mouse captured again is handed what came since.
+    fn rest(&mut self, now: u64) {
+        self.clear();
+        self.last_ask = now;
+    }
+
+    /// All the motion not yet handed out.
+    fn whole(&mut self) -> (f32, f32) {
+        let (x, y) = std::mem::take(&mut self.pending);
+        let (mut x, mut y) = (x as f32, y as f32);
+        for (from, to, dx, dy) in self.lumps.drain(..) {
+            let share = ((to - from.max(self.tau)) / (to - from)).clamp(0.0, 1.0) as f32;
+            x += dx * share;
+            y += dy * share;
+        }
+        (x, y)
+    }
+
+    /// The motion for the ask at `now` (microseconds). Motion gathered while the camera was not
+    /// asked for (menus, the map) is dropped, so the view does not jump afterwards.
+    fn take(&mut self, now: u64) -> (f32, f32) {
+        if self.last_ask == 0 || now.saturating_sub(self.last_ask) >= LIVE_US {
+            let tau = self.pumped.min(now) as f64;
+            *self = Even { pumped: self.pumped, last_ask: now, tau, step: self.step, ..Default::default() };
+            return (0.0, 0.0);
+        }
+        let interval = now.saturating_sub(self.last_ask) as f64;
+        let long = self.step != 0.0 && interval > EVEN_LONG * self.step;
+        self.step = if self.step == 0.0 {
+            interval
+        } else {
+            self.step + (interval.min(EVEN_LONG * self.step) - self.step) / 8.0
+        };
+        self.last_ask = now;
+        if self.pumped == 0 || now.saturating_sub(self.pumped) >= LIVE_US || self.waiting {
+            return self.whole();
+        }
+        let pumped = self.pumped.min(now);
+        let decayed = self.delay - self.step * EVEN_DELAY_DECAY;
+        self.delay = if long { decayed.max(0.0) } else { ((now - pumped) as f64).min(2.0 * self.step).max(decayed) };
+        let target = now as f64 - self.delay;
+        let ahead = self.tau + self.step;
+        let mut tau = ahead + (target - ahead) * EVEN_PULL;
+        if long {
+            tau = pumped as f64;
+        } else if target - ahead > EVEN_BEHIND * self.step || (target - tau).abs() > 4.0 * self.step {
+            tau = target;
+        }
+        let tau = tau.min(pumped as f64).max(self.tau);
+        let (mut x, mut y) = (0.0, 0.0);
+        for &(from, to, dx, dy) in &self.lumps {
+            let (a, b) = (from.max(self.tau), to.min(tau));
+            if b > a {
+                let share = ((b - a) / (to - from)) as f32;
+                x += dx * share;
+                y += dy * share;
+            }
+        }
+        while self.lumps.front().is_some_and(|lump| lump.1 <= tau) {
+            self.lumps.pop_front();
+        }
+        self.tau = tau;
+        self.waiting = self.pending != (0, 0);
+        (x, y)
+    }
+}
+
+fn even_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn even_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = even_asked(std::env::var("LARP_MOUSE_CAMERA_EVEN").ok().as_deref());
+        tracing::info!(on, "mouse camera: motion is handed out on an even clock (LARP_MOUSE_CAMERA_EVEN)");
+        on
+    });
+    *ON
+}
+
+static EVEN: LazyLock<Mutex<Even>> = LazyLock::new(|| Mutex::new(Even::default()));
+
+/// The motion for this ask; repeated for the second camera that asks within [`BLEND_US`].
+/// Motion gathered while the camera was not asked for (menus, the map) is dropped, so the view
+/// does not jump afterwards.
+fn take_motion(block: usize) -> (f32, f32) {
     let now = now_us();
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    LAST_LOOK_US.store(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = EVEN.lock().unwrap_or_else(|e| e.into_inner()).take(now);
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -205,9 +411,13 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
-        clear_motion();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+    if !mouse::mouse_captured()
+        || !mouse::mnk_enabled()
+        || !crate::modules::gameinput::maps_keys()
+    {
+        let now = now_us();
+        EVEN.lock().unwrap_or_else(|e| e.into_inner()).rest(now);
+        LAST_LOOK_US.store(now, Ordering::Relaxed);
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
@@ -215,10 +425,18 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    if dx == 0.0 && dy == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
+        static LOGGED_FIRST_AIM: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_FIRST_AIM.load(Ordering::Relaxed) && !LOGGED_FIRST_AIM.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                even = even_on(),
+                aim_sens = *AIM_SENS,
+                "mousehook: direct 1:1 camera delivering raw motion (PR #3706 even-clock + PR #1290 zoom-scale)"
+            );
+        }
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
@@ -227,12 +445,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
-            let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
-            let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+            let sx = zoom_mouse_scale(zoom_x);
+            let sy = zoom_mouse_scale(zoom_y);
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -dx * sens * sx;
+            let dp = if invert_y { dy } else { -dy } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -374,7 +592,294 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{Even, LIVE_US, even_asked, normalize_zoom_scale, parse_direct_camera};
+
+    const RATE: f64 = 2.0;
+    fn run(asks: &[u64], pumps: &[u64]) -> (Vec<f32>, Vec<f32>) {
+        let mut even = Even::default();
+        let (mut out, mut plain) = (Vec::new(), Vec::new());
+        let (mut next, mut brought, mut fed) = (0, 0i32, 0u64);
+        for &ask in asks {
+            while next < pumps.len() && pumps[next] <= ask {
+                let upto = (pumps[next] as f64 * RATE / 1000.0) as u64;
+                even.add((upto - fed) as i32, 0);
+                even.pump(pumps[next]);
+                brought += (upto - fed) as i32;
+                fed = upto;
+                next += 1;
+            }
+            out.push(even.take(ask).0);
+            plain.push(brought as f32);
+            brought = 0;
+        }
+        (out, plain)
+    }
+
+    #[test]
+    fn a_steady_hand_turns_the_camera_evenly_when_the_pump_wanders() {
+        let wander = [20_000u64, 27_000, 22_000, 28_000, 21_000, 25_000, 28_000, 20_000];
+        let asks: Vec<u64> = (1..=200u64).map(|i| 1_000_000 + i * 30_000).collect();
+        let pumps: Vec<u64> = asks.iter().enumerate().map(|(i, a)| a - wander[i % wander.len()]).collect();
+        let (even, plain) = run(&asks, &pumps);
+        let settled = &even[40..];
+        let mean = settled.iter().sum::<f32>() / settled.len() as f32;
+        assert!((mean - 60.0).abs() < 1.0, "an ask's interval of motion each ask: {mean}");
+        for v in settled {
+            assert!((v - mean).abs() < 0.05 * mean, "even hand-out: {v} of {mean}");
+        }
+        let rough = plain[40..].iter().filter(|v| (**v - 60.0).abs() > 6.0).count();
+        assert!(rough > 80, "the plain hand-out is uneven here: {rough}");
+    }
+
+    #[test]
+    fn a_pump_that_slips_behind_its_ask_does_not_stop_the_camera() {
+        let asks: Vec<u64> = (1..=200u64).map(|i| 1_000_000 + i * 30_000).collect();
+        let pumps: Vec<u64> =
+            asks.iter().enumerate().map(|(i, a)| if i % 10 == 5 { a + 1_000 } else { a - 26_000 }).collect();
+        let (even, plain) = run(&asks, &pumps);
+        assert!(plain[40..].iter().any(|v| *v == 0.0), "the plain hand-out hands such an ask nothing");
+        assert!(plain[40..].iter().any(|v| *v > 100.0), "and the next one twice as much");
+        for v in &even[40..] {
+            assert!((v - 60.0).abs() < 9.0, "even hand-out: {v}");
+        }
+    }
+
+    #[test]
+    fn an_ask_in_the_middle_of_a_pump_sees_neither_its_date_nor_its_motion() {
+        let mut even = Even::default();
+        let mut at = 1_000_000u64;
+        let mut handed = Vec::new();
+        let mut fed = (at as f64 * RATE / 1000.0) as i64;
+        let mut brings = |pump: u64| {
+            let upto = (pump as f64 * RATE / 1000.0) as i64;
+            let counts = (upto - fed) as i32;
+            fed = upto;
+            counts
+        };
+        for i in 0..200u64 {
+            at += 30_000;
+            if i % 4 == 3 {
+                let counts = brings(at + 300);
+                even.add(counts * 2 / 5, 0);
+                let before = even.clone();
+                let mut without = before.clone();
+                without.pending = (0, 0);
+                let got = even.take(at);
+                assert_eq!(got, without.take(at), "ask {i}");
+                assert_eq!(even.pumped, before.pumped, "ask {i}: the pump is not dated before it ends");
+                assert_eq!(even.pending, before.pending, "ask {i}: its motion waits for the pump's end");
+                handed.push(got.0);
+                even.add(counts - counts * 2 / 5, 0);
+                even.pump(at + 300);
+            } else {
+                even.add(brings(at - 26_000), 0);
+                even.pump(at - 26_000);
+                handed.push(even.take(at).0);
+            }
+        }
+        for (i, v) in handed.iter().enumerate().skip(60) {
+            assert!((v - 60.0).abs() < 9.0, "ask {i}: {v}");
+        }
+    }
+
+    #[test]
+    fn a_hitch_turns_the_camera_by_its_whole_time_and_leaves_no_lag() {
+        let mut asks = Vec::new();
+        let mut at = 1_000_000u64;
+        for i in 0..160 {
+            at += if i == 100 { 80_000 } else { 30_000 };
+            asks.push(at);
+        }
+        let pumps: Vec<u64> =
+            asks.iter().enumerate().map(|(i, a)| if i == 100 { a - 76_000 } else { a - 26_000 }).collect();
+        let (even, plain) = run(&asks, &pumps);
+        assert!((plain[101] - 160.0).abs() < 2.0);
+        let around: f32 = even[100..102].iter().sum();
+        assert!((around - 220.0).abs() < 12.0);
+        for v in &even[102..] {
+            assert!((v - 60.0).abs() < 6.0);
+        }
+    }
+
+    #[test]
+    fn no_motion_is_lost_or_made() {
+        let wander = [20_000u64, 27_000, 22_000, 28_000, 21_000, 25_000, 28_000, 20_000];
+        let asks: Vec<u64> = (1..=120u64).map(|i| 1_000_000 + i * 30_000).collect();
+        let pumps: Vec<u64> = asks.iter().take(100).enumerate().map(|(i, a)| a - wander[i % wander.len()]).collect();
+        let mut even = Even::default();
+        let (mut handed, mut given) = (0.0f64, 0i64);
+        let mut next = 0;
+        for (i, &ask) in asks.iter().enumerate() {
+            let mut brought = 0;
+            while next < pumps.len() && pumps[next] <= ask {
+                even.add(50, 0);
+                even.pump(pumps[next]);
+                brought += 50;
+                next += 1;
+            }
+            if next == pumps.len() && i >= 100 {
+                even.pump(ask - 25_000);
+            }
+            let (x, _) = even.take(ask);
+            if i > 0 {
+                given += i64::from(brought);
+                handed += f64::from(x);
+            }
+        }
+        assert!((handed - given as f64).abs() < 0.5, "handed {handed} of {given}");
+    }
+
+    #[test]
+    fn motion_gathered_while_the_camera_was_not_asked_for_is_dropped() {
+        let mut even = Even::default();
+        even.add(500, 500);
+        even.pump(990_000);
+        assert_eq!(even.take(1_000_000), (0.0, 0.0));
+        for ask in [1_030_000, 1_060_000] {
+            even.add(60, 0);
+            even.pump(ask - 10_000);
+            let _ = even.take(ask);
+        }
+        let later = 1_060_000 + LIVE_US + 1;
+        even.add(5_000, 5_000);
+        even.pump(later - 40_000);
+        even.add(5_000, 5_000);
+        even.pump(later - 5_000);
+        even.add(77, 77);
+        assert_eq!(even.take(later), (0.0, 0.0));
+        even.add(60, 0);
+        even.pump(later + 25_000);
+        let (x, y) = even.take(later + 30_000);
+        assert!(x <= 60.0 && y == 0.0);
+    }
+
+    #[test]
+    fn a_reset_leaves_nothing_from_before_it_for_later_asks() {
+        let mut even = Even::default();
+        let mut at = 1_000_000u64;
+        for _ in 0..40 {
+            at += 30_000;
+            even.add(60, -60);
+            even.pump(at - 26_000);
+            let _ = even.take(at);
+        }
+        even.add(60, -60);
+        even.pump(at + 4_000);
+        even.add(31, -31);
+        assert!(!even.lumps.is_empty() && even.pending != (0, 0));
+        even.clear();
+        even.pump(at + 4_300);
+        let mut handed = (0.0, 0.0);
+        for i in 0..40 {
+            at += 30_000;
+            if i >= 10 {
+                even.add(60, -60);
+            }
+            even.pump(at - 26_000);
+            let (x, y) = even.take(at);
+            assert!(i >= 10 || (x, y) == (0.0, 0.0));
+            handed = (handed.0 + x, handed.1 + y);
+        }
+        assert!(handed.0 <= 1_800.0 && handed.0 > 1_700.0);
+        assert_eq!(handed.0, -handed.1);
+    }
+
+    #[test]
+    fn the_first_ask_with_the_mouse_captured_again_is_handed_its_motion() {
+        let mut even = Even::default();
+        let mut at = 1_000_000u64;
+        for _ in 0..40 {
+            at += 30_000;
+            even.add(60, 0);
+            even.pump(at - 26_000);
+            let _ = even.take(at);
+        }
+        even.add(60, 0);
+        for _ in 0..33 {
+            at += 30_000;
+            even.rest(at);
+        }
+        at += 30_000;
+        even.add(12, 3);
+        assert_eq!(even.take(at), (12.0, 3.0));
+        let mut handed = Vec::new();
+        for _ in 0..60 {
+            at += 30_000;
+            even.add(60, 0);
+            even.pump(at - 26_000);
+            handed.push(even.take(at).0);
+        }
+        for v in &handed[20..] {
+            assert!((v - 60.0).abs() < 3.0);
+        }
+    }
+
+    #[test]
+    fn the_even_hand_out_is_off_unless_asked_for() {
+        assert!(!even_asked(None));
+        assert!(!even_asked(Some("")));
+        assert!(!even_asked(Some("0")));
+        assert!(!even_asked(Some("on")));
+        assert!(even_asked(Some("1")));
+        assert!(even_asked(Some(" 1 ")));
+    }
+
+    #[test]
+    fn without_a_pump_to_date_it_motion_is_handed_out_whole() {
+        let mut even = Even::default();
+        even.add(7, 7);
+        assert_eq!(even.take(1_000_000), (0.0, 0.0));
+        even.add(40, -8);
+        assert_eq!(even.take(1_030_000), (40.0, -8.0));
+        assert_eq!(even.take(1_060_000), (0.0, 0.0));
+        even.add(-3, 2);
+        even.add(-3, 2);
+        assert_eq!(even.take(1_090_000), (-6.0, 4.0));
+    }
+
+    #[test]
+    fn motion_no_pump_dates_waits_one_ask_at_most() {
+        let mut even = Even::default();
+        let mut at = 1_000_000u64;
+        let mut handed = Vec::new();
+        for i in 0..50 {
+            at += 30_000;
+            even.add(60, 0);
+            if i < 40 {
+                even.pump(at - 26_000);
+            }
+            handed.push(even.take(at).0);
+        }
+        assert_eq!(&handed[36..40], &[60.0; 4]);
+        assert_eq!(&handed[40..46], &[0.0, 120.0, 60.0, 60.0, 60.0, 60.0]);
+        let mut again = Vec::new();
+        for _ in 0..40 {
+            at += 30_000;
+            even.add(60, 0);
+            even.pump(at - 26_000);
+            again.push(even.take(at).0);
+        }
+        let kept = even.whole().0;
+        let total: f32 = handed.iter().chain(&again).skip(1).sum();
+        assert!((total + kept - 89.0 * 60.0).abs() < 0.5);
+        for v in &again[20..] {
+            assert!((v - 60.0).abs() < 3.0);
+        }
+    }
+
+    #[test]
+    fn pumps_on_either_side_of_the_ask_in_turn_still_turn_the_camera_evenly() {
+        let slip = [-1_500i64, 1_200, -800, 2_000, 900, -2_500, 1_500, -600, -1_000, 700];
+        let asks: Vec<u64> = (1..=300u64).map(|i| 1_000_000 + i * 30_000).collect();
+        let pumps: Vec<u64> =
+            asks.iter().enumerate().map(|(i, a)| (*a as i64 + slip[i % slip.len()]) as u64).collect();
+        let (even, plain) = run(&asks, &pumps);
+        let none = plain[60..].iter().filter(|v| **v == 0.0).count();
+        assert!(none > 40);
+        for v in &even[60..] {
+            assert!((v - 60.0).abs() < 9.0);
+        }
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -389,5 +894,16 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn zoom_scale_keeps_fov_ratios_and_inverts_magnification() {
+        assert!((normalize_zoom_scale(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(0.25) - 0.25).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(4.0) - 0.25).abs() < 1e-6);
+        assert!((normalize_zoom_scale(3.0) - (1.0 / 3.0)).abs() < 1e-6);
+        assert!((normalize_zoom_scale(0.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(100.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(f32::NAN) - 1.0).abs() < f32::EPSILON);
     }
 }

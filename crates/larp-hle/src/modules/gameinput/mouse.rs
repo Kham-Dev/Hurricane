@@ -62,11 +62,25 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The fewest counts one raw mouse packet moves for the mouse to count as
+/// used (`super::last_input`): a nudged desk does not switch the prompts.
+#[cfg(any(windows, test))]
+const DELIBERATE_MOTION_COUNTS: i32 = 4;
+
+/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
+#[cfg(any(windows, test))]
+fn deliberate_motion(dx: i32, dy: i32) -> bool {
+    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+/// True after physical controller input takes over so the OS cursor stays hidden
+/// over the foreground game client area until a menu/map opens or capture resumes.
+static PAD_HIDES_CURSOR: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]
@@ -144,6 +158,8 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because the native ESC pause menu opened; taken back when it closes.
+static PAUSE_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -1995,6 +2011,22 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// Releases mouse capture on controller takeover or live MnK disable, without
+/// scheduling re-capture on menu close, and hides the OS cursor over the client area.
+pub(super) fn release_capture() {
+    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+    let newly_hidden = !PAD_HIDES_CURSOR.swap(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    if CAPTURED.load(Ordering::Relaxed) {
+        set_capture(std::ptr::null_mut(), false);
+    } else if newly_hidden {
+        let hwnd = raw_input_hwnd();
+        if hwnd != 0 {
+            os_post_cursor_sync(hwnd);
+        }
+    }
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -2003,6 +2035,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -2153,6 +2186,28 @@ fn raw_input_hwnd() -> usize {
 #[cfg(windows)]
 fn owns_capture(hwnd: usize) -> bool {
     active_capture_matches(is_captured(), capture_hwnd(), hwnd)
+}
+
+/// Whether a `PeekMessage` for `hwnd` and the message range `min..=max` that found nothing means
+/// the capturing window's raw input has all been dispatched: the mouse is captured, and the peek
+/// would have found a `WM_INPUT` for that window had one been queued.
+#[cfg(any(windows, test))]
+fn empty_peek_covers_capture(captured: bool, capture_hwnd: usize, hwnd: usize, min: u32, max: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
+    captured
+        && capture_hwnd != 0
+        && (hwnd == 0 || hwnd == capture_hwnd)
+        && ((min == 0 && max == 0) || (min..=max).contains(&WM_INPUT))
+}
+
+/// The title's `PeekMessageA` found nothing: if that says the capturing window's raw input is
+/// dispatched, the direct camera dates the motion it brought (`mousehook::pump_done`, which
+/// takes it only from the thread that dispatches that input).
+#[cfg(windows)]
+pub(crate) fn peek_found_nothing(hwnd: usize, min: u32, max: u32) {
+    if empty_peek_covers_capture(is_captured(), capture_hwnd(), hwnd, min, max) {
+        crate::mousehook::pump_done();
+    }
 }
 
 #[cfg(windows)]
@@ -2466,7 +2521,7 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
     let target = hwnd as usize;
     if capture {
-        if target == 0 {
+        if target == 0 || !mnk_enabled() {
             return false;
         }
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2476,6 +2531,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
+        PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
         if !prev {
             os_clip_center(hwnd);
             hide_cursor_on_this_thread(target);
@@ -2579,6 +2635,25 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 }
 
 #[cfg(windows)]
+fn pause_dock_hit(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: live window handle passed by WndProc.
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+        return false;
+    }
+    let cw = (rc.right - rc.left).max(0) as u32;
+    let ch = (rc.bottom - rc.top).max(0) as u32;
+    let px = (lparam as u32 & 0xFFFF) as i16 as i32;
+    let py = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+    larp_gpu::overlay::pause_dock_contains(px, py, cw, ch)
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -2595,9 +2670,33 @@ pub fn handle_window_message(
     } else {
         false
     };
+    let menu_open = crate::settings::is_open();
+    // Interactive ESC pause-menu `KHAMCITY SETTINGS` dock works regardless of MnK toggle
+    // and intercepts hover/click before mapmouse or capture logic sees the message.
+    if !menu_open
+        && !REBIND_CAPTURING.load(Ordering::Relaxed)
+        && larp_gpu::overlay::pause_dock_visible()
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN)
+    {
+        let hit = pause_dock_hit(hwnd, lparam);
+        if message == wm::WM_MOUSEMOVE {
+            crate::settings::set_pause_dock_hover(hit);
+        } else if hit {
+            if owns_capture(target) {
+                set_capture(hwnd, false);
+                MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+            } else if PAUSE_RELEASED.load(Ordering::Relaxed) || MAP_RELEASED.load(Ordering::Relaxed) {
+                MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+            }
+            if crate::settings::open_from_pause_dock() {
+                return true;
+            }
+        }
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAUSE_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
@@ -2631,7 +2730,7 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    let menu_open = crate::settings::is_open();
+    let on_pause = false;
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);
@@ -2652,7 +2751,13 @@ pub fn handle_window_message(
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
+    } else if on_pause {
+        if !PAD_HIDES_CURSOR.load(Ordering::Relaxed) && owns_capture(target) {
+            set_capture(hwnd, false);
+            PAUSE_RELEASED.store(true, Ordering::Relaxed);
+        }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
+        || PAUSE_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
@@ -2660,10 +2765,61 @@ pub fn handle_window_message(
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAUSE_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
     }
 
+    if !menu_open
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
+
     match message {
+        wm::WM_NULL => {
+            if !menu_open
+                && !on_map
+                && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && PAD_HIDES_CURSOR.load(Ordering::Relaxed)
+                && !hwnd.is_null()
+                && unsafe { wm::GetForegroundWindow() == hwnd }
+            {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            }
+            false
+        }
+        wm::WM_SETCURSOR => {
+            if !menu_open
+                && !on_map
+                && !(on_pause && !PAD_HIDES_CURSOR.load(Ordering::Relaxed))
+                && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && (owns_capture(target) || PAD_HIDES_CURSOR.load(Ordering::Relaxed))
+            {
+                let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+                if should_hide_pad_cursor(message, lparam, foreground) {
+                    static LOGGED_CURSOR_HIDE: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_CURSOR_HIDE.load(Ordering::Relaxed)
+                        && !LOGGED_CURSOR_HIDE.swap(true, Ordering::Relaxed)
+                    {
+                        tracing::info!(
+                            captured = owns_capture(target),
+                            pad_hidden = PAD_HIDES_CURSOR.load(Ordering::Relaxed),
+                            "mouse: WM_SETCURSOR hiding OS cursor over foreground game client"
+                        );
+                    }
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                    return true;
+                }
+            }
+            false
+        }
         wm::WM_SIZE | wm::WM_MOVE => {
             if owns_capture(target) {
                 os_clip_center(hwnd);
@@ -2682,6 +2838,7 @@ pub fn handle_window_message(
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAUSE_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2692,6 +2849,7 @@ pub fn handle_window_message(
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
+                    PAUSE_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
@@ -2715,6 +2873,7 @@ pub fn handle_window_message(
             };
             if target != 0 && owns_focus {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAUSE_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2722,7 +2881,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if menu_open || on_pause || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
             if !owns_capture(target) {
@@ -2822,9 +2981,9 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
-            // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // F10 releases mouse capture cleanly (and re-captures on close); Ctrl+F5 toggles force on-foot mode
+            // (leaving bare F5 free for mod menus such as Kerosene), F6 toggles cursor capture, F8 cycles
+            // vehicle camera auto-center when hooked, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
@@ -2835,9 +2994,13 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x74 /* VK_F5 */
+                    && unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11 /* VK_CONTROL */) < 0
+                    }
+                {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    tracing::info!(active = next, "mouse: force on-foot mode toggled (Ctrl+F5)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     if is_captured() {
@@ -2871,7 +3034,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
+            if !owns_capture(target) || !super::maps_keys() {
                 return false;
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
@@ -2880,6 +3043,9 @@ pub fn handle_window_message(
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
+                }
+                if deliberate_motion(dx, dy) {
+                    super::note_input(super::LastInput::KeyboardMouse);
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -3087,14 +3253,19 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+    // While the radial wheel is open, leave the on-foot LT / RT triggers
+    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
+    // latch the triggers or LMB fire RB.
+    if !radial_wheel_active {
+        if cinematic {
+            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        } else {
+            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            if (mb & MB_LEFT) != 0 {
+                *buttons |= RIGHT_SHOULDER;
+            }
         }
     }
     *left_y = on(0x10) - on(0x11);
@@ -3466,6 +3637,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_peek_dates_the_motion_only_when_it_covers_the_capturing_windows_input() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let window = 0x1234;
+        // Unfiltered, or for the capturing window, or a range that holds `WM_INPUT`.
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0));
+        assert!(empty_peek_covers_capture(true, window, window, 0, 0));
+        assert!(empty_peek_covers_capture(true, window, 0, wm::WM_INPUT, wm::WM_INPUT));
+        assert!(empty_peek_covers_capture(true, window, 0, 0x00f0, 0x0109));
+        // Not captured, or no capturing window.
+        assert!(!empty_peek_covers_capture(false, window, 0, 0, 0));
+        assert!(!empty_peek_covers_capture(true, 0, 0, 0, 0));
+        // Another window's messages, or the thread's own only (`-1`).
+        assert!(!empty_peek_covers_capture(true, window, 0x5678, 0, 0));
+        assert!(!empty_peek_covers_capture(true, window, usize::MAX, 0, 0));
+        // A range without `WM_INPUT`: raw input may still be queued.
+        assert!(!empty_peek_covers_capture(true, window, 0, 0x0100, 0x0109));
+        assert!(!empty_peek_covers_capture(true, window, 0, wm::WM_QUIT, wm::WM_QUIT));
+    }
+
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -3785,6 +3976,15 @@ mod tests {
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
     }
 
+    #[test]
+    fn only_a_deliberate_mouse_movement_counts_as_using_the_mouse() {
+        assert!(!deliberate_motion(0, 0));
+        assert!(!deliberate_motion(1, -2));
+        assert!(deliberate_motion(-4, 0));
+        assert!(deliberate_motion(2, 2));
+        assert!(deliberate_motion(i32::MIN, i32::MIN));
+    }
+
     #[cfg(windows)]
     #[test]
     fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
@@ -4073,6 +4273,65 @@ mod tests {
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
+        let cfg = default_bindings();
+
+        // While driving with the radial wheel open, on-foot mouse triggers
+        // (RMB -> LT, LMB -> RT) stay intact for cycling items in a slot,
+        // and LMB must not fire RB.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_RIGHT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
+
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+
+        // Holding W / S while the radial wheel is open must not latch RT / LT
+        // (which would otherwise block fresh LMB / RMB clicks or cycle items).
+        let ws = [ks(b'W'), ks(b'S')];
+        for cinematic in [false, true] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(
+                &cfg,
+                &ws,
+                0,
+                true,
+                cinematic,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                (buttons, lt, rt),
+                (0, 0.0, 0.0),
+                "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
+            );
+        }
     }
 
     #[test]

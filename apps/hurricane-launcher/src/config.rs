@@ -1,0 +1,2217 @@
+//! Reads, preserves, and writes Hurricane's package files (`game-dir.txt`,
+//! `options.ini`, `data\7952987A\menu_style.ini`, `data\7952987A\settings.ini`,
+//! `hurricane.ini`, and `mods\*.asi`) and launches `bin\larp-hurricane.exe`.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
+
+pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
+    Some(s) if !s.is_empty() => s,
+    _ => "Hurricane-v74.1",
+};
+
+pub const RESOLUTION_PRESETS: &[&str] = &[
+    "default",
+    "1280x720",
+    "1600x900",
+    "1920x1080",
+    "1920x1200",
+    "2560x1080",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x2160",
+];
+
+pub fn parse_res_pair(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim().to_ascii_lowercase();
+    let (w, h) = s.split_once('x')?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    (w >= 640 && h >= 480 && w <= 7680 && h <= 4320).then_some((w, h))
+}
+
+pub fn resolution_choices(hw: &HardwareInfo) -> Vec<String> {
+    let mut out: Vec<String> = RESOLUTION_PRESETS.iter().map(|s| (*s).to_owned()).collect();
+    let native = hw.monitor_res_str();
+    if !out.iter().any(|r| r.eq_ignore_ascii_case(&native)) {
+        out.insert(1, native);
+    }
+    out
+}
+
+const TITLE_ID: &str = "7952987A";
+const TITLE_EXE: &str = "game_scarlett_master.exe";
+const SAVE_USER_DIR: &str = "0009000000000001";
+const SAVE_TITLE_UUID: &str = "00000000-0000-0000-0000-00007952987a";
+
+#[derive(Clone, Debug)]
+pub struct SaveCandidate {
+    pub source_dir: PathBuf,
+    pub label: String,
+    pub file_count: usize,
+    pub newest: SystemTime,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchivedBuild {
+    pub name: String,
+    pub label: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveBackupEntry {
+    pub name: String,
+    pub label: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct LauncherConfig {
+    pub root_dir: PathBuf,
+    pub game_dir: String,
+    // Play
+    pub console: String,        // "series-x" | "series-s"
+    pub profile: ProfileChoice, // Auto / Enthusiast / Balanced / LowVram
+    pub skip_intro: bool,
+    pub advanced_info: bool, // false = plain player English (default), true = technical details
+    pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing, worker priority, and Composed Flip
+    // Graphics
+    pub resolution: String,       // "default" | "1920x1080" | "2560x1440" | ...
+    pub display_mode: String,     // "borderless" | "windowed"
+    pub frame_rate: String,       // "60" | "40" | "30"
+    pub upscaler: String,         // "dlss" | "fsr" | "off"
+    pub upscaler_mode: String,    // "native" | "ultra quality" | "quality" | "balanced" | "performance" | "ultra performance"
+    pub frame_generation: String, // "2x" | "3x" | "4x" | "off"
+    pub fg_backend: String,       // "streamline" | "ngx"
+    pub mfg_unlocker: bool,
+    pub ray_reconstruction: bool, // Experimental NVIDIA DLSS Ray Reconstruction (LARP_RR)
+    pub has_dlssd: bool,          // bin\dlss\nvngx_dlssd.dll detected on disk
+    pub hdr: bool,
+    pub ped_density: String,     // "0%" | "25%" | "50%" | "75%" | "100%" | "125%" | "150%" | "200%"
+    pub vehicle_density: String, // "0%" | "25%" | "50%" | "75%" | "100%" | "125%" | "150%" | "200%"
+    pub perf_overlay: String, // "0" | "mini" | "1"
+    // Engine
+    pub reflex_sleep_off: bool,
+    pub amd_anti_lag2: bool,     // AMD Radeon Anti-Lag 2 low-latency mode (synced with settings.ini `reflex`)
+    pub is_amd_host: bool,       // Detected AMD GPU host (used to scope vendor-specific INI writes)
+    pub preload_threads: String, // "low" | "medium" | "high" | "max"
+    pub feed_direct: bool,
+    pub shader_suite: bool,
+    pub async_compute_mode: bool,
+    pub kept_mips_override: String, // "auto" | "1024" | "2048" | "4096" | "6144"
+    pub stream_budget: String,      // "default" | "2000" | "3000" | "4000" | "5000"
+    pub audio_force_stereo: bool,
+    pub diagnostics_mode: bool,
+    pub pgo_gen_mode: bool,
+    // Mods, Saves, Builds & Cache
+    pub mods: Vec<ModEntry>,
+    pub has_vice_hook: bool,
+    pub save_file_count: usize,
+    pub save_backups: Vec<SaveBackupEntry>,
+    pub selected_backup: usize,
+    pub archived_builds: Vec<ArchivedBuild>,
+    pub selected_build: usize,
+    pub cache_pipelines_mb: u64,
+    pub cache_shaders_mb: u64,
+    /// Number of non-default engine/F10 graphics overrides in `settings.ini`
+    /// (excluding launcher-managed display/upscaler/FG/HDR/density keys).
+    pub custom_f10_overrides: usize,
+}
+
+impl LauncherConfig {
+    pub fn resolve_root() -> PathBuf {
+        let has_engine = |root: &Path| {
+            let b = root.join("bin");
+            b.join("larp-hurricane.exe").is_file()
+                || b.join("larp-khamcity.exe").is_file()
+                || b.join("khamcity-larp.exe").is_file()
+                || b.join("larp.exe").is_file()
+        };
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            if has_engine(dir) {
+                return dir.to_path_buf();
+            }
+            if let Some(parent) = dir.parent()
+                && has_engine(parent)
+            {
+                return parent.to_path_buf();
+            }
+            return dir.to_path_buf();
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub fn bin_larp_exe(&self) -> PathBuf {
+        let preferred = self.root_dir.join("bin").join("larp-hurricane.exe");
+        if preferred.is_file() {
+            return preferred;
+        }
+        for legacy_name in ["larp-khamcity.exe", "larp.exe", "khamcity-larp.exe"] {
+            let legacy = self.root_dir.join("bin").join(legacy_name);
+            if legacy.is_file() {
+                return legacy;
+            }
+        }
+        preferred
+    }
+
+    pub fn pgo_gen_exe(&self) -> PathBuf {
+        self.root_dir.join("bin").join("larp.pgo-gen.exe")
+    }
+
+    pub fn pgo_saved_exe(&self) -> PathBuf {
+        self.root_dir.join("bin").join("larp.pgo-saved.exe")
+    }
+
+    pub fn title_exe(&self) -> PathBuf {
+        Path::new(self.game_dir.trim()).join(TITLE_EXE)
+    }
+
+    pub fn game_dir_valid(&self) -> bool {
+        !self.game_dir.trim().is_empty() && self.title_exe().is_file()
+    }
+
+    pub fn larp_exe_valid(&self) -> bool {
+        self.bin_larp_exe().is_file()
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root_dir.join("logs")
+    }
+
+    pub fn mods_dir(&self) -> PathBuf {
+        self.root_dir.join("mods")
+    }
+
+    pub fn data_title_dir(&self) -> PathBuf {
+        self.root_dir.join("data").join(TITLE_ID)
+    }
+
+    pub fn saves_dir(&self) -> PathBuf {
+        self.data_title_dir().join("saves")
+    }
+
+    pub fn load(root_dir: PathBuf, hw: &HardwareInfo) -> Self {
+        let vendor = hw.vendor;
+        let game_dir = read_text_no_bom(&root_dir.join("game-dir.txt"))
+            .lines()
+            .next()
+            .map(|l| l.trim().trim_matches('"').to_owned())
+            .unwrap_or_default();
+
+        let opts_text = read_text_no_bom(&root_dir.join("options.ini"));
+        let menu_text = read_text_no_bom(&root_dir.join("data").join(TITLE_ID).join("menu_style.ini"));
+        let set_text = read_text_no_bom(&root_dir.join("data").join(TITLE_ID).join("settings.ini"));
+        let kham_text = {
+            let primary = root_dir.join("hurricane.ini");
+            if primary.is_file() {
+                read_text_no_bom(&primary)
+            } else {
+                read_text_no_bom(&root_dir.join("khamcity.ini"))
+            }
+        };
+
+        let frame_rate = pick_one(ini_get(&opts_text, "frame_rate"), &["60", "40", "30"], "60");
+        let stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
+
+        let console = pick_one(ini_get(&menu_text, "console"), &["series-x", "series-s"], "series-x");
+        let display_mode = pick_one(ini_get(&menu_text, "display_mode"), &["borderless", "windowed"], "borderless");
+        let default_fg_backend = if vendor == GpuVendor::Nvidia { "streamline" } else { "ngx" };
+        let fg_backend = pick_one(ini_get(&menu_text, "fg_backend"), &["streamline", "ngx"], default_fg_backend);
+        let mfg_unlocker = ini_bool(&menu_text, "mfg_unlocker", false);
+        let perf_overlay = pick_one(ini_get(&menu_text, "perf_overlay"), &["0", "mini", "1"], "0");
+
+        // On fresh installs on any sub-4K monitor (1080p, 1440p, ultrawide), default to the
+        // user's native monitor resolution for ALL GPUs so Series X does not silently render
+        // 4K back-buffers, waste GPU heat/power, and lower FPS. (4K remains selectable in picker.)
+        let default_resolution = if hw.monitor_w >= 640 && hw.monitor_w < 3840 {
+            hw.monitor_res_str()
+        } else {
+            "default".to_owned()
+        };
+        let resolution = match ini_get(&set_text, "resolution").map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref s) if s == "default" => "default".to_owned(),
+            Some(ref s) => {
+                if let Some((w, h)) = parse_res_pair(s) {
+                    format!("{w}x{h}")
+                } else {
+                    default_resolution
+                }
+            }
+            None => default_resolution,
+        };
+
+        let default_upscaler = if vendor == GpuVendor::Nvidia { "dlss" } else { "fsr" };
+        let mut upscaler = pick_one(ini_get(&set_text, "upscaler"), &["dlss", "fsr", "off"], default_upscaler);
+        if vendor != GpuVendor::Nvidia && upscaler == "dlss" {
+            upscaler = "fsr".to_owned();
+        }
+        let upscaler_mode = pick_one(
+            ini_get(&set_text, "upscaler_mode"),
+            &["quality", "balanced", "performance", "ultra quality", "native", "ultra performance"],
+            "quality",
+        );
+        let mut frame_generation = pick_one(ini_get(&set_text, "frame_generation"), &["2x", "3x", "4x", "off"], "2x");
+        if vendor != GpuVendor::Nvidia && matches!(frame_generation.as_str(), "3x" | "4x") {
+            frame_generation = "2x".to_owned();
+        }
+        let ray_reconstruction = if vendor == GpuVendor::Nvidia {
+            ini_on_off(&set_text, "ray_reconstruction", false)
+        } else {
+            false
+        };
+        let has_dlssd = vendor == GpuVendor::Nvidia
+            && root_dir.join("bin").join("dlss").join("nvngx_dlssd.dll").is_file();
+        let amd_anti_lag2 = !ini_get(&set_text, "reflex")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false"));
+        let hdr = ini_on_off(&set_text, "hdr", false);
+        let ped_density = pick_density(ini_get(&set_text, "ped_density"));
+        let vehicle_density = pick_density(ini_get(&set_text, "vehicle_density"));
+
+        let profile = ini_get(&kham_text, "profile").map(ProfileChoice::from_ini).unwrap_or(ProfileChoice::Auto);
+        let skip_intro = ini_bool(&kham_text, "skip_intro", true);
+        let advanced_info = ini_bool(&kham_text, "advanced_info", false);
+        let capture_mode = ini_bool(&kham_text, "capture_mode", false);
+        let reflex_sleep_off = ini_bool(&kham_text, "reflex_sleep_off", true);
+        let preload_threads = pick_one(
+            ini_get(&kham_text, "preload_threads"),
+            &["medium", "low", "high", "max"],
+            "medium",
+        );
+        let feed_direct = ini_bool(&kham_text, "feed_direct", true);
+        // Default shader_suite OFF on fresh AMD installs to avoid LARP_FAST_LEGACY_MUL
+        // IEEE NaN fireflies on RDNA 4 / FSR 4.1.2 specular reflections (NVIDIA stays ON).
+        let default_shader_suite = vendor != GpuVendor::Amd;
+        let shader_suite = ini_bool(&kham_text, "shader_suite", default_shader_suite);
+        let async_compute_mode = ini_bool(&kham_text, "async_compute_mode", false);
+        let kept_mips_override = pick_one(
+            ini_get(&kham_text, "kept_mips_mb"),
+            &["auto", "1024", "2048", "4096", "6144"],
+            "auto",
+        );
+        let audio_force_stereo = ini_bool(&kham_text, "audio_force_stereo", false);
+        let diagnostics_mode = ini_bool(&kham_text, "diagnostics_mode", false);
+        let pgo_gen_mode = ini_bool(&kham_text, "pgo_gen_mode", false);
+
+        let mut cfg = Self {
+            root_dir,
+            game_dir,
+            console,
+            profile,
+            skip_intro,
+            advanced_info,
+            capture_mode,
+            resolution,
+            display_mode,
+            frame_rate,
+            upscaler,
+            upscaler_mode,
+            frame_generation,
+            fg_backend,
+            mfg_unlocker,
+            ray_reconstruction,
+            has_dlssd,
+            hdr,
+            ped_density,
+            vehicle_density,
+            perf_overlay,
+            reflex_sleep_off,
+            amd_anti_lag2,
+            is_amd_host: vendor == GpuVendor::Amd,
+            preload_threads,
+            feed_direct,
+            shader_suite,
+            async_compute_mode,
+            kept_mips_override,
+            stream_budget,
+            audio_force_stereo,
+            diagnostics_mode,
+            pgo_gen_mode,
+            mods: Vec::new(),
+            has_vice_hook: false,
+            save_file_count: 0,
+            save_backups: Vec::new(),
+            selected_backup: 0,
+            archived_builds: Vec::new(),
+            selected_build: 0,
+            cache_pipelines_mb: 0,
+            cache_shaders_mb: 0,
+            custom_f10_overrides: 0,
+        };
+        cfg.scan_mods();
+        cfg.scan_saves();
+        cfg.scan_save_backups();
+        cfg.scan_builds();
+        cfg.scan_cache();
+        cfg.scan_console_overrides();
+        cfg
+    }
+
+    /// Keys managed directly by the launcher's Graphics tab (kept intact when resetting
+    /// hidden F10 engine overrides back to authentic Xbox Series X / Series S defaults).
+    const LAUNCHER_SETTINGS_KEYS: &[&str] = &[
+        "resolution",
+        "upscaler",
+        "upscaler_mode",
+        "frame_generation",
+        "frame_generator",
+        "ray_reconstruction",
+        "hdr",
+        "ped_density",
+        "vehicle_density",
+        "reflex",
+        "texture_detail",
+        "nvapi_cvv",
+        "language",
+    ];
+
+    pub fn scan_console_overrides(&mut self) {
+        let set_path = self.data_title_dir().join("settings.ini");
+        let text = read_text_no_bom(&set_path);
+        let mut count = 0usize;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if Self::LAUNCHER_SETTINGS_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                if !val.is_empty() && !val.eq_ignore_ascii_case("default") {
+                    count += 1;
+                }
+            }
+        }
+        self.custom_f10_overrides = count;
+    }
+
+    /// Restores all engine/F10 graphics overrides (`taa`, `object_detail_distance`, shadows,
+    /// trees, water, volumetrics, etc.) in `settings.ini` back to `default` (= authentic Xbox
+    /// Series X / Series S console standard) and resets crowd/traffic density to `100%`, while
+    /// keeping display resolution, upscaler, frame generation, HDR, and saves untouched.
+    pub fn reset_graphics_to_console_standard(&mut self) -> Result<String, String> {
+        let set_path = self.data_title_dir().join("settings.ini");
+        let mut reset_count = 0usize;
+        if set_path.is_file() {
+            let text = read_text_no_bom(&set_path);
+            let mut out_lines: Vec<String> = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with(';')
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with('[')
+                {
+                    out_lines.push(line.to_owned());
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key_raw = k.trim();
+                    let key = key_raw.to_ascii_lowercase();
+                    let val = v.trim();
+                    if !Self::LAUNCHER_SETTINGS_KEYS.contains(&key.as_str())
+                        && !val.is_empty()
+                        && !val.eq_ignore_ascii_case("default")
+                    {
+                        out_lines.push(format!("{key_raw} = default"));
+                        reset_count += 1;
+                        continue;
+                    }
+                }
+                out_lines.push(line.to_owned());
+            }
+            fs::write(&set_path, out_lines.join("\r\n") + "\r\n")
+                .map_err(|e| format!("Failed updating settings.ini: {e}"))?;
+        }
+        let density_changed = self.ped_density != "100%" || self.vehicle_density != "100%";
+        self.ped_density = "100%".to_owned();
+        self.vehicle_density = "100%".to_owned();
+        self.save_all()?;
+        self.scan_console_overrides();
+        if reset_count == 0 && !density_changed {
+            Ok("Already on authentic Xbox Series X / Series S standard settings".to_owned())
+        } else {
+            Ok(format!(
+                "Restored {reset_count} override(s) to authentic Xbox Series X / Series S defaults (saves & upscaler kept)"
+            ))
+        }
+    }
+
+    pub fn scan_saves(&mut self) {
+        self.save_file_count = count_files_and_newest(&self.saves_dir()).0;
+    }
+
+    pub fn scan_save_backups(&mut self) {
+        self.save_backups.clear();
+        let data_dir = self.data_title_dir();
+        let Ok(rd) = fs::read_dir(&data_dir) else {
+            self.selected_backup = 0;
+            return;
+        };
+        let mut items: Vec<(SystemTime, SaveBackupEntry)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.starts_with("saves_backup_") {
+                continue;
+            }
+            let (count, newest) = count_files_and_newest(&path);
+            if count == 0 {
+                continue;
+            }
+            let suffix = fname.trim_start_matches("saves_backup_");
+            let label = format!("Backup #{suffix} ({count} files)");
+            items.push((
+                newest,
+                SaveBackupEntry { name: fname.to_owned(), label, path },
+            ));
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.name.cmp(&a.1.name)));
+        self.save_backups = items.into_iter().map(|(_, e)| e).collect();
+        if self.selected_backup >= self.save_backups.len() {
+            self.selected_backup = 0;
+        }
+    }
+
+    pub fn backup_saves_now(&mut self) -> Result<String, String> {
+        self.scan_saves();
+        if self.save_file_count == 0 {
+            return Err("No saves found in data\\7952987A\\saves\\ to back up".to_owned());
+        }
+        let stamp = unix_timestamp_secs();
+        let mut backup = self.data_title_dir().join(format!("saves_backup_{stamp}"));
+        if backup.exists() {
+            backup = self.data_title_dir().join(format!("saves_backup_{stamp}_{}", std::process::id()));
+        }
+        let copied = copy_dir_recursive(&self.saves_dir(), &backup)
+            .map_err(|e| format!("Failed creating save backup: {e}"))?;
+        self.scan_save_backups();
+        Ok(format!("Backed up {copied} save file(s) to {}", backup.file_name().unwrap_or_default().to_string_lossy()))
+    }
+
+    pub fn restore_selected_backup(&mut self) -> Result<String, String> {
+        let Some(chosen) = self.save_backups.get(self.selected_backup).cloned() else {
+            return Err("No save backups available yet — click BACKUP first".to_owned());
+        };
+        if !chosen.path.is_dir() {
+            self.scan_save_backups();
+            return Err("Selected save backup folder no longer exists".to_owned());
+        }
+        // Protect current saves with a fresh safety backup before replacing them.
+        if count_files_and_newest(&self.saves_dir()).0 > 0 {
+            let stamp = unix_timestamp_secs();
+            let safety = self.data_title_dir().join(format!("saves_backup_pre_restore_{stamp}"));
+            let _ = copy_dir_recursive(&self.saves_dir(), &safety);
+        }
+        let dst = self.saves_dir();
+        if dst.is_dir() {
+            let _ = fs::remove_dir_all(&dst);
+        }
+        fs::create_dir_all(&dst).map_err(|e| format!("Failed creating saves folder: {e}"))?;
+        let restored = copy_dir_recursive(&chosen.path, &dst)
+            .map_err(|e| format!("Failed restoring save backup: {e}"))?;
+        self.scan_saves();
+        self.scan_save_backups();
+        Ok(format!("Restored {restored} save file(s) from {}", chosen.name))
+    }
+
+    pub fn export_saves_zip(&self, dest_zip: &Path) -> Result<String, String> {
+        let saves_dir = self.saves_dir();
+        let count = count_files_and_newest(&saves_dir).0;
+        if count == 0 {
+            return Err("No saves found to export".to_owned());
+        }
+        if let Some(parent) = dest_zip.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if dest_zip.is_file() {
+            let _ = fs::remove_file(dest_zip);
+        }
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:KHAM_SRC_DIR, $env:KHAM_DST_ZIP, [System.IO.Compression.CompressionLevel]::Optimal, $false)",
+            ])
+            .env("KHAM_SRC_DIR", &saves_dir)
+            .env("KHAM_DST_ZIP", dest_zip)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed running zip export: {e}"))?;
+        if !out.status.success() || !dest_zip.is_file() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Save export failed: {}", err.trim()));
+        }
+        Ok(format!(
+            "Exported {count} save file(s) to {}",
+            dest_zip.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    }
+
+    pub fn scan_builds(&mut self) {
+        self.archived_builds.clear();
+        let bin_dir = self.root_dir.join("bin");
+        let live_fp = file_fingerprint(&self.bin_larp_exe());
+        let Ok(rd) = fs::read_dir(&bin_dir) else {
+            self.selected_build = 0;
+            return;
+        };
+        let mut items: Vec<(SystemTime, ArchivedBuild)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if !(lower.starts_with("larp-hurricane.")
+                || lower.starts_with("larp-khamcity.")
+                || lower.starts_with("khamcity-larp.")
+                || lower.starts_with("larp."))
+                || !lower.ends_with(".exe")
+            {
+                continue;
+            }
+            if lower == "larp-hurricane.exe"
+                || lower == "larp-khamcity.exe"
+                || lower == "khamcity-larp.exe"
+                || lower == "larp.exe"
+                || lower == "larp.pgo-gen.exe"
+                || lower == "larp.pgo-saved.exe"
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let size_bytes = meta.len();
+            let is_active = live_fp.is_some_and(|(lsize, lhash)| {
+                lsize == size_bytes && file_fingerprint(&path).is_some_and(|(_, h)| h == lhash)
+            });
+            let label = friendly_build_label(fname);
+            items.push((
+                mtime,
+                ArchivedBuild { name: fname.to_owned(), label, path, size_bytes, is_active },
+            ));
+        }
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.name.cmp(&a.1.name)));
+        self.archived_builds = items.into_iter().map(|(_, b)| b).collect();
+        if self.selected_build >= self.archived_builds.len() {
+            self.selected_build = 0;
+        }
+    }
+
+    fn backup_live_binary_if_unique(&self) -> Result<(), String> {
+        let live = self.bin_larp_exe();
+        let Some((lsize, lhash)) = file_fingerprint(&live) else {
+            return Ok(());
+        };
+        let already_archived = self
+            .archived_builds
+            .iter()
+            .any(|b| b.size_bytes == lsize && file_fingerprint(&b.path).is_some_and(|(_, h)| h == lhash));
+        if already_archived {
+            return Ok(());
+        }
+        let stamp = unix_timestamp_secs();
+        let dst = self.root_dir.join("bin").join(format!("larp-hurricane.backup-{stamp}.exe"));
+        fs::copy(&live, &dst).map_err(|e| format!("Failed backing up current bin\\larp-hurricane.exe: {e}"))?;
+        Ok(())
+    }
+
+    pub fn switch_to_selected_build(&mut self) -> Result<String, String> {
+        let Some(chosen) = self.archived_builds.get(self.selected_build).cloned() else {
+            return Err("No archived builds found in bin\\ — use Import Build first".to_owned());
+        };
+        if chosen.is_active {
+            return Ok(format!("Already active: {}", chosen.label));
+        }
+        if !chosen.path.is_file() {
+            self.scan_builds();
+            return Err("Selected build file is missing".to_owned());
+        }
+        self.backup_live_binary_if_unique()?;
+        fs::copy(&chosen.path, self.bin_larp_exe())
+            .map_err(|e| format!("Failed switching bin\\larp-hurricane.exe (is the game closed?): {e}"))?;
+        self.scan_builds();
+        Ok(format!("Switched active build to {} (saves & shader cache untouched)", chosen.label))
+    }
+
+    /// Imports a newer or older engine build from a `.zip` package or standalone `larp*.exe`,
+    /// archiving the previous `bin\larp-hurricane.exe` and keeping `data\`, `cache\`, `mods\`, and `.ini` intact.
+    pub fn import_build_from_file(&mut self, picked: &Path) -> Result<String, String> {
+        if !picked.is_file() {
+            return Err(format!("File not found: {}", redact_user_path(&picked.display().to_string())));
+        }
+        let ext = picked.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let fname = picked.file_name().and_then(|n| n.to_str()).unwrap_or("build");
+        let lower_name = fname.to_ascii_lowercase();
+        let bin_dir = self.root_dir.join("bin");
+        fs::create_dir_all(&bin_dir).map_err(|e| format!("Cannot create bin\\: {e}"))?;
+
+        if ext == "exe" {
+            if lower_name == "hurricane.exe" || lower_name == "khamcity.exe" || lower_name.contains("launcher") {
+                return Err("Pick an engine binary (larp-hurricane.exe / larp.exe), not a launcher executable".to_owned());
+            }
+            if !is_valid_pe_file(picked) {
+                return Err("Selected .exe is not a valid Windows executable".to_owned());
+            }
+            self.scan_builds();
+            self.backup_live_binary_if_unique()?;
+            let stem = sanitize_build_stem(picked.file_stem().and_then(|s| s.to_str()).unwrap_or("imported"));
+            let archive_name = if stem.to_ascii_lowercase().starts_with("larp-hurricane.")
+                || stem.to_ascii_lowercase().starts_with("larp-khamcity.")
+                || stem.to_ascii_lowercase().starts_with("larp.")
+            {
+                format!("{stem}.exe")
+            } else {
+                format!("larp-hurricane.imported-{stem}.exe")
+            };
+            let archive_path = bin_dir.join(&archive_name);
+            if !paths_same(picked, &archive_path) {
+                let _ = fs::copy(picked, &archive_path);
+            }
+            fs::copy(picked, self.bin_larp_exe())
+                .map_err(|e| format!("Failed installing bin\\larp-hurricane.exe (is the game closed?): {e}"))?;
+            self.scan_builds();
+            return Ok(format!("Imported {} cleanly (saves & shaders preserved)", friendly_build_label(&archive_name)));
+        }
+
+        if ext == "zip" {
+            let stamp = unix_timestamp_secs();
+            let stage = std::env::temp_dir().join(format!("hurricane-import-{}-{stamp}", std::process::id()));
+            let _ = fs::remove_dir_all(&stage);
+            fs::create_dir_all(&stage).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:HURR_SRC_ZIP, $env:HURR_DST_DIR)",
+                ])
+                .env("HURR_SRC_ZIP", picked)
+                .env("HURR_DST_DIR", &stage)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let res = (|| -> Result<String, String> {
+                let out = out.map_err(|e| format!("Failed running zip extractor: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("Failed extracting zip: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                }
+                let Some(found_exe) = find_engine_exe_in_dir(&stage, 3) else {
+                    return Err("No bin\\larp-hurricane.exe or larp.exe found inside the selected .zip".to_owned());
+                };
+                if !is_valid_pe_file(&found_exe) {
+                    return Err("Engine binary inside .zip is not a valid Windows executable".to_owned());
+                }
+                self.scan_builds();
+                self.backup_live_binary_if_unique()?;
+                let stem = sanitize_build_stem(picked.file_stem().and_then(|s| s.to_str()).unwrap_or("zip-build"));
+                let archive_name = format!("larp-hurricane.{stem}.exe");
+                let _ = fs::copy(&found_exe, bin_dir.join(&archive_name));
+                fs::copy(&found_exe, self.bin_larp_exe())
+                    .map_err(|e| format!("Failed updating bin\\larp-hurricane.exe (is the game closed?): {e}"))?;
+
+                // Sync runtime DLLs & shader-replace beside the imported engine binary (never data/, cache/, mods/, *.ini!).
+                let mut updated_extras = 0usize;
+                if let Some(src_bin) = found_exe.parent() {
+                    for sub in ["D3D12", "dlss", "fsr", "streamline", "shader-replace"] {
+                        let s = src_bin.join(sub);
+                        if s.is_dir() {
+                            let d = bin_dir.join(sub);
+                            let _ = fs::create_dir_all(&d);
+                            if let Ok(n) = copy_dir_recursive(&s, &d) {
+                                updated_extras += n;
+                            }
+                        }
+                    }
+                    if let Ok(rd) = fs::read_dir(src_bin) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if p.is_file()
+                                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                                && let Some(name) = p.file_name()
+                            {
+                                if fs::copy(&p, bin_dir.join(name)).is_ok() {
+                                    updated_extras += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.scan_builds();
+                Ok(format!(
+                    "Imported {stem} (+{updated_extras} runtime files) — saves, shaders & mods preserved"
+                ))
+            })();
+            let _ = fs::remove_dir_all(&stage);
+            return res;
+        }
+
+        Err("Unsupported file type — select a build .zip package or larp*.exe binary".to_owned())
+    }
+
+    /// Fast O(1) cache presence/size probe (`< 1 ms`, never walks 80k+ individual
+    /// shader/blob files on startup).
+    pub fn scan_cache(&mut self) {
+        let cache = self.root_dir.join("cache");
+        let pipe = cache.join("pipelines");
+        let mut pipe_bytes = 0u64;
+        for name in ["created-pipelines.bin", "created-shaders.bin", "warm-manifest-v1.bin", "warm-manifest.json"] {
+            if let Ok(m) = fs::metadata(pipe.join(name)) {
+                pipe_bytes = pipe_bytes.saturating_add(m.len());
+            }
+        }
+        let pipe_has_any = pipe_bytes > 0
+            || fs::read_dir(&pipe).ok().and_then(|mut rd| rd.next()).is_some();
+        self.cache_pipelines_mb = if pipe_bytes > 0 {
+            (pipe_bytes / (1024 * 1024)).max(1)
+        } else if pipe_has_any {
+            1
+        } else {
+            0
+        };
+        let shaders_has_any = fs::read_dir(cache.join("shaders"))
+            .ok()
+            .and_then(|mut rd| rd.next())
+            .is_some();
+        self.cache_shaders_mb = u64::from(shaders_has_any);
+    }
+
+    /// Safely clears `cache\pipelines` and `cache\shaders` ONLY (never touches
+    /// `cache\dstorage`, saves, mods, or `.ini` configuration files).
+    pub fn clear_shader_pipeline_cache(&mut self) -> Result<String, String> {
+        let cache = self.root_dir.join("cache");
+        let mut cleared = 0u32;
+        for sub in ["pipelines", "shaders"] {
+            let dir = cache.join(sub);
+            if dir.is_dir() {
+                fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("Failed clearing cache\\{sub} (is the game closed?): {e}"))?;
+                cleared += 1;
+            }
+        }
+        self.scan_cache();
+        if cleared == 0 {
+            Ok("Shader & pipeline cache is already empty".to_owned())
+        } else {
+            Ok("Cleared shader & pipeline cache cleanly (saves, dstorage & settings untouched)".to_owned())
+        }
+    }
+
+    /// Scans common other-build save locations (sibling folders up to 2 levels
+    /// deep beside this install, the game folder, `Downloads`, `Desktop`,
+    /// `Documents`, `<drive>:\Games`, plus `%LOCALAPPDATA%` / `%APPDATA%` for
+    /// larp, darner, vodka, and khamcity builds) and returns the newest non-empty
+    /// save tree.
+    pub fn auto_find_external_saves(&self) -> Option<SaveCandidate> {
+        let own_canon = canonical_or_self(&self.saves_dir());
+        let mut roots: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen_roots: Vec<PathBuf> = Vec::new();
+        let mut push_root = |p: PathBuf, label: String| {
+            if !p.is_dir() || paths_same(&p, &self.root_dir) {
+                return;
+            }
+            if !seen_roots.iter().any(|existing| paths_same(existing, &p)) {
+                seen_roots.push(p.clone());
+                roots.push((p, label));
+            }
+        };
+
+        // 1. %LOCALAPPDATA% & %APPDATA% standard larp / darner / vodka / khamcity data dirs
+        for env_key in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let bp = PathBuf::from(base);
+                for app in ["larp", "Larp", "darner", "Darner", "vodka", "Vodka", "khamcity", "Khamcity"] {
+                    let p = bp.join(app);
+                    if p.is_dir() {
+                        push_root(p, format!("{env_key}\\{app}"));
+                    }
+                }
+            }
+        }
+
+        // 2. Parent directories to search up to 2 levels deep (fast, bounded, skips huge/backup trees)
+        let mut search_parents: Vec<PathBuf> = Vec::new();
+        let mut add_parent = |p: PathBuf| {
+            if p.is_dir() && !search_parents.iter().any(|existing| paths_same(existing, &p)) {
+                search_parents.push(p);
+            }
+        };
+        if let Some(p) = self.root_dir.parent() {
+            add_parent(p.to_path_buf());
+        }
+        if !self.game_dir.trim().is_empty()
+            && let Some(p) = Path::new(self.game_dir.trim()).parent()
+        {
+            add_parent(p.to_path_buf());
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let up = PathBuf::from(profile);
+            for sub in ["Downloads", "Desktop", "Documents"] {
+                add_parent(up.join(sub));
+            }
+        }
+        for drive in ["C", "D", "E", "F"] {
+            add_parent(PathBuf::from(format!("{drive}:\\Games")));
+        }
+
+        let skip_dir_name = |name: &str| {
+            let low = name.to_ascii_lowercase();
+            low.starts_with('.')
+                || low.contains("backup")
+                || matches!(
+                    low.as_str(),
+                    "game"
+                        | "cache"
+                        | "logs"
+                        | "mods"
+                        | "bin"
+                        | "shaders"
+                        | "pipelines"
+                        | "target"
+                        | "node_modules"
+                        | "$recycle.bin"
+                        | "system volume information"
+                )
+        };
+
+        for parent in search_parents {
+            let Ok(rd1) = fs::read_dir(&parent) else { continue };
+            for e1 in rd1.flatten() {
+                let p1 = e1.path();
+                if !p1.is_dir() || paths_same(&p1, &self.root_dir) {
+                    continue;
+                }
+                let name1 = e1.file_name().to_string_lossy().into_owned();
+                if skip_dir_name(&name1) {
+                    continue;
+                }
+                push_root(p1.clone(), name1.clone());
+
+                // Depth 2: catches extracted archives like Downloads\larp-v1.3\Larp or D:\Games\Vice\Vodka
+                let Ok(rd2) = fs::read_dir(&p1) else { continue };
+                for e2 in rd2.flatten() {
+                    let p2 = e2.path();
+                    if !p2.is_dir() || paths_same(&p2, &self.root_dir) {
+                        continue;
+                    }
+                    let name2 = e2.file_name().to_string_lossy().into_owned();
+                    if skip_dir_name(&name2) {
+                        continue;
+                    }
+                    push_root(p2, format!("{name1}\\{name2}"));
+                }
+            }
+        }
+
+        let mut best: Option<SaveCandidate> = None;
+        for (candidate_root, label) in roots {
+            let Some((src, _sub)) = resolve_saves_source(&candidate_root) else {
+                continue;
+            };
+            if paths_same(&src, &own_canon) {
+                continue;
+            }
+            let (count, newest) = count_files_and_newest(&src);
+            if count == 0 {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some(prev) => (newest, count) > (prev.newest, prev.file_count),
+            };
+            if replace {
+                best = Some(SaveCandidate { source_dir: src, label, file_count: count, newest });
+            }
+        }
+        best
+    }
+
+    /// Automatically imports saves from another build ONLY when Khamcity
+    /// currently has zero saves (safe on first launch & after choosing game_dir).
+    pub fn auto_snatch_if_empty(&mut self) -> Option<String> {
+        self.scan_saves();
+        if self.save_file_count > 0 {
+            return None;
+        }
+        let found = self.auto_find_external_saves()?;
+        let label = found.label.clone();
+        let count = self.import_saves_resolved(&found.source_dir, None).ok()?;
+        Some(format!("Auto-imported {count} save file(s) from {label}"))
+    }
+
+    /// Auto-scans for saves from other builds and imports the newest set.
+    pub fn snatch_saves_auto(&mut self) -> Result<String, String> {
+        let Some(found) = self.auto_find_external_saves() else {
+            return Err("No other build saves found automatically — click Import Saves from Folder to browse".to_owned());
+        };
+        let label = found.label.clone();
+        let count = self.import_saves_resolved(&found.source_dir, None)?;
+        Ok(format!("Snatched {count} save file(s) from {label}"))
+    }
+
+    /// Imports saves from a user-chosen build folder, `data\`, `7952987A\`,
+    /// `saves\`, `0009000000000001\`, or raw UUID save folder.
+    pub fn import_saves_from(&mut self, picked: &Path) -> Result<String, String> {
+        let Some((src, subpath)) = resolve_saves_source(picked) else {
+            return Err(format!(
+                "No game saves found under {} (pick a compatible build folder or a saves folder)",
+                redact_user_path(&picked.display().to_string())
+            ));
+        };
+        let label = picked
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| picked.display().to_string());
+        let count = self.import_saves_resolved(&src, subpath)?;
+        Ok(format!("Imported {count} save file(s) from {label}"))
+    }
+
+    fn import_saves_resolved(&mut self, src: &Path, subpath: Option<&str>) -> Result<usize, String> {
+        let dst_root = self.saves_dir();
+        let dst = match subpath {
+            Some(rel) => dst_root.join(rel),
+            None => dst_root.clone(),
+        };
+        if paths_same(src, &dst) || paths_same(src, &dst_root) {
+            return Err("Selected folder is already Hurricane's own saves folder".to_owned());
+        }
+        let (src_count, _) = count_files_and_newest(src);
+        if src_count == 0 {
+            return Err(format!("No save files found inside {}", redact_user_path(&src.display().to_string())));
+        }
+
+        // Back up existing Khamcity saves first so nothing is ever lost.
+        let existing_count = count_files_and_newest(&dst_root).0;
+        if existing_count > 0 {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = self.data_title_dir().join(format!("saves_backup_{stamp}"));
+            copy_dir_recursive(&dst_root, &backup)
+                .map_err(|e| format!("Failed backing up existing saves: {e}"))?;
+        }
+
+        fs::create_dir_all(&dst).map_err(|e| format!("Failed creating saves folder: {e}"))?;
+        let copied = copy_dir_recursive(src, &dst).map_err(|e| format!("Failed copying saves: {e}"))?;
+        self.scan_saves();
+        Ok(copied)
+    }
+
+    pub fn scan_mods(&mut self) {
+        self.mods.clear();
+        let dir = self.mods_dir();
+        self.has_vice_hook = dir.join("ViceHook.dll").is_file();
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if lower.ends_with(".asi") {
+                self.mods.push(ModEntry { name: fname.to_owned(), path, enabled: true });
+            } else if lower.ends_with(".asi.disabled") {
+                let stem = fname[..fname.len() - ".disabled".len()].to_owned();
+                self.mods.push(ModEntry { name: stem, path, enabled: false });
+            }
+        }
+        self.mods.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    }
+
+    pub fn toggle_mod(&mut self, index: usize) -> Result<String, String> {
+        let Some(entry) = self.mods.get_mut(index) else {
+            return Err("Mod not found".to_owned());
+        };
+        let parent = entry.path.parent().unwrap_or_else(|| Path::new("."));
+        let next_path = if entry.enabled {
+            parent.join(format!("{}.disabled", entry.name))
+        } else {
+            parent.join(&entry.name)
+        };
+        fs::rename(&entry.path, &next_path).map_err(|e| format!("Failed toggling {}: {e}", entry.name))?;
+        entry.path = next_path;
+        entry.enabled = !entry.enabled;
+        Ok(format!("{} {}", entry.name, if entry.enabled { "enabled" } else { "disabled" }))
+    }
+
+    pub fn save_all(&self) -> Result<(), String> {
+        if !self.game_dir.trim().is_empty() {
+            fs::write(self.root_dir.join("game-dir.txt"), format!("{}\r\n", self.game_dir.trim()))
+                .map_err(|e| format!("Failed saving game-dir.txt: {e}"))?;
+        }
+
+        // options.ini (preserve comments)
+        let opts_path = self.root_dir.join("options.ini");
+        let mut opts_text = fs::read_to_string(&opts_path).unwrap_or_else(|_| {
+            "; Hurricane launch options\r\nframe_rate = 60\r\nstream_budget = default\r\n".to_owned()
+        });
+        opts_text = ini_upsert(&opts_text, None, "frame_rate", &self.frame_rate);
+        opts_text = ini_upsert(&opts_text, None, "stream_budget", &self.stream_budget);
+        fs::write(&opts_path, opts_text).map_err(|e| format!("Failed saving options.ini: {e}"))?;
+
+        // data/7952987A/menu_style.ini
+        let data_dir = self.data_title_dir();
+        let _ = fs::create_dir_all(&data_dir);
+        let menu_path = data_dir.join("menu_style.ini");
+        let mut menu_text = fs::read_to_string(&menu_path).unwrap_or_default();
+        menu_text = ini_upsert(&menu_text, None, "console", &self.console);
+        menu_text = ini_upsert(&menu_text, None, "display_mode", &self.display_mode);
+        menu_text = ini_upsert(&menu_text, None, "fg_backend", &self.fg_backend);
+        menu_text = ini_upsert(&menu_text, None, "mfg_unlocker", if self.mfg_unlocker { "1" } else { "0" });
+        menu_text = ini_upsert(&menu_text, None, "perf_overlay", &self.perf_overlay);
+        fs::write(&menu_path, menu_text).map_err(|e| format!("Failed saving menu_style.ini: {e}"))?;
+
+        // data/7952987A/settings.ini (only update existing keys cleanly if file exists, or create [picture])
+        let set_path = data_dir.join("settings.ini");
+        let mut set_text = fs::read_to_string(&set_path).unwrap_or_else(|_| "[picture]\r\n".to_owned());
+        set_text = ini_upsert(&set_text, Some("picture"), "resolution", &self.resolution);
+        set_text = ini_upsert(&set_text, Some("picture"), "upscaler", &self.upscaler);
+        set_text = ini_upsert(&set_text, Some("picture"), "upscaler_mode", &self.upscaler_mode);
+        set_text = ini_upsert(&set_text, Some("picture"), "frame_generation", &self.frame_generation);
+        if self.is_amd_host {
+            // Ensure AMD hosts using 2X FSR Frame Generation actually get AMD's FSR FG
+            // (not stale `mvfg` warp or `dlss` left in settings.ini), while still
+            // preserving an explicit `dittosr` choice if the user configured DittoSR.
+            if self.frame_generation != "off" {
+                let cur_fg_gen = ini_get(&set_text, "frame_generator")
+                    .map(|v| v.trim().to_ascii_lowercase());
+                if cur_fg_gen.as_deref() != Some("dittosr") {
+                    set_text = ini_upsert(&set_text, Some("picture"), "frame_generator", "fsr");
+                }
+            }
+            set_text = ini_upsert(
+                &set_text,
+                Some("picture"),
+                "reflex",
+                if self.amd_anti_lag2 { "on" } else { "off" },
+            );
+        } else {
+            set_text = ini_upsert(
+                &set_text,
+                Some("picture"),
+                "ray_reconstruction",
+                if self.ray_reconstruction { "on" } else { "off" },
+            );
+        }
+        set_text = ini_upsert(&set_text, Some("picture"), "hdr", if self.hdr { "on" } else { "off" });
+        set_text = ini_upsert(&set_text, Some("picture"), "ped_density", &self.ped_density);
+        set_text = ini_upsert(&set_text, Some("picture"), "vehicle_density", &self.vehicle_density);
+        fs::write(&set_path, set_text).map_err(|e| format!("Failed saving settings.ini: {e}"))?;
+
+        // hurricane.ini (launcher-managed engine flags)
+        let kham_text = format!(
+            "; Hurricane Launcher settings (by -Kham-)\r\n\
+             profile = {}\r\n\
+             skip_intro = {}\r\n\
+             advanced_info = {}\r\n\
+             capture_mode = {}\r\n\
+             reflex_sleep_off = {}\r\n\
+             preload_threads = {}\r\n\
+             feed_direct = {}\r\n\
+             shader_suite = {}\r\n\
+             async_compute_mode = {}\r\n\
+             kept_mips_mb = {}\r\n\
+             audio_force_stereo = {}\r\n\
+             diagnostics_mode = {}\r\n\
+             pgo_gen_mode = {}\r\n",
+            self.profile.as_ini(),
+            b01(self.skip_intro),
+            b01(self.advanced_info),
+            b01(self.capture_mode),
+            b01(self.reflex_sleep_off),
+            self.preload_threads,
+            b01(self.feed_direct),
+            b01(self.shader_suite),
+            b01(self.async_compute_mode),
+            self.kept_mips_override,
+            b01(self.audio_force_stereo),
+            b01(self.diagnostics_mode),
+            b01(self.pgo_gen_mode),
+        );
+        fs::write(self.root_dir.join("hurricane.ini"), kham_text)
+            .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
+        Ok(())
+    }
+
+    pub fn effective_kept_mips_mb(&self, hw: &HardwareInfo) -> u32 {
+        if let Ok(v) = self.kept_mips_override.parse::<u32>() {
+            return v;
+        }
+        compute_tuning(self.profile.resolved(hw), hw).kept_mips_mb
+    }
+
+    /// Startup shader-compiler thread count (`LARP_PRELOAD_THREADS`).
+    /// Caps AMD at 8 threads to preserve `amdxc64` compiler stability (larp #208),
+    /// and defaults to `medium` (<=8 threads, ~50% CPU) to prevent 95°C+ thermal throttling.
+    pub fn effective_preload_threads(&self, hw: &HardwareInfo) -> u32 {
+        let t = hw.cpu_threads.max(2);
+        let is_amd = hw.vendor == GpuVendor::Amd;
+        match self.preload_threads.as_str() {
+            "low" => (t / 4).clamp(1, 4),
+            "high" => (t * 3 / 4).clamp(2, if is_amd { 8 } else { 12 }),
+            "max" => t.clamp(2, if is_amd { 8 } else { 20 }),
+            _ => (t / 2).clamp(2, 8),
+        }
+    }
+
+    pub fn preload_threads_label(&self, hw: &HardwareInfo) -> String {
+        let n = self.effective_preload_threads(hw);
+        match self.preload_threads.as_str() {
+            "low" => format!("Quiet / Laptop ({n}T)"),
+            "high" => format!("Fast · Hotter ({n}T)"),
+            "max" => format!("Maximum · Very Hot ({n}T)"),
+            _ => format!("Cool & Balanced ({n}T)"),
+        }
+    }
+
+    pub fn effective_resolution(&self) -> (u32, u32) {
+        if let Some(pair) = parse_res_pair(&self.resolution) {
+            return pair;
+        }
+        if self.console == "series-s" {
+            (1920, 1080)
+        } else {
+            (3840, 2160)
+        }
+    }
+
+    pub fn resolution_exceeds_monitor(&self, hw: &HardwareInfo) -> bool {
+        let (w, h) = self.effective_resolution();
+        w > hw.monitor_w || h > hw.monitor_h
+    }
+
+    pub fn resolution_display_label(&self, hw: &HardwareInfo) -> String {
+        if self.resolution.eq_ignore_ascii_case("default") {
+            if self.console == "series-s" {
+                "Default (1920×1080 · Series S)".to_owned()
+            } else {
+                "Default (3840×2160 · Series X)".to_owned()
+            }
+        } else if let Some((w, h)) = parse_res_pair(&self.resolution) {
+            if w == hw.monitor_w && h == hw.monitor_h {
+                format!("{w}×{h} (Native)")
+            } else {
+                format!("{w}×{h}")
+            }
+        } else {
+            self.resolution.clone()
+        }
+    }
+
+    /// Spawns `bin\larp-khamcity.exe` with the exact tuned Khamcity environment and logs to `logs\play.log`.
+    /// Returns `(Child, swapped_pgo_binary)` so the watcher restores `larp-khamcity.exe` when PGO-Gen ends.
+    pub fn spawn_game(&self, hw: &HardwareInfo) -> Result<(Child, bool), String> {
+        self.save_all()?;
+        if !self.game_dir_valid() {
+            return Err(format!(
+                "Game executable not found at {}",
+                redact_user_path(&self.title_exe().display().to_string())
+            ));
+        }
+        let live_exe = self.bin_larp_exe();
+        let pgo_src = self.pgo_gen_exe();
+        let pgo_bak = self.pgo_saved_exe();
+        let mut swapped_pgo = false;
+
+        if self.pgo_gen_mode {
+            if !pgo_src.is_file() {
+                return Err(format!("Missing PGO binary: {}", redact_user_path(&pgo_src.display().to_string())));
+            }
+            if !pgo_bak.is_file() {
+                if !live_exe.is_file() {
+                    return Err(format!("Missing binary: {}", redact_user_path(&live_exe.display().to_string())));
+                }
+                fs::rename(&live_exe, &pgo_bak).map_err(|e| format!("PGO backup swap failed: {e}"))?;
+            }
+            fs::copy(&pgo_src, &live_exe).map_err(|e| format!("PGO copy failed: {e}"))?;
+            swapped_pgo = true;
+        } else {
+            if pgo_bak.is_file() {
+                let _ = fs::remove_file(&live_exe);
+                let _ = fs::rename(&pgo_bak, &live_exe);
+            }
+            if !live_exe.is_file() {
+                return Err(format!("Missing engine binary: {}", redact_user_path(&live_exe.display().to_string())));
+            }
+        }
+
+        let cache_dir = self.root_dir.join("cache");
+        let data_dir = self.root_dir.join("data");
+        let logs_dir = self.logs_dir();
+        let _ = fs::create_dir_all(&cache_dir);
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(&logs_dir);
+
+        let log_path = logs_dir.join("play.log");
+        let stdout_file = File::create(&log_path).map_err(|e| format!("Cannot create play.log: {e}"))?;
+        let stderr_file = stdout_file.try_clone().map_err(|e| format!("Cannot clone play.log handle: {e}"))?;
+
+        let tier = self.profile.resolved(hw);
+        let plan = compute_tuning(tier, hw);
+        let kept_mips = self.effective_kept_mips_mb(hw);
+        let bin_dir = self.root_dir.join("bin");
+
+        let mut cmd = Command::new(&live_exe);
+        cmd.current_dir(&self.root_dir);
+        // Strip inherited LARP_* so launch behavior is 100% deterministic.
+        for (k, _) in std::env::vars() {
+            if k.starts_with("LARP_") {
+                cmd.env_remove(k);
+            }
+        }
+
+        let is_nvidia = hw.vendor == GpuVendor::Nvidia;
+        let is_amd = hw.vendor == GpuVendor::Amd;
+
+        cmd.env("LARP_CACHE_DIR", &cache_dir)
+            .env("LARP_DATA_DIR", &data_dir)
+            .env("LARP_FRAME_RATE", &self.frame_rate)
+            .env("LARP_FSR_PATH", bin_dir.join("fsr"))
+            .env("LARP_DISPLAY_MODE", &self.display_mode)
+            // Keep exact monitor height on native-resolution displays so Windows 11 uses
+            // hardware Independent Flip / MPO Direct Flip instead of DWM Composed Flip
+            // (in Streaming/Recording Mode, use DWM Composed Flip + no tearing so Discord/OBS
+            // Windows Graphics Capture never thrashes Independent Flip transitions).
+            .env("LARP_BORDERLESS_COMPOSED", if self.capture_mode { "1" } else { "0" })
+            .env("LARP_CAPTURE_MODE", if self.capture_mode { "1" } else { "0" })
+            // Leave LARP_PROMPTS unset so larp defaults to `auto` with live controller <-> M&K
+            // prompt switching AND keeps F10 -> Controls -> Button icons unlocked for live edits.
+            // On AMD (amdxc64 blob loads take 6–10 ms), use a tighter 4 ms per-frame
+            // pipeline wait budget so new area PSOs compile asynchronously on workers
+            // instead of stalling the draw thread; NVIDIA keeps 8 ms.
+            .env("LARP_PIPELINE_WAIT_MS", if is_nvidia { "8" } else { "4" })
+            .env("LARP_AUDIO_LOCK", "1")
+            // Keep XMA audio decoder at +2 HIGHEST (or +1 in Capture Mode so Discord/OBS
+            // capture & audio encoder threads never starve on Windows).
+            .env("LARP_XMA_PRIORITY", if self.capture_mode { "1" } else { "2" })
+            .env("LARP_DESCRIPTOR_STRIPES", plan.descriptor_stripes.to_string())
+            .env("LARP_DSTORAGE_STAGING_MB", plan.dstorage_staging_mb.to_string())
+            // Leave LARP_DSTORAGE_WORKERS unset so hybrid Intel CPUs pin decompression 100%
+            // to E-cores (pinned_bg=true) and homogeneous AMD CPUs auto-scale cleanly by RAM/cores.
+            .env("LARP_KEPT_MIPS_MB", kept_mips.to_string())
+            .env("LARP_TEXTURE_AT_CACHE", "1")
+            .env("LARP_COPY_MEMO", "1")
+            .env("LARP_OPT_RECORD_PRIORITY", if self.capture_mode { "0" } else { "1" })
+            .env("LARP_FEED_DIRECT", if self.feed_direct { "1" } else { "0" })
+            .env("LARP_DEFER_LISTS", "1")
+            .env("LARP_DEFER_THREADS", plan.defer_threads.to_string())
+            .env("LARP_PRELOAD_THREADS", self.effective_preload_threads(hw).to_string())
+            // Keep larp-list workers at +1 ABOVE_NORMAL normally, or NORMAL in Capture Mode
+            // so Discord Clips / OBS Studio encoders get clean CPU scheduling headroom.
+            .env("LARP_WORKER_PRIORITY", if self.capture_mode { "normal" } else { "above_normal" });
+
+        if self.capture_mode {
+            cmd.env("LARP_NO_TEARING", "1");
+        }
+
+        if is_nvidia {
+            // In Capture Mode, keep Reflex sleep pacing ON so NVENC + DWM capture always
+            // receive clean GPU preemption windows instead of stalling at 99% GPU saturation.
+            let reflex_sleep = if self.capture_mode { "1" } else if self.reflex_sleep_off { "0" } else { "1" };
+            cmd.env("LARP_DLSS_PATH", bin_dir.join("dlss"))
+                .env("LARP_STREAMLINE_DIR", bin_dir.join("streamline"))
+                .env("LARP_FG_BACKEND", &self.fg_backend)
+                .env("LARP_FG_HUDLESS", if self.fg_backend == "streamline" { "0" } else { "1" })
+                .env("LARP_REFLEX_SLEEP", reflex_sleep);
+        } else {
+            // AMD / Intel: do not pass NVIDIA Streamline/DLSS/Reflex env vars; enable hudless for FSR FG.
+            cmd.env("LARP_FG_HUDLESS", "1");
+            if is_amd {
+                cmd.env("LARP_ANTILAG2", if self.amd_anti_lag2 { "1" } else { "0" });
+            }
+        }
+
+        if self.shader_suite {
+            if plan.w32_barrier_opt {
+                cmd.env("LARP_W32_BARRIER_OPT", "1");
+            }
+            cmd.env("LARP_FAST_LEGACY_MUL", "1");
+            if is_nvidia {
+                cmd.env("LARP_HOST_FLOAT", "1")
+                    .env("LARP_FP16_FULL", "1");
+            }
+        }
+        if is_nvidia && self.mfg_unlocker {
+            cmd.env("LARP_MFG_UNLOCKER", "1");
+        }
+        if is_nvidia {
+            cmd.env("LARP_RR", if self.ray_reconstruction { "1" } else { "0" });
+        }
+        if self.hdr {
+            cmd.env("LARP_HDR", "1");
+        }
+        if self.perf_overlay != "0" {
+            cmd.env("LARP_PERF_OVERLAY", &self.perf_overlay);
+        }
+        if self.audio_force_stereo {
+            cmd.env("LARP_AUDIO_FORCE_STEREO", "1");
+        }
+        if self.diagnostics_mode {
+            cmd.env("LARP_CARD_TIMES", "1")
+                .env("LARP_SUBMIT_STATS", "1");
+        }
+        if self.async_compute_mode {
+            // Keep the title's native 5 recording workers so its built-in Async Compute
+            // stays enabled and dispatches onto larp-gpu's real hardware COMPUTE queue.
+            cmd.env("LARP_SUBRENDER_WORKERS", "5")
+                .env("LARP_COMPUTE_QUEUE", "compute");
+        } else {
+            // Default: 8 subrender workers on a single DIRECT queue (3x fewer submissions/frame,
+            // higher FPS, and avoids LOD/vegetation flickering seen under async compute).
+            cmd.env("LARP_COMPUTE_QUEUE", "direct");
+        }
+        if self.pgo_gen_mode {
+            let pgo_dir = self.root_dir.join("pgo-data");
+            let _ = fs::create_dir_all(&pgo_dir);
+            cmd.env("LLVM_PROFILE_FILE", pgo_dir.join("larp-game-%m-%p.profraw"));
+        }
+
+        cmd.arg("run").arg(self.title_exe()).arg("--execute");
+        if self.console == "series-s" {
+            cmd.args(["--console", "series-s"]);
+        }
+        let budget = if self.stream_budget != "default" {
+            Some(self.stream_budget.clone())
+        } else {
+            plan.stream_budget_hint_mb.map(|m| m.to_string())
+        };
+        if let Some(mb) = budget {
+            cmd.args(["--stream-budget", &mb]);
+        }
+        cmd.arg("--");
+        if self.skip_intro {
+            cmd.arg("-skipToIIS");
+        }
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .creation_flags(CREATE_NO_WINDOW);
+
+        match cmd.spawn() {
+            Ok(child) => Ok((child, swapped_pgo)),
+            Err(e) => {
+                if swapped_pgo && pgo_bak.is_file() {
+                    let _ = fs::remove_file(&live_exe);
+                    let _ = fs::rename(&pgo_bak, &live_exe);
+                }
+                Err(format!("Failed to launch Hurricane engine: {e}"))
+            }
+        }
+    }
+}
+
+pub fn restore_pgo_binary(root_dir: &Path) {
+    let preferred = root_dir.join("bin").join("larp-hurricane.exe");
+    let live_exe = if preferred.is_file() || !root_dir.join("bin").join("larp.exe").is_file() {
+        preferred
+    } else {
+        root_dir.join("bin").join("larp.exe")
+    };
+    let pgo_bak = root_dir.join("bin").join("larp.pgo-saved.exe");
+    if pgo_bak.is_file() {
+        let _ = fs::remove_file(&live_exe);
+        let _ = fs::rename(&pgo_bak, &live_exe);
+    }
+}
+
+/// Masks Windows account usernames in paths displayed in the UI or status banners
+/// (`C:\Users\RealName\Desktop\Game` -> `C:\Users\<user>\Desktop\Game`) so streamers
+/// and screenshots never accidentally reveal personal Windows usernames.
+pub fn redact_user_path(input: &str) -> String {
+    let profile = std::env::var("USERPROFILE").ok();
+    redact_user_path_with(input, profile.as_deref())
+}
+
+fn redact_user_path_with(input: &str, userprofile: Option<&str>) -> String {
+    let mut out = input.to_owned();
+    if let Some(raw) = userprofile {
+        let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+        if let Some(sep) = trimmed.rfind(['\\', '/']) {
+            let masked = format!("{}<user>", &trimmed[..=sep]);
+            out = replace_path_prefix_icase(&out, trimmed, &masked);
+        }
+    }
+    mask_users_drive_segments(&out)
+}
+
+fn replace_path_prefix_icase(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_owned();
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + nb.len() <= hb.len() {
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            let next_ok = hb.get(i + nb.len()).is_none_or(|&b| matches!(b, b'\\' | b'/' | b' ' | b'"' | b'\''));
+            if next_ok {
+                out.push_str(&haystack[last..i]);
+                out.push_str(replacement);
+                i += nb.len();
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return haystack.to_owned();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+fn mask_users_drive_segments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        let sep_before = bytes[i] == b'\\' || bytes[i] == b'/';
+        let sep_after = bytes[i + 6] == b'\\' || bytes[i + 6] == b'/';
+        let has_drive = i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_alphabetic();
+        if has_drive && sep_before && sep_after && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"users") {
+            let name_start = i + 7;
+            let mut name_end = name_start;
+            while name_end < bytes.len() && !matches!(bytes[name_end], b'\\' | b'/' | b'\r' | b'\n' | b'"' | b'\'') {
+                name_end += 1;
+            }
+            let seg = &input[name_start..name_end];
+            if !seg.is_empty() && seg != "<user>" && seg != "Public" && seg != "Default" {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last..name_start]);
+                buf.push_str("<user>");
+                last = name_end;
+                i = name_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last..]);
+            buf
+        }
+        None => input.to_owned(),
+    }
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn paths_same(a: &Path, b: &Path) -> bool {
+    let ca = canonical_or_self(a).to_string_lossy().to_ascii_lowercase();
+    let cb = canonical_or_self(b).to_string_lossy().to_ascii_lowercase();
+    ca.trim_end_matches(['\\', '/']) == cb.trim_end_matches(['\\', '/'])
+}
+
+/// Resolves any user-selected or auto-discovered folder into `(source_dir, optional_target_subpath)`
+/// so builds using `<root>\data\7952987A\saves`, `<root>\7952987A\saves`, `<root>\saves`,
+/// `<user_id>`, or raw `SARC*` / `Player~*` folders all import cleanly into `data\7952987A\saves\`.
+pub fn resolve_saves_source(picked: &Path) -> Option<(PathBuf, Option<&'static str>)> {
+    if !picked.is_dir() {
+        return None;
+    }
+    let nested = [
+        picked.join("data").join(TITLE_ID).join("saves"),
+        picked.join(TITLE_ID).join("saves"),
+        picked.join("saves"),
+    ];
+    for cand in nested {
+        if cand.is_dir() && count_files_and_newest(&cand).0 > 0 {
+            return Some((cand, None));
+        }
+    }
+    if picked.join(SAVE_USER_DIR).is_dir() && count_files_and_newest(picked).0 > 0 {
+        return Some((picked.to_path_buf(), None));
+    }
+    if picked.join(SAVE_TITLE_UUID).is_dir() && count_files_and_newest(picked).0 > 0 {
+        return Some((picked.to_path_buf(), Some(SAVE_USER_DIR)));
+    }
+    // Check if the user selected the deepest UUID folder containing SARC*/Player~*/Settings files.
+    let Ok(rd) = fs::read_dir(picked) else {
+        return None;
+    };
+    let looks_like_save_leaf = rd.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        entry.path().is_file()
+            && (name.starts_with("sarc") || name.starts_with("player~") || name.starts_with("settings"))
+    });
+    if looks_like_save_leaf {
+        return Some((picked.to_path_buf(), Some("0009000000000001\\00000000-0000-0000-0000-00007952987a")));
+    }
+    None
+}
+
+fn count_files_and_newest(dir: &Path) -> (usize, SystemTime) {
+    let mut count = 0usize;
+    let mut newest = UNIX_EPOCH;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (0, UNIX_EPOCH);
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let (c, t) = count_files_and_newest(&path);
+            count += c;
+            if t > newest {
+                newest = t;
+            }
+        } else if path.is_file() {
+            count += 1;
+            if let Ok(meta) = entry.metadata()
+                && let Ok(m) = meta.modified()
+                && m > newest
+            {
+                newest = m;
+            }
+        }
+    }
+    (count, newest)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copied += copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn read_text_no_bom(path: &Path) -> String {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).to_owned()
+}
+
+fn b01(v: bool) -> &'static str {
+    if v { "1" } else { "0" }
+}
+
+pub const DENSITY_CHOICES: &[&str] = &["0%", "25%", "50%", "75%", "100%", "125%", "150%", "200%"];
+
+fn pick_density(val: Option<&str>) -> String {
+    let Some(v) = val else {
+        return "100%".to_owned();
+    };
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("default") {
+        return "100%".to_owned();
+    }
+    for &c in DENSITY_CHOICES {
+        if t.eq_ignore_ascii_case(c) {
+            return c.to_owned();
+        }
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        let pct = format!("{}%", (f * 100.0).round() as i64);
+        for &c in DENSITY_CHOICES {
+            if pct == c {
+                return c.to_owned();
+            }
+        }
+    }
+    "100%".to_owned()
+}
+
+fn pick_one(val: Option<&str>, allowed: &[&str], fallback: &str) -> String {
+    if let Some(v) = val {
+        let low = v.trim().to_ascii_lowercase();
+        for &a in allowed {
+            if low == a {
+                return a.to_owned();
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn ini_bool(text: &str, key: &str, default: bool) -> bool {
+    match ini_get(text, key).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default,
+    }
+}
+
+fn ini_on_off(text: &str, key: &str, default: bool) -> bool {
+    match ini_get(text, key).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("on" | "1" | "true") => true,
+        Some("off" | "0" | "false") => false,
+        _ => default,
+    }
+}
+
+pub fn ini_get<'a>(text: &'a str, target_key: &str) -> Option<&'a str> {
+    let mut found = None;
+    for raw in text.lines() {
+        let stripped = raw.split([';', '#']).next().unwrap_or("").trim();
+        if stripped.is_empty() || stripped.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = stripped.split_once('=')
+            && k.trim().eq_ignore_ascii_case(target_key)
+        {
+            found = Some(v.trim());
+        }
+    }
+    found
+}
+
+/// Replaces `key = ...` in-place while preserving all comments, blank lines, and unrelated keys.
+pub fn ini_upsert(text: &str, section: Option<&str>, key: &str, value: &str) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+    let mut replaced = false;
+    let mut section_end: Option<usize> = None;
+    let mut in_target = section.is_none();
+
+    for (idx, raw) in lines.iter_mut().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if let Some(sec) = section {
+                let name = &trimmed[1..trimmed.len() - 1];
+                in_target = name.eq_ignore_ascii_case(sec);
+                if in_target {
+                    section_end = Some(idx + 1);
+                }
+            }
+            continue;
+        }
+        if in_target {
+            section_end = Some(idx + 1);
+        }
+        let code = raw.split([';', '#']).next().unwrap_or("").trim();
+        if let Some((k, _)) = code.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            *raw = format!("{key} = {value}");
+            replaced = true;
+            break;
+        }
+    }
+
+    if !replaced {
+        let entry = format!("{key} = {value}");
+        if let Some(pos) = section_end {
+            lines.insert(pos, entry);
+        } else {
+            if let Some(sec) = section {
+                lines.push(format!("[{sec}]"));
+            }
+            lines.push(entry);
+        }
+    }
+    let mut out = lines.join(eol);
+    out.push_str(eol);
+    out
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn file_fingerprint(path: &Path) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some((len, hash))
+}
+
+fn is_valid_pe_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut sig = [0u8; 2];
+    f.read_exact(&mut sig).is_ok() && &sig == b"MZ"
+}
+
+fn sanitize_build_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', '-', '_']);
+    if trimmed.is_empty() { "build".to_owned() } else { trimmed.chars().take(48).collect() }
+}
+
+fn friendly_build_label(filename: &str) -> String {
+    let stem = filename
+        .strip_prefix("larp-hurricane.")
+        .or_else(|| filename.strip_prefix("LARP-HURRICANE."))
+        .or_else(|| filename.strip_prefix("larp-khamcity."))
+        .or_else(|| filename.strip_prefix("LARP-KHAMCITY."))
+        .or_else(|| filename.strip_prefix("khamcity-larp."))
+        .or_else(|| filename.strip_prefix("KHAMCITY-LARP."))
+        .or_else(|| filename.strip_prefix("larp."))
+        .or_else(|| filename.strip_prefix("LARP."))
+        .unwrap_or(filename);
+    let stem = stem
+        .strip_suffix(".exe")
+        .or_else(|| stem.strip_suffix(".EXE"))
+        .unwrap_or(stem);
+    if let Some((hash, rest)) = stem.split_once('.')
+        && hash.len() >= 7
+        && hash.chars().all(|c| c.is_ascii_hexdigit())
+        && !rest.is_empty()
+    {
+        return format!("{rest} ({})", &hash[..hash.len().min(8)]);
+    }
+    stem.to_owned()
+}
+
+fn find_engine_exe_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
+    for rel in [
+        "bin\\larp-hurricane.exe",
+        "larp-hurricane.exe",
+        "bin\\larp-khamcity.exe",
+        "larp-khamcity.exe",
+        "bin\\khamcity-larp.exe",
+        "khamcity-larp.exe",
+        "bin\\larp.exe",
+        "larp.exe",
+    ] {
+        let cand = dir.join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && let Some(found) = find_engine_exe_in_dir(&p, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Parses the tail of `logs\play.log` after a non-zero exit and returns a concise,
+/// actionable crash diagnosis (VRAM over-budget, GPU hung/reset, driver fault, pagefile).
+pub fn diagnose_exit_log(logs_dir: &Path, exit_code: i32) -> String {
+    let log_path = logs_dir.join("play.log");
+    let text = match fs::read(&log_path) {
+        Ok(bytes) => {
+            let start = bytes.len().saturating_sub(65_536);
+            String::from_utf8_lossy(&bytes[start..]).into_owned()
+        }
+        Err(_) => return format!("{BUILD_TAG} exited with code {exit_code} — click PLAY.LOG to inspect"),
+    };
+    diagnose_exit_text(&text, exit_code)
+}
+
+pub fn diagnose_exit_text(text: &str, exit_code: i32) -> String {
+    // Track peak VRAM usage vs budget reported in the log tail.
+    let mut peak_over: Option<(u64, u64)> = None;
+    for line in text.lines() {
+        if let Some(after_use) = line.split("own in use ").nth(1)
+            && let Some((used_str, rest)) = after_use.split_once(" MB of a budget of ")
+            && let Some((budget_str, _)) = rest.split_once(" MB")
+            && let (Ok(used), Ok(budget)) = (used_str.trim().parse::<u64>(), budget_str.trim().parse::<u64>())
+            && used > budget
+        {
+            if peak_over.is_none_or(|(pu, _)| used > pu) {
+                peak_over = Some((used, budget));
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some((used, budget)) = peak_over
+        && (lower.contains("device removed") || lower.contains("0x887a0006") || lower.contains("0x887a0005"))
+    {
+        return format!(
+            "VRAM OOM crash ({used} / {budget} MB) — lower Output Resolution or switch to Series S"
+        );
+    }
+    if lower.contains("0x887a0006") || lower.contains("0x887a0005") || lower.contains("host gpu device removed") {
+        return format!(
+            "GPU hung / device removed (code {exit_code}) — lower Output Resolution / Kept Mips or click PLAY.LOG"
+        );
+    }
+    if lower.contains("amdxc64") || lower.contains("nvwgf2umx") {
+        return format!("GPU driver fault (code {exit_code}) — check driver version or click PLAY.LOG");
+    }
+    if lower.contains("0xe06d7363") || lower.contains("pagefile") || lower.contains("out of memory") {
+        return format!("Memory / pagefile error (code {exit_code}) — raise Windows pagefile or click PLAY.LOG");
+    }
+    format!("{BUILD_TAG} exited with code {exit_code} — click PLAY.LOG to inspect")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hw(vendor: GpuVendor, vram_mb: u64, monitor_w: u32, monitor_h: u32) -> HardwareInfo {
+        HardwareInfo {
+            gpu_name: "Test GPU".into(),
+            vendor,
+            vram_mb,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 64,
+            monitor_w,
+            monitor_h,
+        }
+    }
+
+    #[test]
+    fn ini_upsert_preserves_comments_and_other_keys() {
+        let src = "; header comment\r\n[picture]\r\nupscaler = dlss\r\n; keep me\r\ngamma = 15\r\n";
+        let out = ini_upsert(src, Some("picture"), "upscaler", "fsr");
+        assert!(out.contains("; header comment"));
+        assert!(out.contains("; keep me"));
+        assert!(out.contains("upscaler = fsr"));
+        assert!(out.contains("gamma = 15"));
+    }
+
+    #[test]
+    fn strips_utf8_bom_from_game_dir_and_ini() {
+        let dir = std::env::temp_dir().join(format!("khamcity-bom-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("game-dir.txt");
+        fs::write(&p, "\u{FEFF}C:\\Games\\Vice\\game\r\n").unwrap();
+        let hw = test_hw(GpuVendor::Nvidia, 24_564, 2560, 1440);
+        let loaded = LauncherConfig::load(dir.clone(), &hw);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(loaded.game_dir, r"C:\Games\Vice\game");
+        assert_eq!(loaded.upscaler, "dlss");
+        assert!(loaded.shader_suite);
+        assert_eq!(loaded.resolution, "2560x1440");
+    }
+
+    #[test]
+    fn amd_defaults_to_fsr_native_res_safe_shader_suite_and_snatcher_works() {
+        let base = std::env::temp_dir().join(format!("khamcity-snatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let kham_root = base.join("Khamcity");
+        let other_root = base.join("OtherLarp");
+        let other_leaf = other_root
+            .join("data")
+            .join(TITLE_ID)
+            .join("saves")
+            .join(SAVE_USER_DIR)
+            .join(SAVE_TITLE_UUID);
+        fs::create_dir_all(&kham_root).unwrap();
+        fs::create_dir_all(&other_leaf).unwrap();
+        fs::write(other_leaf.join("SARC0000"), b"save-slot-0").unwrap();
+        fs::write(other_leaf.join("Player~3"), b"player-profile").unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_191, 1920, 1080);
+        let mut cfg = LauncherConfig::load(kham_root.clone(), &hw);
+        assert_eq!(cfg.upscaler, "fsr");
+        assert_eq!(cfg.resolution, "1920x1080", "16 GB GPU on 1080p monitor must default to 1080p, not 4K");
+        assert!(!cfg.shader_suite, "fresh AMD install should default shader_suite off for RDNA4 specular stability");
+        assert_eq!(cfg.save_file_count, 0);
+
+        // Saving on AMD with stale `frame_generator = mvfg` must upgrade it to `fsr` and preserve Ultra Quality.
+        let data_dir = cfg.data_title_dir();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            "[picture]\r\nframe_generator = mvfg\r\nupscaler_mode = ultra quality\r\n",
+        )
+        .unwrap();
+        cfg.upscaler_mode = "ultra quality".to_owned();
+        cfg.frame_generation = "2x".to_owned();
+        cfg.save_all().expect("save_all on AMD");
+        let saved_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(saved_ini.contains("frame_generator = fsr"), "AMD must switch stale mvfg to fsr: {saved_ini}");
+        assert!(saved_ini.contains("upscaler_mode = ultra quality"), "Ultra Quality must persist: {saved_ini}");
+        assert!(saved_ini.contains("reflex = on"), "AMD Anti-Lag 2 must persist: {saved_ini}");
+
+        let msg = cfg.snatch_saves_auto().expect("auto snatch should find sibling build");
+        assert!(msg.contains("2 save file(s)"), "unexpected message: {msg}");
+        assert_eq!(cfg.save_file_count, 2);
+        assert!(
+            kham_root
+                .join("data")
+                .join(TITLE_ID)
+                .join("saves")
+                .join(SAVE_USER_DIR)
+                .join(SAVE_TITLE_UUID)
+                .join("SARC0000")
+                .is_file()
+        );
+
+        // Importing directly from a raw UUID leaf folder also works and backs up existing saves.
+        let leaf_only = base.join("RawLeaf");
+        fs::create_dir_all(&leaf_only).unwrap();
+        fs::write(leaf_only.join("SARC0001"), b"slot-1").unwrap();
+        let msg2 = cfg.import_saves_from(&leaf_only).expect("leaf import");
+        assert!(msg2.contains("1 save file(s)"), "unexpected message: {msg2}");
+        assert_eq!(cfg.save_file_count, 3);
+        let has_backup = fs::read_dir(cfg.data_title_dir())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves_backup_"));
+        assert!(has_backup, "expected backup folder before overwriting saves");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_snatch_if_empty_finds_nested_build_and_skips_when_already_loaded() {
+        let base = std::env::temp_dir().join(format!("khamcity-nested-snatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let kham_root = base.join("Khamcity-v66");
+        let nested_leaf = base
+            .join("larp-v1.3-release")
+            .join("Larp")
+            .join("data")
+            .join(TITLE_ID)
+            .join("saves")
+            .join(SAVE_USER_DIR)
+            .join(SAVE_TITLE_UUID);
+        fs::create_dir_all(&kham_root).unwrap();
+        fs::create_dir_all(&nested_leaf).unwrap();
+        fs::write(nested_leaf.join("SARC0000"), b"nested-save").unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_191, 1920, 1080);
+        let mut cfg = LauncherConfig::load(kham_root.clone(), &hw);
+        assert_eq!(cfg.save_file_count, 0);
+
+        let imported = cfg.auto_snatch_if_empty().expect("should auto-import nested build saves on first boot");
+        assert!(imported.contains("Auto-imported"), "unexpected: {imported}");
+        assert!(cfg.save_file_count >= 1);
+
+        assert!(cfg.auto_snatch_if_empty().is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audio_force_stereo_and_resolution_roundtrip() {
+        let base = std::env::temp_dir().join(format!("khamcity-stereo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_191, 1920, 1080);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert!(!cfg.audio_force_stereo);
+        assert!(!cfg.advanced_info);
+        assert_eq!(cfg.preload_threads, "medium");
+        assert_eq!(cfg.effective_preload_threads(&hw), 8);
+        cfg.preload_threads = "max".into();
+        assert_eq!(cfg.effective_preload_threads(&hw), 8, "AMD must stay capped at 8 workers");
+        cfg.preload_threads = "low".into();
+        assert_eq!(cfg.effective_preload_threads(&hw), 4);
+        cfg.advanced_info = true;
+        cfg.audio_force_stereo = true;
+        cfg.resolution = "2560x1440".into();
+        cfg.save_all().expect("save_all");
+
+        let reloaded = LauncherConfig::load(base.clone(), &hw);
+        assert!(reloaded.audio_force_stereo);
+        assert!(reloaded.advanced_info);
+        assert_eq!(reloaded.preload_threads, "low");
+        assert_eq!(reloaded.resolution, "2560x1440");
+        assert!(reloaded.resolution_exceeds_monitor(&hw));
+
+        // Fresh 24 GB NVIDIA GPU on 1440p monitor must default to 2560x1440 (no silent 4K supersampling).
+        let base_nv = std::env::temp_dir().join(format!("khamcity-nv-res-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_nv);
+        fs::create_dir_all(&base_nv).unwrap();
+        let hw_nv = test_hw(GpuVendor::Nvidia, 24_564, 2560, 1440);
+        let cfg_nv = LauncherConfig::load(base_nv.clone(), &hw_nv);
+        assert_eq!(cfg_nv.resolution, "2560x1440");
+        assert_eq!(cfg_nv.effective_preload_threads(&hw_nv), 8);
+        let _ = fs::remove_dir_all(&base_nv);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crash_diagnostics_detects_vram_oom_and_gpu_hang() {
+        let oom_log = "card memory, the system's count: the card's own in use 17460 MB of a budget of 14350 MB\n\
+                       host GPU device removed (0x887A0006)";
+        let diag = diagnose_exit_text(oom_log, 1);
+        assert!(diag.contains("17460 / 14350 MB"), "got: {diag}");
+
+        let hang_log = "host GPU device removed (0x887A0005)";
+        let diag2 = diagnose_exit_text(hang_log, -1);
+        assert!(diag2.contains("GPU hung"), "got: {diag2}");
+    }
+
+    #[test]
+    fn build_import_rollback_save_backup_and_safe_cache_clear_preserve_saves() {
+        let base = std::env::temp_dir().join(format!("khamcity-builds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let saves = base.join("data").join(TITLE_ID).join("saves").join(SAVE_USER_DIR).join(SAVE_TITLE_UUID);
+        let pipe_cache = base.join("cache").join("pipelines");
+        let dstorage = base.join("cache").join("dstorage");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&saves).unwrap();
+        fs::create_dir_all(&pipe_cache).unwrap();
+        fs::create_dir_all(&dstorage).unwrap();
+
+        fs::write(bin.join("larp.exe"), b"MZ-original-v68-payload").unwrap();
+        fs::write(bin.join("larp.cd0e0a84.Khamcity-v68.exe"), b"MZ-original-v68-payload").unwrap();
+        fs::write(saves.join("SARC0000"), b"story-save-v1").unwrap();
+        fs::write(pipe_cache.join("created-pipelines.bin"), vec![0u8; 4096]).unwrap();
+        fs::write(dstorage.join("data.bin"), b"keep-dstorage").unwrap();
+
+        let ext_exe = base.join("external_v70.exe");
+        fs::write(&ext_exe, b"MZ-new-v70-payload").unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_191, 1920, 1080);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.archived_builds.len(), 1);
+        assert!(cfg.archived_builds[0].is_active);
+
+        // Import new .exe build in-place -> archives v70, activates it, preserves saves & dstorage.
+        let msg = cfg.import_build_from_file(&ext_exe).expect("import exe");
+        assert!(msg.contains("Imported"), "got: {msg}");
+        assert_eq!(fs::read(bin.join("larp.exe")).unwrap(), b"MZ-new-v70-payload");
+        assert_eq!(fs::read(saves.join("SARC0000")).unwrap(), b"story-save-v1");
+
+        // Rollback to archived v68.
+        let v68_idx = cfg.archived_builds.iter().position(|b| b.name.contains("Khamcity-v68")).expect("v68 archived");
+        cfg.selected_build = v68_idx;
+        let rb = cfg.switch_to_selected_build().expect("rollback");
+        assert!(rb.contains("Switched active build"), "got: {rb}");
+        assert_eq!(fs::read(bin.join("larp.exe")).unwrap(), b"MZ-original-v68-payload");
+
+        // Backup saves, mutate live save, then restore backup.
+        cfg.backup_saves_now().expect("backup saves");
+        assert!(!cfg.save_backups.is_empty());
+        fs::write(saves.join("SARC0000"), b"corrupted-save").unwrap();
+        cfg.selected_backup = 0;
+        cfg.restore_selected_backup().expect("restore backup");
+        assert_eq!(fs::read(saves.join("SARC0000")).unwrap(), b"story-save-v1");
+
+        // Safe cache clear deletes pipelines/shaders ONLY and preserves saves + dstorage.
+        cfg.clear_shader_pipeline_cache().expect("clear cache");
+        assert!(!pipe_cache.exists());
+        assert!(dstorage.join("data.bin").is_file());
+        assert_eq!(fs::read(saves.join("SARC0000")).unwrap(), b"story-save-v1");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_graphics_to_console_standard_clears_hidden_overrides_only() {
+        let base = std::env::temp_dir().join(format!("hurricane_console_std_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            "[picture]\r\nresolution = 2560x1440\r\nupscaler = dlss\r\nframe_generation = 2x\r\ntaa = 0\r\nped_density = 150%\r\n[untested]\r\ndesired_fps = 60\r\nobject_detail_distance = 1\r\n",
+        )
+        .unwrap();
+
+        let hw = test_hw(GpuVendor::Nvidia, 24_576, 2560, 1440);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.custom_f10_overrides, 3);
+
+        let msg = cfg.reset_graphics_to_console_standard().expect("reset");
+        assert!(msg.contains("3 override(s)"), "got: {msg}");
+        assert_eq!(cfg.custom_f10_overrides, 0);
+        assert_eq!(cfg.ped_density, "100%");
+        let after = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(after.contains("resolution = 2560x1440"));
+        assert!(after.contains("upscaler = dlss"));
+        assert!(after.contains("frame_generation = 2x"));
+        assert!(after.contains("taa = default"));
+        assert!(after.contains("desired_fps = default"));
+        assert!(after.contains("object_detail_distance = default"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redact_user_path_masks_windows_username_cleanly() {
+        assert_eq!(
+            redact_user_path_with(r"C:\Users\JaneDoe\Desktop\Game", None),
+            r"C:\Users\<user>\Desktop\Game"
+        );
+        assert_eq!(
+            redact_user_path_with(r"D:\Profiles\John Smith\Games\Title", Some(r"D:\Profiles\John Smith")),
+            r"D:\Profiles\<user>\Games\Title"
+        );
+        assert_eq!(
+            redact_user_path_with(r"C:\Games\Hurricane\game", None),
+            r"C:\Games\Hurricane\game"
+        );
+    }
+}

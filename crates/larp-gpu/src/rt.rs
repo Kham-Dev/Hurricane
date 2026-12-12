@@ -1195,8 +1195,9 @@ pub(crate) fn released(at: usize, len: usize) {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
+/// what it holds until `list` is reset. `None` before [`Ready`] is made, and for a top level
+/// in the title's structure memory whose first build has not been recorded yet: the dispatch
+/// is dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
 ///
@@ -1222,6 +1223,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -1244,9 +1246,34 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level in the title's structure memory whose first build has not been recorded
+    // yet: drop the dispatch until it has been, rather than binding the empty TLAS.
+    // With a cold AMD driver cache, builds can land seconds after the first ray-query
+    // dispatches, and Primary_GatherVBuffer_WithFar (3592426e3e9142d8) hangs (0x887A0006)
+    // when given the empty top level. Ported from SousaTrashBin/larp 747eec1.
+    if let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t)) {
+        count(hash, P_DROPPED);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                hash,
+                title = format_args!("{t:#x}"),
+                "host ray tracing: a program traces a top level the title has not built yet: its dispatches are \
+                 dropped until the first build is recorded (not given the empty one)"
+            );
+        });
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
+/// address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at < gpu + block.width)
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1857,6 +1884,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2003,6 +2031,13 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    if crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
+        static HB_RT_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !HB_RT_READ.load(Ordering::Relaxed) && !HB_RT_READ.swap(true, Ordering::Relaxed) {
+            tracing::info!("rt: zero-syscall safecopy::copy_known active for rt::read");
+        }
+        return Some(v);
+    }
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
@@ -2303,6 +2338,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        l.note_rt_write();
         l.noted_barrier();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
@@ -3432,6 +3468,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3455,7 +3492,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Single post-build barrier batch: combines the AS build UAV barrier with
+        // the `post` buffer UAV -> COPY_SOURCE transition (if present), eliminating
+        // back-to-back full-GPU pipeline drains before `give_sizes`.
+        if let Some(p) = &post {
+            l4.ResourceBarrier(&[
+                uav_barrier(),
+                transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
+    }
+    static RT_BARRIER_V53_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !RT_BARRIER_V53_HB.load(Ordering::Relaxed) && !RT_BARRIER_V53_HB.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            has_post = post.is_some(),
+            "rt (v53): deduplicated post-build UAV/transition barriers active"
+        );
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3492,6 +3546,11 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 /// two BVH frames later). As a title copy into that memory is (`list.rs` `copy_owned`): a
 /// buffer object there leaves its class first; a destination whose copy is the GPU's own
 /// memory, or that has no copy, is not answered (counted).
+#[inline]
+fn should_emit_post_copy_uav(copied: usize) -> bool {
+    copied > 0
+}
+
 fn give_sizes(
     l: &HostList,
     post: Option<&Arc<PostBuild>>,
@@ -3499,15 +3558,11 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
+        // `record_jobs` already transitioned `post.resource` from
+        // UNORDERED_ACCESS -> COPY_SOURCE in the single post-build barrier batch.
         l.keep(&post.resource);
     }
+    let mut copied = 0usize;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3547,11 +3602,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied += 1;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    // Only emit a trailing UAV barrier when GPU `CopyBufferRegion` commands ran;
+    // when `copied == 0`, `record_jobs` already flushed all RT builds in one barrier.
+    if should_emit_post_copy_uav(copied) {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -5232,5 +5292,12 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn post_copy_uav_barrier_only_runs_when_size_copies_emitted() {
+        assert!(!super::should_emit_post_copy_uav(0));
+        assert!(super::should_emit_post_copy_uav(1));
+        assert!(super::should_emit_post_copy_uav(8));
     }
 }

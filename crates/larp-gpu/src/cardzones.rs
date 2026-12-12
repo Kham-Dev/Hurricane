@@ -121,10 +121,26 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// set and not 0). Cached in a single `AtomicU8` (`0` = uninitialized,
+/// `1` = off, `2` = on) so the hot per-draw/dispatch check is one relaxed load.
+#[inline(always)]
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    init_times(&STATE)
+}
+
+#[cold]
+#[inline(never)]
+fn init_times(state: &AtomicU8) -> bool {
+    let on = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
+    if state.swap(if on { 2 } else { 1 }, Ordering::Relaxed) == 0 {
+        tracing::info!(on, "cardzones: atomic fast-path LARP_CARD_TIMES check active");
+    }
+    on
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -390,6 +406,9 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Prepended to index 0 of the submission's own graphics `ExecuteCommandLists`
+    /// batch (sorts after `ahead` lists and before run 0's preludes).
+    prepend: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
@@ -429,11 +448,38 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, prepend: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.prepend, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
+    layer.sent = Sending::default();
+    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+    LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// Like [`layer`], for a graphics-queue layer list prepended onto the front of
+/// the submission's own `ExecuteCommandLists` call (`LARP_INLINE_COPIES`).
+pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    if !on() || !(times() || larp_tracy::connected()) {
+        return;
+    }
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let mut layer = match spare {
+        Some(layer) => layer,
+        None => {
+            let Some(stamps) = stamps(3) else {
+                return;
+            };
+            let zones = OnList::default();
+            zones.marks().stamps = Some(stamps);
+            Layer { list: 0, zones, queue: 0, ahead: false, prepend: true, at: Some(0), sent: Sending::default() }
+        }
+    };
+    layer.zones.reset();
+    (layer.list, layer.queue, layer.ahead, layer.prepend, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, false, true, Some(0));
     layer.sent = Sending::default();
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -665,7 +711,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), if l.ahead { 0u8 } else if l.prepend { 1u8 } else { 2u8 }));
     layers
 }
 

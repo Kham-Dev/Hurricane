@@ -2,7 +2,9 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -200,6 +202,7 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// (five runs, the first frame of the world at a cap of
 /// 60).
 fn watch_values() {
+    crate::list::raise_worker_priority("larp-value-wait");
     crate::host::frame_thread();
     loop {
         {
@@ -252,6 +255,268 @@ fn stands_at_value(stands: bool) {
     }
 }
 
+/// Ordered operations queued for the asynchronous `larp-submit` worker when
+/// `LARP_ASYNC_SUBMIT=1` (default ON with `LARP_DEFER_LISTS=1` and late flights).
+/// Keeps `ExecuteCommandLists`, `Signal`, `Wait`, and forwarded PIX markers in
+/// exact D3D12 submission order while decoupling the title's submitting thread
+/// from `thin_wait` + `Host::submit` + D3D12 `ExecuteCommandLists`.
+enum SubmitOp {
+    Execute {
+        queue: usize,
+        recordings: Vec<Arc<crate::list::ThinRecording>>,
+    },
+    Signal {
+        queue: usize,
+        fence: crate::fence::FenceRef,
+        value: u64,
+    },
+    Wait {
+        queue: usize,
+        fence: crate::fence::FenceRef,
+        value: u64,
+    },
+    Pix {
+        queue: usize,
+        op: PixOp,
+    },
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    Present {
+        texture: Option<Arc<crate::resource::HostTexture>>,
+        over: Vec<Arc<crate::resource::HostTexture>>,
+        reflex_taken: Option<(u64, bool)>,
+    },
+}
+
+struct SubmitQueue {
+    ops: VecDeque<SubmitOp>,
+    queued: u64,
+    done: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    last_present_seq: u64,
+    waiters: usize,
+    started: bool,
+    failed: bool,
+}
+
+impl SubmitQueue {
+    const fn new() -> Self {
+        Self {
+            ops: VecDeque::new(),
+            queued: 0,
+            done: 0,
+            last_present_seq: 0,
+            waiters: 0,
+            started: false,
+            failed: false,
+        }
+    }
+}
+
+static SUBMIT_QUEUE: Mutex<SubmitQueue> = Mutex::new(SubmitQueue::new());
+static SUBMIT_WORK: Condvar = Condvar::new();
+static SUBMIT_DONE: Condvar = Condvar::new();
+
+fn async_submit_switch(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[inline]
+fn async_submit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_ASYNC_SUBMIT").ok();
+        let on = async_submit_switch(raw.as_deref());
+        if !on {
+            tracing::info!(
+                "queues: synchronous ExecuteCommandLists active (LARP_ASYNC_SUBMIT=0 override)"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn async_present_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("LARP_ASYNC_PRESENT").unwrap_or_default();
+        !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+    })
+}
+
+fn ensure_submit_worker(q: &mut SubmitQueue) -> bool {
+    if q.started {
+        return true;
+    }
+    if q.failed {
+        return false;
+    }
+    match std::thread::Builder::new().name("larp-submit".into()).spawn(submit_worker_loop) {
+        Ok(_) => {
+            q.started = true;
+            tracing::info!("queues: async ExecuteCommandLists worker (larp-submit) active (LARP_ASYNC_SUBMIT=1)");
+            true
+        }
+        Err(e) => {
+            q.failed = true;
+            tracing::warn!(error = %e, "queues: could not spawn larp-submit worker; falling back to synchronous ExecuteCommandLists");
+            false
+        }
+    }
+}
+
+fn submit_worker_loop() {
+    crate::list::raise_worker_priority("larp-submit");
+    crate::host::frame_thread();
+    loop {
+        let op = {
+            let mut q = lock(&SUBMIT_QUEUE);
+            loop {
+                if let Some(op) = q.ops.pop_front() {
+                    break op;
+                }
+                q = SUBMIT_WORK.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        run_submit_op(op);
+        let mut q = lock(&SUBMIT_QUEUE);
+        q.done += 1;
+        if q.waiters > 0 {
+            SUBMIT_DONE.notify_all();
+        }
+    }
+}
+
+/// Waits until every operation enqueued before this call has completed on
+/// `larp-submit`. Must be called with NO `queue.rs` locks held.
+fn flush_submit_queue() {
+    let mut q = lock(&SUBMIT_QUEUE);
+    if !q.started {
+        return;
+    }
+    let target = q.queued;
+    if q.done >= target {
+        return;
+    }
+    q.waiters += 1;
+    while q.done < target {
+        q = SUBMIT_DONE.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+    q.waiters -= 1;
+}
+
+/// Runs one queued `SubmitOp` on `larp-submit` with `SUBMIT_QUEUE` unlocked.
+fn run_submit_op(op: SubmitOp) {
+    match op {
+        SubmitOp::Execute { queue: qaddr, recordings } => {
+            let this = qaddr as This;
+            let made = crate::list::thin_finish_recordings(&recordings);
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            #[cfg(feature = "diagnostics")]
+            crate::passes::submitted(
+                this as usize,
+                queue(this).kind,
+                made.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+            submit_cut(this, &made);
+            drop(recordings);
+        }
+        SubmitOp::Signal { queue: qaddr, fence, value } => {
+            let this = qaddr as This;
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+            {
+                let mut held = lock(&queue(this).held);
+                if !held.is_empty() {
+                    held.push(Held::Signal(fence, value));
+                    return;
+                }
+            }
+            if crate::host::late_signal(fence.as_this(), value) {
+                return;
+            }
+            let _ = crate::fence::signal(fence.as_this(), value);
+        }
+        SubmitOp::Wait { queue: qaddr, fence, value } => {
+            let this = qaddr as This;
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
+            wait_on_queue(this, fence, value);
+        }
+        SubmitOp::Pix { queue: qaddr, op } => {
+            let q = queue(qaddr as This);
+            let mut held = lock(&q.held);
+            if !held.is_empty() {
+                held.push(Held::Pix(op));
+                return;
+            }
+            drop(held);
+            emit_pix_op(q, op);
+        }
+        SubmitOp::Present { texture, over, reflex_taken } => {
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+            release_held_at_present(crate::host::late());
+            let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::capture::frame_drew(frame, crate::draw::drawn());
+            if let Some(texture) = texture
+                && let Some(host) = crate::host::host()
+            {
+                let reflex = crate::reflex::present_begin_taken(reflex_taken);
+                let _shown = host.present(&texture, &over, frame);
+                crate::reflex::present_end(reflex);
+            }
+            if let Some(hook) = ON_PRESENT.get() {
+                hook();
+            }
+            larp_tracy::frame_mark();
+        }
+    }
+}
+
+fn wait_on_queue(this: This, fence: crate::fence::FenceRef, value: u64) {
+    let fence_this = fence.as_this();
+    let now = crate::fence::value(fence_this);
+    {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::debug!(kind = queue(this).kind, now, value, "queues: a queue is told to wait for a fence");
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(this as usize, || {
+        format!("WAIT queue kind {} for fence {fence_this:?} value {value} (now {now})", queue(this).kind)
+    });
+    let behind = {
+        let mut held = lock(&queue(this).held);
+        let behind = !held.is_empty() || now < value;
+        if behind {
+            held.push(Held::Wait(fence, value));
+        }
+        behind
+    };
+    if behind {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::debug!(
+                kind = queue(this).kind,
+                now,
+                value,
+                "queues: a queue waits for a fence not reached yet"
+            );
+        }
+        {
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+        }
+        // The fence may have got there meanwhile.
+        release_held(false, Releaser::Queue);
+    }
+}
+
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -289,7 +554,8 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let held = lock(&queue(this).held);
+    let first = if held.is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -312,13 +578,18 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    let late = first > 0 && crate::host::late();
+    // A concurrent signal or wait on this title queue goes after every
+    // group of the immediate submission.
+    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    drop(held);
+    if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 {
+    } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -595,10 +866,23 @@ fn release_held_at_present(late: bool) {
 /// good (the title's synchronous texture read-back does, in three runs).
 /// Looks without waiting: a lock found held is said.
 pub(crate) fn held_report() -> Vec<String> {
-    let Ok(waiting) = WAITING.try_lock() else {
-        return vec!["queues: the list of waiting queues is locked".into()];
-    };
     let mut lines = Vec::new();
+    match SUBMIT_QUEUE.try_lock() {
+        Ok(q) if q.done < q.queued => {
+            lines.push(format!(
+                "larp-submit: {} ops pending/in-flight (queued={}, done={})",
+                q.queued - q.done,
+                q.queued,
+                q.done
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => lines.push("larp-submit: submit queue is locked".into()),
+    }
+    let Ok(waiting) = WAITING.try_lock() else {
+        lines.push("queues: the list of waiting queues is locked".into());
+        return lines;
+    };
     for &q in waiting.iter() {
         // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
         let queue = unsafe { &*(q as *const Queue) };
@@ -741,6 +1025,9 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
+    // Drain any in-flight async submissions before a queue could be freed
+    // (must run with no `queue.rs` locks held to keep lock order acyclic).
+    flush_submit_queue();
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
@@ -765,9 +1052,50 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
+        larp_tracy::title_thread_name("title: submits");
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        larp_tracy::title_thread_name("title: submits");
+        if async_submit_on()
+            && !this.is_null()
+            && crate::list::thin_on()
+            && crate::host::late()
+            && let Some(recordings) = crate::list::thin_enqueue_submitted(lists)
+        {
+            let mut q = lock(&SUBMIT_QUEUE);
+            if ensure_submit_worker(&mut q) {
+                q.ops.push_back(SubmitOp::Execute { queue: this as usize, recordings });
+                q.queued += 1;
+                drop(q);
+                SUBMIT_WORK.notify_one();
+                return;
+            }
+            drop(q);
+            // Worker thread could not be spawned: fall back synchronously.
+            let made = crate::list::thin_finish_recordings(&recordings);
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            #[cfg(feature = "diagnostics")]
+            crate::passes::submitted(
+                this as usize,
+                queue(this).kind,
+                made.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+            submit_cut(this, &made);
+            return;
+        }
+        // Fallback path (non-front list, null queue, empty batch, or async disabled):
+        // drain any earlier async submissions first to preserve strict order.
+        flush_submit_queue();
+        // Lists whose calls are written down: the lists of ours made from them.
+        // `_submitted` keeps coalesced `Recording`s alive across `submit_cut`
+        // (and the null-queue path) so their `back` `List`s cannot be recycled
+        // into `BACKS` before `detach` / `dlssfg::submitted` / `execute` finish.
+        let _submitted;
+        let lists = if crate::list::thin_on() {
+            _submitted = crate::list::thin_submitted(lists);
+            _submitted.as_slice()
+        } else {
+            lists
+        };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -878,7 +1206,19 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
-    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
+    let forward = crate::pix::forward_enabled();
+    if forward && !this.is_null() && async_submit_on() {
+        let mut q = lock(&SUBMIT_QUEUE);
+        if q.done < q.queued {
+            crate::pix::log_marker("queue", &marker);
+            q.ops.push_back(SubmitOp::Pix { queue: this as usize, op: pix_op_from(marker) });
+            q.queued += 1;
+            drop(q);
+            SUBMIT_WORK.notify_one();
+            return;
+        }
+    }
+    apply_pix_marker_with(this, marker, forward, emit_pix_op);
 }
 
 fn apply_pix_marker_with(
@@ -960,6 +1300,20 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    if !this.is_null() && async_submit_on() {
+        let mut q = lock(&SUBMIT_QUEUE);
+        if q.done < q.queued {
+            q.ops.push_back(SubmitOp::Signal {
+                queue: this as usize,
+                fence: crate::fence::FenceRef::retain(fence),
+                value,
+            });
+            q.queued += 1;
+            drop(q);
+            SUBMIT_WORK.notify_one();
+            return S_OK;
+        }
+    }
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -986,45 +1340,21 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let now = crate::fence::value(fence);
-        // Whether the title uses this at all (the first calls).
-        {
-            static CALLS: AtomicU64 = AtomicU64::new(0);
-            if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::debug!(kind = queue(this).kind, now, value, "queues: a queue is told to wait for a fence");
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
-            }
-            behind
-        };
-        if behind {
-            static SEEN: AtomicU64 = AtomicU64::new(0);
-            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::debug!(
-                    kind = queue(this).kind,
-                    now,
+        if async_submit_on() {
+            let mut q = lock(&SUBMIT_QUEUE);
+            if q.done < q.queued {
+                q.ops.push_back(SubmitOp::Wait {
+                    queue: this as usize,
+                    fence: crate::fence::FenceRef::retain(fence),
                     value,
-                    "queues: a queue waits for a fence not reached yet"
-                );
+                });
+                q.queued += 1;
+                drop(q);
+                SUBMIT_WORK.notify_one();
+                return S_OK;
             }
         }
-        if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
-            // The fence may have got there meanwhile.
-            release_held(false, Releaser::Queue);
-        }
+        wait_on_queue(this, crate::fence::FenceRef::retain(fence), value);
     }
     let _ = (this, value);
     S_OK
@@ -1205,6 +1535,87 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    // 1-deep pipelined async Present on `larp-submit`: waits ONLY for Frame N-1's
+    // Present (never Frame N's ExecuteCommandLists), captures plane textures and
+    // Frame N's exact Reflex frame ID on the title thread, queues `SubmitOp::Present`
+    // strictly behind Frame N's commands on `larp-submit`, and returns immediately so
+    // the title begins recording Frame N+1 without a 5-8 ms Present stall.
+    #[cfg(not(feature = "diagnostics"))]
+    if async_submit_on() && async_present_on() && crate::host::late() && crate::list::thin_on() {
+        let next_frame = FRAMES.load(Ordering::Relaxed) + 1;
+        if !crate::capture::wanted(next_frame) && !crate::capture::listed(next_frame) {
+            let ready_worker = {
+                let mut q = lock(&SUBMIT_QUEUE);
+                if ensure_submit_worker(&mut q) {
+                    let prev = q.last_present_seq;
+                    if prev > 0 && q.done < prev {
+                        q.waiters += 1;
+                        while q.done < prev {
+                            q = SUBMIT_DONE.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.waiters -= 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if ready_worker {
+                let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
+                    // SAFETY: the title passes `planes` plane descriptions.
+                    unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
+                } else {
+                    &[]
+                };
+                let base = base_plane(all);
+                if base != 0 {
+                    static ONCE: AtomicBool = AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            base,
+                            planes,
+                            "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
+                        );
+                    }
+                }
+                let (texture, over) = if let Some(plane) = all.get(base)
+                    && plane.count > 0
+                    && !plane.resources.is_null()
+                    // SAFETY: the plane lists `count` resources.
+                    && let resource = unsafe { *plane.resources }
+                    && let Some((texture, _)) = crate::resource::host_side(resource)
+                {
+                    let over: Vec<_> = all
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
+                        // SAFETY: each plane lists `count` resources.
+                        .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
+                        .collect();
+                    (Some(texture), over)
+                } else {
+                    (None, Vec::new())
+                };
+                let reflex_taken = crate::reflex::take_present_frame();
+                {
+                    let mut q = lock(&SUBMIT_QUEUE);
+                    q.ops.push_back(SubmitOp::Present { texture, over, reflex_taken });
+                    q.queued += 1;
+                    q.last_present_seq = q.queued;
+                }
+                SUBMIT_WORK.notify_one();
+                static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+                if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
+                    tracing::info!("queues: 1-deep pipelined async Present on larp-submit active (LARP_ASYNC_PRESENT=1)");
+                }
+                return S_OK;
+            }
+        }
+    }
+    // Drain any asynchronous ExecuteCommandLists / Signal / Wait batches queued
+    // before this Present so all frame draws and `dlssfg::submitted` inputs are
+    // on the host queue before `release_held_at_present` and `host.present`.
+    flush_submit_queue();
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
@@ -1331,6 +1742,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
+    flush_submit_queue();
     crate::host::settle_for_suspend();
     S_OK
 }
@@ -1917,6 +2329,20 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn async_submit_switch_defaults_on_and_honours_opt_out_tokens() {
+        assert!(async_submit_switch(None));
+        assert!(async_submit_switch(Some("")));
+        assert!(async_submit_switch(Some("1")));
+        assert!(async_submit_switch(Some("on")));
+        assert!(async_submit_switch(Some("TRUE")));
+        assert!(async_submit_switch(Some(" yes ")));
+        assert!(!async_submit_switch(Some("0")));
+        assert!(!async_submit_switch(Some("off")));
+        assert!(!async_submit_switch(Some("false")));
+        assert!(!async_submit_switch(Some(" No ")));
     }
 
     /// Suspend returns only once what was sent to the card has landed: with
