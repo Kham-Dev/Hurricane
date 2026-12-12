@@ -1255,9 +1255,9 @@ pub fn rows_for_tab_with_update(
                 id: RowId::CreditFoundations,
                 label: "Upstream Foundations".into(),
                 desc_title: "OPEN-SOURCE FOUNDATIONS".into(),
-                desc_body: "Standing on the shoulders of the pioneers who cracked this open first: LarpCity (larpcity/larp, GPL-3.0-or-later), CNF, Marvisak (VIctory), Darner (TrustNo1), VODKA (skuza-oss), vodka-rdna (VGLALALA), and XCL (ivall, GPL-2.0 reference).".into(),
+                desc_body: "Standing on the shoulders of the pioneers who cracked this open first: LarpCity (larpcity/larp, GPL-3.0-or-later), CNF, Marvisak (VIctory), Darner (TrustNo1), VODKA (skuza-oss), vodka-rdna (VGLALALA), Legend (fixafail), and XCL (ivall, GPL-2.0 reference).".into(),
                 impact: Some(("HUGE THANKS TO EVERY UPSTREAM PIONEER".into(), ImpactLevel::Cool)),
-                kind: RowKind::Info("LarpCity · CNF · Darner · VODKA · XCL".into()),
+                kind: RowKind::Info("LarpCity · CNF · Darner · VODKA · Legend · XCL".into()),
             },
             UiRow {
                 id: RowId::CreditCoreGpu,

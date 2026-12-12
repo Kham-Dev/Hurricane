@@ -42,9 +42,9 @@ fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
+            "1" | "on" | "true" | "live" => LIVE,
             "report" => REPORT,
-            _ => LIVE,
+            _ => OFF,
         };
         if m != OFF {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
