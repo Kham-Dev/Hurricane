@@ -38,6 +38,11 @@ const MENU_HYSTERESIS_FRAMES: u32 = 4;
 /// and keeping audio/watchdog happy).
 const MINIMIZED_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Default frame-rate cap while the native Pause Menu (`Start`/`ESC`) or World Map is
+/// open: cuts idle menu/map GPU & CPU power and thermals roughly in half while keeping
+/// map pan/zoom responsive and staying well below Streamline's 100 ms reset threshold.
+const DEFAULT_MENU_FPS_CAP: u32 = 30;
+
 fn parse_bg_throttle(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -47,6 +52,37 @@ fn parse_bg_throttle(val: Option<&str>) -> bool {
 fn bg_throttle_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_bg_throttle(std::env::var("LARP_BG_THROTTLE").ok().as_deref()))
+}
+
+/// Parses `LARP_MENU_FPS_CAP` (default `30`; `0`/`off`/`false`/`no` disables;
+/// `1`/`on`/`true`/`yes` selects `30`; numeric values clamp to `15..=240`).
+fn parse_menu_fps_cap(val: Option<&str>) -> Option<u32> {
+    let Some(raw) = val else {
+        return Some(DEFAULT_MENU_FPS_CAP);
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || matches!(s.as_str(), "1" | "on" | "true" | "yes") {
+        return Some(DEFAULT_MENU_FPS_CAP);
+    }
+    if matches!(s.as_str(), "0" | "off" | "false" | "no") {
+        return None;
+    }
+    match s.parse::<u32>() {
+        Ok(0) => None,
+        Ok(fps) => Some(fps.clamp(15, 240)),
+        Err(_) => Some(DEFAULT_MENU_FPS_CAP),
+    }
+}
+
+#[inline]
+fn menu_fps_cap() -> Option<u32> {
+    static CAP_FPS: OnceLock<Option<u32>> = OnceLock::new();
+    *CAP_FPS.get_or_init(|| parse_menu_fps_cap(std::env::var("LARP_MENU_FPS_CAP").ok().as_deref()))
+}
+
+#[inline]
+fn menu_fps_cap_interval() -> Option<Duration> {
+    menu_fps_cap().map(|fps| Duration::from_nanos(1_000_000_000 / u64::from(fps)))
 }
 
 fn parse_unlock_frame_wait(val: Option<&str>) -> bool {
@@ -82,6 +118,36 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static DRAWN_AT_ORIGIN: AtomicU64 = AtomicU64::new(0);
 static LOW_DRAW_STREAK: AtomicU32 = AtomicU32::new(MENU_HYSTERESIS_FRAMES);
 static IN_GAME: AtomicBool = AtomicBool::new(false);
+static MENU_OR_MAP: AtomicBool = AtomicBool::new(false);
+static MENU_WAKE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_MENU_WAKE_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn menu_epoch_ns() -> u64 {
+    let epoch = MENU_WAKE_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Computes the absolute nanosecond wake target for the pause menu / map FPS cap so
+/// frame render time + sleep time equals the exact target interval (e.g. 33.33 ms = 30.0 FPS).
+#[inline]
+fn compute_menu_target_ns(now_ns: u64, prev_wake_ns: u64, cap_ns: u64) -> u64 {
+    if prev_wake_ns != 0 && now_ns.saturating_sub(prev_wake_ns) < cap_ns.saturating_mul(2) {
+        prev_wake_ns.saturating_add(cap_ns)
+    } else {
+        now_ns.saturating_add(cap_ns)
+    }
+}
+
+/// Updates whether the title's native Pause Menu (`Start`/`ESC`) or World Map is
+/// currently open (`larp-hle` calls this on every input poll for both KB+M and pads).
+#[inline]
+pub fn set_menu_or_map_active(active: bool) {
+    if !active {
+        LAST_MENU_WAKE_NS.store(0, Ordering::Relaxed);
+    }
+    MENU_OR_MAP.store(active, Ordering::Relaxed);
+}
 
 /// Whether the title is actively rendering 3D gameplay (`>= GAMEPLAY_MIN_DRAWS` per frame).
 #[inline]
@@ -260,6 +326,50 @@ pub(crate) extern "system" fn wait(
         crate::framewaits::slept(started.elapsed().as_micros() as u64);
         return S_OK;
     }
+    // While the native Pause Menu (Start/ESC) or World Map is open, cap blocking
+    // flip/vblank waits to 30 FPS (`LARP_MENU_FPS_CAP`, default 30; 0 to disable)
+    // in 4 ms wake-responsive slices to save GPU/CPU power and thermals without
+    // slowing down loading screens or adding exit lag when resuming gameplay.
+    if !origin
+        && limit >= interval_hint
+        && MENU_OR_MAP.load(Ordering::Relaxed)
+        && let Some(raw_menu_interval) = menu_fps_cap_interval()
+    {
+        let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
+        let cap_interval = raw_menu_interval.max(interval_hint);
+        static MENU_CAP_HB: AtomicBool = AtomicBool::new(false);
+        if !MENU_CAP_HB.load(Ordering::Relaxed) && !MENU_CAP_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                fps = menu_fps_cap().unwrap_or(0),
+                interval_ms = format_args!("{:.2}", cap_interval.as_secs_f64() * 1000.0),
+                "frame: pause menu / map power saver active (LARP_MENU_FPS_CAP=0 to disable)"
+            );
+        }
+        let cap_ns = cap_interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64;
+        let started = Instant::now();
+        let now_ns = menu_epoch_ns();
+        let prev_ns = LAST_MENU_WAKE_NS.load(Ordering::Relaxed);
+        let target_ns = compute_menu_target_ns(now_ns, prev_ns, cap_ns);
+        let max_sleep = limit.min(cap_interval);
+        while started.elapsed() < max_sleep
+            && MENU_OR_MAP.load(Ordering::Relaxed)
+            && !crate::host::window_minimized()
+        {
+            let cur_ns = menu_epoch_ns();
+            if cur_ns >= target_ns {
+                break;
+            }
+            let rem = Duration::from_nanos(target_ns.saturating_sub(cur_ns))
+                .min(max_sleep.saturating_sub(started.elapsed()));
+            if rem.is_zero() {
+                break;
+            }
+            std::thread::sleep(rem.min(Duration::from_millis(4)));
+        }
+        LAST_MENU_WAKE_NS.store(menu_epoch_ns(), Ordering::Relaxed);
+        crate::framewaits::slept(started.elapsed().as_micros() as u64);
+        return S_OK;
+    }
     // During active gameplay (>= 250 draws/frame), skip the console 60 Hz
     // blocking flip/vblank sleep (`LARP_UNLOCK_FRAME_WAIT=1`) UNLESS the user
     // explicitly selected a sub-60 FPS cap (e.g. 30 or 40 FPS in F10 / launcher
@@ -430,5 +540,33 @@ mod tests {
         set_cap(0);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
         *clock() = None;
+    }
+
+    #[test]
+    fn menu_fps_cap_defaults_to_30_and_parses_overrides() {
+        assert_eq!(parse_menu_fps_cap(None), Some(30));
+        assert_eq!(parse_menu_fps_cap(Some("")), Some(30));
+        assert_eq!(parse_menu_fps_cap(Some("1")), Some(30));
+        assert_eq!(parse_menu_fps_cap(Some("true")), Some(30));
+        assert_eq!(parse_menu_fps_cap(Some("0")), None);
+        assert_eq!(parse_menu_fps_cap(Some("off")), None);
+        assert_eq!(parse_menu_fps_cap(Some("FALSE")), None);
+        assert_eq!(parse_menu_fps_cap(Some("no")), None);
+        assert_eq!(parse_menu_fps_cap(Some("20")), Some(20));
+        assert_eq!(parse_menu_fps_cap(Some("45")), Some(45));
+        assert_eq!(parse_menu_fps_cap(Some("5")), Some(15));
+        assert_eq!(parse_menu_fps_cap(Some("999")), Some(240));
+        assert_eq!(parse_menu_fps_cap(Some("garbage")), Some(30));
+    }
+
+    #[test]
+    fn menu_target_ns_anchors_to_previous_wake_and_resets_after_gap() {
+        let cap_ns = 33_333_333u64;
+        // First frame (prev = 0) paces one full interval from now.
+        assert_eq!(compute_menu_target_ns(100_000_000, 0, cap_ns), 100_000_000 + cap_ns);
+        // Normal frame taking 3 ms anchors to prev + cap_ns so total frame time = exact 33.33 ms.
+        assert_eq!(compute_menu_target_ns(103_000_000, 100_000_000, cap_ns), 100_000_000 + cap_ns);
+        // Long hitch (> 2x interval) resets cleanly instead of bursting catch-up frames.
+        assert_eq!(compute_menu_target_ns(200_000_000, 100_000_000, cap_ns), 200_000_000 + cap_ns);
     }
 }

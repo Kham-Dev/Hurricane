@@ -427,6 +427,30 @@ unsafe fn hud_comp_visible(base: usize, target_hash: u32) -> bool {
     false
 }
 
+/// Whether the title's native Pause Menu (`Start`/`ESC`) or World Map is
+/// currently open (requires a loaded local player so boot/loading screens stay
+/// uncapped; excludes in-world shop menus). Works for both KB+M and controller.
+pub fn is_pause_or_map_active() -> bool {
+    if crate::mapmouse::is_map_active() {
+        return true;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `.data` globals of the validated 1.0.2.1 image.
+    unsafe {
+        let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if local_player == 0 || hud_comp_visible(base, HUD_SHOP_MENU) {
+            return false;
+        }
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || hud_comp_visible(base, HUD_PAUSE_MENU)
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+    }
+}
+
 /// Whether the title's in-game native ESC / Start pause menu is open
 /// (requires a loaded local player and excludes the world map and shop UI so
 /// only the pause sidebar shows the `KHAMCITY SETTINGS` dock).
