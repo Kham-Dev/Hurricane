@@ -56,4 +56,9 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // - CS_Visibility (`Rule::LanePairs`): the reads at 0x4a0 (thread-0 particle-budget overflow
+    //   check, `v_mov_b32 v3, 0` under EXEC at 0x49c) and 0x554 (overflow clamp loop, `v_mov_b32
+    //   v5, 0` under EXEC at 0x544) run in widened branches where idle lanes still hold Loop 1
+    //   particle counts in v3/v5 that can exceed the 128-dword LDS array.
+    0x369cbe906ea72764, // CS_Visibility
 ]

@@ -243,4 +243,22 @@
     // forms tried after this one.
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // CS_Visibility (64 x 1 x 1: one console wave per group, ptfx emitter visibility, sort-key
+    // assignment, and particle-slice reservation). In its first loop (0x0f8-0x48c), every active
+    // lane issues two coupled `ds_add_rtn_u32` calls on LDS with no `s_barrier` between them:
+    // - 0x390: `ds_add_rtn_u32 v7, 0, 1 offset:8` (LDS[2], emitter sort key packed into bits
+    //   31..20 of `s1+48[slot].w1`),
+    // - 0x3a8: `ds_add_rtn_u32 v3, 0, v11 offset:12` (LDS[3], contiguous particle slice base
+    //   packed into bits 19..0 of `s1+48[slot].w1`).
+    // Downstream particle sorting tags every particle of emitter `slot` with `v7 << 20` and sorts
+    // `s1+40` by `(v7, distance)`, assuming `v3 == sum_{m < v7} count[m]` — which holds on the
+    // console because all 64 lanes execute 0x390 and 0x3a8 in identical wave order. Split into
+    // two 32-lane host waves (`widen` last resort, 15 `LDS meetings` barriers), the two warps
+    // interleave differently at 0x390 vs 0x3a8 (after `s_waitcnt vmcnt(3)` at 0x3a0), shifting
+    // `s1+48[slot].start` off its own `v7` range in `s1+40` whenever many emitters are active
+    // (3+ burning/exploding vehicles) and causing giant smoke/fire plumes to read wrong emitters'
+    // particles and pop in and out between frames. As lane pairs (`[32, 1, 1]`, one single host
+    // wave carrying console lanes `n` and `n + 32`), lanes 0..31 execute both atomics together
+    // followed by lanes 32..63 together with zero inter-wave race and zero LDS-meeting barriers.
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
 ]

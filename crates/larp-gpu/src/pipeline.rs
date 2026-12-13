@@ -195,6 +195,21 @@ impl Shader {
                 }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
+                    if self.hash == "369cbe906ea72764" {
+                        static LOGGED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::info!(
+                                hash = %self.hash,
+                                wave32 = larp_shader::emit::host_uses_wave32(),
+                                dxil_bytes = t.host.dxil.len(),
+                                lds_meetings_made = t.host.lds_meetings[0],
+                                lds_meetings_left = t.host.lds_meetings[1],
+                                replaced = t.replaced,
+                                "ptfx CS_Visibility lane-pairs Wave32 fix active"
+                            );
+                        }
+                    }
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
                         && made + left > 0
