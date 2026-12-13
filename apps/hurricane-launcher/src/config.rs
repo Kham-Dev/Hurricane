@@ -388,6 +388,7 @@ impl LauncherConfig {
         "frame_rate",
         "upscaler",
         "upscaler_mode",
+        "scaling_mode",
         "frame_generation",
         "frame_generator",
         "ray_reconstruction",
@@ -1127,6 +1128,10 @@ impl LauncherConfig {
         set_text = ini_upsert(&set_text, Some("picture"), "frame_rate", &self.frame_rate);
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler", &self.upscaler);
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler_mode", &self.upscaler_mode);
+        // With Upscaler = Off, set scaling_mode = 1/1 so the title's own TAA2 renders and
+        // resolves at full 100% native resolution (#5288) instead of the blurry 2/3 Series X stretch.
+        let scaling_mode = if self.upscaler == "off" { "1/1" } else { "default" };
+        set_text = ini_upsert(&set_text, Some("picture"), "scaling_mode", scaling_mode);
         set_text = ini_upsert(&set_text, Some("picture"), "frame_generation", &self.frame_generation);
         if self.is_amd_host {
             // Ensure AMD hosts using 2X FSR Frame Generation actually get AMD's FSR FG
@@ -2239,5 +2244,26 @@ mod tests {
             redact_user_path_with(r"C:\Games\Hurricane\game", None),
             r"C:\Games\Hurricane\game"
         );
+    }
+
+    #[test]
+    fn upscaler_off_writes_native_1_1_scaling_mode() {
+        let base = std::env::temp_dir().join(format!("hurricane_native_scale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        let hw = test_hw(GpuVendor::Amd, 16_384, 2560, 1440);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        cfg.upscaler = "off".to_owned();
+        cfg.frame_generation = "off".to_owned();
+        cfg.save_all().expect("save_all off");
+        let off_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(off_ini.contains("scaling_mode = 1/1"), "upscaler=off must write scaling_mode=1/1: {off_ini}");
+
+        cfg.upscaler = "fsr".to_owned();
+        cfg.save_all().expect("save_all fsr");
+        let fsr_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(fsr_ini.contains("scaling_mode = default"), "upscaler=fsr must reset scaling_mode=default: {fsr_ini}");
+        let _ = fs::remove_dir_all(&base);
     }
 }
