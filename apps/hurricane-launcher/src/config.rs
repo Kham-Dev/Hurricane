@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v83",
+    _ => "Hurricane-v84",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -1240,18 +1240,28 @@ impl LauncherConfig {
         compute_tuning(self.profile.resolved(hw), hw).kept_mips_mb
     }
 
-    /// Startup shader-compiler thread count (`LARP_PRELOAD_THREADS`).
-    /// Caps AMD at 8 threads to preserve `amdxc64` compiler stability (larp #208),
-    /// and defaults to `medium` (<=8 threads, ~50% CPU) to prevent 95°C+ thermal throttling.
-    pub fn effective_preload_threads(&self, hw: &HardwareInfo) -> u32 {
+    /// Startup shader-compiler thread count for a preset (`"low" | "medium" | "high" | "max"`).
+    /// Mirrors `larp-gpu::pipeline::make`: caps RDNA4 AMD at 4 threads, other AMD at 8 threads
+    /// (`amdxc64` parallel compiler safety), and respects physical RAM caps (4T ≤16 GB, 6T ≤24 GB,
+    /// 12T ≤32 GB, 16T ≤64 GB, 24T >64 GB).
+    pub fn preload_threads_for(mode: &str, hw: &HardwareInfo) -> u32 {
         let t = hw.cpu_threads.max(2);
         let is_amd = hw.vendor == GpuVendor::Amd;
-        match self.preload_threads.as_str() {
-            "low" => (t / 4).clamp(1, 4),
-            "high" => (t * 3 / 4).clamp(2, if is_amd { 8 } else { 12 }),
-            "max" => t.clamp(2, if is_amd { 8 } else { 20 }),
-            _ => (t / 2).clamp(2, 8),
+        let amd_cap = if is_amd_rdna4(hw) { 4 } else { 8 };
+        let mem_cap = preload_memory_cap(hw.ram_gb);
+        match mode {
+            "low" => (t / 4).clamp(1, 4).min(if is_amd { amd_cap } else { mem_cap }),
+            "high" => (t * 3 / 4).clamp(2, if is_amd { amd_cap } else { 16 }).min(mem_cap),
+            "max" => t.clamp(2, if is_amd { amd_cap } else { 24 }).min(mem_cap),
+            _ => {
+                let base = t.clamp(2, 24).min(mem_cap);
+                if is_amd { base.min(amd_cap) } else { base }
+            }
         }
+    }
+
+    pub fn effective_preload_threads(&self, hw: &HardwareInfo) -> u32 {
+        Self::preload_threads_for(&self.preload_threads, hw)
     }
 
     pub fn preload_threads_label(&self, hw: &HardwareInfo) -> String {
@@ -1260,7 +1270,7 @@ impl LauncherConfig {
             "low" => format!("Quiet / Laptop ({n}T)"),
             "high" => format!("Fast · Hotter ({n}T)"),
             "max" => format!("Maximum · Very Hot ({n}T)"),
-            _ => format!("Cool & Balanced ({n}T)"),
+            _ => format!("Auto · Fast & Safe ({n}T)"),
         }
     }
 
@@ -1397,10 +1407,17 @@ impl LauncherConfig {
             .env("LARP_FEED_DIRECT", if self.feed_direct { "1" } else { "0" })
             .env("LARP_DEFER_LISTS", "1")
             .env("LARP_DEFER_THREADS", plan.defer_threads.to_string())
-            .env("LARP_PRELOAD_THREADS", self.effective_preload_threads(hw).to_string())
             // Keep larp-list workers at +1 ABOVE_NORMAL normally, or NORMAL in Capture Mode
             // so Discord Clips / OBS Studio encoders get clean CPU scheduling headroom.
             .env("LARP_WORKER_PRIORITY", if self.capture_mode { "normal" } else { "above_normal" });
+
+        // Leave LARP_PRELOAD_THREADS unset on default ("medium" / Auto) so larp-gpu's own
+        // RAM + CPU + RDNA4 auto-scaler runs (12T on 32 GB NVIDIA, 16T on 64 GB NVIDIA,
+        // 8T on RDNA2/3 AMD, safe 4T on RDNA4 AMD and 16 GB PCs). Only pass an explicit
+        // override when the user selects Quiet, Fast, or Maximum.
+        if self.preload_threads != "medium" {
+            cmd.env("LARP_PRELOAD_THREADS", self.effective_preload_threads(hw).to_string());
+        }
 
         if self.capture_mode {
             cmd.env("LARP_NO_TEARING", "1");
@@ -1966,13 +1983,50 @@ pub fn diagnose_exit_text(text: &str, exit_code: i32) -> String {
             "GPU hung / device removed (code {exit_code}) — lower Output Resolution / Kept Mips or click PLAY.LOG"
         );
     }
-    if lower.contains("amdxc64") || lower.contains("nvwgf2umx") {
+    // Only attribute a crash to the GPU driver when an actual exception/fault/stack line
+    // names the driver DLL (not the normal startup INFO line about amdxc64.dll crash guard).
+    let driver_fault = text.lines().any(|line| {
+        let l = line.to_ascii_lowercase();
+        if !(l.contains("amdxc64") || l.contains("nvwgf2umx")) {
+            return false;
+        }
+        if l.contains(" info ") || l.contains("guard is not installed") || l.contains("worker crash survival active") {
+            return false;
+        }
+        l.contains("exception")
+            || l.contains("fault")
+            || l.contains("crashed")
+            || l.contains("access violation")
+            || l.trim_start().starts_with('#')
+    });
+    if driver_fault {
         return format!("GPU driver fault (code {exit_code}) — check driver version or click PLAY.LOG");
+    }
+    if lower.contains("unhandled exception 0xc0000005") {
+        return format!("Access violation (0xC0000005) — click PLAY.LOG to inspect");
     }
     if lower.contains("0xe06d7363") || lower.contains("pagefile") || lower.contains("out of memory") {
         return format!("Memory / pagefile error (code {exit_code}) — raise Windows pagefile or click PLAY.LOG");
     }
     format!("{BUILD_TAG} exited with code {exit_code} — click PLAY.LOG to inspect")
+}
+
+fn is_amd_rdna4(hw: &HardwareInfo) -> bool {
+    if hw.vendor != GpuVendor::Amd {
+        return false;
+    }
+    let n = hw.gpu_name.to_ascii_lowercase();
+    n.contains("9070") || n.contains("9060") || n.contains("9080") || n.contains("9090") || n.contains("rdna 4")
+}
+
+fn preload_memory_cap(ram_gb: u32) -> u32 {
+    match ram_gb {
+        0..=16 => 4,
+        17..=24 => 6,
+        25..=32 => 12,
+        33..=64 => 16,
+        _ => 24,
+    }
 }
 
 #[cfg(windows)]
@@ -2410,14 +2464,24 @@ mod tests {
         assert_eq!(reloaded.resolution, "2560x1440");
         assert!(reloaded.resolution_exceeds_monitor(&hw));
 
-        // Fresh 24 GB NVIDIA GPU on 1440p monitor must default to 2560x1440 (no silent 4K supersampling).
+        // Fresh 24 GB NVIDIA GPU on 1440p monitor must default to 2560x1440 (no silent 4K supersampling)
+        // and auto-scale preload threads to 12 on 16T/32GB (matching larp-gpu make.rs).
         let base_nv = std::env::temp_dir().join(format!("khamcity-nv-res-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base_nv);
         fs::create_dir_all(&base_nv).unwrap();
         let hw_nv = test_hw(GpuVendor::Nvidia, 24_564, 2560, 1440);
         let cfg_nv = LauncherConfig::load(base_nv.clone(), &hw_nv);
         assert_eq!(cfg_nv.resolution, "2560x1440");
-        assert_eq!(cfg_nv.effective_preload_threads(&hw_nv), 8);
+        assert_eq!(cfg_nv.effective_preload_threads(&hw_nv), 12);
+        // RDNA4 AMD stays capped at 4 threads for amdxc64 parallel compiler safety.
+        let mut hw_rdna4 = test_hw(GpuVendor::Amd, 16_384, 2560, 1440);
+        hw_rdna4.gpu_name = "AMD Radeon RX 9070 XT".into();
+        assert_eq!(LauncherConfig::preload_threads_for("medium", &hw_rdna4), 4);
+        assert_eq!(LauncherConfig::preload_threads_for("max", &hw_rdna4), 4);
+        // 16 GB RAM PCs stay capped at 4 workers to prevent warmup OOM.
+        let mut hw_16g = test_hw(GpuVendor::Nvidia, 8_192, 1920, 1080);
+        hw_16g.ram_gb = 16;
+        assert_eq!(LauncherConfig::preload_threads_for("medium", &hw_16g), 4);
         let _ = fs::remove_dir_all(&base_nv);
 
         let _ = fs::remove_dir_all(&base);
@@ -2433,6 +2497,18 @@ mod tests {
         let hang_log = "host GPU device removed (0x887A0005)";
         let diag2 = diagnose_exit_text(hang_log, -1);
         assert!(diag2.contains("GPU hung"), "got: {diag2}");
+
+        // Startup INFO line mentioning amdxc64.dll crash guard must NOT misclassify a title 0xc0000005 as GPU driver fault.
+        let title_av = "2026-12-13T15:39:39Z INFO larp_gpu::pipeline::make: pipeline guard (v65): amdxc64.dll worker crash survival active\n\
+                        larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0xbfb84c (read 0xc: nothing mapped there)";
+        let diag3 = diagnose_exit_text(title_av, -1073741819);
+        assert!(diag3.contains("0xC0000005"), "got: {diag3}");
+        assert!(!diag3.contains("GPU driver fault"), "false driver fault: {diag3}");
+
+        // Actual exception inside amdxc64.dll SHOULD still be diagnosed as GPU driver fault.
+        let real_drv = "larp: unhandled exception 0xc0000005 at amdxc64.dll+0x123456";
+        let diag4 = diagnose_exit_text(real_drv, -1073741819);
+        assert!(diag4.contains("GPU driver fault"), "got: {diag4}");
     }
 
     #[test]

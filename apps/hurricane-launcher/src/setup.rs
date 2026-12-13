@@ -149,7 +149,8 @@ impl PcSetupReport {
             Some(true) => CheckLevel::Ok,
             Some(false) if hw.vendor == GpuVendor::Nvidia => CheckLevel::Warn,
             Some(false) => CheckLevel::Ok,
-            None => CheckLevel::Warn,
+            None if hw.vendor == GpuVendor::Nvidia => CheckLevel::Warn,
+            None => CheckLevel::Ok,
         }
     }
 
@@ -616,5 +617,14 @@ mod tests {
         assert_eq!(rep.remappers_level(), CheckLevel::Warn);
         cfg.game_dir.clear();
         assert_eq!(rep.game_files_level(&cfg), CheckLevel::Fix);
+
+        // Missing HwSchMode registry key (None) warns on NVIDIA (needed for DLSS FG)
+        // but is OK on AMD where HAGS is optional.
+        rep.hags_enabled = None;
+        assert_eq!(rep.hags_level(&hw), CheckLevel::Warn);
+        let mut hw_amd = hw;
+        hw_amd.vendor = GpuVendor::Amd;
+        hw_amd.gpu_name = "AMD Radeon RX 7800 XT".into();
+        assert_eq!(rep.hags_level(&hw_amd), CheckLevel::Ok);
     }
 }

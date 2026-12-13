@@ -670,7 +670,7 @@ pub fn rows_for_tab_full(
                     label: "Shader Compile CPU Load".into(),
                     desc_title: "STARTUP SHADER COMPILE THREADS".into(),
                     desc_body: format!(
-                        "Sets LARP_PRELOAD_THREADS={preload_n} for startup shader compilation (AMD auto-capped at 8). Cool & Balanced prevents CPU overheating."
+                        "Auto scales to {preload_n} threads based on your CPU, RAM, and GPU (AMD RDNA4 capped at 4, RDNA2/3 at 8) for fast first-boot shader compilation without OOM."
                     ),
                     impact: Some(preload_impact),
                     kind: RowKind::Picker {
@@ -1211,9 +1211,10 @@ fn build_setup_rows(
     let hags_val = match setup.hags_enabled {
         Some(true) => "On (enabled)".into(),
         Some(false) => "Off (disabled)".into(),
-        None => "Unknown".into(),
+        None if hw.vendor == GpuVendor::Nvidia => "Unknown".into(),
+        None => "Optional (Windows default)".into(),
     };
-    let hags_act = if setup.hags_enabled != Some(true) {
+    let hags_act = if hags_lvl != CheckLevel::Ok {
         Some(("SETTINGS".into(), Action::OpenHagsSettings))
     } else {
         None
@@ -1721,16 +1722,15 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
         }
         RowId::PreloadThreads => {
             let is_amd = hw.vendor == crate::hw::GpuVendor::Amd;
-            let t = hw.cpu_threads.max(2);
-            let n_low = (t / 4).clamp(1, 4);
-            let n_med = (t / 2).clamp(2, 8);
-            let n_high = (t * 3 / 4).clamp(2, if is_amd { 8 } else { 12 });
-            let n_max = t.clamp(2, if is_amd { 8 } else { 20 });
+            let n_low = crate::config::LauncherConfig::preload_threads_for("low", hw);
+            let n_med = crate::config::LauncherConfig::preload_threads_for("medium", hw);
+            let n_high = crate::config::LauncherConfig::preload_threads_for("high", hw);
+            let n_max = crate::config::LauncherConfig::preload_threads_for("max", hw);
             let vals: [(&str, String, String, Option<&str>, bool); 4] = [
                 (
                     "medium",
-                    format!("Cool & Balanced ({n_med} threads)"),
-                    "Best mix — keeps CPU temperatures safe with fast startup".into(),
+                    format!("Auto · Fast & Safe ({n_med} threads)"),
+                    "Auto-tuned to your CPU, RAM & GPU — fastest safe shader compile".into(),
                     Some("RECOMMENDED"),
                     true,
                 ),
@@ -1744,7 +1744,7 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 (
                     "high",
                     format!("Fast · Hotter ({n_high} threads)"),
-                    "Faster first-boot compile — raises CPU temps (80–90°C)".into(),
+                    "High parallel compile — raises CPU temps (80–90°C)".into(),
                     Some("WARMER"),
                     false,
                 ),
@@ -1752,7 +1752,7 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                     "max",
                     format!("Maximum · Very Hot ({n_max} threads)"),
                     if is_amd {
-                        "Capped at 8 threads on AMD for driver stability".into()
+                        "Auto-capped on AMD for amdxc64 compiler stability".into()
                     } else {
                         "Heavy all-core load — can push CPUs to 90–100°C".into()
                     },

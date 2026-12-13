@@ -378,8 +378,14 @@ fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
 /// low; 0 while the settings leave it at the title's, which is two thirds
 /// of the output whatever the scale says.
 static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
-/// [`OWN_SCALE`] as the title's last frame reset took it.
-static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// [`OWN_SCALE`] as the title's own upscaler has taken it: [`OWN_NOT_TAKEN`]
+/// until the title first asks ([`own_sizes`]) or runs a frame reset ([`resetting`]).
+/// Without the sentinel (initialised to 0), starting with `upscaler = off` and
+/// `scaling_mode = 1/1` made [`render_frame_begins`] raise `g_frame_reset_request`
+/// on frame 0 before the title's init table populated its render pools (`+0xbfb84c`
+/// null read at `[0x8420810] + 0xc`).
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(OWN_NOT_TAKEN);
+const OWN_NOT_TAKEN: u64 = u64::MAX;
 
 /// Whether the title's own upscaler, answering, still has its sizes from
 /// another render scale than the settings ask: its frame reset is then
@@ -388,7 +394,7 @@ static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 /// default leaves the block as it was (1/1 to the console default changes
 /// nothing there).
 fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
-    upscaler == OWN && scale != taken
+    upscaler == OWN && taken != OWN_NOT_TAKEN && scale != taken
 }
 
 /// Asks for a render size of `numerator / denominator` of the output size
@@ -408,7 +414,9 @@ pub fn ask_own_scale(ratio: Option<(u32, u32)>) {
 /// it out (`numerator * side / denominator`, rounding down), resolved to
 /// the whole output as FidelityFX's is.
 pub fn own_sizes(width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
-    own_sizes_at(OWN_SCALE.load(Relaxed), width, height)
+    let scale = OWN_SCALE.load(Relaxed);
+    let _ = OWN_TAKEN.compare_exchange(OWN_NOT_TAKEN, scale, Relaxed, Relaxed);
+    own_sizes_at(scale, width, height)
 }
 
 fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
@@ -422,10 +430,13 @@ fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i3
 
 #[cfg(test)]
 mod own_scale_tests {
-    use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
+    use super::{DLSS, OWN, OWN_NOT_TAKEN, own_scale_waits, own_sizes_at};
 
     #[test]
     fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
+        // Before startup sizes are taken, never raise a frame-0 reset.
+        assert!(!own_scale_waits(OWN, packed(1, 1), OWN_NOT_TAKEN));
+        assert!(!own_scale_waits(OWN, 0, OWN_NOT_TAKEN));
         // 1/1 to the console default: the title's block holds 1/1 both ways.
         assert!(own_scale_waits(OWN, 0, packed(1, 1)));
         assert!(own_scale_waits(OWN, packed(1, 1), 0));
