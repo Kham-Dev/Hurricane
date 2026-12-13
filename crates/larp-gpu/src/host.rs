@@ -3702,8 +3702,16 @@ fn create() -> windows::core::Result<Host> {
         let is_amd = adapter_info.amd;
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(is_amd);
+        // An RX 9000 card (RDNA 4): full fast float math is its translation default
+        // (`larp_shader::emit::amd_fast_fp`: blocky squares against the sky otherwise).
+        let rdna4 = is_amd && desc.as_ref().is_some_and(|d| larp_shader::emit::rdna4_device(d.DeviceId));
+        larp_shader::emit::set_host_rdna4(rdna4);
         if is_amd {
             tracing::info!(
+                rdna4,
+                device_id = format_args!("{:#06x}", desc.as_ref().map_or(0, |d| d.DeviceId)),
+                amd_fast_fp = larp_shader::emit::amd_fast_fp(),
+                fast_legacy_mul = larp_shader::emit::fast_legacy_mul_mode(),
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),

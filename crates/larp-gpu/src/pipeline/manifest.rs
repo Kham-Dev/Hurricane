@@ -572,6 +572,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    // Full fast float math (RDNA 4 default): only hashed where it is on, so the identity of
+    // every other host is unchanged.
+    if larp_shader::emit::amd_fast_fp() {
+        hash.update(b"LARP_AMD_FAST_FP=effective-1");
+    }
     *hash.finalize().as_bytes()
 }
 

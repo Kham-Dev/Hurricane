@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v84-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v84)
+[![Build](https://img.shields.io/badge/release-Hurricane--v85-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v85)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 84 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 85 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v84`
+## What's Inside `Hurricane-v85`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,10 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v84`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v85`)
+- **AMD RX 9000 (RDNA 4) Sky-Edge Fix: Full Fast Float Math by Default on RX 9060 XT / 9070 XT (`v85`):**
+  - **Blocky squares along power lines, hair, palms & poles against the sky + coloured cloud spots on RDNA 4:** RX 9060 XT / 9070 / 9070 XT (Navi 44 `0x7590`-`0x759F`, Navi 48 `0x7550`-`0x755F`) now translate with LLVM `fast` (`0x1f`) flags on plain f32 arithmetic and host IEEE products for the legacy multiply family (`LARP_FAST_LEGACY_MUL=2`), matching the configuration `vodka-rdna` #58 confirmed fixes the identical artifact on an RX 9060 XT. Position, clip/cull & depth output cones, every NaN/Inf test cone, `fdiv` and ops on possibly non-finite values stay strictly IEEE-exact.
+  - **Switch:** `LARP_AMD_FAST_FP=0` turns it off, `=1` forces it on any AMD card. NVIDIA, Intel and RDNA 2/3 translations and shader caches are **unchanged** (no rebuild); RDNA 4 shader caches rebuild once.
 - **Zero-Cache-Rebuild Hotfix: `Upscaler = Off` Startup Crash Fix, Faster Shader Preload & AMD Launcher Polish (`v84`):**
   - **Fix `0xC0000005` Startup Crash With `Upscaler = Off` (`crates/larp-gpu/src/dlss.rs`):** Initializes `OWN_TAKEN` with a `NOT_TAKEN` sentinel (matching `TAKEN`) and latches it on startup `own_sizes()` so `upscaler = off` + native `scaling_mode = 1/1` no longer triggers a spurious Frame-0 `g_frame_reset_request` before the title's init table populates its render pools (`+0xbfb84c`). Live F10 render-scale changes continue to trigger frame resets cleanly.
   - **Faster Auto-Scaled Startup Shader Compilation (`Hurricane.exe`):** Leaves `LARP_PRELOAD_THREADS` unset under default **`Auto · Fast & Safe`** so `larp-gpu`'s RAM-, CPU-, and GPU-aware scaler uses up to **12 threads on 32 GB NVIDIA** (up from 8), **16 threads on 64 GB NVIDIA**, **8 threads on AMD RDNA 2/3** (up from 6 on 6-core CPUs), and strictly respects the **4-thread safety cap on AMD RDNA 4 (RX 9060/9070)** and **16 GB RAM PCs**.

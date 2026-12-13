@@ -297,9 +297,104 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// LLVM `fast` (`0x1f`) flags on f32 `fadd`/`fsub`/`fmul`/`fdiv` outside
+    /// [`Self::strict_fp_insts`] ([`super::amd_fast_fp`]): set only by
+    /// `Shader::finish`, read only by [`Self::write`].
+    fast_fp: bool,
+    /// Output signature ids whose backward cone stays IEEE-exact under
+    /// [`Self::fast_fp`] (`SV_Position`, clip/cull distances, `SV_Depth*`).
+    strict_outputs: Vec<u32>,
 }
 
 impl Module {
+    /// Emits LLVM `fast` (`0x1f`: `UnsafeAlgebra | nnan | ninf | nsz | arcp`)
+    /// on f32 binary arithmetic outside [`Self::strict_fp_insts`]. Only the
+    /// written flags change: no instruction is added, removed or reordered.
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    /// Output signature ids whose backward dataflow cone gets no fast flags.
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// Instructions whose f32 binary ops keep strict IEEE semantics under
+    /// [`Self::fast_fp`] (ported from `vodka-rdna`'s `strict_fp_insts`):
+    /// - the backward cone of every `storeOutput`/`storeVertexOutput` of
+    ///   [`Self::strict_outputs`] (position/depth invariance), through
+    ///   memory loads (then every stored value is seeded once);
+    /// - the backward cone of `dx.op.isSpecialFloat.*`, `fcmp ord`/`uno`, and
+    ///   float self-compares (`x op x`, a NaN test), so `nnan`/`ninf` never
+    ///   removes a NaN/Inf check;
+    /// - float `fdiv`, and float `fadd`/`fsub`/`fmul` reading a value that may
+    ///   be non-finite ([`Self::may_be_nonfinite_f32`]), so expected `±Inf`
+    ///   (`exp2(log2(0) * k) = 0`, `1 / 0`) is never poisoned.
+    fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let float = |m: &Self, ty: Ty| matches!(m.types[ty.0 as usize], TypeDef::Float);
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _) if float(self, inst.ty) => strict[i as usize] = true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if float(self, inst.ty)
+                            && (self.may_be_nonfinite_f32(*a, 2) || self.may_be_nonfinite_f32(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) || (*p < 16 && a == b) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if (name.starts_with("dx.op.storeOutput.") || name.starts_with("dx.op.storeVertexOutput."))
+                            && !self.strict_outputs.is_empty()
+                            && let Some(id) = args.get(1).and_then(|&s| self.int_value(s))
+                            && u32::try_from(id).is_ok_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_memory = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_memory {
+                seeded_memory = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| mark(v, &mut strict, &mut work));
+        }
+        strict
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -1358,6 +1453,8 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp { self.strict_fp_insts() } else { Vec::new() };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1370,7 +1467,20 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        // `fsub -0.0, x` / `fsub 0.0, x` (a sign flip) keeps its exact bits.
+                        let negation = *op == Bin::Sub && self.float_k(*a).is_some_and(|k| k == 0.0);
+                        if self.fast_fp
+                            && !strict_fp[i as usize]
+                            && !negation
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, FAST_MATH_FLAGS]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1433,6 +1543,9 @@ const PARAMATTR_BLOCK: u64 = 9;
 const PARAMATTR_GROUP_BLOCK: u64 = 10;
 const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
+/// LLVM 3.7 `FastMathFlags` of a binary op record: `UnsafeAlgebra` (1) | `NoNaNs` (2) |
+/// `NoInfs` (4) | `NoSignedZeros` (8) | `AllowReciprocal` (16).
+const FAST_MATH_FLAGS: u64 = 0x1f;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
@@ -1702,5 +1815,53 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    /// `fast_fp` only adds flags to plain f32 arithmetic: NaN tests' cones, `fdiv`,
+    /// ops on possibly non-finite values, sign flips and strict outputs stay exact,
+    /// and the module still writes (a flag operand changes no value numbering).
+    #[test]
+    fn fast_fp_flags_only_plain_f32_arithmetic() {
+        let mut m = Module::default();
+        let f = m.float();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let b = m.new_block();
+        let k3 = m.i32(3);
+        let k5 = m.i32(5);
+        let x = m.cast(b, Cast::UiToFp, k3, f);
+        let y = m.cast(b, Cast::UiToFp, k5, f);
+        let plain = m.bin(b, Bin::Mul, x, y);
+        let plain2 = m.bin(b, Bin::Add, plain, x);
+        let div = m.bin(b, Bin::SDiv, x, y);
+        let after_div = m.bin(b, Bin::Mul, div, y);
+        let zero = m.f32(0);
+        let neg = m.bin(b, Bin::Sub, zero, plain2);
+        let tested = m.bin(b, Bin::Add, x, y);
+        let _nan_test = m.cmp(b, pred::UNE, tested, tested);
+        let int_add = m.bin(b, Bin::Add, k3, k5);
+        let _ = (neg, after_div, int_add, i32t);
+        m.terminate(b, Term::Ret);
+
+        let without = m.write();
+        m.set_fast_fp(true);
+        let strict = m.strict_fp_insts();
+        let at = |v: V| match v {
+            V::Inst(i) => strict[i as usize],
+            _ => unreachable!(),
+        };
+        assert!(!at(plain) && !at(plain2), "plain arithmetic takes fast flags");
+        assert!(at(div), "fdiv stays exact");
+        assert!(at(after_div), "an op on a possibly non-finite value stays exact");
+        assert!(at(tested), "a NaN self-test's operand cone stays exact");
+        assert!(at(x) && at(y), "the cone reaches the casts");
+        let with = m.write();
+        assert!(with.starts_with(b"BC\xC0\xDE"));
+        assert_ne!(with, without, "flags are written");
+        m.set_fast_fp(false);
+        assert_eq!(m.write(), without, "off writes the module as before");
     }
 }

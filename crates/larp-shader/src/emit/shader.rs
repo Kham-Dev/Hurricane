@@ -891,6 +891,19 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Full fast float math (RDNA 4 by default, `LARP_AMD_FAST_FP`): flags only, written
+        // by `Module::write`; position, clip/cull and depth outputs keep their exact cones.
+        if super::amd_fast_fp() {
+            self.m.set_fast_fp(true);
+            let strict_outputs = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, el)| matches!(el.kind, 3 | 6 | 7 | 17 | 18 | 19))
+                .map(|(id, _)| id as u32)
+                .collect();
+            self.m.set_strict_outputs(strict_outputs);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

@@ -187,6 +187,24 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    // `LARP_HOST_AMD=1` / `rdna4`: translate as for an AMD host (`rdna4`: an RX 9000 card,
+    // whose default is full fast float math), for offline validation of AMD-only forms.
+    match std::env::var("LARP_HOST_AMD").ok().as_deref().map(str::trim) {
+        Some("1") => larp_shader::emit::set_host_amd(true),
+        Some("rdna4") => {
+            larp_shader::emit::set_host_amd(true);
+            larp_shader::emit::set_host_rdna4(true);
+        }
+        _ => {}
+    }
+    if larp_shader::emit::host_is_amd() {
+        println!(
+            "host         AMD (rdna4={}, amd_fast_fp={}, fast_legacy_mul={})",
+            larp_shader::emit::host_is_rdna4(),
+            larp_shader::emit::amd_fast_fp(),
+            larp_shader::emit::fast_legacy_mul_mode()
+        );
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

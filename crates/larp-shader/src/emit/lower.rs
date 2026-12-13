@@ -2658,8 +2658,8 @@ pub fn fast_legacy_mul_mode() -> u8 {
     if let Some(mode) = TEST_FAST_LEGACY_MUL.get() {
         return mode.min(2);
     }
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
+    static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let asked = *MODE.get_or_init(|| {
         std::env::var("LARP_FAST_LEGACY_MUL")
             .ok()
             .and_then(|v| {
@@ -2678,8 +2678,10 @@ pub fn fast_legacy_mul_mode() -> u8 {
                     None
                 }
             })
-            .unwrap_or(0)
-    })
+    });
+    // Unset: the host's float math decides (`2` with full fast math on RDNA 4,
+    // [`super::amd_fast_fp`], as `vodka-rdna`'s `FAST_MUL_LEGACY`; else exact).
+    asked.unwrap_or_else(|| if super::amd_fast_fp() { 2 } else { 0 })
 }
 
 #[cfg(test)]
@@ -2764,6 +2766,36 @@ pub fn set_host_amd(on: bool) {
 /// Whether the host GPU is AMD (`set_host_amd`).
 pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host GPU is an RDNA 4 card (RX 9000); see [`set_host_rdna4`].
+static HOST_IS_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_amd`] / [`host_is_rdna4`] as given, whatever the
+    /// host said.
+    pub(super) static TEST_HOST_AMD_RDNA4: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host GPU is an RDNA 4 card (RX 9000: Navi 48 / Navi 44,
+/// [`super::rdna4_device`]): there full fast float math is the default ([`super::amd_fast_fp`]).
+pub fn set_host_rdna4(on: bool) {
+    HOST_IS_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna4`] said the host GPU is an RDNA 4 card.
+pub fn host_is_rdna4() -> bool {
+    HOST_IS_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `(host_is_amd, host_is_rdna4)`, or a test's override.
+pub(super) fn host_amd_rdna4() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(v) = TEST_HOST_AMD_RDNA4.get() {
+        return v;
+    }
+    (host_is_amd(), host_is_rdna4())
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD

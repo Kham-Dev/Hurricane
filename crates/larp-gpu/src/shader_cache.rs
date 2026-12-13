@@ -123,7 +123,7 @@ fn build() -> &'static [u8; 32] {
         }
         crate::descriptor::host::probe_view_limit();
         let nlq = larp_shader::emit::no_live_quads_key();
-        build_hash_with(
+        let base = build_hash_with(
             limit,
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::view_title_limit(),
@@ -138,7 +138,18 @@ fn build() -> &'static [u8; 32] {
             larp_shader::emit::host_float_bits(),
             larp_shader::emit::shader_opt(),
             |name| std::env::var_os(name),
-        )
+        );
+        // Full fast float math (RDNA 4 default, `LARP_AMD_FAST_FP`) changes the translation
+        // without a switch being set: keyed by its effective value. Hosts without it keep
+        // their key unchanged (NVIDIA/Intel caches stay valid).
+        if larp_shader::emit::amd_fast_fp() {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&base);
+            hash.update(b"LARP_AMD_FAST_FP=effective-1");
+            *hash.finalize().as_bytes()
+        } else {
+            base
+        }
     })
 }
 

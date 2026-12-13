@@ -125,9 +125,47 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, fast_legacy_mul_mode, heap_first_lane_enabled, host_float_bits,
-    host_is_amd, host_nvidia, host_uses_wave32, native_fp16_enabled, set_host_amd, set_host_max_wave,
-    set_host_native_fp16, set_host_nvidia,
+    host_is_amd, host_is_rdna4, host_nvidia, host_uses_wave32, native_fp16_enabled, set_host_amd, set_host_max_wave,
+    set_host_native_fp16, set_host_nvidia, set_host_rdna4,
 };
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 4 card
+/// (RX 9000): Navi 48 (RX 9070 XT / 9070 / 9070 GRE, `0x7550`-`0x755F`) and Navi 44
+/// (RX 9060 XT / 9060, `0x7590`-`0x759F`), as Linux's `amdgpu` lists them.
+pub fn rdna4_device(device: u32) -> bool {
+    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
+}
+
+/// `LARP_AMD_FAST_FP` as read: `Some(true)` for `1`, `Some(false)` for `0`, else `None`.
+fn read_amd_fast_fp(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// [`amd_fast_fp`] for a host (`is_amd`, `rdna4`) and `LARP_AMD_FAST_FP` as read.
+fn amd_fast_fp_for(is_amd: bool, rdna4: bool, asked: Option<bool>) -> bool {
+    is_amd && asked.unwrap_or(rdna4)
+}
+
+/// Full fast float math on an AMD host: LLVM `fast` (`0x1f`) flags on f32 arithmetic
+/// outside the strict cones (`bitcode::Module::strict_fp_insts`) and plain IEEE products for
+/// the legacy multiply family ([`fast_legacy_mul_mode`] `2`, unless `LARP_FAST_LEGACY_MUL` is
+/// set). Default on for RDNA 4 (RX 9060 XT / 9070 XT) only: with the strict form, AMD's
+/// RDNA 4 shader compiler leaves dark/blocky tile-sized squares along thin objects against the
+/// sky (power lines, hair, palms) and coloured spots in the cloud reconstruction
+/// (`vodka-rdna` #58 on an RX 9060 XT, confirmed fixed by `LARP_AMD_FAST_FP=1`; and #65,
+/// a `Gather_Classified_0` `c7feccae4e01e454` hang). `LARP_AMD_FAST_FP=1` forces it on any
+/// AMD card, `=0` turns it off. Never on NVIDIA/Intel (their translations are unchanged).
+/// Part of the translation: the shader cache keys on it (`larp-gpu`'s `shader_cache`).
+pub fn amd_fast_fp() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| read_amd_fast_fp(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()));
+    let (amd, rdna4) = lower::host_amd_rdna4();
+    amd_fast_fp_for(amd, rdna4, asked)
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
@@ -1650,5 +1688,53 @@ mod w32_switch_tests {
         assert!(all.takes(true, 0x47ec_4323_5084_505f));
         let (none, _) = read_no_live_quads(Some("0"));
         assert!(!none.takes(true, AMD_UNSAFE_LIVE_QUADS[0]));
+    }
+
+    #[test]
+    fn amd_fast_fp_defaults_on_rdna4_only_and_never_off_amd() {
+        // RX 9060 XT (0x7590), RX 9070 XT (0x7550) are RDNA 4; RX 7900 XTX (0x744c),
+        // RX 6800 XT (0x73bf) are not.
+        assert!(rdna4_device(0x7590) && rdna4_device(0x7550) && rdna4_device(0x759f));
+        assert!(!rdna4_device(0x744c) && !rdna4_device(0x73bf) && !rdna4_device(0x2684));
+        assert_eq!(read_amd_fast_fp(Some(" 1 ")), Some(true));
+        assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
+        assert_eq!(read_amd_fast_fp(Some("yes")), None);
+        assert_eq!(read_amd_fast_fp(None), None);
+        // Unset: on for RDNA 4 only.
+        assert!(amd_fast_fp_for(true, true, None));
+        assert!(!amd_fast_fp_for(true, false, None));
+        // Switch: forces either way on AMD...
+        assert!(amd_fast_fp_for(true, false, Some(true)));
+        assert!(!amd_fast_fp_for(true, true, Some(false)));
+        // ...and never turns it on for NVIDIA/Intel.
+        assert!(!amd_fast_fp_for(false, false, Some(true)));
+        assert!(!amd_fast_fp_for(false, true, None));
+        // Not a cache-keyed env name (its effective value is keyed instead), so the
+        // keys of hosts without it stay unchanged.
+        assert!(!crate::SWITCHES.contains(&"LARP_AMD_FAST_FP"));
+    }
+
+    #[test]
+    fn rdna4_fast_fp_picks_full_fast_legacy_mul_when_unset() {
+        struct Reset(Option<(bool, bool)>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::TEST_HOST_AMD_RDNA4.set(self.0);
+            }
+        }
+        let _guard = Reset(lower::TEST_HOST_AMD_RDNA4.get());
+        // (The test process leaves LARP_AMD_FAST_FP / LARP_FAST_LEGACY_MUL unset.)
+        if std::env::var_os("LARP_AMD_FAST_FP").is_some() || std::env::var_os("LARP_FAST_LEGACY_MUL").is_some() {
+            return;
+        }
+        lower::TEST_HOST_AMD_RDNA4.set(Some((true, true)));
+        assert!(amd_fast_fp());
+        assert_eq!(fast_legacy_mul_mode(), 2);
+        lower::TEST_HOST_AMD_RDNA4.set(Some((true, false)));
+        assert!(!amd_fast_fp());
+        assert_eq!(fast_legacy_mul_mode(), 0);
+        lower::TEST_HOST_AMD_RDNA4.set(Some((false, false)));
+        assert!(!amd_fast_fp());
+        assert_eq!(fast_legacy_mul_mode(), 0);
     }
 }
