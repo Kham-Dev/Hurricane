@@ -457,6 +457,7 @@ struct CachedPiece {
     start: u64,
     end: u64,
     system: usize,
+    id: u64,
     written: bool,
 }
 
@@ -1205,7 +1206,7 @@ pub fn system(address: u64) -> Option<u64> {
     let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
     let (&a, p) = g.as_ref()?.at(address)?;
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: p.written };
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: p.written };
     drop(g);
     #[cfg(not(feature = "diagnostics"))]
     tls_piece_insert(epoch, address, cached);
@@ -1296,23 +1297,52 @@ fn tls_piece_insert(epoch: u64, at: u64, piece: CachedPiece) {
 }
 
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    readable_piece(at, len, reader).0
+}
+
+/// The identity behind a system address recorded for a later CPU read.
+#[derive(Clone, Copy)]
+pub(crate) struct PieceRead {
+    base: u64,
+    id: u64,
+}
+
+impl PieceRead {
+    /// Leases the recorded bytes for the copy only. The pager calls
+    /// [`released`] under its own lock before returning even a single slot.
+    /// The copy must not take the pager lock or wait for a mapping change.
+    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
+        let g = state();
+        let p = g.as_ref()?.pieces.get(&self.base)?;
+        // The aligned GPU allocation can extend past the actual system copy.
+        if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
+            return None;
+        }
+        let result = copy();
+        drop(g);
+        result
+    }
+}
+
+/// Like [`readable`], also recording the piece identity in the same lookup.
+pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
-        return at;
+        return (at, None);
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         note_tls_cache_active();
         if let Some(p) = tls_piece_lookup(at) {
-            return p.system as u64 + (at - p.start);
+            return (p.system as u64 + (at - p.start), Some(PieceRead { base: p.start, id: p.id }));
         }
     }
     let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
     let Some((&a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return (at, None);
     };
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: p.written };
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: p.written };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
@@ -1321,8 +1351,8 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     #[cfg(not(feature = "diagnostics"))]
     tls_piece_insert(epoch, at, cached);
     #[cfg(feature = "diagnostics")]
-    let _ = (epoch, cached);
-    cached.system as u64 + (at - a)
+    let _ = epoch;
+    (cached.system as u64 + (at - a), Some(PieceRead { base: a, id: cached.id }))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1345,7 +1375,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: p.written };
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: p.written };
     let written = p.written;
     if !written {
         add(READS + reader as usize, 1);
@@ -1388,7 +1418,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         p.written = true;
         new_epoch = PIECES_EPOCH.fetch_add(1, Ordering::Release) + 1;
     }
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, written: true };
+    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: true };
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1975,5 +2005,105 @@ mod free_runs_tests {
         assert_eq!(fast.by_start, naive);
         assert_eq!(fast.by_start.len(), 1);
         assert_eq!(fast.by_start.get(&0), Some(&UNITS));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) const ADDRESS: u64 = 1 << 46;
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    /// A single piece address with real release indexing, without a GPU upload.
+    pub(crate) struct PieceRange {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        #[cfg(feature = "diagnostics")]
+        gone: u64,
+    }
+
+    impl PieceRange {
+        pub(crate) fn new() -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(RANGE[1].load(Relaxed), 0);
+            assert!(state().is_none());
+            RANGE[0].store(ADDRESS, Relaxed);
+            RANGE[1].store(UNIT, Relaxed);
+            Self {
+                _lock: lock,
+                #[cfg(feature = "diagnostics")]
+                gone: FRAME[RECTS_GONE].load(Relaxed),
+            }
+        }
+
+        pub(crate) fn place(&self, bytes: &[u8]) {
+            assert!(!bytes.is_empty());
+            let len = (bytes.len() as u64).next_multiple_of(UNIT);
+            RANGE[1].store(len, Relaxed);
+            let system = bytes.as_ptr() as usize;
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            s.next_id += 1;
+            let piece = Piece {
+                id: s.next_id,
+                slot: 0,
+                offset: 0,
+                len,
+                system,
+                used: bytes.len(),
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            };
+            assert!(s.pieces.insert(ADDRESS, piece).is_none());
+            for part in system / REACH..=(system + bytes.len() - 1) / REACH {
+                s.by_system.entry(part).or_default().push(ADDRESS);
+            }
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn gone(&self) -> u64 {
+            FRAME[RECTS_GONE].load(Relaxed) - self.gone
+        }
+    }
+
+    impl Drop for PieceRange {
+        fn drop(&mut self) {
+            RANGE[1].store(0, Relaxed);
+            RANGE[0].store(0, Relaxed);
+            *state() = None;
+            NEXT_REST.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ADDRESS, PieceRange};
+    use super::*;
+
+    #[test]
+    fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {
+        let bytes = [0x11; 64];
+        let range = PieceRange::new();
+        range.place(&bytes);
+        let (from, piece) = readable_piece(ADDRESS + 16, 48, Reader::Rects);
+        let piece = piece.expect("a live piece");
+        let from = from as usize;
+        let blocked = piece.with_source(from, 48, || {
+            // A concurrent release must not get past the identity check.
+            let probe = std::thread::spawn(|| {
+                matches!(STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+            });
+            Some(probe.join().unwrap())
+        });
+        assert_eq!(blocked, Some(true));
+        assert_eq!(piece.with_source(from, 49, || Some(())), None);
+        released(from, 1);
+        assert_eq!(piece.with_source(from, 48, || Some(())), None);
     }
 }
