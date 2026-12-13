@@ -28,6 +28,7 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
 };
+use crate::vehicle::Seat;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
@@ -73,10 +74,51 @@ fn deliberate_motion(dx: i32, dy: i32) -> bool {
     dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse motion pending one poll: dx in the low half, dy in the high
+/// half, one word so a packet's axes are added and taken together -- a
+/// poll between the two updates cannot split one diagonal packet across
+/// two samples (#5954 / #6003).
+static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+
+fn pack_motion(dx: i32, dy: i32) -> u64 {
+    (u64::from(dy as u32) << 32) | u64::from(dx as u32)
+}
+
+fn unpack_motion(v: u64) -> (i32, i32) {
+    (v as u32 as i32, (v >> 32) as u32 as i32)
+}
+
+fn add_raw_motion(dx: i32, dy: i32) {
+    loop {
+        let cur = RAW_MOTION.load(Ordering::Relaxed);
+        let (x, y) = unpack_motion(cur);
+        let next = pack_motion(x.wrapping_add(dx), y.wrapping_add(dy));
+        if RAW_MOTION
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+fn take_raw_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+fn pending_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
+}
+
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+/// The poll after a wheel notch's press shows none (`wheel_press`).
+static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Buttons that went down since the last poll: a click whose up message
+/// came before the poll (messages handled in a burst after a stall) still
+/// shows down once (`mouse_down`).
+static MOUSE_PRESSED: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// True after physical controller input takes over so the OS cursor stays hidden
 /// over the foreground game client area until a menu/map opens or capture resumes.
@@ -156,6 +198,18 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// `smooth_steering` / `LARP_SMOOTH_STEERING` (off by default): progressive
+/// exponential steering ramp on `left_x` while driving (`Seat::Driver`),
+/// lifted past the title's stick dead zone (`DRAG_DEAD_ZONE`).
+/// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
+static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_STEERING_RAMP_MS: f32 = 120.0;
+const MIN_STEERING_RAMP_MS: f32 = 30.0;
+const MAX_STEERING_RAMP_MS: f32 = 500.0;
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const STEER_REST: f32 = 0.01;
+const STEER_GAP_RESET_US: u64 = 250_000;
+const STEER_FIRST_TICK_S: f32 = 1.0 / 60.0;
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the native ESC pause menu opened; taken back when it closes.
@@ -779,6 +833,8 @@ struct LiveStore {
     wheel_invert: bool,
     vehicle_auto_center: AutoCenterMode,
     keyboard_driving: bool,
+    smooth_steering_ms: Option<f32>,
+    flight_mouse: bool,
     enabled: bool,
     profile: Profile,
 }
@@ -1058,6 +1114,9 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    crate::vehicle::set_keyboard_driving(s.keyboard_driving);
+    set_smooth_steering_ms(s.smooth_steering_ms);
+    FLIGHT_MOUSE.store(s.flight_mouse, Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1193,6 +1252,18 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let smooth_steering_ms = custom
+            .get("smooth_steering")
+            .and_then(|v| parse_smooth_steering_ms(v))
+            .or_else(|| {
+                if custom.contains_key("smooth_steering") {
+                    None
+                } else {
+                    std::env::var("LARP_SMOOTH_STEERING")
+                        .ok()
+                        .and_then(|v| parse_smooth_steering_ms(&v))
+                }
+            });
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1201,22 +1272,24 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        set_smooth_steering_ms(smooth_steering_ms);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
+                smooth_steering_ms,
                 "mouse & keyboard extras on"
             );
         }
-        if bindings.flight.any() || !bindings.left_drag_vks.is_empty() || !bindings.right_drag_vks.is_empty() {
+        if bindings.flight.any() || flight_mouse || !bindings.left_drag_vks.is_empty() || !bindings.right_drag_vks.is_empty() {
             let names = |vks: &[u8]| vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>();
             tracing::info!(
                 left_stick_drag = ?names(&bindings.left_drag_vks),
@@ -1246,6 +1319,8 @@ fn store() -> &'static Mutex<LiveStore> {
             wheel_invert: wheel_inv,
             vehicle_auto_center: auto_center,
             keyboard_driving,
+            smooth_steering_ms,
+            flight_mouse,
             enabled,
             profile,
         };
@@ -1375,8 +1450,7 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
-/// Saves whether W/S should drive the vehicle throttle and brake. The hook
-/// reads this preference at title startup, so the setting takes effect after a restart.
+/// Saves whether W/S should drive the vehicle throttle and brake. Takes effect at once.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.keyboard_driving = on;
@@ -1384,6 +1458,41 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
         s.entries
             .insert("keyboard_driving".to_owned(), val.to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+    })
+}
+
+/// Whether progressive keyboard vehicle steering (`smooth_steering`) is on.
+pub fn smooth_steering_wanted() -> bool {
+    let _ = load_config();
+    smooth_steering_ms().is_some()
+}
+
+/// Saves progressive keyboard vehicle steering (`smooth_steering`). Takes effect at once.
+pub(crate) fn set_smooth_steering(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.smooth_steering_ms = on.then_some(DEFAULT_STEERING_RAMP_MS);
+        let val = if on { "1" } else { "0" };
+        s.entries
+            .insert("smooth_steering".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "smooth_steering", &[], val);
+    })
+}
+
+/// Whether pilot-seat mouse flying (`flight_mouse`) is on.
+pub fn flight_mouse_wanted() -> bool {
+    let _ = load_config();
+    FLIGHT_MOUSE.load(Ordering::Relaxed)
+}
+
+/// Saves pilot-seat mouse flying (`flight_mouse`: mouse steers aircraft pitch/roll).
+/// Takes effect at once.
+pub(crate) fn set_flight_mouse(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.flight_mouse = on;
+        let val = if on { "1" } else { "0" };
+        s.entries
+            .insert("flight_mouse".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "flight_mouse", &[], val);
     })
 }
 
@@ -1452,6 +1561,29 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
         mark_custom(s);
     })
+}
+
+/// One control back to its Classic default.
+pub(crate) fn reset_control(control_key: &str) -> Result<PathBuf, String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    mutate_and_save(|s| {
+        default_binding(&mut s.raw_text, &mut s.entries, meta);
+        mark_custom(s);
+    })
+}
+
+/// `meta`'s lines replaced by its Classic default, or dropped when it has none.
+fn default_binding(raw_text: &mut String, entries: &mut HashMap<String, String>, meta: &ControlMeta) {
+    let names: Vec<&str> = meta.aliases.iter().copied().chain([meta.key]).collect();
+    entries.retain(|k, _| !names.contains(&k.as_str()));
+    *raw_text = remove_ini_keys(raw_text, &names);
+    if let Some(&(_, v)) = Profile::Classic.preset().iter().find(|p| p.0 == meta.key) {
+        entries.insert(meta.key.to_owned(), v.to_owned());
+        *raw_text = upsert_ini_key(raw_text, meta.key, &[], v);
+    }
 }
 
 /// The key text of a control as the F10 Controls tab has it now, for the
@@ -2028,15 +2160,17 @@ pub(super) fn release_capture() {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    WHEEL_GAP.store(false, Ordering::Relaxed);
+    MOUSE_PRESSED.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
+    *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
     clear_radial_wheel();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2119,10 +2253,10 @@ pub fn keyboard_driving_wanted() -> bool {
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
-/// Whether any pilot-seat flight key is bound (`flight_*` / `flight_gear`):
+/// Whether any pilot-seat flight key or mouse flight is active:
 /// `crate::vehicle` then reads where the player sits.
 pub fn flight_keys_wanted() -> bool {
-    mnk_enabled() && load_config().flight.any()
+    mnk_enabled() && (load_config().flight.any() || FLIGHT_MOUSE.load(Ordering::Relaxed))
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -2441,8 +2575,13 @@ pub(super) fn ingest_raw_mouse_delta(dx: i32, dy: i32, dated_on_arrival: bool) {
     if dx == 0 && dy == 0 {
         return;
     }
-    RAW_DX.fetch_add(dx, Ordering::Relaxed);
-    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dated_on_arrival {
+        let cap = CAPTURE_HWND.load(Ordering::Acquire);
+        if cap != 0 {
+            keep_clipped(cap as windows_sys::Win32::Foundation::HWND, false);
+        }
+    }
+    add_raw_motion(dx, dy);
     crate::vehicle::note_mouse_motion();
     if deliberate_motion(dx, dy) {
         super::note_input(super::LastInput::KeyboardMouse);
@@ -2540,27 +2679,91 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
+    let Some(clip) = centre_clip(hwnd) else {
+        return;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = SetCursorPos(clip.left, clip.top);
+        ClipCursor(&clip);
+    }
+}
+
+/// The centre of a client rectangle (client coordinates); `None` for an
+/// empty one (a minimized window).
+fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
+}
+
+/// The 1×1 clip at the window's client centre on screen, where a captured
+/// cursor is kept (`clip_cursor_to_client_center`).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
     unsafe {
-        let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let (x, y) = client_centre(rc.left, rc.top, rc.right, rc.bottom)?;
+        let mut c = POINT { x, y };
+        ClientToScreen(hwnd, &mut c);
+        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often `keep_clipped` checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Re-applies the 1×1 centre clip if Windows dropped or replaced it (e.g.
+/// toast notifications, overlays, or display/window moves), at most every
+/// `CLIP_CHECK_US` unless `force` (#3189).
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    #[cfg(test)]
+    if with_mock_os(|mock| {
+        if force {
+            mock.ops.push(MockOsOp::ClipCenter(hwnd as usize));
+        }
+    })
+    .is_some()
+    {
+        return;
+    }
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
+        let Some(want) = centre_clip(hwnd) else {
+            return;
         };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut clip = RECT::default();
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            clip_cursor_to_client_center(hwnd);
+        }
     }
 }
 
@@ -2874,9 +3077,9 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
             if owns_capture(target) {
-                os_clip_center(hwnd);
+                keep_clipped(hwnd, true);
             }
             false
         }
@@ -2945,7 +3148,7 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            mouse_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -2956,7 +3159,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONDOWN => {
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                mouse_down(MB_RIGHT);
             }
             false
         }
@@ -2972,7 +3175,7 @@ pub fn handle_window_message(
                 return true;
             }
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+                mouse_down(MB_MIDDLE);
             }
             false
         }
@@ -2995,9 +3198,9 @@ pub fn handle_window_message(
             }
             if owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                    mouse_down(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                    mouse_down(MB_X2);
                 }
             }
             false
@@ -3091,6 +3294,7 @@ pub fn handle_window_message(
             if super::raw_mouse::is_active() || !owns_capture(target) || !super::maps_keys() {
                 return false;
             }
+            keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 ingest_raw_mouse_delta(dx, dy, false);
             }
@@ -3193,18 +3397,21 @@ fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
-    driving: bool,
+    seat: Seat,
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    // Land vehicles (`Seat::Driver`) and boats (`Seat::BoatDriver`) both drive
+    // with the keyboard (Shift / Ctrl lean or trim, horn / radio / headlights).
+    let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    // At the wheel Shift / Ctrl lean, and on land vehicles the configurable
+    // handbrake key (default Space) acts as Xbox A handbrake — yielding back to
+    // its on-foot binding (Xbox X) on boats (`[Space] JUMP`, #1954) and in
+    // Cinematic Camera (Auto Drive).
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let handbrake_active = seat == Seat::Driver && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
@@ -3328,14 +3535,149 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
+/// and whether the right drag is the one pressed last (#4189).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    right_newest: bool,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SteerState {
+    raw: f32,
+    last_us: u64,
+}
+
+static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
+
+/// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
+/// `0`/`off`/`false`/`no`/blank -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`;
+/// positive finite float -> clamped to `30..=500 ms`.
+fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(DEFAULT_STEERING_RAMP_MS),
+        _ => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
+    }
+}
+
+fn smooth_steering_ms() -> Option<f32> {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn set_smooth_steering_ms(ms: Option<f32>) {
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
+    if ms.is_none() {
+        *s = SteerState::default();
+    }
+}
+
+fn poll_smooth_steering_with_hook(
+    left_x: f32,
+    now_us: impl FnOnce() -> u64,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+    after_outer_read: impl FnOnce(),
+) -> f32 {
+    if smooth_steering_ms().is_none() {
+        return left_x;
+    }
+    after_outer_read();
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        *s = SteerState::default();
+        return left_x;
+    };
+    let out = apply_smooth_steering_gate(
+        &mut s,
+        left_x,
+        now_us(),
+        ramp_ms,
+        driving,
+        wheel_open,
+        map_open,
+        left_drag_active,
+    );
+    if driving && left_x != 0.0 {
+        static HB: AtomicBool = AtomicBool::new(false);
+        if !HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(ramp_ms, "mouse (#4329): progressive smooth_steering active in driver seat");
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_smooth_steering_gate(
+    state: &mut SteerState,
+    left_x: f32,
+    now_us: u64,
+    ramp_ms: f32,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+) -> f32 {
+    if driving && !wheel_open && !map_open && !left_drag_active {
+        step_smooth_steering(state, left_x, now_us, ramp_ms)
+    } else {
+        *state = SteerState::default();
+        left_x
+    }
+}
+
+/// First-order exponential steering filter for keyboard driving (`Seat::Driver`):
+/// smooth attack ramp (tau = `ramp_ms`), faster self-centering on release,
+/// natural fast zero-cross on counter-steer, and dead-zone lift (`DRAG_DEAD_ZONE`).
+fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_ms: f32) -> f32 {
+    let target = target.clamp(-1.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us.saturating_sub(state.last_us) > STEER_GAP_RESET_US {
+        state.raw = 0.0;
+        if target == 0.0 { 0.0 } else { STEER_FIRST_TICK_S }
+    } else {
+        (now_us.saturating_sub(state.last_us) as f32) * 1e-6
+    };
+    state.last_us = now_us;
+
+    if dt_s > 0.0 {
+        let base_tau_s = (ramp_ms.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)) * 1e-3;
+        let tau_s = if target == 0.0 {
+            base_tau_s * STEER_RELEASE_SCALE
+        } else {
+            base_tau_s
+        };
+        let alpha = 1.0 - (-dt_s / tau_s).exp();
+        state.raw = (state.raw + (target - state.raw) * alpha).clamp(-1.0, 1.0);
+        if target == 0.0 && state.raw.abs() < STEER_REST {
+            state.raw = 0.0;
+        }
+    }
+
+    let mag = state.raw.abs();
+    if mag < STEER_REST {
+        0.0
+    } else {
+        state.raw.signum() * (DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * mag.min(1.0))
+    }
+}
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3366,6 +3708,34 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
     *slot = Some(pos);
     Some(drag_output(pos))
+}
+
+/// Advances both drags. With both held, the mouse moves only the one pressed
+/// last and the other stays where it was left (two-stick hotwiring puzzles, #4189).
+fn advance_drags(
+    d: &mut DragSticks,
+    left_held: bool,
+    right_held: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+    invert_y: bool,
+) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    if right_held && d.right.is_none() {
+        d.right_newest = true;
+    }
+    if left_held && d.left.is_none() {
+        d.right_newest = false;
+    }
+    let both = left_held && right_held;
+    let (left_moves, right_moves) = (!both || !d.right_newest, !both || d.right_newest);
+    let delta = |moves: bool| if moves { (dx, dy) } else { (0.0, 0.0) };
+    let (ldx, ldy) = delta(left_moves);
+    let (rdx, rdy) = delta(right_moves);
+    (
+        advance_drag(&mut d.left, left_held, ldx, ldy, range, invert_y),
+        advance_drag(&mut d.right, right_held, rdx, rdy, range, invert_y),
+    )
 }
 
 /// Positional unit-disc mouse selector for the radial weapon / equipment / radio
@@ -3494,7 +3864,18 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+    eval_buttons(&free, keys, mb_free, Seat::None, false, direct_active)
+}
+
+/// The seat the keyboard drives from: cars / bikes and boats with
+/// `keyboard_driving` on, else none (on-foot bindings). Boats keep Space's
+/// on-foot binding in `eval_buttons`.
+fn driving_seat(keyboard_driving: bool, seat: Seat) -> Seat {
+    if keyboard_driving && matches!(seat, Seat::Driver | Seat::BoatDriver) {
+        seat
+    } else {
+        Seat::None
+    }
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -3542,6 +3923,41 @@ fn apply_flight_overrides(
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
+
+/// A mouse button went down (its window message).
+fn mouse_down(bit: u32) {
+    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    MOUSE_PRESSED.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// The mouse buttons a poll sees: held now, or pressed since the last poll.
+fn polled_mouse_buttons(captured: bool) -> u32 {
+    let pressed = MOUSE_PRESSED.swap(0, Ordering::Relaxed);
+    if captured {
+        MOUSE_BUTTONS.load(Ordering::Relaxed) | pressed
+    } else {
+        0
+    }
+}
+
+/// One wheel notch (`WHEEL_DELTA`, 120) a press, with one empty poll between two
+/// so quick notches stay distinct presses across hitches (at most `WHEEL_BACKLOG` queued).
+fn wheel_press() -> i32 {
+    const NOTCH: i32 = 120;
+    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_ACCUM.try_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+const WHEEL_BACKLOG: i32 = 8;
 
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
@@ -3597,11 +4013,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let mb = polled_mouse_buttons(captured);
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3612,14 +4024,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let flight_mouse_on = FLIGHT_MOUSE.load(Ordering::Relaxed);
+    let seat = if !force_on_foot
+        && (crate::vehicle::keyboard_driving() || cfg.flight.any() || flight_mouse_on)
+    {
         crate::vehicle::seat()
     } else {
-        crate::vehicle::Seat::None
+        Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
-    let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+    let driving_seat = driving_seat(crate::vehicle::keyboard_driving(), seat);
+    let driving = driving_seat != Seat::None;
+    let flying = (cfg.flight.any() || flight_mouse_on) && seat == Seat::AircraftPilot;
+    let flight_mouse = flying && captured && !map_open && flight_mouse_on;
+    if flying {
+        static FLIGHT_HB: AtomicBool = AtomicBool::new(false);
+        if !FLIGHT_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                flight_keys = cfg.flight.any(),
+                flight_mouse,
+                "mouse: pilot-seat aircraft controls active"
+            );
+        }
+    }
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -3646,10 +4072,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving_seat, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = wheel_press();
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -3723,17 +4149,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (pending_dx, pending_dy) = take_raw_motion();
+    let dx = pending_dx as f32;
+    let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        let range = drag_range();
-        (
-            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
-            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
-        )
+        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
     let wheel_active = radial_wheel_selector_active(
         wheel_open,
@@ -3790,6 +4213,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    left_x = poll_smooth_steering_with_hook(
+        left_x,
+        super::now,
+        driving_seat == Seat::Driver,
+        wheel_open,
+        map_open,
+        left_drag.is_some(),
+        || {},
+    );
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -4071,15 +4503,15 @@ mod tests {
         b.horn_vks = vec![b'G'];
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::None, false, false), 0);
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::None, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false), X);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4095,7 +4527,7 @@ mod tests {
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, Seat::None, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -4116,17 +4548,17 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Tab can stay held while the mouse switches panels (LB + RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, Seat::None, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, Seat::None, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
         // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, Seat::Driver, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false), X);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4363,14 +4795,14 @@ mod tests {
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -4387,18 +4819,18 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), 0);
     }
 
     #[test]
     fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, Seat::None, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, Seat::None, false, false);
         // An explicit X binding and a separate melee binding both emit X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -4417,7 +4849,7 @@ mod tests {
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, Seat::Driver, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -4510,7 +4942,7 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, Seat::Driver, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
@@ -4523,19 +4955,23 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::None, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, false, false), A);
+        // Boat driving: Space stays X (boat-to-boat jump) instead of car handbrake (#1954).
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::BoatDriver, false, false), X);
+        assert_eq!(driving_seat(true, Seat::BoatDriver), Seat::BoatDriver);
+        assert_eq!(driving_seat(false, Seat::Driver), Seat::None);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, Seat::Driver, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, true, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::Driver, false, false), A);
     }
 
     #[test]
@@ -4744,8 +5180,8 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
         assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
-        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, Seat::None, false, false), UP);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -4801,16 +5237,16 @@ mod tests {
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, true), 0);
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
         // Modern PC default: the side buttons are still LB / RB.
         let d = default_bindings();
-        assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X1, Seat::None, false, true), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X2, Seat::None, false, true), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -4927,8 +5363,7 @@ mod tests {
         menu_capture: u8,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: u64,
         wheel_accum: i32,
     }
 
@@ -4955,8 +5390,7 @@ mod tests {
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
-                raw_dx: RAW_DX.load(Ordering::Relaxed),
-                raw_dy: RAW_DY.load(Ordering::Relaxed),
+                raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
@@ -4969,10 +5403,11 @@ mod tests {
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            WHEEL_GAP.store(false, Ordering::Relaxed);
             saved
         }
     }
@@ -4993,10 +5428,11 @@ mod tests {
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+            MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
-            RAW_DX.store(self.raw_dx, Ordering::Relaxed);
-            RAW_DY.store(self.raw_dy, Ordering::Relaxed);
+            RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            WHEEL_GAP.store(false, Ordering::Relaxed);
         }
     }
 
@@ -5719,8 +6155,7 @@ mod tests {
 
         // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
         MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_MOTION.store(0, Ordering::Relaxed);
 
         assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
         assert!(!handle_window_message(
@@ -5729,13 +6164,11 @@ mod tests {
             0,
             0xCAFE,
         ));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+        assert_eq!(pending_motion(), (0, 0));
 
         // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
         assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+        assert_eq!(pending_motion(), (18, -11));
 
         // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
         assert!(!set_capture(hwnd_a, false));
@@ -5898,11 +6331,9 @@ mod tests {
         assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
     }
 
-    static RADIAL_WHEEL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
-        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _test_guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
 
@@ -5930,7 +6361,7 @@ mod tests {
     fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
         use std::sync::{Arc, Barrier};
 
-        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _test_guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
 
@@ -5961,5 +6392,77 @@ mod tests {
         assert!(!closed);
         assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
         clear_radial_wheel();
+    }
+
+    #[test]
+    fn smooth_steering_ramps_releases_and_counter_steers() {
+        assert_eq!(parse_smooth_steering_ms("0"), None);
+        assert_eq!(parse_smooth_steering_ms("off"), None);
+        assert_eq!(parse_smooth_steering_ms("1"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("180"), Some(180.0));
+        assert_eq!(parse_smooth_steering_ms("5"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("9999"), Some(MAX_STEERING_RAMP_MS));
+
+        let mut s = SteerState::default();
+        let first = step_smooth_steering(&mut s, 1.0, 1_000_000, 120.0);
+        assert!(first > DRAG_DEAD_ZONE && first < 0.45);
+        let mut prev = first;
+        let mut t = 1_000_000;
+        for _ in 0..35 {
+            t += 16_000;
+            let cur = step_smooth_steering(&mut s, 1.0, t, 120.0);
+            assert!(cur >= prev && cur <= 1.0);
+            prev = cur;
+        }
+        assert!(prev > 0.98);
+
+        let mut cs = SteerState { raw: 0.85, last_us: 1_000_000 };
+        let mut t2 = 1_000_000;
+        let mut out = 1.0;
+        for _ in 0..5 {
+            t2 += 16_000;
+            out = step_smooth_steering(&mut cs, -1.0, t2, 120.0);
+        }
+        assert!(out < 0.0);
+    }
+
+    #[test]
+    fn each_wheel_notch_is_a_press_of_its_own_and_raw_packets_stay_coherent() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        discard_motion();
+        WHEEL_ACCUM.store(3 * 120, Ordering::Relaxed);
+        let polls: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
+        assert_eq!(polls, [120, 0, 120, 0, 120, 0, 0]);
+        discard_motion();
+
+        RAW_MOTION.store(0, Ordering::Relaxed);
+        add_raw_motion(18, -11);
+        add_raw_motion(-3, 5);
+        assert_eq!(take_raw_motion(), (15, -6));
+        assert_eq!(take_raw_motion(), (0, 0));
+
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert_eq!(client_centre(0, 0, 2560, 1440), Some((1280, 720)));
+        assert_eq!(client_centre(0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn two_stick_drag_moves_newest_and_reset_control_restores_single_key() {
+        let mut d = DragSticks::default();
+        let (left, right) = advance_drags(&mut d, true, false, 400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5) && right.is_none());
+        let (left, right) = advance_drags(&mut d, true, true, -400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5));
+        assert!(right.is_some_and(|r| (r.0 + 1.0).abs() < 1e-5));
+
+        let mut text = "sprint = Ctrl\njump = M\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        let meta = CONTROLS.iter().find(|m| m.key == "sprint").unwrap();
+        default_binding(&mut text, &mut entries, meta);
+        let classic = Profile::Classic.preset().iter().find(|p| p.0 == "sprint").map(|p| p.1);
+        assert_eq!(parse_ini_text(&text).get("sprint").map(String::as_str), classic);
+        assert_eq!(entries.get("jump").map(String::as_str), Some("M"));
     }
 }

@@ -115,6 +115,8 @@ enum ControlRow {
     WheelInvert,
     VehicleAutoCenter,
     KeyboardDriving,
+    SmoothSteering,
+    FlightMouse,
     Bind(usize),
     ResetDefaults,
 }
@@ -128,6 +130,8 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
+        ControlRow::SmoothSteering,
+        ControlRow::FlightMouse,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -155,6 +159,10 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    /// The controls asked for after this one, in order (multi-key slots in F10 Keys tab).
+    pub(super) rebind_next: Vec<usize>,
+    /// The keys pressed so far, bound together after the last one.
+    rebind_got: Vec<(usize, u8)>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
@@ -531,43 +539,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
-            let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
+                s.menu.rebind_got.clear();
+                s.menu.rebind_next.clear();
                 s.menu.note = Some("Rebind cancelled.".to_owned());
-            } else if vk == 0x2E {
-                match mouse::clear_control(meta.key) {
-                    Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
-                    }
-                }
             } else {
-                match mouse::rebind_control(meta.key, vk) {
-                    Ok((name, path)) => {
-                        println!(
-                            "controls       rebound {} -> {} (written to {})",
-                            meta.key,
-                            name,
-                            larp_core::logging::redact_path(&path)
-                        );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                s.menu.rebind_got.push((rb.control_idx, vk));
+                if s.menu.rebind_next.is_empty() {
+                    for (idx, bound_vk) in std::mem::take(&mut s.menu.rebind_got) {
+                        bind_key(s, idx, bound_vk);
                     }
-                    Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
-                    }
+                } else {
+                    let next = s.menu.rebind_next.remove(0);
+                    start_rebind(s, next);
                 }
             }
             show(s);
@@ -659,12 +643,73 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// A pressed key bound to a control (Del: unbound) and saved.
+fn bind_key(s: &mut State, control_idx: usize, vk: u8) {
+    let meta = mouse::CONTROLS[control_idx];
+    if vk == 0x2E {
+        match mouse::clear_control(meta.key) {
+            Ok(path) => {
+                s.menu.note = Some(format!(
+                    "Cleared {} (saved to {}).",
+                    meta.label,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Err(e) => {
+                s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+            }
+        }
+    } else {
+        match mouse::rebind_control(meta.key, vk) {
+            Ok((name, path)) => {
+                println!(
+                    "controls       rebound {} -> {} (written to {})",
+                    meta.key,
+                    name,
+                    larp_core::logging::redact_path(&path)
+                );
+                s.menu.note = Some(format!(
+                    "Bound {} -> {name} (saved to {}).",
+                    meta.label,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Err(e) => {
+                s.menu.note = Some(format!(
+                    "Bound {} live, but could not save controls.ini ({e}).",
+                    meta.label
+                ));
+            }
+        }
+    }
+}
+
+/// The control a key is awaited for, with the step and how many there are.
+pub(super) fn asking(s: &State) -> Option<(usize, usize, usize)> {
+    let at = s.menu.rebind_got.len() + 1;
+    s.menu.rebind.map(|r| (r.control_idx, at, at + s.menu.rebind_next.len()))
+}
+
+/// Waits for the key that `mouse::CONTROLS[control_idx]` is to have.
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind {
+        control_idx,
+        wait_release: true,
+    });
+    s.menu.note = Some(
+        "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
+    );
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.rebind_next.clear();
+    s.menu.rebind_got.clear();
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
@@ -764,6 +809,8 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving
+        | ControlRow::SmoothSteering
+        | ControlRow::FlightMouse
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
@@ -787,6 +834,8 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::On => 2,
         },
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+        ControlRow::SmoothSteering => usize::from(mouse::smooth_steering_wanted()),
+        ControlRow::FlightMouse => usize::from(mouse::flight_mouse_wanted()),
         ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
@@ -806,7 +855,9 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
                 "on".to_owned()
             }
         }
-        ControlRow::KeyboardDriving => larp_core::i18n::text(if idx == 0 {
+        ControlRow::KeyboardDriving
+        | ControlRow::SmoothSteering
+        | ControlRow::FlightMouse => larp_core::i18n::text(if idx == 0 {
             "menu.choice.off"
         } else {
             "menu.choice.on"
@@ -910,6 +961,26 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 )
             })
         }
+        ControlRow::SmoothSteering => {
+            let on = idx != 0;
+            mouse::set_smooth_steering(on).map(|p| {
+                format!(
+                    "Smooth keyboard steering -> {} ({})",
+                    if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::FlightMouse => {
+            let on = idx != 0;
+            mouse::set_flight_mouse(on).map(|p| {
+                format!(
+                    "Mouse flight -> {} ({})",
+                    if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
@@ -934,10 +1005,19 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     }
 }
 
-/// Changes keyboard driving from either menu style. The hook reads this
-/// preference at title startup, so the row is marked as restart-required.
+/// Changes keyboard driving live from either menu style.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
+}
+
+/// Changes smooth progressive keyboard steering live from either menu style.
+pub(super) fn set_smooth_steering(s: &mut State, on: bool) {
+    apply_control_edit(s, ControlRow::SmoothSteering, usize::from(on));
+}
+
+/// Changes pilot-seat mouse flight live from either menu style.
+pub(super) fn set_flight_mouse(s: &mut State, on: bool) {
+    apply_control_edit(s, ControlRow::FlightMouse, usize::from(on));
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
@@ -976,16 +1056,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                     "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
-            ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
-            }
+            ControlRow::Bind(control_idx) => start_rebind(s, control_idx),
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
             }
@@ -1247,12 +1318,20 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
             larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
-                "now"
-            } else {
-                "restart"
-            },
+            "now",
             larp_core::i18n::text("controls.about.keyboard_driving"),
+        ),
+        ControlRow::SmoothSteering => (
+            larp_core::i18n::text("controls.smooth_steering.label"),
+            larp_core::i18n::text(if mouse::smooth_steering_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+            "now",
+            larp_core::i18n::text("controls.about.smooth_steering"),
+        ),
+        ControlRow::FlightMouse => (
+            larp_core::i18n::text("controls.flight_mouse.label"),
+            larp_core::i18n::text(if mouse::flight_mouse_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+            "now",
+            larp_core::i18n::text("controls.about.flight_mouse"),
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];

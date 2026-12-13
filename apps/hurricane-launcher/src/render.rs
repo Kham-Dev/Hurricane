@@ -165,6 +165,9 @@ pub enum RowId {
     AdvancedInfo,
     PerfOverlay,
     CaptureMode,
+    KeyboardDriving,
+    SmoothSteering,
+    FlightMouse,
     SnatchSavesAuto,
     ImportSavesFolder,
     Resolution,
@@ -515,6 +518,56 @@ pub fn rows_for_tab_full(
                     ("MAX RAW FPS · TURN ON WHEN STREAMING OR RECORDING".into(), ImpactLevel::Neutral)
                 }),
                 kind: RowKind::Toggle(cfg.capture_mode),
+            },
+            UiRow {
+                id: RowId::KeyboardDriving,
+                label: "PC Keyboard Driving (W/S Gas)".into(),
+                desc_title: "KEYBOARD DRIVING & BOAT JUMP (LIVE IN F10)".into(),
+                desc_body: if adv {
+                    "Sets keyboard_driving=1 in controls.ini: W/S act as RT/LT gas/brake in cars, bikes, and boats, A/D steer, Shift/Ctrl lean, Space is handbrake on land (and keeps Jump on boats). Toggleable live in F10 -> Controls.".into()
+                } else {
+                    "Lets you drive cars, bikes, and boats with W/S gas & brake, A/D steer, and Space handbrake (boats keep Space to jump). Leave ON for standard PC controls — also live in F10 -> Controls.".into()
+                },
+                impact: Some(("CLASSIC PC DRIVING · ALSO LIVE IN F10".into(), ImpactLevel::Cool)),
+                kind: RowKind::Toggle(cfg.keyboard_driving),
+            },
+            UiRow {
+                id: RowId::SmoothSteering,
+                label: "Smooth Keyboard Steering".into(),
+                desc_title: "PROGRESSIVE A/D CAR & BIKE STEERING (LIVE IN F10)".into(),
+                desc_body: if adv {
+                    "Sets smooth_steering=1 in controls.ini (120 ms exponential attack ramp, 0.55x self-centering, dead-zone lift). Stops A/D taps from snapping straight to 100% full steering lock at highway speed.".into()
+                } else {
+                    "Smooths out A/D keyboard steering in cars and bikes so short taps make gentle lane changes instead of snapping straight to full lock at high speed. Toggleable live in F10 -> Controls.".into()
+                },
+                impact: Some((
+                    if cfg.smooth_steering {
+                        "SMOOTH PROGRESSIVE A/D STEERING · RECOMMENDED FOR KB+M".into()
+                    } else {
+                        "INSTANT DIGITAL STEERING · TURN ON FOR SMOOTHER HIGHWAY DRIVING".into()
+                    },
+                    ImpactLevel::Cool,
+                )),
+                kind: RowKind::Toggle(cfg.smooth_steering),
+            },
+            UiRow {
+                id: RowId::FlightMouse,
+                label: "Mouse Flight (Planes & Helis)".into(),
+                desc_title: "AIRCRAFT FLIGHT CONTROLS & MOUSE PITCH/ROLL (LIVE IN F10)".into(),
+                desc_body: if adv {
+                    "Sets flight_mouse=1 in controls.ini so the mouse steers left-stick pitch/roll in Seat::AircraftPilot. Classic PC keys: W/S throttle, A/D yaw, Num8/5 or I/K pitch, Num4/6 or J/L roll, Space fire, G gear. Rebind any key live in F10 -> KEYS -> Aircraft.".into()
+                } else {
+                    "Turn ON to steer planes & helicopters with your mouse (pitch & roll). Keyboard flight keys (always active): W/S throttle, A/D rudder, Num8/5 or I/K pitch up/down, Num4/6 or J/L roll, Space fire, G landing gear. Open F10 -> KEYS -> Aircraft in-game to view or rebind every key live!".into()
+                },
+                impact: Some((
+                    if cfg.flight_mouse {
+                        "MOUSE PITCH/ROLL ON · KEYS: W/S, A/D, I/J/K/L OR NUMPAD".into()
+                    } else {
+                        "KEYBOARD FLIGHT: W/S THROTTLE · I/K OR NUM8/5 PITCH · J/L OR NUM4/6 ROLL".into()
+                    },
+                    ImpactLevel::Cool,
+                )),
+                kind: RowKind::Toggle(cfg.flight_mouse),
             },
             UiRow {
                 id: RowId::SnatchSavesAuto,
@@ -2364,6 +2417,9 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         RowId::SkipIntro => cfg.skip_intro = !cfg.skip_intro,
         RowId::AdvancedInfo => cfg.advanced_info = !cfg.advanced_info,
         RowId::CaptureMode => cfg.capture_mode = !cfg.capture_mode,
+        RowId::KeyboardDriving => cfg.keyboard_driving = !cfg.keyboard_driving,
+        RowId::SmoothSteering => cfg.smooth_steering = !cfg.smooth_steering,
+        RowId::FlightMouse => cfg.flight_mouse = !cfg.flight_mouse,
         RowId::PerfOverlay => {
             cfg.perf_overlay = cycle_str(&cfg.perf_overlay, &["0", "mini", "1"], dir);
         }
