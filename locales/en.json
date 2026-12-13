@@ -9,7 +9,7 @@
     "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
     "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
-    "controls.about.flight_mouse": "Use the mouse for pitch and roll in the pilot seat. Classic PC keys: W/S throttle, A/D yaw, Num8/5 or I/K pitch, Num4/6 or J/L roll, Space fire, G gear.",
+    "controls.about.flight_mouse": "Always steer pitch and roll with the mouse in the pilot seat (when Off, hold Left Mouse Button to steer with mouse, or use W/S throttle, A/D yaw, Num8/5 or I/K pitch, Num4/6 or J/L roll, Space fire, G gear).",
     "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes. Takes effect at once.",
     "controls.about.smooth_steering": "Progressive ramp for A/D car and bike steering instead of instant full lock (takes effect at once).",
     "controls.flight_mouse.label": "Mouse flight (planes & helis)",

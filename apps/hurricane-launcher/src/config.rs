@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v81",
+    _ => "Hurricane-v82",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -103,12 +103,8 @@ pub struct LauncherConfig {
     pub console: String,        // "series-x" | "series-s"
     pub profile: ProfileChoice, // Auto / Enthusiast / Balanced / LowVram
     pub skip_intro: bool,
-    pub advanced_info: bool, // false = plain player English (default), true = technical details
+    pub advanced_info: bool, // false = simple everyday UI (default), true = unlocks Advanced tab + technical details
     pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing, worker priority, and Composed Flip
-    // PC Controls & Flight (synced with Larp\controls.ini, live-editable in F10 -> Controls & KEYS)
-    pub keyboard_driving: bool, // W/S gas & brake in cars, boats, and bikes
-    pub smooth_steering: bool,  // Progressive A/D keyboard steering ramp in cars & bikes
-    pub flight_mouse: bool,     // Mouse pitch/roll in aircraft pilot seat
     // Graphics
     pub resolution: String,       // "default" | "1920x1080" | "2560x1440" | ...
     pub display_mode: String,     // "borderless" | "windowed"
@@ -278,7 +274,6 @@ impl LauncherConfig {
         let console = pick_one(ini_get(&menu_text, "console"), &["series-x", "series-s"], "series-x");
         let display_mode = pick_one(ini_get(&menu_text, "display_mode"), &["borderless", "windowed"], "borderless");
         let default_fg_backend = if vendor == GpuVendor::Nvidia { "streamline" } else { "ngx" };
-        let fg_backend = pick_one(ini_get(&menu_text, "fg_backend"), &["streamline", "ngx"], default_fg_backend);
         let mfg_unlocker = ini_bool(&menu_text, "mfg_unlocker", false);
         let perf_overlay = pick_one(ini_get(&menu_text, "perf_overlay"), &["0", "mini", "1"], "0");
 
@@ -339,26 +334,16 @@ impl LauncherConfig {
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
         let capture_mode = ini_bool(&kham_text, "capture_mode", false);
-        let ctrl_text = read_text_no_bom(&root_dir.join("controls.ini"));
-        let keyboard_driving = ini_bool(&ctrl_text, "keyboard_driving", true);
-        let smooth_steering = ini_get(&ctrl_text, "smooth_steering").is_some_and(|v| {
-            let low = v.trim().to_ascii_lowercase();
-            matches!(low.as_str(), "1" | "on" | "true" | "yes")
-                || low.parse::<f32>().ok().is_some_and(|n| n.is_finite() && n > 0.0)
-        });
-        let flight_mouse = ini_bool(&ctrl_text, "flight_mouse", false);
         let reflex_sleep_off = ini_bool(&kham_text, "reflex_sleep_off", true);
         let preload_threads = pick_one(
             ini_get(&kham_text, "preload_threads"),
             &["medium", "low", "high", "max"],
             "medium",
         );
-        let feed_direct = ini_bool(&kham_text, "feed_direct", true);
-        // Default shader_suite OFF on fresh AMD installs to avoid LARP_FAST_LEGACY_MUL
-        // IEEE NaN fireflies on RDNA 4 / FSR 4.1.2 specular reflections (NVIDIA stays ON).
-        let default_shader_suite = vendor != GpuVendor::Amd;
-        let shader_suite = ini_bool(&kham_text, "shader_suite", default_shader_suite);
-        let async_compute_mode = ini_bool(&kham_text, "async_compute_mode", false);
+        // Auto-configured optimal hardware flags (not exposed as error-prone UI switches).
+        let feed_direct = true;
+        let shader_suite = vendor != GpuVendor::Amd;
+        let async_compute_mode = false;
         let kept_mips_override = pick_one(
             ini_get(&kham_text, "kept_mips_mb"),
             &["auto", "1024", "2048", "4096", "6144"],
@@ -376,16 +361,13 @@ impl LauncherConfig {
             skip_intro,
             advanced_info,
             capture_mode,
-            keyboard_driving,
-            smooth_steering,
-            flight_mouse,
             resolution,
             display_mode,
             frame_rate,
             upscaler,
             upscaler_mode,
             frame_generation,
-            fg_backend,
+            fg_backend: default_fg_backend.to_owned(),
             mfg_unlocker,
             ray_reconstruction,
             has_dlssd,
@@ -1248,31 +1230,6 @@ impl LauncherConfig {
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
-
-        // controls.ini (sync PC driving / smooth steering / mouse flight without touching user keybinds)
-        let ctrl_path = self.root_dir.join("controls.ini");
-        let ctrl_exists = ctrl_path.is_file();
-        if ctrl_exists || !self.keyboard_driving || self.smooth_steering || self.flight_mouse {
-            let mut ctrl_text = if ctrl_exists {
-                read_text_no_bom(&ctrl_path)
-            } else {
-                "# Mouse & Keyboard controls for Hurricane (editable live via F10 -> Controls / KEYS)\r\n\
-                 profile = classic\r\n"
-                    .to_owned()
-            };
-            ctrl_text = ini_upsert(&ctrl_text, None, "keyboard_driving", b01(self.keyboard_driving));
-            // Preserve a custom numeric ramp (e.g. `smooth_steering = 180`) if the user tuned it by hand.
-            let keep_custom_ramp = self.smooth_steering
-                && ini_get(&ctrl_text, "smooth_steering")
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .is_some_and(|n| n.is_finite() && n > 1.0);
-            if !keep_custom_ramp {
-                ctrl_text = ini_upsert(&ctrl_text, None, "smooth_steering", b01(self.smooth_steering));
-            }
-            ctrl_text = ini_upsert(&ctrl_text, None, "flight_mouse", b01(self.flight_mouse));
-            fs::write(&ctrl_path, ctrl_text)
-                .map_err(|e| format!("Failed saving controls.ini: {e}"))?;
-        }
         Ok(())
     }
 
@@ -2638,39 +2595,20 @@ mod tests {
     }
 
     #[test]
-    fn pc_controls_and_flight_toggles_roundtrip_preserving_keybinds() {
-        let base = std::env::temp_dir().join(format!("hurricane_ctrl_rt_{}", std::process::id()));
+    fn launcher_never_overwrites_user_controls_ini() {
+        let base = std::env::temp_dir().join(format!("hurricane_ctrl_untouched_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
         let ctrl_path = base.join("controls.ini");
-        fs::write(
-            &ctrl_path,
-            "# Custom user binds\r\nprofile = classic\r\nflight_pitch_up = K\r\nkeyboard_driving = 0\r\n",
-        )
-        .unwrap();
+        let original = "# Custom user binds\r\nprofile = classic\r\nflight_pitch_up = K\r\n";
+        fs::write(&ctrl_path, original).unwrap();
 
         let hw = test_hw(GpuVendor::Nvidia, 16_384, 2560, 1440);
-        let mut cfg = LauncherConfig::load(base.clone(), &hw);
-        assert!(!cfg.keyboard_driving);
-        assert!(!cfg.smooth_steering);
-        assert!(!cfg.flight_mouse);
+        let cfg = LauncherConfig::load(base.clone(), &hw);
+        cfg.save_all().expect("save_all");
 
-        cfg.keyboard_driving = true;
-        cfg.smooth_steering = true;
-        cfg.flight_mouse = true;
-        cfg.save_all().expect("save_all controls");
-
-        let saved = fs::read_to_string(&ctrl_path).unwrap();
-        assert!(saved.contains("flight_pitch_up = K"), "user keybind must stay intact: {saved}");
-        assert!(saved.contains("keyboard_driving = 1"), "{saved}");
-        assert!(saved.contains("smooth_steering = 1"), "{saved}");
-        assert!(saved.contains("flight_mouse = 1"), "{saved}");
-
-        let reloaded = LauncherConfig::load(base.clone(), &hw);
-        assert!(reloaded.keyboard_driving);
-        assert!(reloaded.smooth_steering);
-        assert!(reloaded.flight_mouse);
-
+        let after = fs::read_to_string(&ctrl_path).unwrap();
+        assert_eq!(after, original, "launcher must leave controls.ini completely untouched");
         let _ = fs::remove_dir_all(&base);
     }
 }

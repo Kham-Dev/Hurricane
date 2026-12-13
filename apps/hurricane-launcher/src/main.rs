@@ -218,8 +218,9 @@ impl App {
                     self.ui.hover_row = None;
                     if tab == Tab::Setup {
                         self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
-                    } else if tab == Tab::Graphics {
+                    } else if tab == Tab::Advanced {
                         self.cfg.scan_console_overrides();
+                        self.cfg.scan_builds();
                     } else if tab == Tab::Mods {
                         self.cfg.scan_mods();
                     } else if tab == Tab::Builds {
@@ -243,6 +244,10 @@ impl App {
                         self.ui.status_text = e;
                         self.ui.status_is_error = true;
                     }
+                }
+                if !self.cfg.advanced_info && self.ui.tab == Tab::Advanced {
+                    self.ui.tab = Tab::Play;
+                    self.ui.selected = 0;
                 }
                 self.repaint();
             }
@@ -574,11 +579,6 @@ impl App {
                         self.repaint();
                     }
                 }
-            }
-            Action::OpenLogs => {
-                let d = self.cfg.logs_dir();
-                let _ = std::fs::create_dir_all(&d);
-                shell_open(self.hwnd, &d);
             }
             Action::OpenMods => {
                 let d = self.cfg.mods_dir();
@@ -1286,8 +1286,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     0x09 => {
                         // VK_TAB
-                        let next = (app.ui.tab as usize + 1) % Tab::ALL.len();
-                        app.handle_action(Action::SelectTab(Tab::ALL[next]));
+                        let tabs = Tab::visible_tabs(app.cfg.advanced_info);
+                        let cur = tabs.iter().position(|&t| t == app.ui.tab).unwrap_or(0);
+                        let next = (cur + 1) % tabs.len();
+                        app.handle_action(Action::SelectTab(tabs[next]));
                     }
                     _ => {}
                 }

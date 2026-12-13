@@ -123,6 +123,14 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// True after physical controller input takes over so the OS cursor stays hidden
 /// over the foreground game client area until a menu/map opens or capture resumes.
 static PAD_HIDES_CURSOR: AtomicBool = AtomicBool::new(false);
+/// True when a physical controller took over from an active captured mouse session:
+/// deliberate mouse movement after the controller goes idle automatically restores
+/// mouse capture without requiring an extra click.
+static PAD_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Packed `(x, y)` baseline from the first `WM_MOUSEMOVE` after `PAD_RELEASED`
+/// (`bit 32 = valid`, `0 = unset`), so tiny 1–2 px desk bumps never steal capture.
+static PAD_RELEASE_POS: AtomicU64 = AtomicU64::new(0);
+const PAD_RECAPTURE_DIST_PX: i32 = 12;
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]
@@ -1141,7 +1149,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
+            .unwrap_or(AutoCenterMode::Auto);
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1215,14 +1223,13 @@ fn store() -> &'static Mutex<LiveStore> {
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
         } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
-            v.trim() == "1"
+            on_off(v.trim())
         } else {
-            // Preserve the resolved option if the user later changes profile or rebinds a key.
-            let on = profile == Profile::Classic;
-            let value = if on { "1" } else { "0" };
-            custom.insert("keyboard_driving".to_owned(), value.to_owned());
-            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
-            on
+            // Native PC default: keyboard driving (W/S gas/brake, A/D steer, Space handbrake,
+            // Space jump on boats) is always ON out of the box unless explicitly turned off.
+            custom.insert("keyboard_driving".to_owned(), "1".to_owned());
+            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], "1");
+            true
         };
         let env_f32 = |name: &str| {
             std::env::var(name)
@@ -1252,18 +1259,15 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
-        let smooth_steering_ms = custom
-            .get("smooth_steering")
-            .and_then(|v| parse_smooth_steering_ms(v))
-            .or_else(|| {
-                if custom.contains_key("smooth_steering") {
-                    None
-                } else {
-                    std::env::var("LARP_SMOOTH_STEERING")
-                        .ok()
-                        .and_then(|v| parse_smooth_steering_ms(&v))
-                }
-            });
+        let smooth_steering_ms = if let Some(v) = custom.get("smooth_steering") {
+            parse_smooth_steering_ms(v)
+        } else if let Ok(v) = std::env::var("LARP_SMOOTH_STEERING") {
+            parse_smooth_steering_ms(&v)
+        } else {
+            // Native PC default: progressive A/D car & bike steering ON out of the box
+            // (zero effect when using a physical controller; toggleable live in F10 -> Controls).
+            Some(DEFAULT_STEERING_RAMP_MS)
+        };
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1306,7 +1310,12 @@ fn store() -> &'static Mutex<LiveStore> {
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
-            "mouse & keyboard config ready"
+            keyboard_driving,
+            smooth_steering_ms = ?smooth_steering_ms,
+            vehicle_auto_center = auto_center.as_str(),
+            flight_keys = bindings.flight.any(),
+            flight_mouse,
+            "mouse & keyboard native PC config ready (seamless KB+M <-> controller auto-handoff)"
         );
 
         let live = LiveStore {
@@ -2035,11 +2044,13 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
-        "vehicle_auto_center = 1".to_owned(),
+        "vehicle_auto_center = auto".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
         ),
+        "smooth_steering = 1".to_owned(),
+        "flight_mouse = 0".to_owned(),
     ];
     for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
         lines.push(format!("{} = {}", m.key, m.default_text));
@@ -2051,12 +2062,15 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
+        s.keyboard_driving = true;
+        s.smooth_steering_ms = Some(DEFAULT_STEERING_RAMP_MS);
+        s.flight_mouse = false;
         s.raw_text = default_controls_ini_text(s.keyboard_driving);
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = AutoCenterMode::Auto;
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -2143,13 +2157,32 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// Tracks deliberate pointer movement after a controller released capture so
+/// returning to the mouse restores camera look without an extra click, while
+/// ignoring 1–2 px desk vibration.
+fn pad_recapture_moved(prev_packed: u64, x: i32, y: i32) -> (bool, u64) {
+    let packed = (1u64 << 32) | ((y as u16 as u64) << 16) | (x as u16 as u64);
+    if prev_packed == 0 {
+        return (false, packed);
+    }
+    let px = (prev_packed & 0xFFFF) as u16 as i16 as i32;
+    let py = ((prev_packed >> 16) & 0xFFFF) as u16 as i16 as i32;
+    let dist = (x - px).saturating_abs().saturating_add((y - py).saturating_abs());
+    (dist >= PAD_RECAPTURE_DIST_PX, prev_packed)
+}
+
 /// Releases mouse capture on controller takeover or live MnK disable, without
 /// scheduling re-capture on menu close, and hides the OS cursor over the client area.
 pub(super) fn release_capture() {
     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+    let was_captured = CAPTURED.load(Ordering::Relaxed);
+    if was_captured {
+        PAD_RELEASED.store(true, Ordering::Relaxed);
+        PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+    }
     let newly_hidden = !PAD_HIDES_CURSOR.swap(true, Ordering::Relaxed);
     #[cfg(windows)]
-    if CAPTURED.load(Ordering::Relaxed) {
+    if was_captured {
         set_capture(std::ptr::null_mut(), false);
     } else if newly_hidden {
         let hwnd = raw_input_hwnd();
@@ -2954,6 +2987,8 @@ pub fn handle_window_message(
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             PAUSE_RELEASED.store(false, Ordering::Relaxed);
+            PAD_RELEASED.store(false, Ordering::Relaxed);
+            PAD_RELEASE_POS.store(0, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
@@ -3023,7 +3058,35 @@ pub fn handle_window_message(
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         PAUSE_RELEASED.store(false, Ordering::Relaxed);
+        PAD_RELEASED.store(false, Ordering::Relaxed);
+        PAD_RELEASE_POS.store(0, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+    } else if PAD_RELEASED.load(Ordering::Relaxed)
+        && message == wm::WM_MOUSEMOVE
+        && !menu_open
+        && !owns_capture(target)
+        && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+    {
+        let mx = (lparam as u32 & 0xFFFF) as i16 as i32;
+        let my = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+        let prev = PAD_RELEASE_POS.load(Ordering::Relaxed);
+        let (moved, next) = pad_recapture_moved(prev, mx, my);
+        if next != prev {
+            PAD_RELEASE_POS.store(next, Ordering::Relaxed);
+        }
+        if moved {
+            super::yield_pad_to_mnk();
+            if super::maps_keys() && set_capture(hwnd, true) {
+                PAD_RELEASED.store(false, Ordering::Relaxed);
+                PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                super::note_input(super::LastInput::KeyboardMouse);
+                static RECAP_HB: AtomicBool = AtomicBool::new(false);
+                if !RECAP_HB.swap(true, Ordering::Relaxed) {
+                    tracing::info!("mouse: seamless controller -> KB+M recapture active");
+                }
+            }
+        }
     }
 
     if !menu_open
@@ -3096,6 +3159,8 @@ pub fn handle_window_message(
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 PAUSE_RELEASED.store(false, Ordering::Relaxed);
+                PAD_RELEASED.store(false, Ordering::Relaxed);
+                PAD_RELEASE_POS.store(0, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -3107,6 +3172,8 @@ pub fn handle_window_message(
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     PAUSE_RELEASED.store(false, Ordering::Relaxed);
+                    PAD_RELEASED.store(false, Ordering::Relaxed);
+                    PAD_RELEASE_POS.store(0, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
@@ -3131,6 +3198,8 @@ pub fn handle_window_message(
             if target != 0 && owns_focus {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 PAUSE_RELEASED.store(false, Ordering::Relaxed);
+                PAD_RELEASED.store(false, Ordering::Relaxed);
+                PAD_RELEASE_POS.store(0, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -3142,7 +3211,10 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
+                super::yield_pad_to_mnk();
                 if super::maps_keys() && set_capture(hwnd, true) {
+                    PAD_RELEASED.store(false, Ordering::Relaxed);
+                    PAD_RELEASE_POS.store(0, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -3158,6 +3230,19 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
+            if menu_open || on_pause || REBIND_CAPTURING.load(Ordering::Relaxed) {
+                return false;
+            }
+            if !owns_capture(target) && PAD_HIDES_CURSOR.load(Ordering::Relaxed) {
+                super::yield_pad_to_mnk();
+                if super::maps_keys() && set_capture(hwnd, true) {
+                    PAD_RELEASED.store(false, Ordering::Relaxed);
+                    PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    mouse_down(MB_RIGHT);
+                    return false;
+                }
+            }
             if owns_capture(target) {
                 mouse_down(MB_RIGHT);
             }
@@ -3262,11 +3347,15 @@ pub fn handle_window_message(
                 } else if wparam == 0x75 /* VK_F6 */ {
                     if is_captured() {
                         if owns_capture(target) {
+                            PAD_RELEASED.store(false, Ordering::Relaxed);
+                            PAD_RELEASE_POS.store(0, Ordering::Relaxed);
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
+                        PAD_RELEASED.store(false, Ordering::Relaxed);
+                        PAD_RELEASE_POS.store(0, Ordering::Relaxed);
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
@@ -3997,6 +4086,34 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
     normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
 }
 
+/// Decides whether the mouse steers aircraft pitch & roll on the left stick right now,
+/// returning `(mouse_steers_aircraft, suppress_lmb_throttle)`.
+/// - When `flight_mouse` is toggled ON in F10, mouse always steers pitch/roll.
+/// - Otherwise, when pilot-seat PC flight keys are active and `Mouse1` is not explicitly
+///   bound to a flight action or trigger, holding Left Mouse Button steers pitch & roll
+///   smoothly (native PC style) without firing a stray throttle trigger; releasing LMB
+///   immediately returns the mouse to free camera look.
+fn pilot_mouse_flight(
+    flying: bool,
+    captured: bool,
+    map_open: bool,
+    flight_mouse_toggle: bool,
+    mb: u32,
+    cfg: &Bindings,
+) -> (bool, bool) {
+    if !flying || !captured || map_open {
+        return (false, false);
+    }
+    if flight_mouse_toggle {
+        return (true, false);
+    }
+    let lmb_hold = cfg.flight.any()
+        && (mb & MB_LEFT) != 0
+        && !cfg.flight.claims(0x01)
+        && !is_mouse_vk(cfg.right_trigger_vk);
+    (lmb_hold, lmb_hold)
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -4035,7 +4152,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let driving_seat = driving_seat(crate::vehicle::keyboard_driving(), seat);
     let driving = driving_seat != Seat::None;
     let flying = (cfg.flight.any() || flight_mouse_on) && seat == Seat::AircraftPilot;
-    let flight_mouse = flying && captured && !map_open && flight_mouse_on;
+    let (flight_mouse, suppress_lmb_rt) =
+        pilot_mouse_flight(flying, captured, map_open, flight_mouse_on, mb, &cfg);
+    if suppress_lmb_rt {
+        static HOLD_FLIGHT_HB: AtomicBool = AtomicBool::new(false);
+        if !HOLD_FLIGHT_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "mouse: native hold-LMB aircraft pitch/roll steering active in pilot seat"
+            );
+        }
+    }
     if flying {
         static FLIGHT_HB: AtomicBool = AtomicBool::new(false);
         if !FLIGHT_HB.swap(true, Ordering::Relaxed) {
@@ -4088,8 +4214,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
     let mut left_trigger =
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+    let rt_mb = if suppress_lmb_rt { mb & !MB_LEFT } else { mb };
     let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        trigger_for_seat(keys, rt_mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -5396,6 +5523,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAD_RELEASED.store(false, Ordering::Relaxed);
+            PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+            PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -5425,6 +5555,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            PAD_RELEASED.store(false, Ordering::Relaxed);
+            PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+            PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -6464,5 +6597,73 @@ mod tests {
         let classic = Profile::Classic.preset().iter().find(|p| p.0 == "sprint").map(|p| p.1);
         assert_eq!(parse_ini_text(&text).get("sprint").map(String::as_str), classic);
         assert_eq!(entries.get("jump").map(String::as_str), Some("M"));
+    }
+
+    #[test]
+    fn native_hold_lmb_mouse_flight_steers_without_stray_throttle_and_respects_custom_binds() {
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        // Free mouse in pilot seat (LMB not held, flight_mouse toggle off): free camera look.
+        assert_eq!(pilot_mouse_flight(true, true, false, false, 0, &classic), (false, false));
+        // Holding LMB in pilot seat activates hold-to-steer pitch/roll AND suppresses stray RT throttle.
+        assert_eq!(pilot_mouse_flight(true, true, false, false, MB_LEFT, &classic), (true, true));
+        // With LMB suppressed, RT is 0 unless W (throttle_up) is held.
+        assert_eq!(
+            trigger_for_seat(&[], MB_LEFT & !MB_LEFT, classic.right_trigger_vk, MB_LEFT, 0x01, true, &classic.flight),
+            0.0
+        );
+        // Full-time F10 flight_mouse toggle still steers without holding LMB.
+        assert_eq!(pilot_mouse_flight(true, true, false, true, 0, &classic), (true, false));
+        // If user explicitly bound Mouse1 to flight_fire, LMB stays fire (not hijacked for mouse steer).
+        let custom_fire = build_bindings(&parse_ini_text("flight_fire = MOUSE1, SPACE\n"));
+        assert_eq!(pilot_mouse_flight(true, true, false, false, MB_LEFT, &custom_fire), (false, false));
+        // Not flying or on world map: never steals mouse.
+        assert_eq!(pilot_mouse_flight(false, true, false, false, MB_LEFT, &classic), (false, false));
+        assert_eq!(pilot_mouse_flight(true, true, true, false, MB_LEFT, &classic), (false, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn controller_takeover_seamlessly_recaptures_on_deliberate_mouse_move_and_cancels_on_blur() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_RAW: usize = 0x7101;
+        let hwnd = HWND_RAW as windows_sys::Win32::Foundation::HWND;
+        let pack_xy = |x: i16, y: i16| -> isize { ((y as u16 as usize) << 16 | (x as u16 as usize)) as isize };
+
+        // Start in captured KB+M gameplay.
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(mouse_captured());
+
+        // Controller takes over: capture releases and arms PAD_RELEASED for seamless return.
+        release_capture();
+        assert!(!mouse_captured());
+        assert!(PAD_RELEASED.load(Ordering::Relaxed));
+        assert!(PAD_HIDES_CURSOR.load(Ordering::Relaxed));
+
+        // First WM_MOUSEMOVE sets baseline; tiny 2 px desk bump must NOT recapture.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack_xy(500, 400)));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack_xy(501, 401)));
+        assert!(!mouse_captured());
+
+        // Deliberate mouse sweep (>= 12 px) once pad is idle automatically recaptures cleanly.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack_xy(520, 405)));
+        assert!(mouse_captured());
+        assert!(!PAD_RELEASED.load(Ordering::Relaxed));
+
+        // Alt-Tab / focus loss cancels PAD_RELEASED so hovering an unfocused window never steals focus.
+        release_capture();
+        assert!(PAD_RELEASED.load(Ordering::Relaxed));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!PAD_RELEASED.load(Ordering::Relaxed));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack_xy(100, 100)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack_xy(300, 300)));
+        assert!(!mouse_captured());
     }
 }

@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v81-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v81)
+[![Build](https://img.shields.io/badge/release-Hurricane--v82-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v82)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,36 +23,38 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 81 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 82 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
-The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, and readable settings that respect both casual players and tinkerers.
+The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
 *Hurricane — made for the community, with patience, care, and respect for everyone's work.*
 
 ---
 
-## What's Inside `Hurricane-v81`
+## What's Inside `Hurricane-v82`
 
-### 1. Native Win32 Desktop Launcher (`Hurricane.exe`)
+### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
-- **Automatic Hardware Detection & Thermal Safety (NVIDIA & AMD):** Automatically hides irrelevant vendor options, defaults fresh installs to your exact native monitor resolution (no silent 4K supersampling on 1080p/1440p screens), caps startup shader compilation (`Cool & Balanced`) to avoid 95 °C+ CPU spikes, and automatically throttles minimized windows to ~`20 FPS` (`LARP_BG_THROTTLE=0` to disable).
+- **Clean 5-Tab Everyday UI (`PLAY`, `GRAPHICS`, `PC SETUP`, `UPDATES & SAVES`, `MODS`):** Stripped down to the essentials so anyone can launch in seconds without walls of technical switches (`PLAY` has just 5 clean rows; `GRAPHICS` has 8 core visual rows). Flip **`Advanced Settings`** on inside `PLAY` whenever you want the opt-in **`ADVANCED`** tab (CPU compile threads, audio anti-crackle, low-latency tuning, experimental graphics, offline build rollback, and console-defaults reset).
+- **Automatic Hardware Detection & Thermal Safety (NVIDIA & AMD):** Automatically hides irrelevant vendor options, configures optimal hardware paths underneath, defaults fresh installs to your exact native monitor resolution (no silent 4K supersampling on 1080p/1440p screens), caps startup shader compilation (`Cool & Balanced`) to avoid 95 °C+ CPU spikes, and automatically throttles minimized windows to ~`20 FPS` (`LARP_BG_THROTTLE=0` to disable).
 - **1-Click Streaming / Recording Mode (`PLAY` Tab):** Tunes swap-chain composition, thread priorities, and Reflex GPU preemption cleanly for **Discord Clips**, **OBS Studio**, and capture overlays without starving game frames or encoders.
-- **Player-First UI + Opt-In Advanced Technical Info:** Every graphics and engine option includes plain-English descriptions and color-coded GPU/CPU/temperature impact badges (with an **Advanced Technical Info** toggle on the Play tab for full developer details), plus one-click reset back to authentic **Xbox Series X / Series S** console defaults.
-- **Dedicated In-Launcher `CREDITS` Tab:** Honors every upstream pioneer, contributor, fork author, moderator, and playtester directly inside `Hurricane.exe` with one-click links to source & GPL-3.0 licensing.
-- **Scrollable Pop-Out Pickers & Native Keyboard/Wheel Navigation:** Resolution selector (`720p` through `4K` & ultrawide), upscaler presets, crowd/traffic density sliders, audio Stereo toggle, and profile selection.
-- **Built-In GitHub Auto-Updater, Build Manager & Save-Game Safety:**
-  - **1-Click GitHub Releases Auto-Updater:** Automatically checks GitHub Releases on startup (via native WinHTTP, zero bloat), lights up a mint **`UPDATE`** pill when a new version drops, downloads & updates `bin\larp-hurricane.exe`, runtime DLLs/shaders, and self-updates `Hurricane.exe` in-place while archiving your previous engine binary for rollback.
-  - **Save-Game Snatcher:** Automatically locates and migrates saves from older or alternate `larp` / fork builds on first launch, plus one-click **Backup**, **Restore**, and **`.zip` Export**.
-  - **Build Importer & Rollback:** Import `.zip` / `.exe` updates and switch between archived `bin\larp-hurricane.*.exe` / `bin\larp.*.exe` builds in one click without touching saves or shader caches.
-  - **Safe Shader/Pipeline Cache Clear** & direct log/mod folder shortcuts.
+- **Built-In `CREDITS` View & `PC SETUP` Health Check:** One-click **`CREDITS`** button honors every upstream pioneer, contributor, fork author, moderator, and playtester; **`PC SETUP`** checks GPU drivers, pagefile, shader heap/runtimes, HAGS, shaders, and controller remappers with 1-click fixes.
+- **Built-In GitHub Auto-Updater & Save-Game Safety:**
+  - **1-Click GitHub Releases Auto-Updater:** Automatically checks GitHub Releases on startup (via native WinHTTP, zero bloat), shows patch notes when an update is ready, and updates `bin\larp-hurricane.exe`, runtime DLLs/shaders, and `Hurricane.exe` in-place while preserving saves and shader caches.
+  - **Save-Game Snatcher & 1-Click Snapshots:** Automatically locates and migrates saves from older or alternate builds on first launch, plus one-click **Backup**, **Restore**, **Import**, and **`.zip` Export** all cleanly unified under **`UPDATES & SAVES`**.
 
 ### 2. In-Game UX, Telemetry & Loading Experience
 - **Pro `F9` Telemetry Card:** Live GPU & CPU model names, Game & System CPU %, frame-time sparkline, `1%` / `0.1%` / Longest lows (`fps` + `ms`), 2×2 VRAM pool breakdown, RAM, Shared memory, and compiled pipeline count.
-- **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, mouse, and controller navigation (plus live automatic controller ↔ KB+M button prompt switching) while leaving the native `ESC` pause menu untouched.
+- **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, mouse, and controller navigation (plus **`F10 → KEYS`** visual controller-diagram rebinding across all 8 contexts) while leaving the native `ESC` pause menu untouched.
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v81`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v82`)
+- **Zero-Config Native PC Controls, Hold-LMB Mouse Flight & Instant Controller Auto-Handoff (`v82`):**
+  - **Natively ON Out of the Box (Zero Launcher Toggles Required):** Keyboard driving (`W/S` gas & brake, `A/D` steer, `Space` handbrake on land, `Space` jump on boats), progressive smooth keyboard steering (`120 ms` ramp), `auto` vehicle camera free-look (1.5 s hold after mouse move), and Classic PC aircraft flight keys (`W/S` throttle, `A/D` yaw, `Num8/5` or `I/K` pitch, `Num4/6` or `J/L` roll, `Space` fire, `G` gear) are all natively enabled by default in the engine — with zero launcher toggles needed.
+  - **Native Hold-LMB Mouse Flight (Pilot Seat):** While flying planes or helicopters on PC, hold **Left Mouse Button** and move the mouse to steer pitch & roll smoothly (without jamming throttle), then release LMB to immediately orbit the camera freely — works simultaneously alongside `W/S`, `A/D`, Numpad, and `I/J/K/L` (and still respects any custom `flight_fire = Mouse1` bind or full-time `flight_mouse` in `F10`).
+  - **Instant Seamless KB+M ↔ Controller Hot-Switching (`LARP_CONTROLS=auto`):** Pick up an Xbox, DualSense, or DualShock controller anytime and control switches immediately with controller prompts and hidden cursor; set the controller down and press any key or sweep the mouse (`>= 12 px`) and control + mouse camera capture hand right back to PC with **0 ms dead wait** and **no extra click required** (while ignoring tiny desk bumps and never stealing capture while a controller stick/button is actively held).
+  - **Simplified `Hurricane.exe` Launcher UI:** Streamlined from 7 crowded tabs and ~48 rows down to **5 clean tabs** (`PLAY`, `GRAPHICS`, `PC SETUP`, `UPDATES & SAVES`, `MODS`), removed redundant button rows and error-prone hardware/control toggles, tucked power-user settings cleanly behind **`PLAY → Advanced Settings`** (`ADVANCED` tab), and added a clean `Controls: Native PC KB+M & Controller (Auto)` summary indicator.
 - **Complete PC Controls, Aircraft Flight & Visual `F10 → KEYS` Rebinding Overhaul (`v81`):**
   - **Visual In-Game `F10 → KEYS` Tab With Live Rebinding (`#3637`):** Adds a dedicated **`KEYS`** tab inside the Obsidian-Plum `F10` menu showing a live controller diagram across all 8 gameplay contexts (**On Foot, Aiming, Melee, Land Vehicles & Boats, Aircraft, Bicycles, Swimming, Parachute**) with every active PC keycap displayed and instant 1-key / 4-key live rebinding (`Enter`) plus single-slot reset (`Space`).
   - **Live Mouse Flight (`flight_mouse`) & Aircraft Controls Polish:** Exposes **Mouse Flight (Planes & Helis)** directly in both **`Hurricane.exe → PLAY`** and **`F10 → Controls`** (takes effect immediately, works across all profiles) alongside built-in Classic PC flight keys (`W/S` throttle, `A/D` yaw, `Num8/5` or `I/K` pitch, `Num4/6` or `J/L` roll, `Space` fire, `G` gear).
@@ -116,7 +118,7 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 
 ## Quick Start (Portable Release)
 
-1. Download **`Hurricane-v80-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v82-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
 2. Double-click **`Hurricane.exe`**.
 3. On the **PLAY** tab, select your unpacked game directory (`game_scarlett_master.exe` folder).
 4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).

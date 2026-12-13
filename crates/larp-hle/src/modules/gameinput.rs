@@ -369,6 +369,8 @@ fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether any host pad is actively pressed on the most recent poll tick.
+static PAD_HELD_NOW: AtomicBool = AtomicBool::new(false);
 
 struct PadActivity {
     until: [AtomicU64; PADS],
@@ -411,6 +413,14 @@ impl PadActivity {
         }
     }
 
+    /// Immediately clears the 300 ms post-pad hold when no physical controller is
+    /// currently pressed so switching back to KB+M has zero dead delay.
+    fn yield_to_mnk(&self) {
+        for until in &self.until {
+            until.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// If `slot` is an idle phantom slot that has never reported real physical input,
     /// returns the most recently active physical pad slot to mirror from (and route rumble to).
     fn mirror_source(&self, slot: usize) -> Option<usize> {
@@ -446,6 +456,32 @@ pub(crate) fn maps_keys() -> bool {
         HOST_PAD_USED.load(Ordering::Relaxed),
         now(),
     )
+}
+
+/// Immediately releases the 300 ms post-pad cooldown when the player interacts with
+/// KB+M while no physical controller button or stick is actively held.
+pub(crate) fn yield_pad_to_mnk() {
+    if !PAD_HELD_NOW.load(Ordering::Relaxed) {
+        ACTIVITY.yield_to_mnk();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_pad_yields_immediately_to_mnk_while_held_pad_keeps_priority() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+    activity.observe(0, &pressed, 100);
+    // Still inside the 300 ms post-pad hold window.
+    assert!(!activity.maps_keys(Auto, true, true, 150));
+    // Once the player sets the controller down (no buttons/sticks held) and touches KB+M,
+    // yielding hands control back immediately at t = 150 without waiting 300 ms.
+    activity.yield_to_mnk();
+    assert!(activity.maps_keys(Auto, true, true, 150));
+    // Picking the controller back up immediately reclaims priority.
+    activity.observe(0, &pressed, 200);
+    assert!(!activity.maps_keys(Auto, true, true, 201));
 }
 
 #[cfg(test)]
@@ -1220,14 +1256,18 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        if !keys.is_empty() {
+        let any_pad_pressed = !blocked && pads.iter().flatten().any(PadState::pressed);
+        PAD_HELD_NOW.store(any_pad_pressed, Ordering::Relaxed);
+        if !keys.is_empty() && !any_pad_pressed {
             note_input(LastInput::KeyboardMouse);
         }
         if !blocked {
-            if pads.iter().flatten().any(PadState::pressed) {
+            if any_pad_pressed {
                 #[cfg(windows)]
                 crate::mapmouse::clear_cursor_active();
                 mouse::release_capture();
+            } else if !keys.is_empty() {
+                ACTIVITY.yield_to_mnk();
             }
             // If an idle phantom slot (e.g. an analog keyboard's virtual XInput pad in
             // Slot 0) is connected alongside an active physical pad in another slot, mirror

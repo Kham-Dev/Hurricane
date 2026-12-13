@@ -67,24 +67,35 @@ const BODY_FACE: &str = "Segoe UI";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Play = 0,
-    Setup = 1,
-    Graphics = 2,
-    Engine = 3,
-    Builds = 4,
-    Mods = 5,
+    Graphics = 1,
+    Setup = 2,
+    Builds = 3,
+    Mods = 4,
+    Advanced = 5,
     Credits = 6,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [Tab::Play, Tab::Setup, Tab::Graphics, Tab::Engine, Tab::Builds, Tab::Mods, Tab::Credits];
+    pub const SIMPLE_TABS: [Tab; 5] = [Tab::Play, Tab::Graphics, Tab::Setup, Tab::Builds, Tab::Mods];
+    pub const ADVANCED_TABS: [Tab; 6] = [Tab::Play, Tab::Graphics, Tab::Setup, Tab::Builds, Tab::Mods, Tab::Advanced];
+    pub const ALL: [Tab; 7] = [Tab::Play, Tab::Graphics, Tab::Setup, Tab::Builds, Tab::Mods, Tab::Advanced, Tab::Credits];
+
+    pub fn visible_tabs(advanced: bool) -> &'static [Tab] {
+        if advanced {
+            &Self::ADVANCED_TABS
+        } else {
+            &Self::SIMPLE_TABS
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tab::Play => "PLAY",
-            Tab::Setup => "PC SETUP",
             Tab::Graphics => "GRAPHICS",
-            Tab::Engine => "ENGINE",
+            Tab::Setup => "PC SETUP",
             Tab::Builds => "UPDATES & SAVES",
             Tab::Mods => "MODS",
+            Tab::Advanced => "ADVANCED",
             Tab::Credits => "CREDITS",
         }
     }
@@ -110,7 +121,6 @@ pub enum Action {
     ClearShaderCache,
     ResetConsoleDefaults,
     Launch,
-    OpenLogs,
     OpenMods,
     OpenRoot,
     ViewPlayLog,
@@ -160,51 +170,42 @@ pub enum RowKind {
 pub enum RowId {
     GameDir,
     Console,
-    HardwareProfile,
-    SkipIntro,
-    AdvancedInfo,
     PerfOverlay,
     CaptureMode,
-    KeyboardDriving,
-    SmoothSteering,
-    FlightMouse,
-    SnatchSavesAuto,
-    ImportSavesFolder,
+    AdvancedInfo,
+    // Graphics (clean essential rows)
     Resolution,
     DisplayMode,
     FrameRate,
     Upscaler,
     UpscalerMode,
     FrameGeneration,
-    FgBackend,
-    MfgUnlocker,
-    RayReconstruction,
     DepthOfField,
     Hdr,
-    PedDensity,
-    VehicleDensity,
-    ResetConsoleDefaults,
+    // Advanced (only shown when Advanced Settings = On)
+    HardwareProfile,
+    PreloadThreads,
     ReflexSleep,
     AntiLag2,
-    PreloadThreads,
-    FeedDirect,
-    ShaderSuite,
-    AsyncCompute,
-    KeptMips,
-    StreamBudget,
+    MfgUnlocker,
+    RayReconstruction,
     AudioBuffer,
     AudioForceStereo,
-    DiagnosticsMode,
-    PgoGenMode,
-    GitHubUpdate,
+    SkipIntro,
+    ResetConsoleDefaults,
     ImportBuild,
     SelectArchivedBuild,
-    ApplyArchivedBuild,
+    DiagnosticsMode,
+    PgoGenMode,
+    // Updates & Saves
+    GitHubUpdate,
+    SnatchSavesAuto,
+    ImportSavesFolder,
     BackupSaves,
     SelectSaveBackup,
-    RestoreBackup,
     ExportSaves,
     ClearCache,
+    // Mods & Credits
     ModItem(usize),
     EmptyMods,
     CreditHurricane,
@@ -215,6 +216,7 @@ pub enum RowId {
     CreditTesters,
     CreditRepoLink,
     CreditUpstreamLink,
+    // PC Setup
     SetupDriver,
     SetupPagefile,
     SetupVendorRuntime,
@@ -403,13 +405,9 @@ pub fn rows_for_tab_full(
         Tab::Play => vec![
             UiRow {
                 id: RowId::GameDir,
-                label: "Game Directory".into(),
-                desc_title: "GAME DIRECTORY".into(),
-                desc_body: if adv {
-                    "Folder containing game_scarlett_master.exe. Saved to game-dir.txt and validated before launch.".into()
-                } else {
-                    "Pick the folder where your game files are installed (the folder with game_scarlett_master.exe).".into()
-                },
+                label: "Game Folder".into(),
+                desc_title: "GAME FOLDER".into(),
+                desc_body: "Folder containing game_scarlett_master.exe. Hurricane auto-detects it for you — click BROWSE only if you move your game files.".into(),
                 impact: None,
                 kind: RowKind::Path {
                     value: if cfg.game_dir.trim().is_empty() {
@@ -422,17 +420,17 @@ pub fn rows_for_tab_full(
             },
             UiRow {
                 id: RowId::Console,
-                label: "Graphics Quality Preset".into(),
+                label: "Graphics Quality".into(),
                 desc_title: "GRAPHICS QUALITY PRESET".into(),
                 desc_body: if adv {
-                    "Xbox Series X runs full native quality assets (6236 MB stream pool, higher RTGI/shadow resolution & GPU load). Xbox Series S cuts VRAM & shader load for 8 GB cards and lower temperatures.".into()
+                    "Xbox Series X runs full quality assets (6236 MB stream pool, full RTGI & shadows). Xbox Series S lowers VRAM and shader load for 8 GB cards and cooler temps.".into()
                 } else {
-                    "Xbox Series X delivers full lighting, shadows, and textures for best visuals. Xbox Series S uses lighter visuals for smoother FPS, lower temperatures, and 8 GB graphics cards.".into()
+                    "Xbox Series X delivers full lighting, shadows, and textures. Xbox Series S uses lighter visuals for smoother FPS, cooler temperatures, and 8 GB graphics cards.".into()
                 },
                 impact: Some(if cfg.console == "series-s" {
-                    ("GPU LOAD: LIGHTER · VRAM: LOW · TEMPS: COOLER".into(), ImpactLevel::Cool)
+                    ("LIGHTER · LOWER VRAM & COOLER TEMPS".into(), ImpactLevel::Cool)
                 } else {
-                    ("GPU LOAD: HIGH · VRAM: HIGH · TEMPS: WARMER".into(), ImpactLevel::Warm)
+                    ("FULL VISUALS · HIGHER GPU LOAD".into(), ImpactLevel::Warm)
                 }),
                 kind: RowKind::Picker {
                     value: if cfg.console == "series-s" { "Xbox Series S".into() } else { "Xbox Series X".into() },
@@ -440,54 +438,11 @@ pub fn rows_for_tab_full(
                 },
             },
             UiRow {
-                id: RowId::HardwareProfile,
-                label: "PC Performance Tier".into(),
-                desc_title: "AUTO PC PERFORMANCE TIER".into(),
-                desc_body: if adv {
-                    "Automatically sizes kept-mip VRAM cache, deferred command-list workers, and DirectStorage staging buffers for your detected GPU VRAM and CPU threads.".into()
-                } else {
-                    "Automatically tunes memory and CPU settings to match your graphics card and processor so the game runs smoothly without manual tweaking.".into()
-                },
-                impact: Some(("AUTO-TUNED FOR YOUR PC HARDWARE".into(), ImpactLevel::Cool)),
-                kind: RowKind::Picker { value: cfg.profile.label(hw), count: ProfileChoice::ALL.len() },
-            },
-            UiRow {
-                id: RowId::SkipIntro,
-                label: "Skip Intro Video".into(),
-                desc_title: "SKIP INTRO VIDEO".into(),
-                desc_body: if adv {
-                    "Passes -skipToIIS so the title boots straight to the loading/account screen without playing the intro movie.".into()
-                } else {
-                    "Jumps straight into loading without playing the startup intro video every time you launch.".into()
-                },
-                impact: Some(("NO PERFORMANCE OR TEMP IMPACT".into(), ImpactLevel::Neutral)),
-                kind: RowKind::Toggle(cfg.skip_intro),
-            },
-            UiRow {
-                id: RowId::AdvancedInfo,
-                label: "Advanced Technical Info".into(),
-                desc_title: "PLAIN PLAYER MODE VS TECHNICAL DETAILS".into(),
-                desc_body: if adv {
-                    "ON — showing full engine flag names, worker thread counts, VRAM cache sizing, and low-level D3D12/driver notes across all menus.".into()
-                } else {
-                    "OFF (Recommended) — keeps all setting descriptions in plain, easy-to-read player language. Turn ON if you want developer & technical details.".into()
-                },
-                impact: Some((
-                    if adv { "UI MODE: TECHNICAL / ENTHUSIAST DETAILS".into() } else { "UI MODE: CLEAN PLAYER DESCRIPTIONS".into() },
-                    ImpactLevel::Neutral,
-                )),
-                kind: RowKind::Toggle(cfg.advanced_info),
-            },
-            UiRow {
                 id: RowId::PerfOverlay,
-                label: "FPS & Stats Counter (F9)".into(),
-                desc_title: "IN-GAME FPS & PERFORMANCE HUD (F9)".into(),
-                desc_body: if adv {
-                    "Choose whether F9 starts Off, compact Mini HUD, or the top-right Telemetry Card painted on a 2 Hz background thread (0.00 ms present overhead).".into()
-                } else {
-                    "Shows live FPS, smoothness graph, and hardware usage in the corner of your screen. Press F9 anytime in-game to toggle or hide it with zero FPS loss.".into()
-                },
-                impact: Some(("0% FPS COST · NO EXTRA HEAT".into(), ImpactLevel::Cool)),
+                label: "FPS Counter (F9)".into(),
+                desc_title: "IN-GAME FPS COUNTER (F9)".into(),
+                desc_body: "Shows live FPS and frame-time smoothness in the corner of your screen. Press F9 anytime in-game to cycle or hide it with zero FPS cost.".into(),
+                impact: Some(("0% FPS COST · PRESS F9 ANYTIME IN-GAME".into(), ImpactLevel::Cool)),
                 kind: RowKind::Picker {
                     value: match cfg.perf_overlay.as_str() {
                         "mini" => "Mini HUD".into(),
@@ -500,112 +455,33 @@ pub fn rows_for_tab_full(
             UiRow {
                 id: RowId::CaptureMode,
                 label: "Streaming / Recording Mode".into(),
-                desc_title: "DISCORD & OBS CAPTURE OPTIMIZATION".into(),
-                desc_body: if adv {
-                    if is_nvidia {
-                        "Sets LARP_CAPTURE_MODE=1: forces Reflex Sleep ON (NVENC/DWM headroom), normalizes worker priorities (LARP_WORKER_PRIORITY=normal, LARP_OPT_RECORD_PRIORITY=0) so discord_clips/OBS never starve, and uses DWM Composed Flip (LARP_BORDERLESS_COMPOSED=1, LARP_NO_TEARING=1).".into()
-                    } else {
-                        "Sets LARP_CAPTURE_MODE=1: normalizes worker priorities (LARP_WORKER_PRIORITY=normal, LARP_OPT_RECORD_PRIORITY=0) so discord_clips/OBS/AMF encoders never starve, and uses DWM Composed Flip (LARP_BORDERLESS_COMPOSED=1, LARP_NO_TEARING=1).".into()
-                    }
-                } else if is_nvidia {
-                    "Prevents Discord screen share, Discord Clips, and OBS Studio from tanking your FPS. Balances GPU pacing, CPU priority, and borderless flip mode so recording stays smooth. Tip: turn off Discord's Legacy Game Overlay when using DLSS Frame Gen.".into()
+                desc_title: "DISCORD & OBS CAPTURE MODE".into(),
+                desc_body: if is_nvidia {
+                    "Keeps Discord screen share, Discord Clips, and OBS Studio smooth without tanking FPS. Tip: disable Discord's Legacy Game Overlay when using DLSS Frame Gen.".into()
                 } else {
-                    "Prevents Discord screen share, Discord Clips, and OBS Studio from tanking your FPS. Balances GPU pacing, CPU priority, and borderless flip mode so recording stays smooth. Tip: turn off Discord's Legacy Game Overlay when using FSR Frame Gen.".into()
+                    "Keeps Discord screen share, Discord Clips, and OBS Studio smooth without tanking FPS. Tip: disable Discord's Legacy Game Overlay when using FSR Frame Gen.".into()
                 },
                 impact: Some(if cfg.capture_mode {
-                    ("SMOOTH CAPTURE · PROTECTS DISCORD / OBS / CLIPS FPS".into(), ImpactLevel::Cool)
+                    ("CAPTURE MODE ON · SMOOTH DISCORD / OBS / CLIPS".into(), ImpactLevel::Cool)
                 } else {
                     ("MAX RAW FPS · TURN ON WHEN STREAMING OR RECORDING".into(), ImpactLevel::Neutral)
                 }),
                 kind: RowKind::Toggle(cfg.capture_mode),
             },
             UiRow {
-                id: RowId::KeyboardDriving,
-                label: "PC Keyboard Driving (W/S Gas)".into(),
-                desc_title: "KEYBOARD DRIVING & BOAT JUMP (LIVE IN F10)".into(),
+                id: RowId::AdvancedInfo,
+                label: "Advanced Settings".into(),
+                desc_title: "SIMPLE VS ADVANCED MODE".into(),
                 desc_body: if adv {
-                    "Sets keyboard_driving=1 in controls.ini: W/S act as RT/LT gas/brake in cars, bikes, and boats, A/D steer, Shift/Ctrl lean, Space is handbrake on land (and keeps Jump on boats). Toggleable live in F10 -> Controls.".into()
+                    "ON — unlocks the ADVANCED tab with CPU compile threads, audio anti-crackle, low-latency, experimental graphics, and build rollback tools.".into()
                 } else {
-                    "Lets you drive cars, bikes, and boats with W/S gas & brake, A/D steer, and Space handbrake (boats keep Space to jump). Leave ON for standard PC controls — also live in F10 -> Controls.".into()
-                },
-                impact: Some(("CLASSIC PC DRIVING · ALSO LIVE IN F10".into(), ImpactLevel::Cool)),
-                kind: RowKind::Toggle(cfg.keyboard_driving),
-            },
-            UiRow {
-                id: RowId::SmoothSteering,
-                label: "Smooth Keyboard Steering".into(),
-                desc_title: "PROGRESSIVE A/D CAR & BIKE STEERING (LIVE IN F10)".into(),
-                desc_body: if adv {
-                    "Sets smooth_steering=1 in controls.ini (120 ms exponential attack ramp, 0.55x self-centering, dead-zone lift). Stops A/D taps from snapping straight to 100% full steering lock at highway speed.".into()
-                } else {
-                    "Smooths out A/D keyboard steering in cars and bikes so short taps make gentle lane changes instead of snapping straight to full lock at high speed. Toggleable live in F10 -> Controls.".into()
+                    "OFF (Recommended) — Hurricane auto-tunes your hardware and controls automatically. Turn ON only if you want extra troubleshooting or power-user settings.".into()
                 },
                 impact: Some((
-                    if cfg.smooth_steering {
-                        "SMOOTH PROGRESSIVE A/D STEERING · RECOMMENDED FOR KB+M".into()
-                    } else {
-                        "INSTANT DIGITAL STEERING · TURN ON FOR SMOOTHER HIGHWAY DRIVING".into()
-                    },
-                    ImpactLevel::Cool,
+                    if adv { "ADVANCED TAB UNLOCKED".into() } else { "SIMPLE CLEAN MODE · AUTO-TUNED".into() },
+                    ImpactLevel::Neutral,
                 )),
-                kind: RowKind::Toggle(cfg.smooth_steering),
-            },
-            UiRow {
-                id: RowId::FlightMouse,
-                label: "Mouse Flight (Planes & Helis)".into(),
-                desc_title: "AIRCRAFT FLIGHT CONTROLS & MOUSE PITCH/ROLL (LIVE IN F10)".into(),
-                desc_body: if adv {
-                    "Sets flight_mouse=1 in controls.ini so the mouse steers left-stick pitch/roll in Seat::AircraftPilot. Classic PC keys: W/S throttle, A/D yaw, Num8/5 or I/K pitch, Num4/6 or J/L roll, Space fire, G gear. Rebind any key live in F10 -> KEYS -> Aircraft.".into()
-                } else {
-                    "Turn ON to steer planes & helicopters with your mouse (pitch & roll). Keyboard flight keys (always active): W/S throttle, A/D rudder, Num8/5 or I/K pitch up/down, Num4/6 or J/L roll, Space fire, G landing gear. Open F10 -> KEYS -> Aircraft in-game to view or rebind every key live!".into()
-                },
-                impact: Some((
-                    if cfg.flight_mouse {
-                        "MOUSE PITCH/ROLL ON · KEYS: W/S, A/D, I/J/K/L OR NUMPAD".into()
-                    } else {
-                        "KEYBOARD FLIGHT: W/S THROTTLE · I/K OR NUM8/5 PITCH · J/L OR NUM4/6 ROLL".into()
-                    },
-                    ImpactLevel::Cool,
-                )),
-                kind: RowKind::Toggle(cfg.flight_mouse),
-            },
-            UiRow {
-                id: RowId::SnatchSavesAuto,
-                label: "Auto-Import Existing Saves".into(),
-                desc_title: "AUTOMATIC SAVE IMPORTER".into(),
-                desc_body: if adv {
-                    "Scans sibling build folders (Hurricane, Khamcity, Darner, Vodka) and AppData for your newest saves and imports them cleanly into Hurricane (backs up existing saves first).".into()
-                } else {
-                    "Finds your saved games from older builds on this PC and copies them in safely. Never overwrites existing progress without making a backup first.".into()
-                },
-                impact: None,
-                kind: RowKind::ActionButton {
-                    value: if cfg.save_file_count > 0 {
-                        format!("{} saves loaded", cfg.save_file_count)
-                    } else {
-                        "No saves yet".into()
-                    },
-                    button: "SNATCH".into(),
-                    action: Action::SnatchSavesAuto,
-                    ok: cfg.save_file_count > 0,
-                },
-            },
-            UiRow {
-                id: RowId::ImportSavesFolder,
-                label: "Import Saves from Folder".into(),
-                desc_title: "IMPORT SAVES FROM ANY FOLDER".into(),
-                desc_body: if adv {
-                    "Pick any other build folder, its data\\7952987A folder, or a saves\\ folder directly. Existing saves are backed up automatically before copying.".into()
-                } else {
-                    "Manually pick a folder containing your old game saves to copy them in safely. Your current saves are backed up automatically first.".into()
-                },
-                impact: None,
-                kind: RowKind::ActionButton {
-                    value: "Pick build or saves folder".into(),
-                    button: "BROWSE".into(),
-                    action: Action::ImportSavesFolder,
-                    ok: cfg.save_file_count > 0,
-                },
+                kind: RowKind::Toggle(cfg.advanced_info),
             },
         ],
         Tab::Graphics => {
@@ -625,56 +501,35 @@ pub fn rows_for_tab_full(
             };
             let res_count = crate::config::resolution_choices(hw).len();
             let fps_impact = match cfg.frame_rate.as_str() {
-                "30" => ("GPU & CPU: LOW · TEMPS: COOLEST & QUIETEST".into(), ImpactLevel::Cool),
-                "40" => ("GPU & CPU: MEDIUM · TEMPS: COOLER (GREAT FOR LAPTOPS)".into(), ImpactLevel::Cool),
-                _ => ("GPU & CPU: HIGH · TEMPS: WARMER (PUSHES FOR 60 FPS)".into(), ImpactLevel::Warm),
+                "30" => ("GPU & CPU: LOW · COOLEST & QUIETEST".into(), ImpactLevel::Cool),
+                "40" => ("GPU & CPU: MEDIUM · COOLER (GREAT FOR LAPTOPS)".into(), ImpactLevel::Cool),
+                _ => ("GPU & CPU: HIGH · SMOOTHEST 60 FPS".into(), ImpactLevel::Warm),
             };
             let upscaler_mode_impact = match cfg.upscaler_mode.as_str() {
-                "native" => ("TEMP WARNING: 100% NATIVE RENDER — MAX GPU HEAT & VRAM".into(), ImpactLevel::Hot),
-                "ultra quality" => ("GPU: HIGH (77% SCALE) · SHARPEST UPSCALED IMAGE, WARMER".into(), ImpactLevel::Warm),
-                "quality" => ("GPU: BALANCED (67% SCALE) · COOLER TEMPS & CRISP SHADOWS".into(), ImpactLevel::Cool),
-                "balanced" => ("GPU: LIGHTER (58% SCALE) · HIGHER FPS (SOFTER SHADOWS AT 1080P)".into(), ImpactLevel::Cool),
-                _ => ("GPU: LIGHTEST (33–50% SCALE) · COOLEST TEMPS & MAX FPS".into(), ImpactLevel::Cool),
+                "native" => ("100% NATIVE RENDER — MAX SHARPNESS & HIGHEST GPU LOAD".into(), ImpactLevel::Hot),
+                "ultra quality" => ("77% SCALE · SHARPEST UPSCALED IMAGE, WARMER".into(), ImpactLevel::Warm),
+                "quality" => ("67% SCALE · RECOMMENDED BALANCE OF CLARITY & FPS".into(), ImpactLevel::Cool),
+                "balanced" => ("58% SCALE · HIGHER FPS (SOFTER SHADOWS AT 1080P)".into(), ImpactLevel::Cool),
+                _ => ("33–50% SCALE · COOLEST TEMPS & MAX FPS".into(), ImpactLevel::Cool),
             };
             let fg_impact = match cfg.frame_generation.as_str() {
-                "off" => ("NO EXTRA FG OVERHEAD · LOWEST INPUT LAG".into(), ImpactLevel::Neutral),
-                "2x" => ("SLIGHT GPU/VRAM LOAD · DOUBLES VISUAL SMOOTHNESS".into(), ImpactLevel::Cool),
-                _ => ("HIGHER GPU POWER & TEMPS · MORE INPUT LAG (3X–4X)".into(), ImpactLevel::Warm),
+                "off" => ("NATIVE FRAMES · LOWEST INPUT LAG".into(), ImpactLevel::Neutral),
+                "2x" => ("2X SMOOTHNESS · RECOMMENDED BALANCE".into(), ImpactLevel::Cool),
+                _ => ("3X–4X SMOOTHNESS · HIGHER GPU LOAD & INPUT LAG".into(), ImpactLevel::Warm),
             };
-            let ped_pct: u32 = cfg.ped_density.trim_end_matches('%').parse().unwrap_or(100);
-            let ped_impact = if ped_pct > 100 {
-                ("TEMP WARNING: >100% CROWDS INCREASE CPU HEAT & LOWER FPS".into(), ImpactLevel::Hot)
-            } else if ped_pct < 100 {
-                ("CPU & GPU: LIGHTER · COOLER TEMPS & HIGHER FPS".into(), ImpactLevel::Cool)
-            } else {
-                ("STOCK CONSOLE CROWD DENSITY · NORMAL CPU LOAD".into(), ImpactLevel::Neutral)
-            };
-            let veh_pct: u32 = cfg.vehicle_density.trim_end_matches('%').parse().unwrap_or(100);
-            let veh_impact = if veh_pct > 100 {
-                ("TEMP WARNING: >100% TRAFFIC INCREASES CPU/GPU HEAT & VRAM".into(), ImpactLevel::Hot)
-            } else if veh_pct < 100 {
-                ("CPU & GPU: LIGHTER · COOLER TEMPS IN DRIVING & FIGHTS".into(), ImpactLevel::Cool)
-            } else {
-                ("STOCK CONSOLE TRAFFIC · NORMAL CPU/GPU LOAD".into(), ImpactLevel::Neutral)
-            };
-            let mut rows = vec![
+            vec![
                 UiRow {
                     id: RowId::Resolution,
-                    label: "Output Resolution".into(),
+                    label: "Resolution".into(),
                     desc_title: "SCREEN RESOLUTION".into(),
                     desc_body: if exceeds {
                         format!(
-                            "Higher than your {}×{} monitor! Rendering extra pixels your screen cannot show raises GPU temperatures, wastes VRAM, and lowers FPS. Pick {}×{} (Native) instead.",
+                            "Higher than your {}×{} monitor! Rendering extra pixels raises GPU heat and lowers FPS. Pick {}×{} (Native) instead.",
                             hw.monitor_w, hw.monitor_h, hw.monitor_w, hw.monitor_h
-                        )
-                    } else if adv {
-                        format!(
-                            "Output back-buffer resolution written to settings.ini (synced with F10). Native {}×{} avoids downscale waste and keeps MPO Direct Flip active.",
-                            hw.monitor_w, hw.monitor_h
                         )
                     } else {
                         format!(
-                            "Sharpness of the game image. Matching your monitor ({}×{}) gives crisp visuals and smooth FPS. Higher resolutions (like 4K) raise GPU heat and memory use.",
+                            "Matches your monitor ({}×{}) by default for crisp visuals and smooth FPS without hidden 4K overhead.",
                             hw.monitor_w, hw.monitor_h
                         )
                     },
@@ -685,12 +540,8 @@ pub fn rows_for_tab_full(
                     id: RowId::DisplayMode,
                     label: "Display Mode".into(),
                     desc_title: "DISPLAY MODE".into(),
-                    desc_body: if adv {
-                        "Borderless uses Windows 11 Independent Flip / MPO Direct Flip on native-resolution displays for lowest latency and full G-SYNC / FreeSync VRR support.".into()
-                    } else {
-                        "Borderless fills your screen cleanly with instant Alt-Tab and full G-SYNC / FreeSync smoothness. Windowed runs in a movable desktop window. (Minimizing auto-saves power.)".into()
-                    },
-                    impact: Some(("MINIMIZING AUTO-THROTTLES TO ~20 FPS TO SAVE HEAT".into(), ImpactLevel::Cool)),
+                    desc_body: "Borderless fills your screen with instant Alt-Tab and full G-SYNC / FreeSync smoothness. Windowed runs in a movable window.".into(),
+                    impact: Some(("MINIMIZING AUTO-SAVES POWER & HEAT".into(), ImpactLevel::Cool)),
                     kind: RowKind::Picker {
                         value: if cfg.display_mode == "windowed" { "Windowed".into() } else { "Borderless".into() },
                         count: 2,
@@ -700,11 +551,7 @@ pub fn rows_for_tab_full(
                     id: RowId::FrameRate,
                     label: "Frame-Rate Cap".into(),
                     desc_title: "MAXIMUM FPS LIMIT".into(),
-                    desc_body: if adv {
-                        "Sets the title's internal tick & frame-rate limit in options.ini. 60 FPS pushes GPU/CPU near full wattage; 40 or 30 FPS lets the GPU idle between frames for much lower temps.".into()
-                    } else {
-                        "Limits how fast the game renders. 60 FPS feels smoothest, but makes your PC work harder and run warmer. Lowering to 40 or 30 FPS noticeably reduces fan noise and heat.".into()
-                    },
+                    desc_body: "60 FPS feels smoothest; 40 or 30 FPS lowers fan noise and temperatures. Menus & loading automatically cap to 30 FPS to save power.".into(),
                     impact: Some(fps_impact),
                     kind: RowKind::Picker { value: format!("{} FPS", cfg.frame_rate), count: 3 },
                 },
@@ -716,21 +563,15 @@ pub fn rows_for_tab_full(
                     } else {
                         "IMAGE UPSCALING (AMD FSR 4 / 3.1)".into()
                     },
-                    desc_body: if adv {
-                        if is_nvidia {
-                            "Hardware temporal upscaling in place of the console scaler. NVIDIA DLSS 310.9 runs on RTX Tensor cores for highest quality, higher FPS, and lower GPU shader watts.".into()
-                        } else {
-                            "AMD FidelityFX SDK upscaling: RDNA 4 GPUs (RX 9060/9070) run FSR 4.1.2 (+ FSR 4.0.2 FG); RDNA 2/3 & Intel run FSR 3.1.6. Reduces shader load and GPU heat.".into()
-                        }
-                    } else if is_nvidia {
-                        "Uses your RTX card's AI cores (DLSS) to boost frame rate and keep graphics card temperatures lower while keeping the picture razor-sharp.".into()
+                    desc_body: if is_nvidia {
+                        "Uses your RTX card's AI cores (DLSS) to boost frame rate and keep your GPU cooler while keeping the image sharp.".into()
                     } else {
-                        "Uses AMD FSR to boost frame rate and keep your graphics card running cooler while maintaining crisp detail (automatically uses FSR 4 on newest Radeon cards).".into()
+                        "Uses AMD FSR to boost frame rate and keep your GPU cooler (automatically uses FSR 4 on RX 9000 cards, FSR 3.1 on older GPUs).".into()
                     },
                     impact: Some(if cfg.upscaler == "off" {
-                        ("CONSOLE SCALER · SLIGHTLY HIGHER GPU HEAT & LOWER CLARITY".into(), ImpactLevel::Warm)
+                        ("NATIVE CONSOLE SCALER · HIGHER GPU LOAD".into(), ImpactLevel::Warm)
                     } else {
-                        ("BOOSTS FPS & LOWERS GPU HEAT VS NATIVE RENDERING".into(), ImpactLevel::Cool)
+                        ("BOOSTS FPS & LOWERS GPU HEAT".into(), ImpactLevel::Cool)
                     }),
                     kind: RowKind::Picker {
                         value: match cfg.upscaler.as_str() {
@@ -744,16 +585,8 @@ pub fn rows_for_tab_full(
                 UiRow {
                     id: RowId::UpscalerMode,
                     label: "Upscaler Quality".into(),
-                    desc_title: "UPSCALING SHARPNESS VS HEAT".into(),
-                    desc_body: if adv {
-                        if is_nvidia {
-                            "Internal render scale before upscaling: Performance (50%), Balanced (58%), Quality (67%), Ultra Quality (77%), Native AA (100% DLAA/FSR Native — max GPU shader & RTGI wattage).".into()
-                        } else {
-                            "Internal render scale before upscaling: Performance (50%), Balanced (58%), Quality (67%), Ultra Quality (77%), Native AA (100% FSR Native AA — max GPU shader & RTGI wattage).".into()
-                        }
-                    } else {
-                        "Controls how hard your graphics card works. Quality looks nearly identical to native while lowering GPU heat and boosting FPS. Native AA gives max sharpness but runs your GPU hottest.".into()
-                    },
+                    desc_title: "UPSCALING SHARPNESS VS FPS".into(),
+                    desc_body: "Quality looks nearly identical to native while boosting FPS and keeping temps down. Native AA gives max sharpness with the highest GPU load.".into(),
                     impact: Some(upscaler_mode_impact),
                     kind: RowKind::Picker { value: title_case(&cfg.upscaler_mode), count: 6 },
                 },
@@ -765,16 +598,10 @@ pub fn rows_for_tab_full(
                     } else {
                         "AMD FSR FRAME GENERATION".into()
                     },
-                    desc_body: if adv {
-                        if is_nvidia {
-                            "Generates intermediate frames via Streamline DLSS-G (2x doubles 45 base FPS to 90 displayed; 3x/4x needs RTX 40/50 + MFG Unlocker). Uses extra VRAM & optical-flow compute.".into()
-                        } else {
-                            "Generates 1 extra frame per rendered frame (2x via AMD FSR 4.0.2 / 3.1.6 FG). Mild GPU compute & VRAM overhead for much smoother motion.".into()
-                        }
-                    } else if is_nvidia {
-                        "Creates smooth extra frames between real ones so 45 FPS feels like 90 FPS. 2X is the sweet spot; 3X–4X uses slightly more GPU power and adds a bit more control delay.".into()
+                    desc_body: if is_nvidia {
+                        "Generates smooth extra frames between real ones so 45 FPS feels like 90 FPS. 2X is the sweet spot; turn Off for lowest aiming latency.".into()
                     } else {
-                        "Creates an extra smooth frame between real ones so gameplay feels twice as fluid. Uses a small amount of extra graphics memory and power.".into()
+                        "Generates an extra smooth frame between real ones (2X AMD FSR Frame Gen). Turn Off if you prefer native frames with lowest latency.".into()
                     },
                     impact: Some(fg_impact),
                     kind: RowKind::Picker {
@@ -788,20 +615,83 @@ pub fn rows_for_tab_full(
                         count: if is_nvidia { 4 } else { 2 },
                     },
                 },
+                UiRow {
+                    id: RowId::DepthOfField,
+                    label: "Depth of Field".into(),
+                    desc_title: "CAMERA FOCUS & AIMING BLUR".into(),
+                    desc_body: "Blurs the character and background while aiming. Turn OFF for crisper aiming and less character shimmer with Frame Generation. Also live in F10.".into(),
+                    impact: Some(if cfg.depth_of_field {
+                        ("CONSOLE STANDARD · ON BY DEFAULT".into(), ImpactLevel::Neutral)
+                    } else {
+                        ("CRISPER AIMING · LESS FG WOBBLE".into(), ImpactLevel::Cool)
+                    }),
+                    kind: RowKind::Toggle(cfg.depth_of_field),
+                },
+                UiRow {
+                    id: RowId::Hdr,
+                    label: "HDR10".into(),
+                    desc_title: "HIGH DYNAMIC RANGE (HDR10)".into(),
+                    desc_body: "Enables richer highlights and deeper shadows on HDR monitors and TVs. Turn on Windows HDR first. Zero performance cost.".into(),
+                    impact: Some(("NO PERFORMANCE OR HEAT IMPACT".into(), ImpactLevel::Neutral)),
+                    kind: RowKind::Toggle(cfg.hdr),
+                },
+            ]
+        }
+        Tab::Advanced => {
+            let preload_n = cfg.effective_preload_threads(hw);
+            let preload_impact = match cfg.preload_threads.as_str() {
+                "low" => (format!("COOLEST CPU ({preload_n} THREADS · LAPTOP SAFE)"), ImpactLevel::Cool),
+                "high" => (format!("WARMER CPU ({preload_n} THREADS · 80–90°C)"), ImpactLevel::Warm),
+                "max" => (format!("VERY HOT CPU ({preload_n} THREADS · 90–100°C)"), ImpactLevel::Hot),
+                _ => (format!("SAFE & BALANCED ({preload_n} THREADS · RECOMMENDED)"), ImpactLevel::Cool),
+            };
+            let active_build_txt = cfg
+                .archived_builds
+                .iter()
+                .find(|b| b.is_active)
+                .map(|b| format!("Active: {}", b.label))
+                .unwrap_or_else(|| format!("{} archived", cfg.archived_builds.len()));
+            let sel_build_txt = cfg
+                .archived_builds
+                .get(cfg.selected_build)
+                .map(|b| if b.is_active { format!("{} [ACTIVE]", b.label) } else { b.label.clone() })
+                .unwrap_or_else(|| "None archived yet".into());
+            let mut rows = vec![
+                UiRow {
+                    id: RowId::HardwareProfile,
+                    label: "PC Performance Tier".into(),
+                    desc_title: "AUTO PC PERFORMANCE TIER".into(),
+                    desc_body: "Automatically sizes texture cache, command-list workers, and streaming staging buffers for your GPU VRAM and CPU threads. Leave on Auto.".into(),
+                    impact: Some(("AUTO-TUNED FOR YOUR PC HARDWARE".into(), ImpactLevel::Cool)),
+                    kind: RowKind::Picker { value: cfg.profile.label(hw), count: ProfileChoice::ALL.len() },
+                },
+                UiRow {
+                    id: RowId::PreloadThreads,
+                    label: "Shader Compile CPU Load".into(),
+                    desc_title: "STARTUP SHADER COMPILE THREADS".into(),
+                    desc_body: format!(
+                        "Sets LARP_PRELOAD_THREADS={preload_n} for startup shader compilation (AMD auto-capped at 8). Cool & Balanced prevents CPU overheating."
+                    ),
+                    impact: Some(preload_impact),
+                    kind: RowKind::Picker {
+                        value: cfg.preload_threads_label(hw),
+                        count: 4,
+                    },
+                },
             ];
             if is_nvidia {
                 rows.push(UiRow {
-                    id: RowId::FgBackend,
-                    label: "Frame Gen Engine".into(),
-                    desc_title: "FRAME GENERATION ENGINE (NVIDIA)".into(),
-                    desc_body: if adv {
-                        "Streamline 2.14.16 uses NVIDIA's native DLSS-G swapchain pacer (much smoother p95/p99 frame pacing than legacy NGX).".into()
+                    id: RowId::ReflexSleep,
+                    label: "Low-Latency Pacing Boost".into(),
+                    desc_title: "NVIDIA FRAME FEEDING (REFLEX SLEEP)".into(),
+                    desc_body: "Fast (Recommended, LARP_REFLEX_SLEEP=0) skips redundant pre-tick CPU wait for +4–6 base FPS while keeping Reflex + DLSS-G active.".into(),
+                    impact: Some(if cfg.reflex_sleep_off {
+                        ("+4–6 BASE FPS · RECOMMENDED".into(), ImpactLevel::Warm)
                     } else {
-                        "Streamline is NVIDIA's newest, smoothest Frame Generation mode (recommended). Only switch to Legacy if you run into a driver quirk.".into()
-                    },
-                    impact: Some(("NO EXTRA HEAT · STREAMLINE IS SMOOTHEST".into(), ImpactLevel::Cool)),
+                        ("STANDARD PACING · SLIGHTLY COOLER".into(), ImpactLevel::Cool)
+                    }),
                     kind: RowKind::Picker {
-                        value: if cfg.fg_backend == "ngx" { "Legacy NGX".into() } else { "Streamline".into() },
+                        value: if cfg.reflex_sleep_off { "Fast (Recommended)".into() } else { "Standard (Cooler)".into() },
                         count: 2,
                     },
                 });
@@ -809,296 +699,49 @@ pub fn rows_for_tab_full(
                     id: RowId::MfgUnlocker,
                     label: "Multi-Frame Gen (3X–6X)".into(),
                     desc_title: "MULTI-FRAME GENERATION UNLOCKER".into(),
-                    desc_body: if adv {
-                        "Sets LARP_MFG_UNLOCKER=1 to expose native 3x–6x Multi-Frame Generation on supported RTX 40/50 GPUs without external winmm.dll proxies.".into()
-                    } else {
-                        "Unlocks 3X–6X Frame Generation modes on compatible RTX 40 and 50 series graphics cards. Leave Off if you only use standard 2X.".into()
-                    },
-                    impact: Some(("RTX 40/50 ONLY · 3X+ USES SLIGHTLY MORE GPU POWER".into(), ImpactLevel::Neutral)),
+                    desc_body: "Exposes 3X–6X Multi-Frame Generation on compatible RTX 40/50 cards (LARP_MFG_UNLOCKER=1). Leave Off if you use standard 2X.".into(),
+                    impact: Some(("RTX 40/50 ONLY · HIGHER GPU POWER".into(), ImpactLevel::Neutral)),
                     kind: RowKind::Toggle(cfg.mfg_unlocker),
                 });
                 rows.push(UiRow {
                     id: RowId::RayReconstruction,
-                    label: "DLSS Ray Reconstruction (Experimental)".into(),
-                    desc_title: "EXPERIMENTAL: DLSS RAY RECONSTRUCTION (RT DENOISER)".into(),
-                    desc_body: if adv {
-                        if cfg.has_dlssd {
-                            "Replaces standard RT reflection & shadow denoising with NVIDIA NGX SuperSamplingDenoising (LARP_RR=1, bin\\dlss\\nvngx_dlssd.dll detected). Dramatically reduces RT reflection shimmer; keeps DLSS SR hot for cutscenes.".into()
-                        } else {
-                            "Experimental NVIDIA DLSS Ray Reconstruction (LARP_RR=1). Place nvngx_dlssd.dll inside bin\\dlss\\ to activate; gracefully falls back to standard DLSS SR when missing.".into()
-                        }
-                    } else if cfg.has_dlssd {
-                        "Experimental RTX AI denoiser that smooths out shimmering ray-traced reflections and shadows (nvngx_dlssd.dll ready). Uses a little extra GPU power and VRAM — turn Off if you prefer stock console look.".into()
+                    label: "DLSS Ray Reconstruction".into(),
+                    desc_title: "EXPERIMENTAL DLSS RAY RECONSTRUCTION".into(),
+                    desc_body: if cfg.has_dlssd {
+                        "Experimental RTX AI denoiser for RT reflections & shadows (bin\\dlss\\nvngx_dlssd.dll ready, LARP_RR=1). Uses slightly more GPU/VRAM.".into()
                     } else {
-                        "Experimental RTX AI denoiser for cleaner ray-traced reflections. Needs nvngx_dlssd.dll in bin\\dlss\\ (falls back safely to normal DLSS if missing).".into()
+                        "Experimental RTX AI denoiser (LARP_RR=1). Needs bin\\dlss\\nvngx_dlssd.dll — falls back safely to normal DLSS if missing.".into()
                     },
                     impact: Some(if !cfg.has_dlssd {
-                        ("EXPERIMENTAL · REQUIRES bin\\dlss\\nvngx_dlssd.dll".into(), ImpactLevel::Warm)
+                        ("REQUIRES bin\\dlss\\nvngx_dlssd.dll".into(), ImpactLevel::Warm)
                     } else if cfg.ray_reconstruction {
-                        ("EXPERIMENTAL · SMOOTHER RT REFLECTIONS · SLIGHTLY HIGHER GPU/VRAM".into(), ImpactLevel::Warm)
+                        ("EXPERIMENTAL · SMOOTHER RT REFLECTIONS".into(), ImpactLevel::Warm)
                     } else {
-                        ("EXPERIMENTAL · OFF BY DEFAULT (nvngx_dlssd.dll READY)".into(), ImpactLevel::Neutral)
+                        ("OFF BY DEFAULT · DLL READY".into(), ImpactLevel::Neutral)
                     }),
                     kind: RowKind::Toggle(cfg.ray_reconstruction),
-                });
-            }
-            rows.extend([
-                UiRow {
-                    id: RowId::DepthOfField,
-                    label: "Depth of Field".into(),
-                    desc_title: "CAMERA FOCUS & AIMING BLUR (LIVE IN F10)".into(),
-                    desc_body: if adv {
-                        "Controls build 1.0.2.1 CDepthOfField runtime mode (depth_of_field = on/off, Legend 453b50ef). Turning Off removes heavy foreground blur on the character during ADS so Frame Generation optical flow stays crisp.".into()
-                    } else {
-                        "Blurs the foreground character and distant background when aiming or in cutscenes. Turn OFF if aiming feels wobbly or blurry with Frame Generation on. Also toggleable live in F10.".into()
-                    },
-                    impact: Some(if cfg.depth_of_field {
-                        ("CONSOLE STANDARD · ON BY DEFAULT".into(), ImpactLevel::Neutral)
-                    } else {
-                        ("CRISPER AIMING · REDUCES FG CHARACTER WOBBLE".into(), ImpactLevel::Cool)
-                    }),
-                    kind: RowKind::Toggle(cfg.depth_of_field),
-                },
-                UiRow {
-                    id: RowId::Hdr,
-                    label: "HDR10 Output".into(),
-                    desc_title: "HIGH DYNAMIC RANGE (HDR10)".into(),
-                    desc_body: if adv {
-                        "Enables native 10-bit PQ HDR swapchain output (LARP_HDR=1; requires Windows HDR enabled on your monitor). Negligible GPU overhead.".into()
-                    } else {
-                        "Enables richer highlights and deeper shadows on HDR monitors and TVs. Make sure Windows HDR is turned on first. Does not increase PC heat.".into()
-                    },
-                    impact: Some(("NEGLIGIBLE GPU & TEMP IMPACT".into(), ImpactLevel::Neutral)),
-                    kind: RowKind::Toggle(cfg.hdr),
-                },
-                UiRow {
-                    id: RowId::PedDensity,
-                    label: "Crowd / NPC Density".into(),
-                    desc_title: "PEDESTRIAN & CROWD DENSITY (LIVE IN F10)".into(),
-                    desc_body: if adv {
-                        "Scales ambient & scenario pedestrian population (0%–200%, default 100%). Raising >100% multiplies CPU AI/animation ticks and draw calls, raising CPU temps. Live in F10.".into()
-                    } else {
-                        "Controls how crowded sidewalks and beaches are. 100% matches console. Lowering cools your CPU and boosts FPS in busy areas; going above 100% adds CPU heat.".into()
-                    },
-                    impact: Some(ped_impact),
-                    kind: RowKind::Picker {
-                        value: cfg.ped_density.clone(),
-                        count: crate::config::DENSITY_CHOICES.len(),
-                    },
-                },
-                UiRow {
-                    id: RowId::VehicleDensity,
-                    label: "Traffic / Vehicle Density".into(),
-                    desc_title: "TRAFFIC & CAR DENSITY (LIVE IN F10)".into(),
-                    desc_body: if adv {
-                        "Scales ambient & parked vehicle density (0%–200%, default 100%). Raising >100% increases CPU physics/AI, VRAM, and GPU draw load, raising temps. Live in F10.".into()
-                    } else {
-                        "Controls how many cars fill the roads. 100% matches console. Lowering eases CPU & GPU heat during fast driving or shootouts; raising above 100% increases load.".into()
-                    },
-                    impact: Some(veh_impact),
-                    kind: RowKind::Picker {
-                        value: cfg.vehicle_density.clone(),
-                        count: crate::config::DENSITY_CHOICES.len(),
-                    },
-                },
-                UiRow {
-                    id: RowId::ResetConsoleDefaults,
-                    label: "Console Graphics Standard".into(),
-                    desc_title: "AUTHENTIC XBOX SERIES X / SERIES S STANDARD".into(),
-                    desc_body: if adv {
-                        "Resets all hidden engine overrides in settings.ini (taa, object_detail_distance, shadows, trees, water, volumetrics) back to `default` and densities to 100%, keeping resolution, upscaler, FG, HDR, and saves untouched.".into()
-                    } else {
-                        "Ensures the game uses the authentic stock Xbox Series X / Series S visuals (TAA, foliage, LOD distance, shadows, water). Click Reset if you tested F10 tweaks and want clean console defaults back — keeps your saves, resolution, and upscaler.".into()
-                    },
-                    impact: Some((
-                        if cfg.custom_f10_overrides == 0 {
-                            "CLEAN CONSOLE STANDARD ACTIVE".into()
-                        } else {
-                            format!("{} CUSTOM F10 OVERRIDE(S) DETECTED", cfg.custom_f10_overrides)
-                        },
-                        if cfg.custom_f10_overrides == 0 {
-                            ImpactLevel::Cool
-                        } else {
-                            ImpactLevel::Warm
-                        },
-                    )),
-                    kind: RowKind::ActionButton {
-                        value: if cfg.custom_f10_overrides == 0 {
-                            "Authentic Console Default".into()
-                        } else {
-                            format!("{} Custom Override(s)", cfg.custom_f10_overrides)
-                        },
-                        button: "RESET TO STOCK".into(),
-                        action: Action::ResetConsoleDefaults,
-                        ok: cfg.custom_f10_overrides == 0,
-                    },
-                },
-            ]);
-            rows
-        }
-        Tab::Engine => {
-            let preload_n = cfg.effective_preload_threads(hw);
-            let preload_impact = match cfg.preload_threads.as_str() {
-                "low" => (format!("CPU TEMPS: COOLEST & QUIET ({preload_n} THREADS · LAPTOP SAFE)"), ImpactLevel::Cool),
-                "high" => (format!("TEMP WARNING: HIGH CPU HEAT ({preload_n} THREADS · 80–90°C)"), ImpactLevel::Warm),
-                "max" => (format!("TEMP WARNING: VERY HOT CPU LOAD ({preload_n} THREADS · 90–100°C)"), ImpactLevel::Hot),
-                _ => (format!("CPU TEMPS: SAFE & BALANCED ({preload_n} THREADS · RECOMMENDED)"), ImpactLevel::Cool),
-            };
-            let mut rows = Vec::new();
-            rows.push(UiRow {
-                id: RowId::PreloadThreads,
-                label: "Shader Compile CPU Load".into(),
-                desc_title: "STARTUP SHADER COMPILE SPEED VS CPU HEAT".into(),
-                desc_body: if adv {
-                    format!(
-                        "Sets LARP_PRELOAD_THREADS={preload_n} for startup D3D12 shader compilation (AMD auto-capped at 8 for amdxc64 stability). Cool & Balanced avoids 95°C+ AVX2 thermal spikes with minimal wait difference."
-                    )
-                } else {
-                    "Controls how hard your CPU works when building shaders during startup. Cool & Balanced keeps CPU temperatures safe with nearly the same loading speed. Fast and Max run your CPU much hotter.".into()
-                },
-                impact: Some(preload_impact),
-                kind: RowKind::Picker {
-                    value: cfg.preload_threads_label(hw),
-                    count: 4,
-                },
-            });
-            if is_nvidia {
-                rows.push(UiRow {
-                    id: RowId::ReflexSleep,
-                    label: "Low-Latency Pacing Boost".into(),
-                    desc_title: "NVIDIA FRAME FEEDING (REFLEX SLEEP)".into(),
-                    desc_body: if adv {
-                        "Recommended OFF (LARP_REFLEX_SLEEP=0). Keeps Reflex + PCL markers active for DLSS-G while skipping the redundant 7–11 ms CPU sleep (+4–6 FPS). Tip: keep F10 Reflex on 'On', not 'Boost' (Boost locks max GPU clock in menus).".into()
-                    } else {
-                        "Recommended Fast. Removes an unnecessary wait between frames for +4–6 extra FPS. Tip: in the F10 menu, leave NVIDIA Reflex on 'On' instead of 'Boost' to keep menu temperatures cooler.".into()
-                    },
-                    impact: Some(if cfg.reflex_sleep_off {
-                        ("+4–6 BASE FPS · SLIGHTLY HIGHER GPU UTILIZATION".into(), ImpactLevel::Warm)
-                    } else {
-                        ("SLIGHTLY COOLER GPU · 4–6 LOWER BASE FPS".into(), ImpactLevel::Cool)
-                    }),
-                    kind: RowKind::Picker {
-                        value: if cfg.reflex_sleep_off { "Fast (Recommended)".into() } else { "Standard (Cooler)".into() },
-                        count: 2,
-                    },
                 });
             } else if is_amd {
                 rows.push(UiRow {
                     id: RowId::AntiLag2,
                     label: "AMD Anti-Lag 2 (Low Latency)".into(),
-                    desc_title: "AMD RADEON ANTI-LAG 2 (LOW LATENCY)".into(),
-                    desc_body: if adv {
-                        "Integrates AMD's official DX12 Anti-Lag 2.0 SDK (amdxc64.dll IAmdExtAntiLagApi) before each game tick and tags real vs interpolated FSR Frame Generation presents. Synced with F10 -> Frames -> AMD Anti-Lag 2 (LARP_ANTILAG2=1).".into()
-                    } else {
-                        "AMD's official low-latency mode — reduces input delay so aiming and driving feel much snappier, including when FSR Frame Generation is enabled. Requires AMD Adrenalin 24.5.1+ (RX 5000+). Zero extra heat.".into()
-                    },
+                    desc_title: "AMD RADEON ANTI-LAG 2 (DX12 SDK)".into(),
+                    desc_body: "AMD's official low-latency mode (amdxc64.dll, LARP_ANTILAG2=1) — cuts input lag on RX 5000+ with Adrenalin 24.5.1+. Synced with F10.".into(),
                     impact: Some(if cfg.amd_anti_lag2 {
-                        ("LOWER INPUT LAG · FSR FG READY · NO EXTRA HEAT".into(), ImpactLevel::Cool)
+                        ("LOWER INPUT LAG · FSR FG SAFE".into(), ImpactLevel::Cool)
                     } else {
-                        ("OFF · HIGHER INPUT DELAY (ESPECIALLY WITH FSR FG)".into(), ImpactLevel::Neutral)
+                        ("OFF · HIGHER INPUT DELAY".into(), ImpactLevel::Neutral)
                     }),
                     kind: RowKind::Toggle(cfg.amd_anti_lag2),
                 });
             }
             rows.extend([
                 UiRow {
-                    id: RowId::FeedDirect,
-                    label: "Fast GPU Memory Transfer".into(),
-                    desc_title: "DIRECT GPU MEMORY UPLOAD (REBAR)".into(),
-                    desc_body: if adv {
-                        "Sets LARP_FEED_DIRECT=1 to map the fed graphics heap directly into CPU-visible VRAM on Resizable BAR GPUs, eliminating copy-queue stalls.".into()
-                    } else {
-                        "Sends graphics data straight to your graphics card faster on modern PCs, cutting micro-stutters with zero extra heat. Leave On unless troubleshooting.".into()
-                    },
-                    impact: Some(("REDUCES STUTTER · NO EXTRA HEAT".into(), ImpactLevel::Cool)),
-                    kind: RowKind::Toggle(cfg.feed_direct),
-                },
-                UiRow {
-                    id: RowId::ShaderSuite,
-                    label: "Optimized Shaders".into(),
-                    desc_title: if is_amd {
-                        "OPTIMIZED SHADERS (DEFAULT OFF ON AMD)".into()
-                    } else {
-                        "HURRICANE OPTIMIZED SHADERS".into()
-                    },
-                    desc_body: if adv {
-                        if is_amd {
-                            "Default OFF on AMD (disables LARP_FAST_LEGACY_MUL / FP16 to prevent RDNA 4 / FSR 4 red reflection fireflies). Changing triggers a one-time shader recompile.".into()
-                        } else {
-                            "Enables bit-exact NVIDIA FMax/FMin, smart FFMA fusion, native SM 6.2 FP16, and Wave32 barrier optimization (scoped cleanly in cache).".into()
-                        }
-                    } else if is_amd {
-                        "Keep OFF on AMD graphics cards — prevents bright red flickering on small reflections. Changing this rebuilds shaders once on next launch.".into()
-                    } else {
-                        "Uses cleaner, faster graphics shaders tuned for NVIDIA cards for smoother frame rates and slightly better efficiency. Leave On.".into()
-                    },
-                    impact: Some(if is_amd && cfg.shader_suite {
-                        ("WARNING: MAY CAUSE RED REFLECTION FLICKER ON AMD".into(), ImpactLevel::Hot)
-                    } else {
-                        ("SMOOTHER FPS · BETTER GPU EFFICIENCY".into(), ImpactLevel::Cool)
-                    }),
-                    kind: RowKind::Toggle(cfg.shader_suite),
-                },
-                UiRow {
-                    id: RowId::AsyncCompute,
-                    label: "Async Compute (Experimental)".into(),
-                    desc_title: "EXPERIMENTAL ASYNC COMPUTE".into(),
-                    desc_body: if adv {
-                        "Default OFF (8 subrender workers on 1 DIRECT queue — fastest & cleanest). ON keeps 5 workers + a hardware COMPUTE queue, tripling submissions/frame and risking vegetation/LOD flicker.".into()
-                    } else {
-                        "Keep OFF (fastest & most stable). Turning this ON uses an experimental graphics path that lowers FPS and can make trees or shadows flicker.".into()
-                    },
-                    impact: Some(if cfg.async_compute_mode {
-                        ("WARNING: LOWER FPS & POSSIBLE VISUAL FLICKER".into(), ImpactLevel::Hot)
-                    } else {
-                        ("OFF IS FASTEST & MOST STABLE".into(), ImpactLevel::Cool)
-                    }),
-                    kind: RowKind::Toggle(cfg.async_compute_mode),
-                },
-                UiRow {
-                    id: RowId::KeptMips,
-                    label: "Texture Memory Cache".into(),
-                    desc_title: "TEXTURE MEMORY CACHE (VRAM)".into(),
-                    desc_body: if adv {
-                        "LARP_KEPT_MIPS_MB: VRAM reserved for recently streamed texture mipmaps to prevent 180-degree camera churn. Auto picks 6144 MB (24 GB), 2560 MB (12–16 GB), or 1024 MB (8 GB).".into()
-                    } else {
-                        "Keeps nearby textures loaded in graphics memory so turning the camera fast stays smooth without pop-in. Leave on Auto so it fits your graphics card safely.".into()
-                    },
-                    impact: Some(("USES VRAM ONLY · NO EXTRA GPU HEAT".into(), ImpactLevel::Neutral)),
-                    kind: RowKind::Picker {
-                        value: if cfg.kept_mips_override == "auto" {
-                            format!("Auto ({} MB)", cfg.effective_kept_mips_mb(hw))
-                        } else {
-                            format!("{} MB", cfg.kept_mips_override)
-                        },
-                        count: 5,
-                    },
-                },
-                UiRow {
-                    id: RowId::StreamBudget,
-                    label: "VRAM Safety Cap".into(),
-                    desc_title: "GRAPHICS MEMORY SAFETY CAP".into(),
-                    desc_body: if adv {
-                        "Optional ceiling (MB) on the title's streamed texture & geometry pool in options.ini (--stream-budget). Leave Default unless VRAM overflows on 8 GB GPUs.".into()
-                    } else {
-                        "Limits how much graphics memory the game can use for textures and buildings. Leave on Default unless you have an 8 GB card that runs out of memory.".into()
-                    },
-                    impact: Some(("PREVENTS VRAM CRASHES ON 8 GB CARDS".into(), ImpactLevel::Neutral)),
-                    kind: RowKind::Picker {
-                        value: if cfg.stream_budget == "default" { "Default".into() } else { format!("{} MB", cfg.stream_budget) },
-                        count: 5,
-                    },
-                },
-                UiRow {
                     id: RowId::AudioBuffer,
                     label: "Audio Buffer (Anti-Crackle)".into(),
-                    desc_title: "SPATIAL AUDIO RING BUFFER (ANTI-CRACKLE)".into(),
-                    desc_body: if adv {
-                        "Controls [layer] audio_buffer (256-sample blocks at 48 kHz) alongside MMCSS Pro Audio + inline mix + underrun fix (Legend 45a628a0). Auto selects 85 ms on <=18 GiB RAM or <=12 title threads, else 43 ms.".into()
-                    } else {
-                        "Prevents audio crackling and popping on laptops, Bluetooth headphones, or USB DACs. Auto picks the right buffer for your PC; raise to High (85 ms) or Safe (128 ms) if you still hear crackles.".into()
-                    },
-                    impact: Some(("ZERO GPU/FPS COST · ELIMINATES AUDIO CRACKLE".into(), ImpactLevel::Cool)),
+                    desc_title: "SPATIAL AUDIO RING BUFFER".into(),
+                    desc_body: "Prevents audio crackling on laptops, Bluetooth headphones, or USB DACs. Leave on Auto, or raise to High/Safe if you hear pops.".into(),
+                    impact: Some(("ZERO FPS COST · ELIMINATES CRACKLE".into(), ImpactLevel::Cool)),
                     kind: RowKind::Picker {
                         value: match cfg.audio_buffer.as_str() {
                             "low" => "Low (21 ms)".into(),
@@ -1114,27 +757,75 @@ pub fn rows_for_tab_full(
                     id: RowId::AudioForceStereo,
                     label: "Force Stereo Audio (DAC Fix)".into(),
                     desc_title: "PLAIN 2-CHANNEL STEREO AUDIO".into(),
-                    desc_body: if adv {
-                        "Sets LARP_AUDIO_FORCE_STEREO=1 so the title's spatial audio initializer uses 2-channel stereo instead of multi-object surround. Fixes crackling on Focusrite / USB DACs.".into()
-                    } else {
-                        "Switches game sound to clean 2-channel stereo. Leave OFF unless you hear buzzing, crackling, or robotic audio on a USB audio interface (like Focusrite) or headphones.".into()
-                    },
-                    impact: Some(("NO PERFORMANCE OR TEMP IMPACT".into(), ImpactLevel::Neutral)),
+                    desc_body: "Forces clean 2-channel stereo (LARP_AUDIO_FORCE_STEREO=1). Turn On only if you hear buzzing or robotic sound on a USB DAC (Focusrite, etc.).".into(),
+                    impact: Some(("NO PERFORMANCE IMPACT".into(), ImpactLevel::Neutral)),
                     kind: RowKind::Toggle(cfg.audio_force_stereo),
+                },
+                UiRow {
+                    id: RowId::SkipIntro,
+                    label: "Skip Intro Video".into(),
+                    desc_title: "SKIP STARTUP INTRO VIDEO".into(),
+                    desc_body: "Passes -skipToIIS to jump straight to loading without playing the startup movie every boot (On by default).".into(),
+                    impact: Some(("FASTER BOOT · ON BY DEFAULT".into(), ImpactLevel::Neutral)),
+                    kind: RowKind::Toggle(cfg.skip_intro),
+                },
+                UiRow {
+                    id: RowId::ResetConsoleDefaults,
+                    label: "Reset Console Graphics".into(),
+                    desc_title: "RESTORE STOCK CONSOLE VISUALS".into(),
+                    desc_body: "Resets custom F10 engine tweaks (TAA, shadows, LOD, water, densities) back to stock Xbox Series X/S defaults while keeping saves, resolution, and upscaler.".into(),
+                    impact: Some((
+                        if cfg.custom_f10_overrides == 0 {
+                            "CLEAN CONSOLE STANDARD ACTIVE".into()
+                        } else {
+                            format!("{} CUSTOM F10 OVERRIDE(S) DETECTED", cfg.custom_f10_overrides)
+                        },
+                        if cfg.custom_f10_overrides == 0 { ImpactLevel::Cool } else { ImpactLevel::Warm },
+                    )),
+                    kind: RowKind::ActionButton {
+                        value: if cfg.custom_f10_overrides == 0 {
+                            "Stock Console Default".into()
+                        } else {
+                            format!("{} Custom Override(s)", cfg.custom_f10_overrides)
+                        },
+                        button: "RESET".into(),
+                        action: Action::ResetConsoleDefaults,
+                        ok: cfg.custom_f10_overrides == 0,
+                    },
+                },
+                UiRow {
+                    id: RowId::ImportBuild,
+                    label: "Import Build (.zip / .exe)".into(),
+                    desc_title: "OFFLINE BUILD IMPORTER".into(),
+                    desc_body: "Install a Hurricane release .zip or .exe offline. Automatically archives your current version and keeps all saves, caches, mods, and settings safe.".into(),
+                    impact: None,
+                    kind: RowKind::ActionButton {
+                        value: active_build_txt,
+                        button: "IMPORT".into(),
+                        action: Action::ImportBuildFile,
+                        ok: cfg.larp_exe_valid(),
+                    },
+                },
+                UiRow {
+                    id: RowId::SelectArchivedBuild,
+                    label: "Roll Back Archived Build".into(),
+                    desc_title: "1-CLICK VERSION ROLLBACK".into(),
+                    desc_body: "Open the list of previously installed versions in bin\\ and click ACTIVATE BUILD to roll back in one click (saves & shaders stay untouched).".into(),
+                    impact: None,
+                    kind: RowKind::Picker {
+                        value: sel_build_txt,
+                        count: cfg.archived_builds.len(),
+                    },
                 },
                 UiRow {
                     id: RowId::DiagnosticsMode,
                     label: "Detailed Performance Log".into(),
                     desc_title: "BENCHMARK & TIMING LOG".into(),
-                    desc_body: if adv {
-                        "Enables LARP_CARD_TIMES=1 + LARP_SUBMIT_STATS=1 in logs\\play.log for deep frame-pacing diagnostics. Adds slight CPU logging overhead; keep Off for normal play.".into()
-                    } else {
-                        "Writes extra timing info into logs\\play.log for troubleshooting or sharing bug reports. Keep OFF during normal play for best performance.".into()
-                    },
+                    desc_body: "Writes extra frame-pacing telemetry (LARP_CARD_TIMES=1, LARP_SUBMIT_STATS=1) to logs\\play.log for bug reports. Keep Off during normal play.".into(),
                     impact: Some(if cfg.diagnostics_mode {
-                        ("SLIGHT CPU LOGGING OVERHEAD (FOR DEBUGGING)".into(), ImpactLevel::Warm)
+                        ("SLIGHT CPU OVERHEAD (DEBUGGING)".into(), ImpactLevel::Warm)
                     } else {
-                        ("OFF FOR MAXIMUM GAMEPLAY SPEED".into(), ImpactLevel::Cool)
+                        ("OFF FOR MAXIMUM SPEED".into(), ImpactLevel::Cool)
                     }),
                     kind: RowKind::Toggle(cfg.diagnostics_mode),
                 },
@@ -1144,25 +835,14 @@ pub fn rows_for_tab_full(
                     id: RowId::PgoGenMode,
                     label: "PGO Profile Capture Mode".into(),
                     desc_title: "PGO-GEN PROFILE CAPTURE".into(),
-                    desc_body: "Temporarily swaps in the PGO profiling engine binary to capture fresh .profraw telemetry, then auto-restores on exit.".into(),
-                    impact: Some(("DEVELOPER BUILD TOOL · LOWER FPS WHILE CAPTURING".into(), ImpactLevel::Warm)),
+                    desc_body: "Temporarily swaps in bin\\larp.pgo-gen.exe to capture fresh .profraw telemetry, then auto-restores on exit.".into(),
+                    impact: Some(("DEVELOPER TOOL · LOWER FPS WHILE CAPTURING".into(), ImpactLevel::Warm)),
                     kind: RowKind::Toggle(cfg.pgo_gen_mode),
                 });
             }
             rows
         }
         Tab::Builds => {
-            let active_build_txt = cfg
-                .archived_builds
-                .iter()
-                .find(|b| b.is_active)
-                .map(|b| format!("Active: {}", b.label))
-                .unwrap_or_else(|| format!("{} archived", cfg.archived_builds.len()));
-            let sel_build_txt = cfg
-                .archived_builds
-                .get(cfg.selected_build)
-                .map(|b| if b.is_active { format!("{} [ACTIVE]", b.label) } else { b.label.clone() })
-                .unwrap_or_else(|| "None archived yet".into());
             let sel_backup_txt = cfg
                 .save_backups
                 .get(cfg.selected_backup)
@@ -1182,7 +862,7 @@ pub fn rows_for_tab_full(
                     "CHECK NOW".to_owned(),
                     Action::CheckUpdates,
                     true,
-                    "Checks GitHub for a newer Hurricane update. Automatically downloads and installs the latest build while keeping all your saves, mods, and settings untouched.".to_owned(),
+                    "Checks GitHub for a newer Hurricane update. Downloads and installs automatically while keeping all your saves, mods, and settings untouched.".to_owned(),
                 ),
                 crate::updater::UpdateState::Checking => (
                     "Checking GitHub Releases...".to_owned(),
@@ -1224,14 +904,14 @@ pub fn rows_for_tab_full(
                     "CHECK NOW".to_owned(),
                     Action::CheckUpdates,
                     true,
-                    "Update installed cleanly! Your previous version was archived so you can roll back anytime from Archived Engine Build.".to_owned(),
+                    "Update installed cleanly! Your previous version was archived automatically.".to_owned(),
                 ),
                 crate::updater::UpdateState::Error(msg) => (
                     msg.clone(),
                     "RETRY".to_owned(),
                     Action::CheckUpdates,
                     false,
-                    "Could not reach GitHub Releases (repo may be private or offline). Click RETRY to try again, or use Import Build below for offline .zip updates.".to_owned(),
+                    "Could not reach GitHub Releases. Click RETRY to try again, or turn on Advanced Settings to import an offline .zip.".to_owned(),
                 ),
             };
             vec![
@@ -1249,40 +929,33 @@ pub fn rows_for_tab_full(
                     },
                 },
                 UiRow {
-                    id: RowId::ImportBuild,
-                    label: "Import Build (.zip / .exe)".into(),
-                    desc_title: "OFFLINE BUILD IMPORTER (ZERO DATA LOSS)".into(),
-                    desc_body: "Pick any Hurricane or compatible community release .zip or .exe file. Automatically backs up your current version and keeps all saves, shader caches, mods, and settings 100% safe.".into(),
+                    id: RowId::SnatchSavesAuto,
+                    label: "Auto-Import Existing Saves".into(),
+                    desc_title: "AUTOMATIC SAVE IMPORTER".into(),
+                    desc_body: "Scans other build folders on this PC for your newest saves and copies them in safely. Never overwrites progress without backing up first.".into(),
                     impact: None,
                     kind: RowKind::ActionButton {
-                        value: active_build_txt,
-                        button: "IMPORT".into(),
-                        action: Action::ImportBuildFile,
-                        ok: cfg.larp_exe_valid(),
+                        value: if cfg.save_file_count > 0 {
+                            format!("{} saves loaded", cfg.save_file_count)
+                        } else {
+                            "No saves yet".into()
+                        },
+                        button: "SNATCH".into(),
+                        action: Action::SnatchSavesAuto,
+                        ok: cfg.save_file_count > 0,
                     },
                 },
                 UiRow {
-                    id: RowId::SelectArchivedBuild,
-                    label: "Archived Engine Build".into(),
-                    desc_title: "BROWSE SAVED VERSIONS".into(),
-                    desc_body: "Open the list of previously installed versions so you can compare or roll back anytime in one click.".into(),
-                    impact: None,
-                    kind: RowKind::Picker {
-                        value: sel_build_txt,
-                        count: cfg.archived_builds.len(),
-                    },
-                },
-                UiRow {
-                    id: RowId::ApplyArchivedBuild,
-                    label: "Switch Active Build".into(),
-                    desc_title: "1-CLICK VERSION ROLLBACK".into(),
-                    desc_body: "Switches to the archived version selected above (automatically backing up your current one first). Ideal for rolling back after testing a new update.".into(),
+                    id: RowId::ImportSavesFolder,
+                    label: "Import Saves from Folder".into(),
+                    desc_title: "IMPORT SAVES FROM ANY FOLDER".into(),
+                    desc_body: "Manually pick any old build or saves folder to copy your progress in safely. Current saves are backed up automatically first.".into(),
                     impact: None,
                     kind: RowKind::ActionButton {
-                        value: format!("{} archived in bin\\", cfg.archived_builds.len()),
-                        button: "SWITCH".into(),
-                        action: Action::SwitchArchivedBuild,
-                        ok: !cfg.archived_builds.is_empty(),
+                        value: "Pick build or saves folder".into(),
+                        button: "BROWSE".into(),
+                        action: Action::ImportSavesFolder,
+                        ok: cfg.save_file_count > 0,
                     },
                 },
                 UiRow {
@@ -1300,26 +973,13 @@ pub fn rows_for_tab_full(
                 },
                 UiRow {
                     id: RowId::SelectSaveBackup,
-                    label: "Save Backup Snapshot".into(),
-                    desc_title: "BROWSE SAVE SNAPSHOTS".into(),
-                    desc_body: "Browse your timestamped save-game backups (newest first) and restore any snapshot safely.".into(),
+                    label: "Restore Save Backup".into(),
+                    desc_title: "RESTORE SAVE SNAPSHOT (1-CLICK)".into(),
+                    desc_body: "Open your timestamped save backups (newest first) and click RESTORE BACKUP. Your current saves are backed up automatically first.".into(),
                     impact: None,
                     kind: RowKind::Picker {
                         value: sel_backup_txt,
                         count: cfg.save_backups.len(),
-                    },
-                },
-                UiRow {
-                    id: RowId::RestoreBackup,
-                    label: "Restore Selected Backup".into(),
-                    desc_title: "RESTORE SAVE SNAPSHOT".into(),
-                    desc_body: "Restores the selected save snapshot. Automatically backs up your current saves first so nothing is ever lost.".into(),
-                    impact: None,
-                    kind: RowKind::ActionButton {
-                        value: format!("{} backup(s) available", cfg.save_backups.len()),
-                        button: "RESTORE".into(),
-                        action: Action::RestoreSaveBackup,
-                        ok: !cfg.save_backups.is_empty(),
                     },
                 },
                 UiRow {
@@ -1337,9 +997,9 @@ pub fn rows_for_tab_full(
                 },
                 UiRow {
                     id: RowId::ClearCache,
-                    label: "Shader & Pipeline Cache".into(),
+                    label: "Clear Shader Cache".into(),
                     desc_title: "SAFE SHADER CACHE RESET".into(),
-                    desc_body: "Clears compiled shaders ONLY (fixes graphical glitches after a GPU driver update). Never touches your saves, mods, or settings. Next boot will recompile shaders.".into(),
+                    desc_body: "Clears compiled shaders ONLY (fixes graphical glitches after a GPU driver update). Never touches your saves, mods, or settings.".into(),
                     impact: Some(("NEXT STARTUP WILL RECOMPILE SHADERS".into(), ImpactLevel::Warm)),
                     kind: RowKind::ActionButton {
                         value: cache_txt,
@@ -2059,51 +1719,6 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 current: cur,
             })
         }
-        RowId::FgBackend => {
-            let cur = usize::from(cfg.fg_backend == "ngx");
-            Some(PickerMeta {
-                title: "FRAME GENERATION ENGINE".into(),
-                subtitle: "Choose NVIDIA Frame Generation presentation mode".into(),
-                confirm_label: None,
-                options: vec![
-                    opt("Streamline (Newest)".into(), Some("Smoothest frame pacing (recommended)".into()), Some("RECOMMENDED".into()), true, cur == 0),
-                    opt("Legacy NGX".into(), Some("Older fallback mode if needed".into()), None, false, cur == 1),
-                ],
-                current: cur,
-            })
-        }
-        RowId::PedDensity | RowId::VehicleDensity => {
-            let is_ped = id == RowId::PedDensity;
-            let cur_str = if is_ped { &cfg.ped_density } else { &cfg.vehicle_density };
-            let cur = crate::config::DENSITY_CHOICES
-                .iter()
-                .position(|&v| v.eq_ignore_ascii_case(cur_str))
-                .unwrap_or(4);
-            let options = crate::config::DENSITY_CHOICES
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let is_def = v == "100%";
-                    let sub = match v {
-                        "0%" => Some("Empty streets — lowest CPU/GPU heat & max FPS".into()),
-                        "25%" | "50%" => Some("Light streets — cooler CPU & smoother FPS".into()),
-                        "75%" => Some("Slightly lighter — subtle FPS & thermal relief".into()),
-                        "100%" => Some("Standard console density".into()),
-                        "125%" => Some("Busier streets — slightly higher CPU heat".into()),
-                        "150%" | "200%" => Some("Very crowded — HIGHER CPU/GPU HEAT & lower FPS".into()),
-                        _ => None,
-                    };
-                    opt(v.to_owned(), sub, is_def.then(|| "DEFAULT".into()), true, i == cur)
-                })
-                .collect();
-            Some(PickerMeta {
-                title: if is_ped { "CROWD / NPC DENSITY".into() } else { "TRAFFIC / VEHICLE DENSITY".into() },
-                subtitle: "Also adjustable live in-game via F10 · >100% raises CPU heat".into(),
-                confirm_label: None,
-                options,
-                current: cur,
-            })
-        }
         RowId::PreloadThreads => {
             let is_amd = hw.vendor == crate::hw::GpuVendor::Amd;
             let t = hw.cpu_threads.max(2);
@@ -2171,51 +1786,6 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                     opt("Fast (Recommended)".into(), Some("Higher FPS (+4–6 base FPS) · slightly higher GPU load".into()), Some("RECOMMENDED".into()), true, cur == 0),
                     opt("Standard (Cooler)".into(), Some("Stock pacing · slightly lower GPU power draw".into()), None, false, cur == 1),
                 ],
-                current: cur,
-            })
-        }
-        RowId::KeptMips => {
-            let auto_mb = cfg.effective_kept_mips_mb(hw);
-            let vals = [
-                ("auto", format!("Auto ({auto_mb} MB)"), "Sized automatically for your GPU VRAM", true),
-                ("1024", "1024 MB".into(), "Conservative — 8 GB cards", false),
-                ("2048", "2048 MB".into(), "Balanced — 12 GB cards", false),
-                ("4096", "4096 MB".into(), "High — 16 GB cards", false),
-                ("6144", "6144 MB".into(), "Maximum — 24 GB+ cards", false),
-            ];
-            let cur = vals.iter().position(|(k, _, _, _)| k.eq_ignore_ascii_case(&cfg.kept_mips_override)).unwrap_or(0);
-            let options = vals
-                .iter()
-                .enumerate()
-                .map(|(i, (_, lbl, sub, rec))| opt(lbl.clone(), Some((*sub).into()), rec.then(|| "AUTO".into()), true, i == cur))
-                .collect();
-            Some(PickerMeta {
-                title: "KEPT MIPS VRAM CACHE".into(),
-                subtitle: "VRAM pool reserved for recently streamed texture mipmaps".into(),
-                confirm_label: None,
-                options,
-                current: cur,
-            })
-        }
-        RowId::StreamBudget => {
-            let vals = [
-                ("default", "Default", "Uncapped console pool (6236 MB Series X)", true),
-                ("2000", "2000 MB", "Strict cap for 8 GB cards", false),
-                ("3000", "3000 MB", "Moderate cap for 8–10 GB cards", false),
-                ("4000", "4000 MB", "High cap for 12 GB cards", false),
-                ("5000", "5000 MB", "Near-full pool", false),
-            ];
-            let cur = vals.iter().position(|(k, _, _, _)| k.eq_ignore_ascii_case(&cfg.stream_budget)).unwrap_or(0);
-            let options = vals
-                .iter()
-                .enumerate()
-                .map(|(i, (_, lbl, sub, rec))| opt((*lbl).into(), Some((*sub).into()), rec.then(|| "DEFAULT".into()), true, i == cur))
-                .collect();
-            Some(PickerMeta {
-                title: "TITLE STREAM BUDGET CAP".into(),
-                subtitle: "Ceiling on streamed texture & geometry pool in options.ini".into(),
-                confirm_label: None,
-                options,
                 current: cur,
             })
         }
@@ -2315,19 +1885,6 @@ pub fn apply_picker_index(
                 cfg.frame_generation = v.to_owned();
             }
         }
-        RowId::FgBackend => {
-            cfg.fg_backend = if idx == 1 { "ngx" } else { "streamline" }.to_owned();
-        }
-        RowId::PedDensity => {
-            if let Some(&v) = crate::config::DENSITY_CHOICES.get(idx) {
-                cfg.ped_density = v.to_owned();
-            }
-        }
-        RowId::VehicleDensity => {
-            if let Some(&v) = crate::config::DENSITY_CHOICES.get(idx) {
-                cfg.vehicle_density = v.to_owned();
-            }
-        }
         RowId::PreloadThreads => {
             if let Some(&v) = ["medium", "low", "high", "max"].get(idx) {
                 cfg.preload_threads = v.to_owned();
@@ -2335,16 +1892,6 @@ pub fn apply_picker_index(
         }
         RowId::ReflexSleep => {
             cfg.reflex_sleep_off = idx == 0;
-        }
-        RowId::KeptMips => {
-            if let Some(&v) = ["auto", "1024", "2048", "4096", "6144"].get(idx) {
-                cfg.kept_mips_override = v.to_owned();
-            }
-        }
-        RowId::StreamBudget => {
-            if let Some(&v) = ["default", "2000", "3000", "4000", "5000"].get(idx) {
-                cfg.stream_budget = v.to_owned();
-            }
         }
         RowId::AudioBuffer => {
             if let Some(&v) = ["default", "low", "normal", "high", "safe"].get(idx) {
@@ -2370,9 +1917,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         | RowId::ImportSavesFolder
         | RowId::GitHubUpdate
         | RowId::ImportBuild
-        | RowId::ApplyArchivedBuild
         | RowId::BackupSaves
-        | RowId::RestoreBackup
         | RowId::ExportSaves
         | RowId::ClearCache
         | RowId::EmptyMods
@@ -2391,7 +1936,8 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         | RowId::SetupGameFiles
         | RowId::SetupShaders
         | RowId::SetupRemappers
-        | RowId::SetupMemoryDisk => return Ok(None),
+        | RowId::SetupMemoryDisk
+        | RowId::ResetConsoleDefaults => return Ok(None),
         RowId::SelectArchivedBuild => {
             if !cfg.archived_builds.is_empty() {
                 let n = cfg.archived_builds.len() as isize;
@@ -2417,9 +1963,6 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         RowId::SkipIntro => cfg.skip_intro = !cfg.skip_intro,
         RowId::AdvancedInfo => cfg.advanced_info = !cfg.advanced_info,
         RowId::CaptureMode => cfg.capture_mode = !cfg.capture_mode,
-        RowId::KeyboardDriving => cfg.keyboard_driving = !cfg.keyboard_driving,
-        RowId::SmoothSteering => cfg.smooth_steering = !cfg.smooth_steering,
-        RowId::FlightMouse => cfg.flight_mouse = !cfg.flight_mouse,
         RowId::PerfOverlay => {
             cfg.perf_overlay = cycle_str(&cfg.perf_overlay, &["0", "mini", "1"], dir);
         }
@@ -2449,34 +1992,15 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
             let list: &[&str] = if is_nvidia { &["2x", "3x", "4x", "off"] } else { &["2x", "off"] };
             cfg.frame_generation = cycle_str(&cfg.frame_generation, list, dir);
         }
-        RowId::FgBackend => {
-            cfg.fg_backend = cycle_str(&cfg.fg_backend, &["streamline", "ngx"], dir);
-        }
         RowId::MfgUnlocker => cfg.mfg_unlocker = !cfg.mfg_unlocker,
         RowId::RayReconstruction => cfg.ray_reconstruction = !cfg.ray_reconstruction,
         RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::Hdr => cfg.hdr = !cfg.hdr,
-        RowId::PedDensity => {
-            cfg.ped_density = cycle_str(&cfg.ped_density, crate::config::DENSITY_CHOICES, dir);
-        }
-        RowId::VehicleDensity => {
-            cfg.vehicle_density = cycle_str(&cfg.vehicle_density, crate::config::DENSITY_CHOICES, dir);
-        }
-        RowId::ResetConsoleDefaults => return Ok(None),
         RowId::PreloadThreads => {
             cfg.preload_threads = cycle_str(&cfg.preload_threads, &["medium", "low", "high", "max"], dir);
         }
         RowId::ReflexSleep => cfg.reflex_sleep_off = !cfg.reflex_sleep_off,
         RowId::AntiLag2 => cfg.amd_anti_lag2 = !cfg.amd_anti_lag2,
-        RowId::FeedDirect => cfg.feed_direct = !cfg.feed_direct,
-        RowId::ShaderSuite => cfg.shader_suite = !cfg.shader_suite,
-        RowId::AsyncCompute => cfg.async_compute_mode = !cfg.async_compute_mode,
-        RowId::KeptMips => {
-            cfg.kept_mips_override = cycle_str(&cfg.kept_mips_override, &["auto", "1024", "2048", "4096", "6144"], dir);
-        }
-        RowId::StreamBudget => {
-            cfg.stream_budget = cycle_str(&cfg.stream_budget, &["default", "2000", "3000", "4000", "5000"], dir);
-        }
         RowId::AudioBuffer => {
             cfg.audio_buffer = cycle_str(&cfg.audio_buffer, &["default", "low", "normal", "high", "safe"], dir);
         }
@@ -3261,6 +2785,7 @@ impl Canvas {
         self.fill(margin, top_bar_h, fw - margin, top_bar_h + one, WHITE, 0.08);
 
         // ================================================== 2. Integrated Studio Tab Strip
+        let visible_tabs = Tab::visible_tabs(cfg.advanced_info);
         let tab_y0 = top_bar_h + s(6.0);
         let tab_h = s(30.0);
         let tab_y1 = tab_y0 + tab_h;
@@ -3268,9 +2793,9 @@ impl Canvas {
         let tab_font = (HEAD_FACE, px(15.5), 700);
         let content_w = (fw - 2.0 * margin).max(s(640.0));
         let tab_gap = s(6.0);
-        let tab_w = (content_w - tab_gap * (Tab::ALL.len() as f32 - 1.0)) / Tab::ALL.len() as f32;
+        let tab_w = (content_w - tab_gap * (visible_tabs.len() as f32 - 1.0)) / visible_tabs.len() as f32;
 
-        for (idx, tab) in Tab::ALL.iter().copied().enumerate() {
+        for (idx, tab) in visible_tabs.iter().copied().enumerate() {
             let tx0 = margin + idx as f32 * (tab_w + tab_gap);
             let tx1 = tx0 + tab_w;
             let active = ui.tab == tab;
@@ -3283,7 +2808,7 @@ impl Canvas {
             } else if hovered {
                 self.rounded_rect(tx0, tab_y0, tx1, tab_y1, s(4.5), TAB_HOVER, 0.90);
                 self.rounded_outline(tx0, tab_y0, tx1, tab_y1, s(4.5), one, WHITE, 0.18);
-            } else if idx + 1 < Tab::ALL.len() && Tab::ALL[idx + 1] != ui.tab {
+            } else if idx + 1 < visible_tabs.len() && visible_tabs[idx + 1] != ui.tab {
                 let sep = tx1 + tab_gap * 0.5;
                 self.fill(sep, tab_mid - s(7.0), sep + one, tab_mid + s(7.0), WHITE, 0.09);
             }
@@ -3338,12 +2863,12 @@ impl Canvas {
 
         let sec_font = (HEAD_FACE, px(15.0), 700);
         let sec_title = match ui.tab {
-            Tab::Play => "LAUNCH CONFIGURATION",
-            Tab::Setup => "PC SETUP & SYSTEM HEALTH CHECKS",
+            Tab::Play => "QUICK LAUNCH",
             Tab::Graphics => "DISPLAY, UPSCALING & FRAME GENERATION",
-            Tab::Engine => "HURRICANE ENGINE & PERFORMANCE",
-            Tab::Builds => "BUILDS, SAVES & CACHE MANAGER",
+            Tab::Setup => "PC SETUP & SYSTEM HEALTH CHECKS",
+            Tab::Builds => "UPDATES, SAVES & SHADER CACHE",
             Tab::Mods => "INSTALLED ASI MODS (MODS\\)",
+            Tab::Advanced => "ADVANCED ENGINE, AUDIO & BUILD TOOLS",
             Tab::Credits => "COMMUNITY CREDITS & ATTRIBUTION",
         };
         let rows = rows_for_tab_full(ui.tab, cfg, hw, &ui.update_state, ui.heap_status, &ui.setup_report);
@@ -3732,7 +3257,7 @@ impl Canvas {
         if ui.tab == Tab::Mods {
             let rx0 = left_x0 + s(14.0);
             let ry0 = lfoot_y0 + s(7.0);
-            let rx1 = rx0 + s(118.0);
+            let rx1 = rx0 + s(112.0);
             let ry1 = body_y1 - s(7.0);
             let hov = !modal_open && ui.hover_action == Some(Action::RefreshMods);
             self.rounded_rect(rx0, ry0, rx1, ry1, s(4.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
@@ -3748,9 +3273,25 @@ impl Canvas {
                     row_idx: None,
                 });
             }
+            let ox0 = rx1 + s(8.0);
+            let ox1 = ox0 + s(96.0);
+            let ohov = !modal_open && ui.hover_action == Some(Action::OpenMods);
+            self.rounded_rect(ox0, ry0, ox1, ry1, s(4.5), if ohov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+            self.rounded_outline(ox0, ry0, ox1, ry1, s(4.5), one, if ohov { PINK } else { WHITE }, if ohov { 0.85 } else { 0.22 });
+            self.text_center((ox0 + ox1) * 0.5, (ry0 + ry1) * 0.5, "OPEN MODS", small_font, if ohov { PINK } else { WHITE });
+            if !modal_open {
+                hits.push(HitRect {
+                    x0: ox0,
+                    y0: ry0,
+                    x1: ox1,
+                    y1: ry1,
+                    action: Action::OpenMods,
+                    row_idx: None,
+                });
+            }
             let vh_txt = if cfg.has_vice_hook { "ViceHook.dll: Detected" } else { "ViceHook.dll: Not found" };
-            let vh_fit = self.fitted(vh_txt, val_sub_font, (left_x1 - rx1 - s(24.0)).max(s(80.0)));
-            self.text(rx1 + s(14.0), lfoot_mid, &vh_fit, val_sub_font, if cfg.has_vice_hook { MINT } else { LILAC });
+            let vh_fit = self.fitted(vh_txt, val_sub_font, (left_x1 - ox1 - s(24.0)).max(s(80.0)));
+            self.text(ox1 + s(14.0), lfoot_mid, &vh_fit, val_sub_font, if cfg.has_vice_hook { MINT } else { LILAC });
         } else if ui.tab == Tab::Setup {
             let rx0 = left_x0 + s(14.0);
             let ry0 = lfoot_y0 + s(7.0);
@@ -3993,18 +3534,13 @@ impl Canvas {
                 "fsr" | "dlss" => format!("FSR {} · FG {}", title_case(&cfg.upscaler_mode), cfg.frame_generation.to_ascii_uppercase()),
                 _ => "Console Scaler".to_owned(),
             };
-            let preload_col = match cfg.preload_threads.as_str() {
-                "low" | "medium" => MINT,
-                "high" => AMBER,
-                _ => WARN_RED,
-            };
             let res_col = if cfg.resolution_exceeds_monitor(hw) { WARN_RED } else { WHITE };
             vec![
                 ("Resolution & Cap", format!("{} · {} FPS", cfg.resolution_display_label(hw), cfg.frame_rate), res_col),
                 ("Upscaling & FG", upsc_str, BODY_TEXT),
                 ("Quality Preset", if cfg.console == "series-s" { "Xbox Series S (Cooler)".into() } else { "Xbox Series X (Full)".into() }, WHITE),
-                ("Shader CPU Load", cfg.preload_threads_label(hw), preload_col),
-                ("Shaders / Memory", if hw.commit_ok() { format!("{cache_ready} · {} GB RAM OK", hw.ram_gb) } else { format!("Low Virtual Memory ({} GB)", hw.commit_gb) }, if hw.commit_ok() { MINT } else { WARN_RED }),
+                ("Controls", "Native PC KB+M & Controller (Auto)".into(), MINT),
+                ("Shaders & Memory", if hw.commit_ok() { format!("{cache_ready} · {} GB RAM OK", hw.ram_gb) } else { format!("Low Virtual Memory ({} GB)", hw.commit_gb) }, if hw.commit_ok() { MINT } else { WARN_RED }),
                 ("Saves & Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }),
             ]
         };
@@ -4039,13 +3575,12 @@ impl Canvas {
             sy += spec_step;
         }
 
-        // Sleek dark-glass quick-open utility bar aligned to bottom of right column.
+        // Sleek 2-button dark-glass utility bar aligned to bottom of right column.
         let qgap = s(8.0);
-        let qw = (right_w - qgap * 2.0) / 3.0;
-        for (idx, (lbl, act)) in [
-            ("OPEN LOGS", Action::OpenLogs),
-            ("OPEN MODS", Action::OpenMods),
-            ("OPEN FOLDER", Action::OpenRoot),
+        let qw = (right_w - qgap) / 2.0;
+        for (idx, (lbl, act, active_btn)) in [
+            ("OPEN FOLDER", Action::OpenRoot, false),
+            ("CREDITS", Action::SelectTab(Tab::Credits), is_credits_tab),
         ]
         .into_iter()
         .enumerate()
@@ -4053,9 +3588,9 @@ impl Canvas {
             let qx0 = right_x0 + idx as f32 * (qw + qgap);
             let qx1 = qx0 + qw;
             let hov = !modal_open && ui.hover_action == Some(act);
-            self.rounded_rect(qx0, q_y0, qx1, q_y1, s(4.5), if hov { TAB_ACTIVE } else { CARD_TOP }, 0.95);
-            self.rounded_outline(qx0, q_y0, qx1, q_y1, s(4.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.14 });
-            self.text_center((qx0 + qx1) * 0.5, (q_y0 + q_y1) * 0.5, lbl, small_font, if hov { PINK } else { BODY_TEXT });
+            self.rounded_rect(qx0, q_y0, qx1, q_y1, s(4.5), if active_btn || hov { TAB_ACTIVE } else { CARD_TOP }, 0.95);
+            self.rounded_outline(qx0, q_y0, qx1, q_y1, s(4.5), one, if active_btn || hov { PINK } else { WHITE }, if active_btn || hov { 0.85 } else { 0.14 });
+            self.text_center((qx0 + qx1) * 0.5, (q_y0 + q_y1) * 0.5, lbl, small_font, if active_btn || hov { PINK } else { BODY_TEXT });
             if !modal_open {
                 hits.push(HitRect {
                     x0: qx0,
@@ -4928,16 +4463,19 @@ mod tests {
         ui.status_text = format!("Ready — {BUILD_TAG} (-Kham-) · NVIDIA DLSS + Cool Thermal Defaults active");
         ui.status_is_error = false;
 
-        // Verify vendor-adaptive UI: NVIDIA shows FG Backend, MFG Unlocker, Ray Reconstruction,
-        // Reflex Sleep (and hides AMD Anti-Lag 2); AMD hides ALL NVIDIA rows & wording and shows
-        // AMD Anti-Lag 2 instead.
-        let nv_gfx = rows_for_tab(Tab::Graphics, &cfg, &hw);
-        let nv_eng = rows_for_tab(Tab::Engine, &cfg, &hw);
-        assert!(nv_gfx.iter().any(|r| r.id == RowId::FgBackend));
-        assert!(nv_gfx.iter().any(|r| r.id == RowId::MfgUnlocker));
-        assert!(nv_gfx.iter().any(|r| r.id == RowId::RayReconstruction));
-        assert!(nv_eng.iter().any(|r| r.id == RowId::ReflexSleep));
-        assert!(!nv_eng.iter().any(|r| r.id == RowId::AntiLag2));
+        // Verify simplified default UI: 5 tabs by default (6 with Advanced), clean low row counts
+        // on Play (5) & Graphics (8), zero PC-control toggles, and strict vendor isolation on AMD.
+        assert_eq!(Tab::visible_tabs(false).len(), 5);
+        assert_eq!(Tab::visible_tabs(true).len(), 6);
+        assert_eq!(rows_for_tab(Tab::Play, &cfg, &hw).len(), 5);
+        assert_eq!(rows_for_tab(Tab::Graphics, &cfg, &hw).len(), 8);
+        assert_eq!(rows_for_tab(Tab::Builds, &cfg, &hw).len(), 7);
+
+        let nv_adv = rows_for_tab(Tab::Advanced, &cfg, &hw);
+        assert!(nv_adv.iter().any(|r| r.id == RowId::MfgUnlocker));
+        assert!(nv_adv.iter().any(|r| r.id == RowId::RayReconstruction));
+        assert!(nv_adv.iter().any(|r| r.id == RowId::ReflexSleep));
+        assert!(!nv_adv.iter().any(|r| r.id == RowId::AntiLag2));
 
         let amd_hw = HardwareInfo {
             gpu_name: "AMD Radeon RX 9060 XT".into(),
@@ -4959,15 +4497,13 @@ mod tests {
             amd_cfg.advanced_info = adv_mode;
             amd_cfg.upscaler = "fsr".into();
             amd_cfg.frame_generation = "2x".into();
-            let amd_gfx = rows_for_tab(Tab::Graphics, &amd_cfg, &amd_hw);
-            let amd_eng = rows_for_tab(Tab::Engine, &amd_cfg, &amd_hw);
-            assert!(!amd_gfx.iter().any(|r| r.id == RowId::FgBackend));
-            assert!(!amd_gfx.iter().any(|r| r.id == RowId::MfgUnlocker));
-            assert!(!amd_gfx.iter().any(|r| r.id == RowId::RayReconstruction));
-            assert!(!amd_eng.iter().any(|r| r.id == RowId::ReflexSleep));
-            assert!(amd_eng.iter().any(|r| r.id == RowId::AntiLag2));
+            let amd_adv = rows_for_tab(Tab::Advanced, &amd_cfg, &amd_hw);
+            assert!(!amd_adv.iter().any(|r| r.id == RowId::MfgUnlocker));
+            assert!(!amd_adv.iter().any(|r| r.id == RowId::RayReconstruction));
+            assert!(!amd_adv.iter().any(|r| r.id == RowId::ReflexSleep));
+            assert!(amd_adv.iter().any(|r| r.id == RowId::AntiLag2));
 
-            for tab in [Tab::Play, Tab::Graphics, Tab::Engine, Tab::Builds, Tab::Mods] {
+            for tab in [Tab::Play, Tab::Graphics, Tab::Advanced, Tab::Builds, Tab::Mods] {
                 for row in rows_for_tab(tab, &amd_cfg, &amd_hw) {
                     let blob = format!(
                         "{} | {} | {} | {}",
@@ -5025,16 +4561,11 @@ mod tests {
             canvas.write_ppm(&dir.join("launcher_graphics_warn_v71.ppm"));
             cfg.upscaler_mode = "quality".into();
 
-            ui.tab = Tab::Engine;
-            ui.selected = 0; // Shader Compile CPU Load (Cool & Balanced)
-            cfg.advanced_info = false;
-            canvas.paint(&cfg, &hw, &ui);
-            canvas.write_ppm(&dir.join("launcher_engine_v71.ppm"));
-
+            ui.tab = Tab::Advanced;
+            ui.selected = 0;
             cfg.advanced_info = true;
-            ui.selected = 2; // Direct GPU Memory Transfer in Advanced Technical Info mode
             canvas.paint(&cfg, &hw, &ui);
-            canvas.write_ppm(&dir.join("launcher_engine_adv_v71.ppm"));
+            canvas.write_ppm(&dir.join("launcher_advanced_v82.ppm"));
             cfg.advanced_info = false;
 
             ui.tab = Tab::Builds;
