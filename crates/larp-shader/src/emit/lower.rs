@@ -10876,31 +10876,27 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift(src, index)))
     }
 
-    /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
-    /// through a table's list, the offset of its bytes in the heap view
-    /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's.
+    /// [`Self::view_shift`] of `index`, the word of `src`: the live `t253`
+    /// (`SLOT_SHIFTS`) dword of the word's slot, or the offset of its bytes in
+    /// the heap view where bit 31 (`BYTES_IN_HEAP`) is set ([`Self::in_heap`]).
+    ///
+    /// Packed shift bits `28..29` in `t252` words are NOT read: the host view
+    /// heap rewrites a slot and its `t253` dword in place when the slot takes
+    /// another view, so a table word built before that rewrite carries a stale
+    /// shift and shifts raw buffer reads/writes 4..12 bytes off (#6328 / #6436).
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
         let c = self.cur;
         let (in_heap, _, offset) = self.in_heap(index);
-        if self.through_tables(src, true) {
-            // Table-list words pack `(shift >> 2)` in bits 28..29 whenever
-            // bit 31 (`BYTES_IN_HEAP`) is clear, eliminating global VRAM loads
-            // to `t<SLOT_SHIFTS>` for all table-bound buffers.
-            let k26 = self.s.m.i32(super::shader::SLOT_SHIFT_BITS - 2);
-            let k12 = self.s.m.i32(12);
-            let s = self.s.m.bin(c, Bin::LShr, index, k26);
-            let placed = self.s.m.bin(c, Bin::And, s, k12);
-            return self.s.m.select(c, in_heap, offset, placed);
-        }
-        // Mixed Table + ResourceHeap phi/select: strip any packed shift bits
-        // before indexing `t<SLOT_SHIFTS>`.
+        // Strip packed shift bits (28..29) before indexing `t<SLOT_SHIFTS>`,
+        // and pass 0 when `BYTES_IN_HEAP` is set so we never index the 8 MiB tail.
         let mask = self.s.m.i32(super::shader::SLOT_INDEX_MASK);
         let clean = self.s.m.bin(c, Bin::And, index, mask);
-        let shift = self.shift_at(clean);
+        let zero = self.s.m.i32(0);
+        let shift_idx = self.s.m.select(c, in_heap, zero, clean);
+        let shift = self.shift_at(shift_idx);
         self.s.m.select(c, in_heap, offset, shift)
     }
 

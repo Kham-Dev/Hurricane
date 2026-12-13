@@ -1038,17 +1038,12 @@ mod tests {
             );
             tags
         };
-        // As the shader cache checks a kept translation: from the facts its entry stores.
         let kept_tags = |p: &crate::native::NativeProgram| {
-            let facts =
-                ProgramFacts::from_bits(ProgramFacts::of(Some(p)).bits()).expect("valid facts");
             let k = [0x44u8; 32];
             let mut tags = Vec::new();
-            let code = Some((p.code.len() as u32, code_key(&p.code)));
             let _ = rules_digest_with_scoped(
                 UNLISTED,
-                code,
-                facts,
+                Some(p),
                 Rules::default(),
                 true,
                 &k,

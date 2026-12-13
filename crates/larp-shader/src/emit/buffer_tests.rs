@@ -2263,8 +2263,8 @@ mod gpu {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
             let shader = crate::emit::emit(&c, &native, &p, &st, &io, &res).expect("emit v28 table SRV shader");
             assert!(
-                !shader.root_srvs.contains(&SLOT_SHIFTS),
-                "pure table-SRV shader must NOT bind t<SLOT_SHIFTS> (got root_srvs={:?})",
+                shader.root_srvs.contains(&SLOT_SHIFTS),
+                "table-SRV shader must bind live t<SLOT_SHIFTS> instead of stale packed t252 bits (#6328): {:?}",
                 shader.root_srvs
             );
             assert!(shader.root_srvs.contains(&SLOT_TABLES));
@@ -2275,8 +2275,8 @@ mod gpu {
             let mut copy = shader.dxil.clone();
             validator.validate(&mut copy).expect("DXIL validator rejected v28 table SRV shader");
 
-            // Execute on BOTH live hardware GPU (RTX 4090) and WARP across all 4 shifts (0, 4, 8, 12)
-            // with NO SLOT_SHIFTS buffer bound!
+            // Execute on BOTH live hardware GPU and WARP across all 4 shifts (0, 4, 8, 12),
+            // packing a deliberately STALE shift into t252 while t253 carries the live shift!
             let src_pattern: Vec<u32> = (0..16u32).map(|i| 0xA500_0000 | (i * 0x1111 + 1)).collect();
             for warp in [false, true] {
                 let Ok(host) = device(warp) else {
@@ -2361,14 +2361,24 @@ mod gpu {
                             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step },
                         );
 
-                        // Pack slot 0 with inline alignment `shift`, slot 1 with shift 0.
+                        // Pack slot 0 with a deliberately STALE shift in t252 (`(shift + 4) & 12`)
+                        // while `t253` (`SLOT_SHIFTS`) carries the live `shift` — verifying #6328/#6436.
                         let lists = buffer(dev, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut lp = std::ptr::null_mut();
                         lists.Map(0, None, Some(&mut lp)).unwrap();
                         std::ptr::write_bytes(lp.cast::<u8>(), 0, 256);
-                        lp.cast::<u32>().add(0).write(pack_table_slot(0, shift));
-                        lp.cast::<u32>().add(1).write(pack_table_slot(1, 0));
+                        let stale_shift = (shift + 4) & 12;
+                        lp.cast::<u32>().add(0).write(pack_table_slot(0, stale_shift));
+                        lp.cast::<u32>().add(1).write(pack_table_slot(1, 12));
                         lists.Unmap(0, None);
+
+                        let shifts_buf = buffer(dev, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut sp = std::ptr::null_mut();
+                        shifts_buf.Map(0, None, Some(&mut sp)).unwrap();
+                        std::ptr::write_bytes(sp.cast::<u8>(), 0, 256);
+                        sp.cast::<u32>().add(0).write(shift);
+                        sp.cast::<u32>().add(1).write(0);
+                        shifts_buf.Unmap(0, None);
 
                         list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
                         list.SetComputeRootSignature(&root);
@@ -2384,8 +2394,11 @@ mod gpu {
                         views.dedup();
                         for (k, &(slot, kind)) in views.iter().enumerate() {
                             let param = 1 + k as u32;
-                            assert_eq!((slot, kind), (SLOT_TABLES, 1), "only SLOT_TABLES should be bound");
-                            list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress());
+                            match (slot, kind) {
+                                (SLOT_TABLES, 1) => list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
+                                (SLOT_SHIFTS, 1) => list.SetComputeRootShaderResourceView(param, shifts_buf.GetGPUVirtualAddress()),
+                                other => panic!("unexpected root view {other:?}"),
+                            }
                         }
                         let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
                         list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
