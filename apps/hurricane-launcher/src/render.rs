@@ -67,18 +67,20 @@ const BODY_FACE: &str = "Segoe UI";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Play = 0,
-    Graphics = 1,
-    Engine = 2,
-    Builds = 3,
-    Mods = 4,
-    Credits = 5,
+    Setup = 1,
+    Graphics = 2,
+    Engine = 3,
+    Builds = 4,
+    Mods = 5,
+    Credits = 6,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Play, Tab::Graphics, Tab::Engine, Tab::Builds, Tab::Mods, Tab::Credits];
+    pub const ALL: [Tab; 7] = [Tab::Play, Tab::Setup, Tab::Graphics, Tab::Engine, Tab::Builds, Tab::Mods, Tab::Credits];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Play => "PLAY",
+            Tab::Setup => "PC SETUP",
             Tab::Graphics => "GRAPHICS",
             Tab::Engine => "ENGINE",
             Tab::Builds => "UPDATES & SAVES",
@@ -113,6 +115,9 @@ pub enum Action {
     OpenRoot,
     ViewPlayLog,
     FixNvidiaHeap,
+    RescanPcSetup,
+    OpenHagsSettings,
+    OpenPagefileSettings,
     RefreshMods,
     CheckUpdates,
     InstallUpdate,
@@ -146,6 +151,7 @@ pub enum RowKind {
     Picker { value: String, count: usize },
     Path { value: String, valid: bool },
     ActionButton { value: String, button: String, action: Action, ok: bool },
+    HealthCheck { status: crate::setup::CheckLevel, badge: String, value: String, action: Option<(String, Action)> },
     ModToggle { enabled: bool },
     Info(String),
 }
@@ -206,6 +212,14 @@ pub enum RowId {
     CreditTesters,
     CreditRepoLink,
     CreditUpstreamLink,
+    SetupDriver,
+    SetupPagefile,
+    SetupVendorRuntime,
+    SetupHags,
+    SetupGameFiles,
+    SetupShaders,
+    SetupRemappers,
+    SetupMemoryDisk,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -300,6 +314,7 @@ pub struct UiState {
     pub update_popup_open: bool,
     pub update_popup_scroll: usize,
     pub heap_status: HeapStatus,
+    pub setup_report: crate::setup::PcSetupReport,
     pub update_state: crate::updater::UpdateState,
     pub running_pid: Option<u32>,
     pub status_text: String,
@@ -326,6 +341,10 @@ impl UiState {
         } else {
             HeapStatus::NotNvidia
         };
+        #[cfg(test)]
+        let setup_report = crate::setup::PcSetupReport::mock_clean();
+        #[cfg(not(test))]
+        let setup_report = crate::setup::PcSetupReport::scan(cfg, hw);
         Self {
             tab: Tab::Play,
             selected: 0,
@@ -335,6 +354,7 @@ impl UiState {
             update_popup_open: false,
             update_popup_scroll: 0,
             heap_status,
+            setup_report,
             update_state: crate::updater::UpdateState::Idle,
             running_pid: None,
             status_text,
@@ -346,19 +366,37 @@ impl UiState {
 }
 
 pub fn rows_for_tab(tab: Tab, cfg: &LauncherConfig, hw: &HardwareInfo) -> Vec<UiRow> {
-    rows_for_tab_with_update(tab, cfg, hw, &crate::updater::UpdateState::Idle)
+    let dummy_setup = crate::setup::PcSetupReport {
+        driver_version: None,
+        pagefile_system_managed: true,
+        hags_enabled: Some(true),
+        shader_dxil_count: 0,
+        shader_heap_count: 0,
+        shader_has_decal_interface: false,
+        shader_defines_nonempty: false,
+        shader_foreign_dirs: Vec::new(),
+        remappers: Vec::new(),
+        steam_running: false,
+        disk_free_gb: 0,
+        runtime_missing: Vec::new(),
+        amd_antilag2_dll: false,
+    };
+    rows_for_tab_full(tab, cfg, hw, &crate::updater::UpdateState::Idle, HeapStatus::Checking, &dummy_setup)
 }
 
-pub fn rows_for_tab_with_update(
+pub fn rows_for_tab_full(
     tab: Tab,
     cfg: &LauncherConfig,
     hw: &HardwareInfo,
     update_state: &crate::updater::UpdateState,
+    heap_status: HeapStatus,
+    setup: &crate::setup::PcSetupReport,
 ) -> Vec<UiRow> {
     let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
     let is_amd = hw.vendor == crate::hw::GpuVendor::Amd;
     let adv = cfg.advanced_info;
     match tab {
+        Tab::Setup => build_setup_rows(cfg, hw, heap_status, setup),
         Tab::Play => vec![
             UiRow {
                 id: RowId::GameDir,
@@ -1367,6 +1405,315 @@ pub fn rows_for_tab_with_update(
     }
 }
 
+/// Builds the live, vendor-adaptive PC Setup & System Health check rows.
+fn build_setup_rows(
+    cfg: &LauncherConfig,
+    hw: &HardwareInfo,
+    heap: HeapStatus,
+    setup: &crate::setup::PcSetupReport,
+) -> Vec<UiRow> {
+    use crate::hw::GpuVendor;
+    use crate::setup::CheckLevel;
+
+    let vendor_lbl = hw.vendor.label();
+    let driver_lvl = setup.driver_level();
+    let driver_val = setup
+        .driver_version
+        .as_deref()
+        .map(|v| format!("Version {v}"))
+        .unwrap_or_else(|| "Not detected".to_owned());
+
+    let pf_lvl = setup.pagefile_level(hw);
+    let pf_val = if setup.pagefile_system_managed {
+        format!("System managed · {} GB commit", hw.commit_gb)
+    } else {
+        format!("Fixed · {} GB commit", hw.commit_gb)
+    };
+
+    let (vr_label, vr_title, vr_body, vr_val, vr_act) = match hw.vendor {
+        GpuVendor::Nvidia => match heap {
+            HeapStatus::Ok(mb) => (
+                "NVIDIA Shader Cache Profile",
+                "NVIDIA DRIVER SHADER HEAP",
+                format!("Driver shader heap is raised to {mb} MiB for larp-hurricane.exe, preventing random 0x887A0005 device resets during heavy world streaming."),
+                format!("{mb} MiB raised"),
+                None,
+            ),
+            HeapStatus::Low(mb) => (
+                "NVIDIA Shader Cache Profile",
+                "NVIDIA DRIVER SHADER HEAP (ACTION NEEDED)",
+                format!("Your NVIDIA shader heap is still at the {mb} MiB driver default. Click FIX NOW to automatically raise it for larp-hurricane.exe (one-time Windows Admin prompt) and eliminate 0x887A0005 device-lost crashes."),
+                format!("{mb} MiB default"),
+                Some(("FIX NOW".into(), Action::FixNvidiaHeap)),
+            ),
+            HeapStatus::Checking => (
+                "NVIDIA Shader Cache Profile",
+                "CHECKING NVIDIA SHADER HEAP...",
+                "Probing the active NVIDIA driver profile for larp-hurricane.exe in the background.".into(),
+                "Checking…".into(),
+                None,
+            ),
+            _ => (
+                "NVIDIA Shader Cache Profile",
+                "NVIDIA DRIVER SHADER HEAP",
+                "Could not verify the NVIDIA shader heap profile automatically. Click FIX NOW to apply the recommended shader heap profile.".into(),
+                "Unverified".into(),
+                Some(("FIX NOW".into(), Action::FixNvidiaHeap)),
+            ),
+        },
+        GpuVendor::Amd => (
+            "AMD FSR & Anti-Lag 2 Runtime",
+            "AMD FIDELITYFX & ANTI-LAG 2 READINESS",
+            if setup.runtime_missing.is_empty() && setup.amd_antilag2_dll {
+                "All bundled AMD FidelityFX FSR 4/3.1 + Frame Generation DLLs and system Adrenalin Anti-Lag 2 (amdxc64.dll) are present and ready.".into()
+            } else if !setup.runtime_missing.is_empty() {
+                format!("Missing bundled FSR runtime files: {}. Re-extract the Hurricane portable ZIP to restore bin\\fsr\\.", setup.runtime_missing.join(", "))
+            } else {
+                "Bundled FSR DLLs are present, but amdxc64.dll (AMD Anti-Lag 2 DX12 SDK) was not found in System32. Updating AMD Adrenalin drivers enables native Anti-Lag 2.".into()
+            },
+            if setup.runtime_missing.is_empty() && setup.amd_antilag2_dll {
+                "FSR + Anti-Lag 2 ready".into()
+            } else if setup.runtime_missing.is_empty() {
+                "FSR ready · update Adrenalin".into()
+            } else {
+                format!("{} missing", setup.runtime_missing.len())
+            },
+            None,
+        ),
+        _ => (
+            "Graphics & Upscaler Runtimes",
+            "DIRECTX 12, SDL3 & FSR RUNTIMES",
+            if setup.runtime_missing.is_empty() {
+                "DirectX 12 Agility SDK (D3D12Core.dll), SDL3.dll, and FSR upscaler DLLs are all installed cleanly.".into()
+            } else {
+                format!("Missing runtime files: {}. Re-extract the full Hurricane portable ZIP.", setup.runtime_missing.join(", "))
+            },
+            if setup.runtime_missing.is_empty() { "All DLLs present".into() } else { format!("{} missing", setup.runtime_missing.len()) },
+            None,
+        ),
+    };
+    let vr_lvl = setup.vendor_runtime_level(hw, heap);
+
+    let hags_lvl = setup.hags_level(hw);
+    let hags_val = match setup.hags_enabled {
+        Some(true) => "On (enabled)".into(),
+        Some(false) => "Off (disabled)".into(),
+        None => "Unknown".into(),
+    };
+    let hags_act = if setup.hags_enabled != Some(true) {
+        Some(("SETTINGS".into(), Action::OpenHagsSettings))
+    } else {
+        None
+    };
+
+    let gf_lvl = setup.game_files_level(cfg);
+    let gf_val = if cfg.game_dir_valid() && cfg.larp_exe_valid() {
+        "Verified ready".into()
+    } else if !cfg.larp_exe_valid() {
+        "Missing bin\\larp-hurricane.exe".into()
+    } else {
+        "Game folder not set".into()
+    };
+    let gf_act = if !cfg.game_dir_valid() {
+        Some(("BROWSE".into(), Action::BrowseGameDir))
+    } else {
+        None
+    };
+
+    let sh_lvl = setup.shaders_level();
+    let sh_val = if setup.shader_dxil_count == 0 {
+        "Missing shader-replace\\".into()
+    } else if setup.shader_defines_nonempty {
+        "Stale shader-replace.defines".into()
+    } else if !setup.shader_foreign_dirs.is_empty() {
+        format!("{} files · foreign pack", setup.shader_dxil_count)
+    } else {
+        format!("Clean ({} DXIL · {} heap)", setup.shader_dxil_count, setup.shader_heap_count)
+    };
+
+    let rem_lvl = setup.remappers_level();
+    let rem_val = if setup.remappers.is_empty() {
+        "None running".into()
+    } else {
+        setup.remappers.join(", ")
+    };
+
+    let mem_lvl = setup.memory_disk_level(hw);
+    let mem_val = if !setup.runtime_missing.is_empty() {
+        format!("Missing {}", setup.runtime_missing[0])
+    } else {
+        format!("{} GB RAM · {} GB free", hw.ram_gb, setup.disk_free_gb)
+    };
+
+    let impact_for = |lvl: CheckLevel, ok_msg: &str, warn_msg: &str, fix_msg: &str| match lvl {
+        CheckLevel::Ok => Some((ok_msg.to_owned(), ImpactLevel::Cool)),
+        CheckLevel::Warn => Some((warn_msg.to_owned(), ImpactLevel::Warm)),
+        CheckLevel::Fix => Some((fix_msg.to_owned(), ImpactLevel::Hot)),
+        CheckLevel::Checking => Some(("SCANNING SYSTEM...".to_owned(), ImpactLevel::Neutral)),
+    };
+
+    vec![
+        UiRow {
+            id: RowId::SetupDriver,
+            label: format!("{vendor_lbl} Driver"),
+            desc_title: format!("{} GRAPHICS DRIVER", vendor_lbl.to_ascii_uppercase()),
+            desc_body: format!(
+                "Detected {} ({:.0} GB VRAM) with driver {}. Keeping your {} driver current ensures clean DXIL shader compilation, low latency, and stable Frame Generation.",
+                hw.gpu_name, hw.vram_gb().round(), driver_val, vendor_lbl
+            ),
+            impact: impact_for(driver_lvl, "GPU DRIVER DETECTED", "DRIVER VERSION NOT REPORTED", "INSTALL GPU DRIVER"),
+            kind: RowKind::HealthCheck {
+                status: driver_lvl,
+                badge: driver_lvl.badge().into(),
+                value: driver_val,
+                action: None,
+            },
+        },
+        UiRow {
+            id: RowId::SetupPagefile,
+            label: "Windows Pagefile".into(),
+            desc_title: "WINDOWS VIRTUAL MEMORY / PAGEFILE".into(),
+            desc_body: if setup.pagefile_system_managed {
+                format!("System managed ({} GB total commit with {} GB physical RAM). Windows grows virtual memory automatically when the game loads dense areas.", hw.commit_gb, hw.ram_gb)
+            } else {
+                format!("Custom/fixed pagefile detected ({} GB total commit). If you ever see out-of-memory crashes during pipeline warmup or city streaming, click SETTINGS and switch Virtual Memory to System Managed.", hw.commit_gb)
+            },
+            impact: impact_for(pf_lvl, "VIRTUAL MEMORY HEADROOM OK", "LOW COMMIT — SET SYSTEM MANAGED", "INCREASE PAGEFILE"),
+            kind: RowKind::HealthCheck {
+                status: pf_lvl,
+                badge: pf_lvl.badge().into(),
+                value: pf_val,
+                action: (pf_lvl != CheckLevel::Ok).then(|| ("SETTINGS".into(), Action::OpenPagefileSettings)),
+            },
+        },
+        UiRow {
+            id: RowId::SetupVendorRuntime,
+            label: vr_label.into(),
+            desc_title: vr_title.into(),
+            desc_body: vr_body,
+            impact: impact_for(vr_lvl, "DRIVER & RUNTIME OPTIMIZED", "OPTIONAL IMPROVEMENT AVAILABLE", "1-CLICK FIX AVAILABLE"),
+            kind: RowKind::HealthCheck {
+                status: vr_lvl,
+                badge: vr_lvl.badge().into(),
+                value: vr_val,
+                action: vr_act,
+            },
+        },
+        UiRow {
+            id: RowId::SetupHags,
+            label: "GPU Scheduling (HAGS)".into(),
+            desc_title: "HARDWARE-ACCELERATED GPU SCHEDULING".into(),
+            desc_body: if setup.hags_enabled == Some(true) {
+                if hw.vendor == GpuVendor::Nvidia {
+                    "On — required for NVIDIA DLSS Frame Generation and optimal DirectX 12 presentation pacing.".into()
+                } else {
+                    "On — Windows Hardware-Accelerated GPU Scheduling is active for smooth DirectX 12 frame pacing.".into()
+                }
+            } else if hw.vendor == GpuVendor::Nvidia {
+                "Off — Windows Hardware-Accelerated GPU Scheduling is required for DLSS Frame Generation. Click SETTINGS to open Windows Graphics Settings, enable it, and reboot.".into()
+            } else {
+                "Off — AMD FSR Frame Generation works either way, though enabling HAGS in Windows Graphics Settings can improve frame pacing on Windows 11.".into()
+            },
+            impact: impact_for(hags_lvl, "READY FOR FRAME GENERATION", "ENABLE IN WINDOWS FOR DLSS FG", "ENABLE HAGS"),
+            kind: RowKind::HealthCheck {
+                status: hags_lvl,
+                badge: hags_lvl.badge().into(),
+                value: hags_val,
+                action: hags_act,
+            },
+        },
+        UiRow {
+            id: RowId::SetupGameFiles,
+            label: "Game Files".into(),
+            desc_title: "GAME DIRECTORY & ENGINE BINARY".into(),
+            desc_body: if cfg.game_dir_valid() && cfg.larp_exe_valid() {
+                "game_scarlett_master.exe and bin\\larp-hurricane.exe are both verified on disk. You are ready to click LAUNCH HURRICANE.".into()
+            } else if !cfg.game_dir_valid() {
+                "Your game folder is not linked yet. Click BROWSE and pick the folder containing game_scarlett_master.exe.".into()
+            } else {
+                "bin\\larp-hurricane.exe was not found next to Hurricane.exe. Keep Hurricane.exe inside the extracted Hurricane root folder.".into()
+            },
+            impact: impact_for(gf_lvl, "GAME & ENGINE VERIFIED", "CHECK PATHS", "SELECT GAME FOLDER"),
+            kind: RowKind::HealthCheck {
+                status: gf_lvl,
+                badge: gf_lvl.badge().into(),
+                value: gf_val,
+                action: gf_act,
+            },
+        },
+        UiRow {
+            id: RowId::SetupShaders,
+            label: "Shader Replacements".into(),
+            desc_title: "HURRICANE SHADER REPLACEMENTS".into(),
+            desc_body: if sh_lvl == CheckLevel::Ok {
+                format!(
+                    "Clean Hurricane replacement set ({} DXIL shaders, {} large-heap variants, decal interface {}). No stale defines or foreign shader packs detected.",
+                    setup.shader_dxil_count,
+                    setup.shader_heap_count,
+                    if setup.shader_has_decal_interface { "present" } else { "optional" }
+                )
+            } else if setup.shader_defines_nonempty {
+                "A non-empty bin\\shader-replace\\shader-replace.defines file was found (usually left over from a foreign shader pack) and can break Hurricane's shader replacements. Delete it or re-extract Hurricane.".into()
+            } else if !setup.shader_foreign_dirs.is_empty() {
+                format!("Unexpected folder(s) inside bin\\shader-replace\\: {}. Foreign shader packs can cause visual glitches or crashes.", setup.shader_foreign_dirs.join(", "))
+            } else {
+                "bin\\shader-replace\\ or heap-2097152\\ is incomplete. Re-extract the Hurricane update ZIP so all replacement shaders match your build.".into()
+            },
+            impact: impact_for(sh_lvl, "CLEAN HURRICANE SHADER SET", "CHECK FOR STALE / FOREIGN SHADERS", "RE-EXTRACT SHADERS"),
+            kind: RowKind::HealthCheck {
+                status: sh_lvl,
+                badge: sh_lvl.badge().into(),
+                value: sh_val,
+                action: None,
+            },
+        },
+        UiRow {
+            id: RowId::SetupRemappers,
+            label: "Controller Remappers".into(),
+            desc_title: "CONTROLLER REMAPPER CONFLICT CHECK".into(),
+            desc_body: if setup.remappers.is_empty() {
+                if setup.steam_running {
+                    "No third-party controller remappers running (DS4Windows, reWASD, etc.). Steam is running — if buttons ever feel double-mapped, disable Steam Input for Hurricane.".into()
+                } else {
+                    "None running. Native SDL3 controller support handles Xbox, PlayStation, and Nintendo controllers directly without extra remappers.".into()
+                }
+            } else {
+                format!("Detected running remapper(s): {}. Third-party remappers can cause double inputs or swapped prompts because Hurricane already maps controllers natively via SDL3.", setup.remappers.join(", "))
+            },
+            impact: impact_for(rem_lvl, "ZERO INPUT CONFLICTS", "CLOSE REMAPPERS IF DOUBLE-INPUTS OCCUR", "CONFLICT DETECTED"),
+            kind: RowKind::HealthCheck {
+                status: rem_lvl,
+                badge: rem_lvl.badge().into(),
+                value: rem_val,
+                action: None,
+            },
+        },
+        UiRow {
+            id: RowId::SetupMemoryDisk,
+            label: "Memory, Disk & Runtimes".into(),
+            desc_title: "SYSTEM MEMORY, FREE STORAGE & CORE DLLS".into(),
+            desc_body: if setup.runtime_missing.is_empty() {
+                format!(
+                    "{} GB system RAM ({} GB total commit), {} GB free on the Hurricane drive, and all core runtime DLLs (D3D12 Agility SDK, SDL3, upscalers) verified on disk.",
+                    hw.ram_gb, hw.commit_gb, setup.disk_free_gb
+                )
+            } else {
+                format!(
+                    "Missing core runtime file(s): {}. Extract the full Hurricane portable ZIP so bin\\D3D12, SDL3.dll, and upscaler DLLs are intact.",
+                    setup.runtime_missing.join(", ")
+                )
+            },
+            impact: impact_for(mem_lvl, "RAM, STORAGE & DLLS READY", "LOW RAM OR FREE DISK SPACE", "RESTORE MISSING DLLS"),
+            kind: RowKind::HealthCheck {
+                status: mem_lvl,
+                badge: mem_lvl.badge().into(),
+                value: mem_val,
+                action: None,
+            },
+        },
+    ]
+}
+
 /// Builds the full scrollable option list for any openable `RowKind::Picker` row.
 pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option<PickerMeta> {
     let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
@@ -1983,7 +2330,15 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         | RowId::CreditInputUi
         | RowId::CreditTesters
         | RowId::CreditRepoLink
-        | RowId::CreditUpstreamLink => return Ok(None),
+        | RowId::CreditUpstreamLink
+        | RowId::SetupDriver
+        | RowId::SetupPagefile
+        | RowId::SetupVendorRuntime
+        | RowId::SetupHags
+        | RowId::SetupGameFiles
+        | RowId::SetupShaders
+        | RowId::SetupRemappers
+        | RowId::SetupMemoryDisk => return Ok(None),
         RowId::SelectArchivedBuild => {
             if !cfg.archived_builds.is_empty() {
                 let n = cfg.archived_builds.len() as isize;
@@ -2877,7 +3232,22 @@ impl Canvas {
                 self.fill(sep, tab_mid - s(7.0), sep + one, tab_mid + s(7.0), WHITE, 0.09);
             }
             let fg_col = if active || hovered { WHITE } else { LILAC };
-            self.text_center((tx0 + tx1) * 0.5, tab_mid, tab.label(), tab_font, fg_col);
+            if tab == Tab::Setup {
+                let (setup_lvl, _, _) = ui.setup_report.overall_summary(cfg, hw, ui.heap_status);
+                let dot_col = match setup_lvl {
+                    crate::setup::CheckLevel::Ok => MINT,
+                    crate::setup::CheckLevel::Warn => AMBER,
+                    crate::setup::CheckLevel::Fix => WARN_RED,
+                    crate::setup::CheckLevel::Checking => LILAC,
+                };
+                let tw = self.width(tab.label(), tab_font);
+                let total_w = tw + s(11.0);
+                let start_x = (tx0 + tx1 - total_w) * 0.5;
+                self.circle(start_x + s(3.2), tab_mid, s(3.0), dot_col, 0.98);
+                self.text(start_x + s(10.5), tab_mid, tab.label(), tab_font, fg_col);
+            } else {
+                self.text_center((tx0 + tx1) * 0.5, tab_mid, tab.label(), tab_font, fg_col);
+            }
             if !modal_open {
                 hits.push(HitRect {
                     x0: tx0,
@@ -2913,13 +3283,14 @@ impl Canvas {
         let sec_font = (HEAD_FACE, px(15.0), 700);
         let sec_title = match ui.tab {
             Tab::Play => "LAUNCH CONFIGURATION",
+            Tab::Setup => "PC SETUP & SYSTEM HEALTH CHECKS",
             Tab::Graphics => "DISPLAY, UPSCALING & FRAME GENERATION",
             Tab::Engine => "HURRICANE ENGINE & PERFORMANCE",
             Tab::Builds => "BUILDS, SAVES & CACHE MANAGER",
             Tab::Mods => "INSTALLED ASI MODS (MODS\\)",
             Tab::Credits => "COMMUNITY CREDITS & ATTRIBUTION",
         };
-        let rows = rows_for_tab_with_update(ui.tab, cfg, hw, &ui.update_state);
+        let rows = rows_for_tab_full(ui.tab, cfg, hw, &ui.update_state, ui.heap_status, &ui.setup_report);
         let selected_idx = ui.selected.min(rows.len().saturating_sub(1));
 
         let hdr_mid = body_y0 + list_hdr_h * 0.52;
@@ -2944,7 +3315,7 @@ impl Canvas {
 
         // Inset rows inside the Left Obsidian Card
         let list_y0 = body_y0 + list_hdr_h + s(2.0);
-        let card_foot_h = if ui.tab == Tab::Mods { s(42.0) } else { s(30.0) };
+        let card_foot_h = if matches!(ui.tab, Tab::Mods | Tab::Setup) { s(42.0) } else { s(30.0) };
         let list_avail_h = (body_y1 - list_y0 - card_foot_h - s(4.0)).max(s(120.0));
         let row_h = if rows.is_empty() {
             s(44.0)
@@ -3195,6 +3566,83 @@ impl Canvas {
                         });
                     }
                 }
+                RowKind::HealthCheck { status, badge, value, action } => {
+                    let (dot_col, bdg_bg, bdg_fg) = match status {
+                        crate::setup::CheckLevel::Ok => (MINT, MINT_BG, MINT),
+                        crate::setup::CheckLevel::Warn => (AMBER, AMBER_BG, AMBER),
+                        crate::setup::CheckLevel::Fix => (WARN_RED, WARN_BG, WARN_RED),
+                        crate::setup::CheckLevel::Checking => (LILAC, NEUTRAL_BG, LILAC),
+                    };
+
+                    // Optional right-aligned 1-click fix button
+                    let mut val_right = rx_in1 - s(12.0);
+                    if let Some((btn_lbl, act)) = action {
+                        let btn_tw = self.width(btn_lbl, small_font);
+                        let btn_w = (btn_tw + s(18.0)).max(s(74.0)).min(s(106.0));
+                        let btn_h = s(22.0).min(row_h - s(9.0));
+                        let bx1 = rx_in1 - s(10.0);
+                        let bx0 = bx1 - btn_w;
+                        let by0 = rmid - btn_h * 0.5;
+                        let by1 = by0 + btn_h;
+                        let bhov = !modal_open && ui.hover_action == Some(*act);
+                        if bhov {
+                            self.rounded_rect(bx0, by0, bx1, by1, s(4.5), PINK, 0.98);
+                            self.text_center((bx0 + bx1) * 0.5, rmid, btn_lbl, small_font, SELECT_INK);
+                        } else {
+                            self.rounded_rect(bx0, by0, bx1, by1, s(4.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
+                            self.rounded_outline(bx0, by0, bx1, by1, s(4.5), one, dot_col, if active { 0.85 } else { 0.60 });
+                            self.text_center((bx0 + bx1) * 0.5, rmid, btn_lbl, small_font, if active { WHITE } else { dot_col });
+                        }
+                        if !modal_open {
+                            hits.push(HitRect {
+                                x0: bx0,
+                                y0: by0 - s(2.0),
+                                x1: bx1,
+                                y1: by1 + s(2.0),
+                                action: *act,
+                                row_idx: Some(i),
+                            });
+                        }
+                        val_right = bx0 - s(12.0);
+                    }
+
+                    // Left glowing status dot + check label + inline status pill badge (OK / WARN / FIX)
+                    let dot_x = lbl_x + s(4.0);
+                    self.circle(dot_x, rmid, s(3.8), dot_col, 0.98);
+                    let text_x = lbl_x + s(15.0);
+
+                    let bdg_font = (HEAD_FACE, px(11.0), 700);
+                    let bdg_w = (self.width(badge, bdg_font) + s(14.0)).max(s(30.0));
+                    let bdg_h = s(17.5).min(row_h - s(10.0));
+                    let avail = (val_right - text_x - bdg_w - s(22.0)).max(s(110.0));
+                    let lbl_nat = self.width(&row.label, rfont);
+                    let lbl_budget = lbl_nat.min(avail * 0.56).max(s(90.0));
+                    let val_budget = (avail - lbl_budget).max(s(70.0));
+                    let lbl_fit = self.fitted(&row.label, rfont, lbl_budget);
+                    let lbl_draw_w = self.width(&lbl_fit, rfont);
+                    self.text(text_x, rmid, &lbl_fit, rfont, ink);
+
+                    let bx0 = text_x + lbl_draw_w + s(8.0);
+                    let bx1 = bx0 + bdg_w;
+                    let by0 = rmid - bdg_h * 0.5;
+                    self.rounded_rect(bx0, by0, bx1, by0 + bdg_h, s(3.8), bdg_bg, 0.98);
+                    self.rounded_outline(bx0, by0, bx1, by0 + bdg_h, s(3.8), one, bdg_fg, 0.58);
+                    self.text_center((bx0 + bx1) * 0.5, rmid, badge, bdg_font, bdg_fg);
+
+                    let val_fit = self.fitted(value, val_sub_font, val_budget);
+                    self.text_right(val_right, rmid, &val_fit, val_sub_font, if active { WHITE } else { LILAC });
+
+                    if !modal_open {
+                        hits.push(HitRect {
+                            x0: rx_in0,
+                            y0: ry,
+                            x1: rx_in1,
+                            y1: ry + row_h,
+                            action: Action::RowClick(i, 0),
+                            row_idx: Some(i),
+                        });
+                    }
+                }
                 RowKind::Info(val) => {
                     let val_right = rx_in1 - s(12.0);
                     let avail = (val_right - lbl_x - s(14.0)).max(s(120.0));
@@ -3247,6 +3695,34 @@ impl Canvas {
             let vh_txt = if cfg.has_vice_hook { "ViceHook.dll: Detected" } else { "ViceHook.dll: Not found" };
             let vh_fit = self.fitted(vh_txt, val_sub_font, (left_x1 - rx1 - s(24.0)).max(s(80.0)));
             self.text(rx1 + s(14.0), lfoot_mid, &vh_fit, val_sub_font, if cfg.has_vice_hook { MINT } else { LILAC });
+        } else if ui.tab == Tab::Setup {
+            let rx0 = left_x0 + s(14.0);
+            let ry0 = lfoot_y0 + s(7.0);
+            let rx1 = rx0 + s(112.0);
+            let ry1 = body_y1 - s(7.0);
+            let hov = !modal_open && ui.hover_action == Some(Action::RescanPcSetup);
+            self.rounded_rect(rx0, ry0, rx1, ry1, s(4.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+            self.rounded_outline(rx0, ry0, rx1, ry1, s(4.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.22 });
+            self.text_center((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5, "RE-SCAN PC", small_font, if hov { PINK } else { WHITE });
+            if !modal_open {
+                hits.push(HitRect {
+                    x0: rx0,
+                    y0: ry0,
+                    x1: rx1,
+                    y1: ry1,
+                    action: Action::RescanPcSetup,
+                    row_idx: None,
+                });
+            }
+            let (lvl, ok_n, tot_n) = ui.setup_report.overall_summary(cfg, hw, ui.heap_status);
+            let (sum_txt, sum_col) = match lvl {
+                crate::setup::CheckLevel::Ok => (format!("{ok_n} / {tot_n} checks passed — PC is ready to play"), MINT),
+                crate::setup::CheckLevel::Warn => (format!("{ok_n} / {tot_n} passed — review highlighted note(s)"), AMBER),
+                crate::setup::CheckLevel::Fix => (format!("{ok_n} / {tot_n} passed — action needed on FIX row"), WARN_RED),
+                crate::setup::CheckLevel::Checking => (format!("{ok_n} / {tot_n} passed — finishing probe…"), LILAC),
+            };
+            let sum_fit = self.fitted(&sum_txt, val_sub_font, (left_x1 - rx1 - s(24.0)).max(s(80.0)));
+            self.text(rx1 + s(14.0), lfoot_mid, &sum_fit, val_sub_font, sum_col);
         } else {
             let nav_hint = "Click Row · ← / → Quick-Step · Enter Open List";
             self.text(left_x0 + s(16.0), lfoot_mid, "Changes save automatically", (BODY_FACE, px(11.5), 400), DIM);
@@ -3359,6 +3835,8 @@ impl Canvas {
                     "Click or use ↑/↓ to browse community credits · Click OPEN for GitHub links".to_owned()
                 }
                 RowKind::Info(_) => "Drop .asi files into mods\\ and click Refresh Mods".to_owned(),
+                RowKind::HealthCheck { action: Some((btn, _)), .. } => format!("Press Enter or click {btn} to resolve, or click RE-SCAN PC"),
+                RowKind::HealthCheck { action: None, .. } => "Use ↑ / ↓ to inspect each system check · Click RE-SCAN PC anytime".to_owned(),
             };
             let hint_fit = self.fitted(&hint_txt, (BODY_FACE, px(11.5), 400), right_w - cpad * 2.0);
             self.text(right_x0 + cpad, (hint_y0 + ins_y1) * 0.5, &hint_fit, (BODY_FACE, px(11.5), 400), PINK_LIGHT);
@@ -4598,5 +5076,20 @@ mod tests {
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Native AA") && o.label.contains("1920×1072")));
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Ultra Quality") && o.label.contains("1472×832")));
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Quality") && o.label.contains("1280×720")));
+
+        // Verify PC Setup tab is strictly vendor-adaptive (zero NVIDIA strings on AMD) and renders 8 health checks.
+        let amd_setup = rows_for_tab_full(
+            Tab::Setup,
+            &amd_cfg,
+            &amd_hw,
+            &crate::updater::UpdateState::Idle,
+            HeapStatus::NotNvidia,
+            &crate::setup::PcSetupReport::mock_clean(),
+        );
+        assert_eq!(amd_setup.len(), 8);
+        for row in &amd_setup {
+            assert!(!row.label.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA label: {}", row.label);
+            assert!(!row.desc_body.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA desc: {}", row.desc_body);
+        }
     }
 }

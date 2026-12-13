@@ -1,0 +1,620 @@
+//! Live PC Setup & System Health Diagnostics for `Hurricane.exe`.
+//!
+//! Runs lightweight, read-only Win32 probes (registry, Toolhelp process snapshot,
+//! disk free space, shader-replace & runtime DLL verification) with zero external
+//! dependencies and strict vendor adaptation (zero NVIDIA clutter on AMD/Intel).
+
+use std::ffi::c_void;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use crate::config::LauncherConfig;
+use crate::hw::{GpuVendor, HardwareInfo, HeapStatus};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CheckLevel {
+    Ok,
+    Warn,
+    Fix,
+    Checking,
+}
+
+impl CheckLevel {
+    pub fn badge(self) -> &'static str {
+        match self {
+            CheckLevel::Ok => "OK",
+            CheckLevel::Warn => "WARN",
+            CheckLevel::Fix => "FIX",
+            CheckLevel::Checking => "...",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PcSetupReport {
+    pub driver_version: Option<String>,
+    pub pagefile_system_managed: bool,
+    pub hags_enabled: Option<bool>,
+    pub shader_dxil_count: usize,
+    pub shader_heap_count: usize,
+    pub shader_has_decal_interface: bool,
+    pub shader_defines_nonempty: bool,
+    pub shader_foreign_dirs: Vec<String>,
+    pub remappers: Vec<String>,
+    pub steam_running: bool,
+    pub disk_free_gb: u64,
+    pub runtime_missing: Vec<String>,
+    pub amd_antilag2_dll: bool,
+}
+
+impl PcSetupReport {
+    pub fn scan(cfg: &LauncherConfig, hw: &HardwareInfo) -> Self {
+        let driver_version = query_gpu_driver_version(hw.vendor, &hw.gpu_name);
+        let pagefile_system_managed = query_pagefile_system_managed();
+        let hags_enabled = query_hags_enabled();
+        let (shader_dxil_count, shader_heap_count, shader_has_decal_interface, shader_defines_nonempty, shader_foreign_dirs) =
+            scan_shader_replacements(&cfg.root_dir);
+        let (remappers, steam_running) = scan_controller_remappers();
+        let disk_free_gb = query_free_disk_gb(&cfg.root_dir);
+        let runtime_missing = scan_missing_runtimes(&cfg.root_dir, hw.vendor);
+        let amd_antilag2_dll = if hw.vendor == GpuVendor::Amd {
+            Path::new(r"C:\Windows\System32\amdxc64.dll").is_file()
+        } else {
+            false
+        };
+
+        Self {
+            driver_version,
+            pagefile_system_managed,
+            hags_enabled,
+            shader_dxil_count,
+            shader_heap_count,
+            shader_has_decal_interface,
+            shader_defines_nonempty,
+            shader_foreign_dirs,
+            remappers,
+            steam_running,
+            disk_free_gb,
+            runtime_missing,
+            amd_antilag2_dll,
+        }
+    }
+
+    /// Lightweight deterministic baseline used in unit tests without touching host registry/processes.
+    #[cfg(test)]
+    pub fn mock_clean() -> Self {
+        Self {
+            driver_version: Some("576.28".into()),
+            pagefile_system_managed: true,
+            hags_enabled: Some(true),
+            shader_dxil_count: 299,
+            shader_heap_count: 114,
+            shader_has_decal_interface: true,
+            shader_defines_nonempty: false,
+            shader_foreign_dirs: Vec::new(),
+            remappers: Vec::new(),
+            steam_running: false,
+            disk_free_gb: 240,
+            runtime_missing: Vec::new(),
+            amd_antilag2_dll: true,
+        }
+    }
+
+    pub fn driver_level(&self) -> CheckLevel {
+        if self.driver_version.is_some() {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Warn
+        }
+    }
+
+    pub fn pagefile_level(&self, hw: &HardwareInfo) -> CheckLevel {
+        if self.pagefile_system_managed || hw.commit_ok() {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Warn
+        }
+    }
+
+    pub fn vendor_runtime_level(&self, hw: &HardwareInfo, heap: HeapStatus) -> CheckLevel {
+        match hw.vendor {
+            GpuVendor::Nvidia => match heap {
+                HeapStatus::Ok(_) => CheckLevel::Ok,
+                HeapStatus::Low(_) => CheckLevel::Fix,
+                HeapStatus::Checking => CheckLevel::Checking,
+                _ => CheckLevel::Warn,
+            },
+            GpuVendor::Amd => {
+                if self.runtime_missing.is_empty() && self.amd_antilag2_dll {
+                    CheckLevel::Ok
+                } else if self.runtime_missing.is_empty() {
+                    CheckLevel::Warn
+                } else {
+                    CheckLevel::Fix
+                }
+            }
+            _ => {
+                if self.runtime_missing.is_empty() {
+                    CheckLevel::Ok
+                } else {
+                    CheckLevel::Fix
+                }
+            }
+        }
+    }
+
+    pub fn hags_level(&self, hw: &HardwareInfo) -> CheckLevel {
+        match self.hags_enabled {
+            Some(true) => CheckLevel::Ok,
+            Some(false) if hw.vendor == GpuVendor::Nvidia => CheckLevel::Warn,
+            Some(false) => CheckLevel::Ok,
+            None => CheckLevel::Warn,
+        }
+    }
+
+    pub fn game_files_level(&self, cfg: &LauncherConfig) -> CheckLevel {
+        if cfg.game_dir_valid() && cfg.larp_exe_valid() {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Fix
+        }
+    }
+
+    pub fn shaders_level(&self) -> CheckLevel {
+        if self.shader_dxil_count == 0 {
+            CheckLevel::Fix
+        } else if self.shader_defines_nonempty || !self.shader_foreign_dirs.is_empty() || self.shader_heap_count == 0 {
+            CheckLevel::Warn
+        } else {
+            CheckLevel::Ok
+        }
+    }
+
+    pub fn remappers_level(&self) -> CheckLevel {
+        if self.remappers.is_empty() {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Warn
+        }
+    }
+
+    pub fn memory_disk_level(&self, hw: &HardwareInfo) -> CheckLevel {
+        if !self.runtime_missing.is_empty() {
+            CheckLevel::Fix
+        } else if hw.ram_gb < 16 || self.disk_free_gb < 10 {
+            CheckLevel::Warn
+        } else {
+            CheckLevel::Ok
+        }
+    }
+
+    /// Overall worst check level for the `PC SETUP` tab indicator dot and summary footer.
+    pub fn overall_summary(&self, cfg: &LauncherConfig, hw: &HardwareInfo, heap: HeapStatus) -> (CheckLevel, usize, usize) {
+        let levels = [
+            self.driver_level(),
+            self.pagefile_level(hw),
+            self.vendor_runtime_level(hw, heap),
+            self.hags_level(hw),
+            self.game_files_level(cfg),
+            self.shaders_level(),
+            self.remappers_level(),
+            self.memory_disk_level(hw),
+        ];
+        let total = levels.len();
+        let ok_count = levels.iter().filter(|&&l| l == CheckLevel::Ok).count();
+        let worst = if levels.contains(&CheckLevel::Fix) {
+            CheckLevel::Fix
+        } else if levels.contains(&CheckLevel::Warn) {
+            CheckLevel::Warn
+        } else if levels.contains(&CheckLevel::Checking) {
+            CheckLevel::Checking
+        } else {
+            CheckLevel::Ok
+        };
+        (worst, ok_count, total)
+    }
+}
+
+/// Converts Windows WDDM NVIDIA DriverVersion (e.g. `"32.0.15.7628"`) into the public
+/// GeForce driver string (`"576.28"`).
+pub fn format_nvidia_driver_version(wddm: &str) -> Option<String> {
+    let parts: Vec<&str> = wddm.trim().split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let p2 = parts[2].trim();
+    let p3 = parts[3].trim();
+    if p2.is_empty() || p3.len() < 4 || !p2.bytes().all(|b| b.is_ascii_digit()) || !p3.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let last_p2 = p2.as_bytes()[p2.len() - 1] as char;
+    let p3_pad = format!("{:0>4}", p3);
+    let tail = &p3_pad[p3_pad.len() - 4..];
+    Some(format!("{last_p2}{}.{}", &tail[0..2], &tail[2..4]))
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
+}
+
+fn reg_read_string(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    use windows::core::PCWSTR;
+
+    let sub_w = wide_z(subkey);
+    let val_w = wide_z(value_name);
+    let mut key = HKEY::default();
+    let rc = unsafe { RegOpenKeyExW(hkey, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut key) };
+    if rc.is_err() {
+        return None;
+    }
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut bytes = 0u32;
+    let q1 = unsafe { RegQueryValueExW(key, PCWSTR(val_w.as_ptr()), None, Some(&mut ty), None, Some(&mut bytes)) };
+    if q1.is_err() || bytes < 2 {
+        unsafe { let _ = RegCloseKey(key); }
+        return None;
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(key, PCWSTR(val_w.as_ptr()), None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut bytes))
+    };
+    unsafe { let _ = RegCloseKey(key); }
+    if q2.is_err() || ty != REG_SZ {
+        return None;
+    }
+    let u16s: Vec<u16> = buf[..(bytes as usize) & !1]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let nul = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    let s = String::from_utf16_lossy(&u16s[..nul]).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn reg_read_multi_sz(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<Vec<String>> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    use windows::core::PCWSTR;
+
+    let sub_w = wide_z(subkey);
+    let val_w = wide_z(value_name);
+    let mut key = HKEY::default();
+    let rc = unsafe { RegOpenKeyExW(hkey, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut key) };
+    if rc.is_err() {
+        return None;
+    }
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut bytes = 0u32;
+    let q1 = unsafe { RegQueryValueExW(key, PCWSTR(val_w.as_ptr()), None, Some(&mut ty), None, Some(&mut bytes)) };
+    if q1.is_err() || bytes < 2 {
+        unsafe { let _ = RegCloseKey(key); }
+        return None;
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(key, PCWSTR(val_w.as_ptr()), None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut bytes))
+    };
+    unsafe { let _ = RegCloseKey(key); }
+    if q2.is_err() || (ty != REG_MULTI_SZ && ty != REG_SZ) {
+        return None;
+    }
+    let u16s: Vec<u16> = buf[..(bytes as usize) & !1]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let out: Vec<String> = u16s
+        .split(|&c| c == 0)
+        .map(|seg| String::from_utf16_lossy(seg).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(out)
+}
+
+fn reg_read_dword(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    use windows::core::PCWSTR;
+
+    let sub_w = wide_z(subkey);
+    let val_w = wide_z(value_name);
+    let mut key = HKEY::default();
+    let rc = unsafe { RegOpenKeyExW(hkey, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut key) };
+    if rc.is_err() {
+        return None;
+    }
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut val = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let q = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut bytes),
+        )
+    };
+    unsafe { let _ = RegCloseKey(key); }
+    (q.is_ok() && ty == REG_DWORD).then_some(val)
+}
+
+fn query_gpu_driver_version(vendor: GpuVendor, gpu_name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    const BASE: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let target_name = gpu_name.to_ascii_lowercase();
+    let vendor_hint = match vendor {
+        GpuVendor::Nvidia => "nvidia",
+        GpuVendor::Amd => "amd",
+        GpuVendor::Intel => "intel",
+        GpuVendor::Other => "",
+    };
+
+    let mut fallback: Option<String> = None;
+    for idx in 0..16u32 {
+        let sub = format!(r"{BASE}\{idx:04}");
+        let Some(desc) = reg_read_string(HKEY_LOCAL_MACHINE, &sub, "DriverDesc") else {
+            continue;
+        };
+        let desc_low = desc.to_ascii_lowercase();
+        let exact = !target_name.is_empty() && (desc_low.contains(&target_name) || target_name.contains(&desc_low));
+        let vendor_match = !vendor_hint.is_empty()
+            && (desc_low.contains(vendor_hint) || (vendor == GpuVendor::Amd && desc_low.contains("radeon")));
+
+        let formatted = match vendor {
+            GpuVendor::Nvidia => reg_read_string(HKEY_LOCAL_MACHINE, &sub, "DriverVersion")
+                .and_then(|v| format_nvidia_driver_version(&v).or(Some(v))),
+            GpuVendor::Amd => reg_read_string(HKEY_LOCAL_MACHINE, &sub, "RadeonSoftwareVersion")
+                .or_else(|| reg_read_string(HKEY_LOCAL_MACHINE, &sub, "DriverVersion")),
+            _ => reg_read_string(HKEY_LOCAL_MACHINE, &sub, "DriverVersion"),
+        };
+
+        if let Some(ver) = formatted {
+            if exact {
+                return Some(ver);
+            }
+            if vendor_match && fallback.is_none() {
+                fallback = Some(ver);
+            }
+        }
+    }
+    fallback
+}
+
+fn query_pagefile_system_managed() -> bool {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let Some(entries) = reg_read_multi_sz(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+        "PagingFiles",
+    ) else {
+        return true;
+    };
+    if entries.is_empty() {
+        return false;
+    }
+    entries.iter().any(|e| {
+        let t = e.trim();
+        t.starts_with("?:\\") || t.ends_with(" 0 0")
+    })
+}
+
+fn query_hags_enabled() -> Option<bool> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+        "HwSchMode",
+    )
+    .map(|v| v == 2)
+}
+
+fn scan_shader_replacements(root_dir: &Path) -> (usize, usize, bool, bool, Vec<String>) {
+    let sr = root_dir.join("bin").join("shader-replace");
+    if !sr.is_dir() {
+        return (0, 0, false, false, Vec::new());
+    }
+    let mut total_dxil = 0usize;
+    let mut heap_dxil = 0usize;
+    let mut foreign_dirs = Vec::new();
+    let defines = sr.join("shader-replace.defines");
+    let defines_nonempty = defines.is_file() && fs::metadata(&defines).is_ok_and(|m| m.len() > 0);
+    let has_decal_iface = sr.join("e4a9f58e3acfcf7b.compute.interface").is_file();
+
+    fn count_dxil(dir: &Path) -> usize {
+        let mut n = 0usize;
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    n += count_dxil(&p);
+                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    if let Ok(rd) = fs::read_dir(&sr) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let low = name.to_ascii_lowercase();
+                let sub_n = count_dxil(&p);
+                total_dxil += sub_n;
+                if low == "heap-2097152" {
+                    heap_dxil = sub_n;
+                } else if low != "nvidia-od" {
+                    foreign_dirs.push(name);
+                }
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")) {
+                total_dxil += 1;
+            }
+        }
+    }
+    foreign_dirs.sort();
+    (total_dxil, heap_dxil, has_decal_iface, defines_nonempty, foreign_dirs)
+}
+
+fn scan_missing_runtimes(root_dir: &Path, vendor: GpuVendor) -> Vec<String> {
+    let bin = root_dir.join("bin");
+    let mut missing = Vec::new();
+    let mut check = |rel: &str, label: &str| {
+        if !bin.join(rel).is_file() {
+            missing.push(label.to_owned());
+        }
+    };
+    check(r"D3D12\D3D12Core.dll", "D3D12Core.dll");
+    check("SDL3.dll", "SDL3.dll");
+    match vendor {
+        GpuVendor::Nvidia => {
+            check(r"dlss\nvngx_dlss.dll", "nvngx_dlss.dll");
+            check(r"streamline\sl.interposer.dll", "sl.interposer.dll");
+        }
+        GpuVendor::Amd | GpuVendor::Intel => {
+            check(r"fsr\amd_fidelityfx_upscaler_dx12.dll", "FSR Upscaler DLL");
+            check(r"fsr\amd_fidelityfx_framegeneration_dx12.dll", "FSR FrameGen DLL");
+            check(r"fsr\amd_fidelityfx_loader_dx12.dll", "FSR Loader DLL");
+        }
+        GpuVendor::Other => {}
+    }
+    missing
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+fn scan_controller_remappers() -> (Vec<String>, bool) {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE: isize = -1;
+    const KNOWN: &[(&str, &str)] = &[
+        ("ds4windows.exe", "DS4Windows"),
+        ("rewasd.exe", "reWASD"),
+        ("rewasdengine.exe", "reWASD"),
+        ("joytokey.exe", "JoyToKey"),
+        ("x360ce.exe", "x360ce"),
+        ("betterjoyforcemu.exe", "BetterJoy"),
+        ("betterjoy.exe", "BetterJoy"),
+        ("dsx.exe", "DSX"),
+        ("dualsensex.exe", "DualSenseX"),
+        ("inputmapper.exe", "InputMapper"),
+        ("antimicrox.exe", "AntiMicroX"),
+    ];
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == INVALID_HANDLE {
+        return (Vec::new(), false);
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    let mut steam_running = false;
+    let mut entry = ProcessEntry32W {
+        dw_size: size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; 260],
+    };
+
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let nul = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len());
+        let exe = String::from_utf16_lossy(&entry.sz_exe_file[..nul]).to_ascii_lowercase();
+        if exe == "steam.exe" {
+            steam_running = true;
+        }
+        for &(needle, display) in KNOWN {
+            if exe == needle && !found.iter().any(|x| x == display) {
+                found.push(display.to_owned());
+            }
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    found.sort();
+    (found, steam_running)
+}
+
+fn query_free_disk_gb(dir: &Path) -> u64 {
+    let w = wide_z(&dir.to_string_lossy());
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 {
+        avail / (1024 * 1024 * 1024)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_nvidia_wddm_driver_version() {
+        assert_eq!(format_nvidia_driver_version("32.0.15.7628").as_deref(), Some("576.28"));
+        assert_eq!(format_nvidia_driver_version("32.0.16.1692").as_deref(), Some("616.92"));
+        assert_eq!(format_nvidia_driver_version("31.0.15.3623").as_deref(), Some("536.23"));
+        assert_eq!(format_nvidia_driver_version("invalid"), None);
+    }
+
+    #[test]
+    fn overall_summary_tracks_ok_warn_and_fix_levels() {
+        let hw = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4080".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_mb: 16_384,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 64,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        let mut cfg = LauncherConfig::load(std::env::temp_dir().join("hurricane-setup-test"), &hw);
+        let mut rep = PcSetupReport::mock_clean();
+        let (lvl, _, total) = rep.overall_summary(&cfg, &hw, HeapStatus::Ok(2048));
+        assert_eq!(total, 8);
+        // Game dir isn't valid in temp dir, so game_files triggers Fix
+        assert_eq!(lvl, CheckLevel::Fix);
+        rep.remappers.push("DS4Windows".into());
+        assert_eq!(rep.remappers_level(), CheckLevel::Warn);
+        cfg.game_dir.clear();
+        assert_eq!(rep.game_files_level(&cfg), CheckLevel::Fix);
+    }
+}

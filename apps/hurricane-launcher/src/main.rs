@@ -6,6 +6,7 @@
 mod config;
 mod hw;
 mod render;
+mod setup;
 mod updater;
 
 use std::ffi::{OsString, c_void};
@@ -33,7 +34,7 @@ use config::{BUILD_TAG, LauncherConfig, restore_pgo_binary};
 use hw::{HardwareInfo, HeapStatus, detect_hardware, probe_nvidia_heap};
 use render::{
     Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PickerState, RowId, RowKind, Tab, UiState,
-    apply_picker_index, apply_row_action, picker_meta, rows_for_tab_with_update,
+    apply_picker_index, apply_row_action, picker_meta, rows_for_tab_full,
 };
 use updater::{ApplyResult, CheckOutcome, ReleaseInfo, UpdateState};
 
@@ -215,7 +216,9 @@ impl App {
                     self.ui.tab = tab;
                     self.ui.selected = 0;
                     self.ui.hover_row = None;
-                    if tab == Tab::Graphics {
+                    if tab == Tab::Setup {
+                        self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+                    } else if tab == Tab::Graphics {
                         self.cfg.scan_console_overrides();
                     } else if tab == Tab::Mods {
                         self.cfg.scan_mods();
@@ -618,6 +621,29 @@ impl App {
             Action::RefreshMods => {
                 self.cfg.scan_mods();
                 self.ui.status_text = format!("Found {} .asi mod(s) in mods\\", self.cfg.mods.len());
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::RescanPcSetup => {
+                self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+                if self.hw.vendor == hw::GpuVendor::Nvidia {
+                    self.ui.heap_status = HeapStatus::Checking;
+                    spawn_heap_probe(self.hwnd, self.cfg.bin_larp_exe(), self.hw.vendor, Arc::clone(&self.updates), 0);
+                }
+                let (_, ok_n, tot_n) = self.ui.setup_report.overall_summary(&self.cfg, &self.hw, self.ui.heap_status);
+                self.ui.status_text = format!("PC Setup re-scanned — {ok_n}/{tot_n} checks passed");
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::OpenHagsSettings => {
+                shell_open_url(self.hwnd, "ms-settings:display-advancedgraphics");
+                self.ui.status_text = "Opened Windows Graphics Settings — enable Hardware-Accelerated GPU Scheduling if desired".to_owned();
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::OpenPagefileSettings => {
+                shell_open_url(self.hwnd, "SystemPropertiesPerformance.exe");
+                self.ui.status_text = "Opened Windows Performance Options -> Advanced -> Virtual Memory".to_owned();
                 self.ui.status_is_error = false;
                 self.repaint();
             }
@@ -1212,7 +1238,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     return 0;
                 }
-                let rows = rows_for_tab_with_update(app.ui.tab, &app.cfg, &app.hw, &app.ui.update_state);
+                let rows = rows_for_tab_full(
+                    app.ui.tab,
+                    &app.cfg,
+                    &app.hw,
+                    &app.ui.update_state,
+                    app.ui.heap_status,
+                    &app.ui.setup_report,
+                );
                 let row_count = rows.len().max(1);
                 match vk {
                     0x26 => {
@@ -1236,6 +1269,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 }
                                 RowKind::Path { .. } => app.handle_action(Action::BrowseGameDir),
                                 RowKind::ActionButton { action, .. } => app.handle_action(*action),
+                                RowKind::HealthCheck { action: Some((_, act)), .. } => app.handle_action(*act),
                                 _ => app.handle_action(Action::RowClick(app.ui.selected, 1)),
                             }
                         }
