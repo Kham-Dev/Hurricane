@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v78",
+    _ => "Hurricane-v78.1",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -191,6 +191,25 @@ impl LauncherConfig {
 
     pub fn game_dir_valid(&self) -> bool {
         !self.game_dir.trim().is_empty() && self.title_exe().is_file()
+    }
+
+    /// Automatically locates the folder containing `game_scarlett_master.exe` when
+    /// `game-dir.txt` is empty or points to a missing folder.
+    ///
+    /// Search order (fast, strictly bounded directory budget so startup never hangs):
+    /// 1. Inside `root_dir`, sibling folders (`..\game`, etc.), and existing sibling `game-dir.txt` files
+    /// 2. Parent / grandparent folders around Hurricane
+    /// 3. Common game roots and top-level folders on every fixed local drive (`C:`..`Z:`)
+    /// 4. Current user's `Desktop`, `Downloads`, `Documents`, and `Games` folders
+    pub fn auto_detect_game_dir(&mut self) -> Option<String> {
+        if self.game_dir_valid() {
+            return None;
+        }
+        let found = find_scarlett_game_dir(&self.root_dir)?;
+        let path_str = found.to_string_lossy().into_owned();
+        self.game_dir = path_str.clone();
+        let _ = self.save_all();
+        Some(format!("Auto-detected game folder: {}", redact_user_path(&path_str)))
     }
 
     pub fn larp_exe_valid(&self) -> bool {
@@ -1947,6 +1966,271 @@ pub fn diagnose_exit_text(text: &str, exit_code: i32) -> String {
     format!("{BUILD_TAG} exited with code {exit_code} — click PLAY.LOG to inspect")
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+}
+
+fn is_skip_scan_dir(name_low: &str) -> bool {
+    matches!(
+        name_low,
+        "windows"
+            | "programdata"
+            | "$recycle.bin"
+            | "$winreagent"
+            | "system volume information"
+            | "recovery"
+            | "perflogs"
+            | "msocache"
+            | "boot"
+            | "efi"
+            | "temp"
+            | "tmp"
+            | "appdata"
+            | "node_modules"
+            | ".git"
+            | "target"
+            | "cache"
+            | "logs"
+            | "mods"
+            | "loading"
+            | "pgo-data"
+            | "shader-replace"
+            | "dlss"
+            | "fsr"
+            | "streamline"
+            | "d3d12"
+            | "intel"
+            | "amd"
+            | "nvidia"
+            | "drivers"
+    )
+}
+
+fn scan_dir_for_title_exe(dir: &Path, depth_left: usize, budget: &mut usize) -> Option<PathBuf> {
+    if *budget == 0 || !dir.is_dir() {
+        return None;
+    }
+    *budget -= 1;
+    if dir.join(TITLE_EXE).is_file() {
+        return Some(dir.to_path_buf());
+    }
+    if depth_left == 0 {
+        return None;
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    let mut prioritized: Vec<PathBuf> = Vec::new();
+    let mut others: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with('.') || is_skip_scan_dir(&name) {
+            continue;
+        }
+        let p = entry.path();
+        if name == "game"
+            || name == "content"
+            || name.contains("scarlett")
+            || name.contains("larp")
+            || name.contains("hurricane")
+            || name.contains("vodka")
+        {
+            prioritized.push(p);
+        } else {
+            others.push(p);
+        }
+    }
+    for sub in prioritized.into_iter().chain(others) {
+        if let Some(hit) = scan_dir_for_title_exe(&sub, depth_left - 1, budget) {
+            return Some(hit);
+        }
+        if *budget == 0 {
+            break;
+        }
+    }
+    None
+}
+
+/// Resolves a user-picked folder to the exact directory containing `game_scarlett_master.exe`.
+/// Accepts either the exact folder or a parent folder up to `max_depth` levels above it.
+pub fn resolve_game_dir_in(dir: &Path, max_depth: usize) -> Option<PathBuf> {
+    if dir.join(TITLE_EXE).is_file() {
+        return Some(dir.to_path_buf());
+    }
+    let mut budget = 160usize;
+    scan_dir_for_title_exe(dir, max_depth, &mut budget)
+}
+
+fn read_valid_game_dir_txt(dir: &Path) -> Option<PathBuf> {
+    let txt = dir.join("game-dir.txt");
+    if !txt.is_file() {
+        return None;
+    }
+    let raw = read_text_no_bom(&txt);
+    let line = raw.lines().next()?.trim().trim_matches('"');
+    if line.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(line);
+    p.join(TITLE_EXE).is_file().then_some(p)
+}
+
+#[cfg(windows)]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root_str = format!("{letter}:\\");
+        let wide: Vec<u16> = root_str.encode_utf16().chain([0]).collect();
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_FIXED {
+            out.push(PathBuf::from(root_str));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn find_scarlett_game_dir_local(root_dir: &Path) -> Option<PathBuf> {
+    // 1. Inside root_dir itself or root_dir\game
+    if let Some(hit) = resolve_game_dir_in(root_dir, 2) {
+        return Some(hit);
+    }
+    // 2. Sibling folders + sibling game-dir.txt (e.g. C:\Games\Title\Larp + C:\Games\Title\game)
+    if let Some(parent) = root_dir.parent() {
+        if parent.join(TITLE_EXE).is_file() {
+            return Some(parent.to_path_buf());
+        }
+        if let Some(hit) = read_valid_game_dir_txt(parent) {
+            return Some(hit);
+        }
+        if let Ok(rd) = fs::read_dir(parent) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p != root_dir {
+                    if let Some(hit) = read_valid_game_dir_txt(&p) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        let mut budget = 140usize;
+        if let Some(hit) = scan_dir_for_title_exe(parent, 3, &mut budget) {
+            return Some(hit);
+        }
+        // 3. Grandparent (e.g. D:\Games\Hurricane -> D:\Games\Title\game)
+        if let Some(grand) = parent.parent() {
+            let is_drive_root = grand.parent().is_none();
+            if !is_drive_root {
+                let mut gbudget = 160usize;
+                if let Some(hit) = scan_dir_for_title_exe(grand, 3, &mut gbudget) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_scarlett_game_dir(root_dir: &Path) -> Option<PathBuf> {
+    if let Some(hit) = find_scarlett_game_dir_local(root_dir) {
+        return Some(hit);
+    }
+
+    // 4. Common game libraries and top-level folders across every fixed local drive
+    let mut budget = 700usize;
+    let common_rel = [
+        "Games",
+        "XboxGames",
+        r"Program Files\ModifiableWindowsApps",
+        r"SteamLibrary\steamapps\common",
+        r"Program Files (x86)\Steam\steamapps\common",
+        "Epic Games",
+    ];
+    let drives = fixed_drive_roots();
+    for drive in &drives {
+        if drive.join(TITLE_EXE).is_file() {
+            return Some(drive.clone());
+        }
+        for rel in common_rel {
+            let candidate = drive.join(rel);
+            if candidate.is_dir() {
+                if let Some(hit) = scan_dir_for_title_exe(&candidate, 3, &mut budget) {
+                    return Some(hit);
+                }
+            }
+            if budget == 0 {
+                return None;
+            }
+        }
+    }
+
+    // 5. Custom top-level folders on fixed drives (skipping Windows / Program Files / Users)
+    for drive in &drives {
+        let Ok(rd) = fs::read_dir(drive) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with('.')
+                || is_skip_scan_dir(&name)
+                || name == "program files"
+                || name == "program files (x86)"
+                || name == "users"
+                || name == "games"
+                || name == "xboxgames"
+            {
+                continue;
+            }
+            if let Some(hit) = scan_dir_for_title_exe(&entry.path(), 3, &mut budget) {
+                return Some(hit);
+            }
+            if budget == 0 {
+                return None;
+            }
+        }
+    }
+
+    // 6. Current user's Desktop, Downloads, Documents, Games
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let prof = PathBuf::from(profile);
+        for sub in ["Games", "Desktop", "Downloads", "Documents"] {
+            let dir = prof.join(sub);
+            if dir.is_dir() {
+                if let Some(hit) = scan_dir_for_title_exe(&dir, 3, &mut budget) {
+                    return Some(hit);
+                }
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2264,6 +2548,40 @@ mod tests {
         cfg.save_all().expect("save_all fsr");
         let fsr_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
         assert!(fsr_ini.contains("scaling_mode = default"), "upscaler=fsr must reset scaling_mode=default: {fsr_ini}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_detects_scarlett_game_dir_from_siblings_and_parent_browse() {
+        let base = std::env::temp_dir().join(format!("hurricane_autodetect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("Hurricane");
+        let game = base.join("ScarlettTitle").join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(TITLE_EXE), b"MZ").unwrap();
+
+        // 1. Parent-folder browse drills down cleanly to the exact folder containing game_scarlett_master.exe
+        assert_eq!(resolve_game_dir_in(&base, 3).as_deref(), Some(game.as_path()));
+        assert_eq!(resolve_game_dir_in(&base.join("ScarlettTitle"), 3).as_deref(), Some(game.as_path()));
+
+        // 2. Startup auto-detection finds sibling game folder and persists game-dir.txt
+        let hw = test_hw(GpuVendor::Nvidia, 16_384, 1920, 1080);
+        let mut cfg = LauncherConfig::load(root.clone(), &hw);
+        assert!(!cfg.game_dir_valid());
+        let msg = cfg.auto_detect_game_dir().expect("auto-detected game dir");
+        assert!(msg.contains("Auto-detected game folder"));
+        assert!(cfg.game_dir_valid());
+        assert_eq!(PathBuf::from(&cfg.game_dir), game);
+        assert!(root.join("game-dir.txt").is_file());
+
+        // 3. Sibling game-dir.txt reuse works even when game lives elsewhere
+        let root2 = base.join("Hurricane2");
+        fs::create_dir_all(&root2).unwrap();
+        let mut cfg2 = LauncherConfig::load(root2.clone(), &hw);
+        assert!(cfg2.auto_detect_game_dir().is_some());
+        assert_eq!(PathBuf::from(&cfg2.game_dir), game);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

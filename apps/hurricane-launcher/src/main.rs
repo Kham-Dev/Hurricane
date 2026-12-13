@@ -335,19 +335,24 @@ impl App {
                 if let Some(picked) = pick_folder(
                     self.hwnd,
                     start.as_deref(),
-                    "Select Game Folder (contains game_scarlett_master.exe)",
+                    "Select Game Folder (or parent folder containing game_scarlett_master.exe)",
                 ) {
-                    self.cfg.game_dir = picked.to_string_lossy().into_owned();
+                    let resolved = config::resolve_game_dir_in(&picked, 3).unwrap_or(picked);
+                    self.cfg.game_dir = resolved.to_string_lossy().into_owned();
                     let _ = self.cfg.save_all();
+                    self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
                     if self.cfg.game_dir_valid() {
                         if let Some(snatched) = self.cfg.auto_snatch_if_empty() {
                             self.ui.status_text = format!("Game folder verified · {snatched}");
                         } else {
-                            self.ui.status_text = format!("Game folder verified: {}", self.cfg.game_dir);
+                            self.ui.status_text = format!(
+                                "Game folder verified: {}",
+                                config::redact_user_path(&self.cfg.game_dir)
+                            );
                         }
                         self.ui.status_is_error = false;
                     } else {
-                        self.ui.status_text = "Selected folder is missing game_scarlett_master.exe".to_owned();
+                        self.ui.status_text = "Selected folder (and subfolders) is missing game_scarlett_master.exe".to_owned();
                         self.ui.status_is_error = true;
                     }
                     self.repaint();
@@ -625,13 +630,18 @@ impl App {
                 self.repaint();
             }
             Action::RescanPcSetup => {
+                let found_game = self.cfg.auto_detect_game_dir();
                 self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
                 if self.hw.vendor == hw::GpuVendor::Nvidia {
                     self.ui.heap_status = HeapStatus::Checking;
                     spawn_heap_probe(self.hwnd, self.cfg.bin_larp_exe(), self.hw.vendor, Arc::clone(&self.updates), 0);
                 }
                 let (_, ok_n, tot_n) = self.ui.setup_report.overall_summary(&self.cfg, &self.hw, self.ui.heap_status);
-                self.ui.status_text = format!("PC Setup re-scanned — {ok_n}/{tot_n} checks passed");
+                self.ui.status_text = if let Some(msg) = found_game {
+                    format!("{msg} · PC Setup {ok_n}/{tot_n} checks passed")
+                } else {
+                    format!("PC Setup re-scanned — {ok_n}/{tot_n} checks passed")
+                };
                 self.ui.status_is_error = false;
                 self.repaint();
             }
@@ -1314,6 +1324,7 @@ fn main() {
     updater::cleanup_old_launcher(&root);
     let hw = detect_hardware();
     let mut cfg = LauncherConfig::load(root, &hw);
+    let auto_game = cfg.auto_detect_game_dir();
     let auto_snatched = cfg.auto_snatch_if_empty();
     let mut ui = UiState::new(&cfg, &hw);
     if let Some(msg) = auto_snatched {
@@ -1321,6 +1332,10 @@ fn main() {
             ui.status_text = format!("{msg} · Ready to launch {BUILD_TAG}");
         } else {
             ui.status_text = format!("{msg} — select your game folder to play");
+        }
+    } else if let Some(msg) = auto_game {
+        if !ui.status_is_error {
+            ui.status_text = format!("{msg} · Ready to launch {BUILD_TAG}");
         }
     }
 
