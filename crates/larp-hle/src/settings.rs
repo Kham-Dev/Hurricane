@@ -94,11 +94,12 @@ impl Opt {
     }
 
     /// The title's value as it takes effect: its own, but for the render
-    /// scale, whose own upscaler renders at two thirds whatever it holds
-    /// (`larp_gpu::dlss` `own_sizes`) while it is left to the title.
+    /// scale, which the layer defaults to native 1/1 of the output (the
+    /// desktop-sized resolution) instead of the console's two thirds
+    /// ([`own_scale`], `larp_gpu::dlss` `own_sizes`).
     pub(crate) fn title_in_effect(&self) -> Option<f64> {
         if self.def.key == "scaling_mode" {
-            return self.def.choices.iter().find(|c| c.text == "2/3").map(|c| c.value);
+            return self.def.choices.iter().find(|c| c.text == SCALING_DEFAULT).map(|c| c.value);
         }
         self.title
     }
@@ -107,7 +108,7 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None if self.def.key == "scaling_mode" => "title (console default)".to_owned(),
+            None if self.def.key == "scaling_mode" => format!("default ({SCALING_DEFAULT})"),
             None => match self.title_in_effect() {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -136,8 +137,8 @@ impl Opt {
                 format!("{default_word} ({ours_label})")
             }
             None if self.def.key == "scaling_mode" => {
-                let title_word = larp_core::i18n::text("menu.value.title");
-                format!("{title_word} ({})", larp_core::i18n::text("menu.value.console_default"))
+                let default_word = larp_core::i18n::text("menu.value.default");
+                format!("{default_word} ({SCALING_DEFAULT})")
             }
             None if matches!(self.def.target, Target::OutputSize { .. }) => {
                 if let Some((w, h)) = effective_default_resolution(self.def) {
@@ -1289,6 +1290,18 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// The render scale the layer uses while the settings leave it unset: the
+/// whole output (native, the desktop-sized resolution the output defaults
+/// to), not the console's two thirds, which looks soft on PC monitors.
+const SCALING_DEFAULT: &str = "1/1";
+
+/// The render scale asked of the title's own upscaler for the render scale
+/// option `o`: its choice, or [`SCALING_DEFAULT`] while it is unset.
+fn own_scale(o: &Opt) -> Option<(u32, u32)> {
+    let default = o.def.choices.iter().find(|c| c.text == SCALING_DEFAULT).map(|c| c.value);
+    render_scale(o.def, o.written().or(default))
+}
+
 /// The render scale's choice of value `value` as a fraction (its text,
 /// `2/3`), if one is set.
 fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
@@ -1318,7 +1331,7 @@ pub unsafe fn applying(block: *mut u8) {
         if o.def.key == "scaling_mode" {
             // The title's own upscaler renders at two thirds whatever its
             // render scale says; one set here is made to count there.
-            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+            larp_gpu::dlss::ask_own_scale(own_scale(o));
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1450,7 +1463,7 @@ pub unsafe fn asking(manager: usize) {
             // default leave its block alike) and so runs no apply
             // ([`applying`]): the scale is asked for here, and the frame
             // reset follows (`larp_gpu::dlss` `render_frame_begins`).
-            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+            larp_gpu::dlss::ask_own_scale(own_scale(o));
         }
         // The hold follows the change now: the set may take it as no change
         // (the title's block already held that value), and then no apply
@@ -1521,17 +1534,22 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env, file, get,
-        legacy_ui_size, lod_hold, lod_say, menu, parse, put, render_scale, state, test_globals,
+        legacy_ui_size, lod_hold, lod_say, menu, own_scale, parse, put, render_scale, state, test_globals,
     };
 
     #[test]
-    fn the_render_scale_left_to_the_title_reads_as_the_console_default() {
+    fn the_render_scale_left_unset_is_native_1_1() {
         let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
-        // The title's block holds 1/1, but its own upscaler renders at 2/3,
-        // and on Series X resolves at 2/3 too: not the same as picking 2/3.
-        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None };
-        assert_eq!(opt.text(None), "title (console default)");
-        assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
+        // Unset: the layer asks the title's own upscaler for the whole output (native,
+        // the desktop-sized resolution), not the console's soft two thirds.
+        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
+        assert_eq!(opt.text(None), "default (1/1)");
+        assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "1/1").map(|c| c.value));
+        assert_eq!(own_scale(&opt), Some((1, 1)));
+        // A choice made still counts.
+        let two_thirds = scale.choices.iter().position(|c| c.text == "2/3");
+        let picked = Opt { def: scale, wanted: two_thirds, running: two_thirds, queued: None, title: Some(0.0), env: None };
+        assert_eq!(own_scale(&picked), Some((2, 3)));
         let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
         let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
         assert_eq!(opt.text(None), "title (2)");
