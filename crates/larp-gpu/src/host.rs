@@ -3702,27 +3702,41 @@ fn create() -> windows::core::Result<Host> {
         let is_amd = adapter_info.amd;
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(is_amd);
-        // An RX 9000 card (RDNA 4): full fast float math is its translation default
-        // (`larp_shader::emit::amd_fast_fp`: blocky squares against the sky otherwise).
+        // Detect AMD RDNA 2 (RX 6000: kills_go_on off) and RDNA 4 (RX 9000: full FAST_FP 0x1f).
+        let rdna2 = is_amd && desc.as_ref().is_some_and(|d| larp_shader::emit::rdna2_device(d.DeviceId));
+        larp_shader::emit::set_host_rdna2(rdna2);
         let rdna4 = is_amd && desc.as_ref().is_some_and(|d| larp_shader::emit::rdna4_device(d.DeviceId));
         larp_shader::emit::set_host_rdna4(rdna4);
+        if is_amd
+            && let Some(d) = desc.as_ref()
+        {
+            crate::pipeline::set_glass_safe_device(d.DeviceId);
+        }
         if is_amd {
             tracing::info!(
+                rdna2,
                 rdna4,
                 device_id = format_args!("{:#06x}", desc.as_ref().map_or(0, |d| d.DeviceId)),
-                amd_fast_fp = larp_shader::emit::amd_fast_fp(),
+                amd_fast_fp = larp_shader::emit::amd_fast_fp_mode().as_str(),
                 fast_legacy_mul = larp_shader::emit::fast_legacy_mul_mode(),
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 no_live_quads = ?larp_shader::emit::no_live_quads_key(),
-                "host device (v65): AMD GPU detected (AMD stability workarounds active; NVIDIA unaffected)"
+                kills_go_on = ?larp_shader::emit::kills_go_on_key(),
+                "host device (v87): AMD GPU detected (AMD stability & FAST_FP workarounds active; NVIDIA unaffected)"
             );
         }
         if !larp_shader::emit::no_live_quads_unread().is_empty() {
             tracing::warn!(
                 unread = ?larp_shader::emit::no_live_quads_unread(),
                 "LARP_NO_LIVE_QUADS: unread entries ignored; falling back to host default"
+            );
+        }
+        if !larp_shader::emit::kills_go_on_unread().is_empty() {
+            tracing::warn!(
+                unread = ?larp_shader::emit::kills_go_on_unread(),
+                "LARP_KILLS_GO_ON: unread entries ignored; falling back to host default"
             );
         }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
@@ -12242,6 +12256,7 @@ impl Host {
             if let Late::Run(flight) = item
                 && flight.queue == of
                 && flight.fence > floor
+                && flight.fence <= latest
             {
                 let entry = (flight.fence, flight.touch_ref());
                 if let Some(vec) = overflow.as_mut() {
@@ -12639,16 +12654,81 @@ impl Host {
         unsafe { swap_chain.Present(0, present_flags()) }
     }
 
+    /// Executes a frame-generation command list on the graphics queue while
+    /// keeping host resource retirement deferred until the GPU completes it
+    /// (ported from `origin/main` #6189, preserving Hurricane's `QUEUE_ORDER`
+    /// serialization).
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        {
-            let _order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: a closed list, our queue and the caller's fence.
-            unsafe {
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
-            }
+        let cmd: ID3D12CommandList = list.cast()?;
+        let ahead = late();
+        if ahead {
+            late_threads();
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        self.send_frame(cmd, fence, value, ahead)
+    }
+
+    fn send_frame(&self, cmd: ID3D12CommandList, fence: &ID3D12Fence, value: u64, ahead: bool) -> windows::core::Result<()> {
+        let graphics = crate::queues::GRAPHICS;
+        let active = enter_submit_guard();
+        if !ahead {
+            // Timing mode has no relay: keep retirement registration alive until
+            // the caller's fence completes using a private auto-reset event.
+            // SAFETY: private auto-reset event, closed after the wait.
+            let event = unsafe { CreateEventW(None, false, false, None) }?;
+            let signal = {
+                let _order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: closed list and live caller fence on our graphics queue.
+                unsafe {
+                    self.queues[graphics].ExecuteCommandLists(&[Some(cmd)]);
+                    self.queues[graphics].Signal(fence, value)
+                }
+            };
+            // SAFETY: event and caller fence stay live through the wait.
+            let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
+            if completion.is_ok() {
+                wait_card(event, "frame generation");
+            }
+            // SAFETY: no pending registration remains on the private event.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+            if let Err(error) = completion {
+                fail(format_args!("frame generation: caller fence failed after execution ({error})"));
+            }
+            self.card_sent(graphics);
+            return Ok(());
+        }
+
+        // Lock order: `submitted` -> `QUEUE_ORDER` -> `line()`, matching `execute_own`
+        // and `submit`. Publish a real graphics flight so the relay/reaper cannot retire
+        // title textures or heaps still read by Frame Generation before `mark` lands.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let number = active.advance_started();
+        submitted[graphics] += 1;
+        let mark = submitted[graphics];
+        let (caller, host) = {
+            let _order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: closed list, caller fence and host fence are live.
+            unsafe {
+                self.queues[graphics].ExecuteCommandLists(&[Some(cmd)]);
+                let caller = self.queues[graphics].Signal(fence, value);
+                let host = self.queues[graphics]
+                    .Signal(&self.fences[graphics], mark)
+                    .or_else(|_| self.queues[graphics].Signal(&self.fences[graphics], mark));
+                (caller, host)
+            }
+        };
+        if let Err(error) = host {
+            drop(submitted);
+            fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
+        }
+        self.track_graphics(number, mark, None, Vec::new());
+        self.signalled[graphics].store(mark, Ordering::Release);
+        drop(submitted);
+        if let Err(error) = caller {
+            fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
+        }
+        self.card_sent(graphics);
         Ok(())
     }
 
@@ -12687,9 +12767,23 @@ impl Host {
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
-        let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
         working(was_working);
+        self.track_graphics(number, fence, Some(FlightTouch::Ready(Box::new(touch))), layers);
+        drop(submitted);
+        number
+    }
+
+    /// Enqueues an externally owned graphics list in submission order so the
+    /// relay advances `FINISHED` and defers resource retirement until it lands.
+    fn track_graphics(
+        &self,
+        number: u64,
+        fence: u64,
+        touch: Option<FlightTouch>,
+        layers: Vec<crate::cardzones::Layer>,
+    ) {
+        let sent_at = crate::cardzones::sent_at();
         {
             let mut line = line();
             line.lists += 1;
@@ -12703,7 +12797,7 @@ impl Host {
                 back: Vec::new(),
                 closed: Vec::new(),
                 backs: Vec::new(),
-                touch: Some(FlightTouch::Ready(Box::new(touch))),
+                touch,
                 layers,
                 sent_at,
             }));
@@ -12711,8 +12805,6 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
-        drop(submitted);
-        number
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:

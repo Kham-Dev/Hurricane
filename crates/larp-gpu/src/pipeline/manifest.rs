@@ -572,10 +572,22 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
-    // Full fast float math (RDNA 4 default): only hashed where it is on, so the identity of
-    // every other host is unchanged.
-    if larp_shader::emit::amd_fast_fp() {
-        hash.update(b"LARP_AMD_FAST_FP=effective-1");
+    // AMD-only translation modes (`no_live_quads`, `kills_go_on`, tiered `amd_fast_fp`):
+    // only hashed where active, so the identity of NVIDIA/Intel hosts stays unchanged.
+    if let Some(nlq) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(nlq.as_bytes());
+        hash.update(&[0]);
+    }
+    if let Some(kgo) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"LARP_KILLS_GO_ON=");
+        hash.update(kgo.as_bytes());
+        hash.update(&[0]);
+    }
+    if let Some(fp) = larp_shader::emit::amd_fast_fp_mode().key() {
+        hash.update(b"LARP_AMD_FAST_FP=");
+        hash.update(fp.as_bytes());
+        hash.update(&[0]);
     }
     *hash.finalize().as_bytes()
 }

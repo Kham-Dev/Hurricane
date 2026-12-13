@@ -37,6 +37,10 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Non-zero [`SLOT_STRIDES`] sentinel for a constant-buffer view (`View::Constant`),
+/// keeping [`VIEW_INTEGER`] / [`VIEW_SIGNED`] clear so live CBV slots are distinguishable
+/// from null/texture slots (`vodka-rdna@1d86ea3e`).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
@@ -891,10 +895,11 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // Full fast float math (RDNA 4 by default, `LARP_AMD_FAST_FP`): flags only, written
-        // by `Module::write`; position, clip/cull and depth outputs keep their exact cones.
-        if super::amd_fast_fp() {
-            self.m.set_fast_fp(true);
+        // Tiered AMD fast float math (`0x19` safe on Windows RDNA 2/3, `0x1f` full on
+        // Windows RDNA 4, `LARP_AMD_FAST_FP` override): flags written by `Module::write`;
+        // position, clip/cull and depth outputs keep their exact cones. Never on NVIDIA.
+        if let Some(flags) = super::amd_fast_fp_mode().bitcode_flags() {
+            self.m.set_fast_fp_flags(flags);
             let strict_outputs = self
                 .outputs
                 .iter()

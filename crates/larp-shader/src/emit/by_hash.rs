@@ -357,6 +357,37 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
 }
 
+/// Shared memory required by replacement code on every host, keyed by the same
+/// `(length, FNV-1a)` as [`CODE`]. The last field is the allocation in bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Effective compute LDS allocation in bytes, accounting for [`LDS_BYTES`] overrides
+/// (e.g. `VODKA #902` / `LarpCity #5225` Ultra GI reflection temporal resolve widening).
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
+/// Whether the shadow/raster classifiers' packed tile flags are typed `R32_UINT`
+/// (`LARP_CLASSIFIER_UINT=1|0`): unset, ON on AMD hosts and OFF on NVIDIA/Intel
+/// (`vodka-rdna@6b35050b`: fixes AMD shaded areas/tiles while avoiding RTX 5060
+/// tiled shadow breakage).
+fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(super::lower::host_is_amd)
+}
+
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
@@ -373,8 +404,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD.
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -632,6 +664,13 @@ fn rules_digest_with_scoped(
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
+        any = true;
+    }
+    if let Some(p) = program
+        && let Some(bytes) = lds_rule(p.code.len(), code_key(&p.code))
+    {
+        push_tag!(18);
+        f.u32(bytes);
         any = true;
     }
     // [`TABLE`], by the code's key

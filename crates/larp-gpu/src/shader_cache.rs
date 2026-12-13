@@ -139,13 +139,24 @@ fn build() -> &'static [u8; 32] {
             larp_shader::emit::shader_opt(),
             |name| std::env::var_os(name),
         );
-        // Full fast float math (RDNA 4 default, `LARP_AMD_FAST_FP`) changes the translation
-        // without a switch being set: keyed by its effective value. Hosts without it keep
-        // their key unchanged (NVIDIA/Intel caches stay valid).
-        if larp_shader::emit::amd_fast_fp() {
+        // AMD-only modes (`LARP_KILLS_GO_ON`, tiered `LARP_AMD_FAST_FP`: safe-0x19 / full-0x1f)
+        // change translations without a switch being set: keyed only when active, so NVIDIA/Intel
+        // cache keys stay byte-identical.
+        let kgo = larp_shader::emit::kills_go_on_key();
+        let fast_fp = larp_shader::emit::amd_fast_fp_mode().key();
+        if kgo.is_some() || fast_fp.is_some() {
             let mut hash = blake3::Hasher::new();
             hash.update(&base);
-            hash.update(b"LARP_AMD_FAST_FP=effective-1");
+            if let Some(k) = kgo {
+                hash.update(b"LARP_KILLS_GO_ON=");
+                hash.update(k.as_bytes());
+                hash.update(&[0]);
+            }
+            if let Some(fp) = fast_fp {
+                hash.update(b"LARP_AMD_FAST_FP=");
+                hash.update(fp.as_bytes());
+                hash.update(&[0]);
+            }
             *hash.finalize().as_bytes()
         } else {
             base

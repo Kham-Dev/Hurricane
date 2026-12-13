@@ -2679,9 +2679,15 @@ pub fn fast_legacy_mul_mode() -> u8 {
                 }
             })
     });
-    // Unset: the host's float math decides (`2` with full fast math on RDNA 4,
-    // [`super::amd_fast_fp`], as `vodka-rdna`'s `FAST_MUL_LEGACY`; else exact).
-    asked.unwrap_or_else(|| if super::amd_fast_fp() { 2 } else { 0 })
+    // Unset: the host's float math decides (`1` finite-guarded with full fast math on RDNA 4,
+    // [`super::AmdFastFpMode::Full`]; `0` exact on RDNA 2/3 safe mode and NVIDIA/Intel).
+    asked.unwrap_or_else(|| {
+        if matches!(super::amd_fast_fp_mode(), super::AmdFastFpMode::Full) {
+            1
+        } else {
+            0
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2768,18 +2774,32 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is an RDNA 2 card (RX 6000); see [`set_host_rdna2`].
+static HOST_IS_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the host GPU is an RDNA 4 card (RX 9000); see [`set_host_rdna4`].
 static HOST_IS_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
-    /// For tests on this thread: [`host_is_amd`] / [`host_is_rdna4`] as given, whatever the
-    /// host said.
-    pub(super) static TEST_HOST_AMD_RDNA4: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: `(host_is_amd, host_is_rdna2, host_is_rdna4)` as given,
+    /// whatever the host said.
+    pub(super) static TEST_HOST_AMD_FAMILY: std::cell::Cell<Option<(bool, bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host GPU is an RDNA 2 card (RX 6000: Navi 21–24,
+/// [`super::rdna2_device`]): `LARP_KILLS_GO_ON` stays off by default there.
+pub fn set_host_rdna2(on: bool) {
+    HOST_IS_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna2`] said the host GPU is an RDNA 2 card.
+pub fn host_is_rdna2() -> bool {
+    HOST_IS_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Tells the translator whether the host GPU is an RDNA 4 card (RX 9000: Navi 48 / Navi 44,
-/// [`super::rdna4_device`]): there full fast float math is the default ([`super::amd_fast_fp`]).
+/// [`super::rdna4_device`]): there full fast float math is the default ([`super::amd_fast_fp_mode`]).
 pub fn set_host_rdna4(on: bool) {
     HOST_IS_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2789,13 +2809,13 @@ pub fn host_is_rdna4() -> bool {
     HOST_IS_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `(host_is_amd, host_is_rdna4)`, or a test's override.
-pub(super) fn host_amd_rdna4() -> (bool, bool) {
+/// `(host_is_amd, host_is_rdna2, host_is_rdna4)`, or a test's override.
+pub(super) fn host_amd_family() -> (bool, bool, bool) {
     #[cfg(test)]
-    if let Some(v) = TEST_HOST_AMD_RDNA4.get() {
+    if let Some(v) = TEST_HOST_AMD_FAMILY.get() {
         return v;
     }
-    (host_is_amd(), host_is_rdna4())
+    (host_is_amd(), host_is_rdna2(), host_is_rdna4())
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
@@ -2986,6 +3006,20 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_kills_going_on`].
+    static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
+/// ([`Lower::quad_live`] taken as true everywhere): no lane asks its quad and none leaves at
+/// the kill; killed lanes run on until export, which discards them. Keeps quad partners alive
+/// for post-kill texture derivatives without the `isHelperLane`/quad-mask reads that cause
+/// `0x887A0006` device removals on Windows AMD drivers (`amdxc64.dll`).
+pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    let was = KILLS_GO_ON.replace(true);
+    let r = f();
+    KILLS_GO_ON.set(was);
+    r
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3386,7 +3420,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -5747,13 +5781,18 @@ impl<'a> Lower<'a> {
     }
 
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
+    #[inline]
+    fn fast_fp(&self) -> bool {
+        super::amd_fast_fp()
+    }
+
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
-        if host_float_bits() & 1 != 0 {
+        // Native FMax/FMin under AMD FAST_FP (vodka-rdna v1.4.0) or opt-in NVIDIA LARP_HOST_FLOAT.
+        if self.fast_fp() || host_float_bits() & 1 != 0 {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -5932,6 +5971,14 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        // Under AMD FAST_FP (`vodka-rdna v1.4.0`), emit 1-op hardware `legacyF32ToF16`
+        // instead of `f16_bits_rne()` (whose magic rounding `fadd` requires flagless IEEE
+        // arithmetic and would break if LLVM fast-math flags were attached to it).
+        if self.fast_fp() {
+            return self
+                .s
+                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         if !rtz {
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
@@ -6114,6 +6161,30 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.fast_fp() {
+            let fa = self.s.m.float_k(a).filter(|x| x.is_finite());
+            let fb = self.s.m.float_k(b).filter(|x| x.is_finite());
+            let fc = self.s.m.float_k(third).filter(|x| x.is_finite());
+            let clamp_pair = match (fa, fb, fc) {
+                (Some(x), Some(y), _) => Some((third, (a, x), (b, y))),
+                (Some(x), _, Some(y)) => Some((b, (a, x), (third, y))),
+                (_, Some(x), Some(y)) => Some((a, (b, x), (third, y))),
+                _ => None,
+            };
+            if let Some((x, (v0, f0), (v1, f1))) = clamp_pair {
+                let ((lo_v, lo_f), (hi_v, hi_f)) =
+                    if f0 <= f1 { ((v0, f0), (v1, f1)) } else { ((v1, f1), (v0, f0)) };
+                if lo_f == 0.0 && hi_f == 1.0 {
+                    return self.unary(7, x);
+                }
+                let t = self.binary(35, x, lo_v);
+                return self.binary(36, t, hi_v);
+            }
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            return self.binary(35, lo, t);
+        }
         let c = self.cur;
         // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
         if host_float_bits() & 4 != 0 {
@@ -6172,9 +6243,14 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
-        let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if self.fast_fp() {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
+        let zero = self.s.m.f32(0);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -7712,6 +7788,13 @@ impl<'a> Lower<'a> {
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
+        if KILLS_GO_ON.get() {
+            // [`with_kills_going_on`]: no lane asks its quad; every lane continues to export.
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
+            return Ok(t);
+        }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
         let live = self.x.st.masks.get(&v).copied();
         let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
@@ -7970,7 +8053,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4 {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));

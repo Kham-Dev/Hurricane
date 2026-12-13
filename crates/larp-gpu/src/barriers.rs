@@ -256,6 +256,20 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     (layout, access, sync)
 }
 
+/// `SyncAfter = NONE` forbids even an in-list copy of the subresource later in
+/// the same `ExecuteCommandLists` call (Debug Layer ID 1417 — e.g. a depth-to-UAV
+/// twin copy recorded after the title's barrier). Widen a defined destination's
+/// `SYNC_NONE` to `ACCESS_COMMON` / `SYNC_ALL` without turning an `UNDEFINED`
+/// discard into an access (`origin/main` `after_side`).
+fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let (layout, access, sync) = side(layout, access, sync, depth_unordered);
+    if layout != LAYOUT_UNDEFINED && sync == SYNC_NONE {
+        (layout, ACCESS_COMMON, SYNC_ALL)
+    } else {
+        (layout, access, sync)
+    }
+}
+
 /// The layout a title texture's host texture is made in for the layout the
 /// title creates it with ([`side`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
@@ -877,7 +891,8 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -2327,5 +2342,21 @@ mod tests {
         assert_eq!(mixed_globals[0].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS]);
         assert_eq!(mixed_tex[0].sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
         assert_eq!(mixed_tex[0].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS]);
+    }
+
+    #[test]
+    fn after_side_widens_defined_sync_none_and_keeps_undefined_discard() {
+        assert_eq!(
+            after_side(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(
+            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            after_side(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY)
+        );
     }
 }

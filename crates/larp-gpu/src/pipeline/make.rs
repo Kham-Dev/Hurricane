@@ -2583,9 +2583,23 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RDNA 2 (RX 6000, `vodka-rdna` #41/#47) and RDNA 4 (RX 9000).
+/// RX 7000 / RDNA 3 (`0x7440..=0x74FF`) compiles and runs it cleanly (without it,
+/// car glass draws black or flickers). `LARP_AMD_GLASS_PREPASS=1` forces it on
+/// any AMD card; `=0` leaves it out on any AMD card.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+static GLASS_SAFE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the AMD adapter's PCI device ID can safely compile
+/// `cad3ecfdcdcf2a7d` (RDNA 3 / RX 7000: `0x7440..=0x74FF`, `vodka-rdna@1d86ea3e`).
+pub fn set_glass_safe_device(device: u32) {
+    GLASS_SAFE.store(glass_safe_device(device), Ordering::Relaxed);
+}
+
+fn glass_safe_device(device: u32) -> bool {
+    matches!(device, 0x7440..=0x74FF)
+}
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
@@ -2630,13 +2644,16 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if !larp_shader::emit::host_is_amd() || !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    !asked.unwrap_or_else(|| GLASS_SAFE.load(Ordering::Relaxed))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -4027,5 +4044,18 @@ mod leave_out_tests {
         assert!(!parsed.contains(key_c), "stale fingerprint entry must expire");
         assert!(has_strike(&text, key_a, fp_now));
         assert!(!has_strike(&text, key_a, fp_old));
+    }
+
+    #[test]
+    fn glass_prepass_is_made_on_rdna3_only() {
+        use super::glass_safe_device;
+        assert!(glass_safe_device(0x744C)); // RX 7900 XTX (Navi 31)
+        assert!(glass_safe_device(0x747E)); // RX 7800 XT (Navi 32)
+        assert!(glass_safe_device(0x7480)); // RX 7600 (Navi 33)
+        assert!(!glass_safe_device(0x73BF)); // RX 6800/6900 XT (Navi 21)
+        assert!(!glass_safe_device(0x73DF)); // RX 6700 XT (Navi 22)
+        assert!(!glass_safe_device(0x743F)); // RX 6500 XT (Navi 24)
+        assert!(!glass_safe_device(0x7550)); // RX 9070 XT (RDNA 4)
+        assert!(!glass_safe_device(0x7590)); // RX 9060 XT (RDNA 4)
     }
 }

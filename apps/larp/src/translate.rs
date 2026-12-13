@@ -187,10 +187,14 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
-    // `LARP_HOST_AMD=1` / `rdna4`: translate as for an AMD host (`rdna4`: an RX 9000 card,
-    // whose default is full fast float math), for offline validation of AMD-only forms.
+    // `LARP_HOST_AMD=1|rdna2|rdna3|rdna4`: translate as for an AMD host, for offline
+    // multi-architecture validation of AMD-only forms.
     match std::env::var("LARP_HOST_AMD").ok().as_deref().map(str::trim) {
-        Some("1") => larp_shader::emit::set_host_amd(true),
+        Some("1") | Some("rdna3") => larp_shader::emit::set_host_amd(true),
+        Some("rdna2") => {
+            larp_shader::emit::set_host_amd(true);
+            larp_shader::emit::set_host_rdna2(true);
+        }
         Some("rdna4") => {
             larp_shader::emit::set_host_amd(true);
             larp_shader::emit::set_host_rdna4(true);
@@ -199,10 +203,13 @@ pub fn run(
     }
     if larp_shader::emit::host_is_amd() {
         println!(
-            "host         AMD (rdna4={}, amd_fast_fp={}, fast_legacy_mul={})",
+            "host         AMD (rdna2={}, rdna4={}, amd_fast_fp={}, fast_legacy_mul={}, no_live_quads={:?}, kills_go_on={:?})",
+            larp_shader::emit::host_is_rdna2(),
             larp_shader::emit::host_is_rdna4(),
-            larp_shader::emit::amd_fast_fp(),
-            larp_shader::emit::fast_legacy_mul_mode()
+            larp_shader::emit::amd_fast_fp_mode().as_str(),
+            larp_shader::emit::fast_legacy_mul_mode(),
+            larp_shader::emit::no_live_quads_key(),
+            larp_shader::emit::kills_go_on_key(),
         );
     }
     let dll = validate.then(Validator::default_path).flatten();
@@ -392,11 +399,39 @@ fn translate_programs(
     checks: &mut Checks,
 ) {
     for p in programs {
-        // A pixel program whose killed lanes go on with their quad and does not translate so:
-        // once more with them leaving at the kill, as `emit::translate` does
-        // (`structure::without_live_quads`).
+        // Honor the host's pixel-shader kill mode (`LiveQuads` on NVIDIA, `WithoutLiveQuads`
+        // on AMD RDNA 2, `KillsGoOn` minus 5 unsafe exclusions on AMD RDNA 3/4), matching
+        // `emit::translate_built`.
+        let ps_mode = if p.stage == HwStage::Ps {
+            u64::from_str_radix(hash, 16)
+                .map(emit::ps_kill_mode_for)
+                .unwrap_or(emit::PsKillMode::LiveQuads)
+        } else {
+            emit::PsKillMode::WithoutLiveQuads
+        };
+        if ps_mode == emit::PsKillMode::WithoutLiveQuads {
+            let mut single = Tally { list: t.list, ..Tally::default() };
+            let emitted = structure::without_live_quads(|| {
+                translate_program(container, hash, &p, example, &mut single, checks)
+            });
+            if emitted
+                && p.stage == HwStage::Ps
+                && larp_shader::spill::build(&p)
+                    .is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+            {
+                single.live_quads_before += 1;
+            }
+            t.merge(single);
+            continue;
+        }
         let mut first = Tally { list: t.list, ..Tally::default() };
-        let emitted = translate_program(container, hash, &p, example, &mut first, checks);
+        let emitted = if ps_mode == emit::PsKillMode::KillsGoOn {
+            emit::with_kills_going_on(|| {
+                translate_program(container, hash, &p, example, &mut first, checks)
+            })
+        } else {
+            translate_program(container, hash, &p, example, &mut first, checks)
+        };
         let quads = || {
             larp_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
         };

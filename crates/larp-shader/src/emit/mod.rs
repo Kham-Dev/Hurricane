@@ -125,9 +125,16 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, fast_legacy_mul_mode, heap_first_lane_enabled, host_float_bits,
-    host_is_amd, host_is_rdna4, host_nvidia, host_uses_wave32, native_fp16_enabled, set_host_amd, set_host_max_wave,
-    set_host_native_fp16, set_host_nvidia, set_host_rdna4,
+    host_is_amd, host_is_rdna2, host_is_rdna4, host_nvidia, host_uses_wave32, native_fp16_enabled, set_host_amd,
+    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 2 card
+/// (RX 6000): Navi 21 (`0x73A0`-`0x73BF`), Navi 22 (`0x73C0`-`0x73DF`), Navi 23
+/// (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`). RDNA 3 begins at `0x7440` (Navi 31).
+pub fn rdna2_device(device: u32) -> bool {
+    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
 
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 4 card
 /// (RX 9000): Navi 48 (RX 9070 XT / 9070 / 9070 GRE, `0x7550`-`0x755F`) and Navi 44
@@ -136,41 +143,125 @@ pub fn rdna4_device(device: u32) -> bool {
     matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
 }
 
-/// `LARP_AMD_FAST_FP` as read: `Some(true)` for `1`, `Some(false)` for `0`, else `None`.
-fn read_amd_fast_fp(value: Option<&str>) -> Option<bool> {
-    match value.map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
+/// Tiered AMD fast-float lowering mode (matching `vodka-rdna v1.4.0`):
+/// - `Off`: strict IEEE float lowering (NVIDIA, Intel, Wine/RADV, or `LARP_AMD_FAST_FP=0`).
+/// - `Safe`: Windows RDNA 2 / RDNA 3 default (`LARP_AMD_FAST_FP=safe`): hardware `FMax`/`FMin`,
+///   `legacyF32ToF16`, `med3` clamp/saturate, `trig_turns`, plus LLVM `0x19`
+///   (`UnsafeAlgebra | nsz | arcp` — stripping `nnan`/`ninf` so `amdxc64.dll` preserves
+///   NaN/Inf guards and avoids black shadow blocks). `fast_legacy_mul` stays `0`.
+/// - `Full`: Windows RDNA 4 default (`LARP_AMD_FAST_FP=1`): same hardware lowering, LLVM
+///   `0x1f` outside strict cones, and finite-guarded `fast_legacy_mul` (`1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmdFastFpMode {
+    Off,
+    Safe,
+    Full,
+}
+
+impl AmdFastFpMode {
+    #[inline]
+    pub fn active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub(crate) fn bitcode_flags(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Safe => Some(0x19),
+            Self::Full => Some(0x1f),
+        }
+    }
+
+    /// Translation-cache key suffix (`None` when off so NVIDIA/Intel caches stay unchanged).
+    #[inline]
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Safe => Some("safe-0x19"),
+            Self::Full => Some("full-0x1f"),
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Safe => "safe-0x19",
+            Self::Full => "full-0x1f",
+        }
     }
 }
 
-/// [`amd_fast_fp`] for a host (`is_amd`, `rdna4`) and `LARP_AMD_FAST_FP` as read.
-fn amd_fast_fp_for(is_amd: bool, rdna4: bool, asked: Option<bool>) -> bool {
-    is_amd && asked.unwrap_or(rdna4)
+/// `LARP_AMD_FAST_FP` as read: `0`/`off`/`false`/`no` -> `Off`, `safe`/`0x19` -> `Safe`,
+/// `1`/`on`/`true`/`yes`/`full`/`0x1f` -> `Full`, else `None`.
+fn read_amd_fast_fp(value: Option<&str>) -> Option<AmdFastFpMode> {
+    let s = value.map(str::trim)?;
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(AmdFastFpMode::Off)
+    } else if s.eq_ignore_ascii_case("safe") || s.eq_ignore_ascii_case("0x19") {
+        Some(AmdFastFpMode::Safe)
+    } else if s.eq_ignore_ascii_case("1")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("yes")
+        || s.eq_ignore_ascii_case("full")
+        || s.eq_ignore_ascii_case("0x1f")
+    {
+        Some(AmdFastFpMode::Full)
+    } else {
+        None
+    }
 }
 
-/// Full fast float math on an AMD host: LLVM `fast` (`0x1f`) flags on f32 arithmetic
-/// outside the strict cones (`bitcode::Module::strict_fp_insts`) and plain IEEE products for
-/// the legacy multiply family ([`fast_legacy_mul_mode`] `2`, unless `LARP_FAST_LEGACY_MUL` is
-/// set). Default on for RDNA 4 (RX 9060 XT / 9070 XT) only: with the strict form, AMD's
-/// RDNA 4 shader compiler leaves dark/blocky tile-sized squares along thin objects against the
-/// sky (power lines, hair, palms) and coloured spots in the cloud reconstruction
-/// (`vodka-rdna` #58 on an RX 9060 XT, confirmed fixed by `LARP_AMD_FAST_FP=1`; and #65,
-/// a `Gather_Classified_0` `c7feccae4e01e454` hang). `LARP_AMD_FAST_FP=1` forces it on any
-/// AMD card, `=0` turns it off. Never on NVIDIA/Intel (their translations are unchanged).
-/// Part of the translation: the shader cache keys on it (`larp-gpu`'s `shader_cache`).
-pub fn amd_fast_fp() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+/// [`amd_fast_fp_mode`] for a host (`is_amd`, `rdna4`, `wine`) and `LARP_AMD_FAST_FP` as read.
+fn amd_fast_fp_mode_for(
+    is_amd: bool,
+    rdna4: bool,
+    wine: bool,
+    asked: Option<AmdFastFpMode>,
+) -> AmdFastFpMode {
+    if !is_amd {
+        return AmdFastFpMode::Off;
+    }
+    if let Some(mode) = asked {
+        return mode;
+    }
+    if wine {
+        // Keep RADV/Wine strict by default (`vodka-rdna` #103: multicolour light blowouts).
+        return AmdFastFpMode::Off;
+    }
+    if rdna4 {
+        AmdFastFpMode::Full
+    } else {
+        AmdFastFpMode::Safe
+    }
+}
+
+/// Effective AMD fast-float lowering mode on this host (always `Off` on NVIDIA/Intel).
+/// Part of the translation: `larp-gpu`'s `shader_cache` and `manifest` key on [`AmdFastFpMode::key`].
+pub fn amd_fast_fp_mode() -> AmdFastFpMode {
+    static ASKED: std::sync::OnceLock<Option<AmdFastFpMode>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| read_amd_fast_fp(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()));
-    let (amd, rdna4) = lower::host_amd_rdna4();
-    amd_fast_fp_for(amd, rdna4, asked)
+    let (amd, _rdna2, rdna4) = lower::host_amd_family();
+    amd_fast_fp_mode_for(amd, rdna4, on_wine(), asked)
+}
+
+/// Whether AMD fast-float lowering (`Safe` or `Full`) is active on this host.
+/// Never true on NVIDIA/Intel.
+pub fn amd_fast_fp() -> bool {
+    amd_fast_fp_mode().active()
 }
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_INDEX_MASK, SLOT_MEMORY, SLOT_SHIFT_BITS, SLOT_SHIFT_MASK, SLOT_SHIFTS,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDE_CBV, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
+    USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
     pack_table_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -607,10 +698,8 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
 /// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
 /// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
 /// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9000 reports
-/// (`vodka-rdna` `e48536bc`). Keeping live quads active on all other pixel programs
-/// (such as `47ec43235084505f`, foliage/sky silhouettes, glass, and lights) avoids
-/// coarse blocky edges and coloured/purple quad-derivative halos (`larp-amd` #632).
-const AMD_UNSAFE_LIVE_QUADS: [u64; 5] = [
+/// (`vodka-rdna` `e48536bc`). Excluded from `LARP_KILLS_GO_ON` on Windows AMD by default.
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
@@ -619,9 +708,13 @@ const AMD_UNSAFE_LIVE_QUADS: [u64; 5] = [
 ];
 
 impl NoLiveQuads {
+    /// On Windows AMD (`host_amd == true`), raw `live_quads` (`isHelperLane` + quad-all-dead
+    /// early branches) hangs `amdxc64.dll` (`larp` #353, #430 — especially RX 6000/RDNA 2 on
+    /// driver `32.0.21045.29003`). `ByHost` therefore disables raw `live_quads` on ALL pixel
+    /// shaders on Windows AMD; RDNA 3 & RDNA 4 use safe [`KillsGoOn`] (`larp` #3535) instead.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && AMD_UNSAFE_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => host_amd,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -630,7 +723,7 @@ impl NoLiveQuads {
 
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "amd-unsafe-5".to_owned()),
+            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -660,20 +753,179 @@ pub fn no_live_quads_key() -> Option<String> {
 }
 
 fn live_quads_host() -> bool {
-    lower::host_is_amd() && !on_wine()
+    let (amd, _, _) = lower::host_amd_family();
+    amd && !on_wine()
+}
+
+/// [from larp #3535 / vodka-rdna] `LARP_KILLS_GO_ON`: among pixel programs where
+/// [`NoLiveQuads`] disables raw `live_quads`, continue killed lanes until export
+/// ([`lower::with_kills_going_on`]) so texture derivatives stay valid at alpha-tested edges
+/// without emitting `isHelperLane`/quad-mask reads that hang `amdxc64.dll`.
+/// Unset: enabled on Windows AMD RDNA 3 & RDNA 4 (minus [`AMD_UNSAFE_KILLS_GO_ON`]),
+/// and OFF on RDNA 2 (RX 6000) where `without_live_quads` is the stable default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KillsGoOn {
+    ByHost,
+    None,
+    All,
+    Named(Vec<u64>),
+}
+
+const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (KillsGoOn::ByHost, Vec::new());
+    }
+    if KILLS_GO_ON_NONE.contains(&word.as_str()) {
+        return (KillsGoOn::None, Vec::new());
+    }
+    if KILLS_GO_ON_ALL.contains(&word.as_str()) {
+        return (KillsGoOn::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if KILLS_GO_ON_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        KillsGoOn::All
+    } else if named.is_empty() || !unread.is_empty() {
+        KillsGoOn::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        KillsGoOn::Named(named)
+    };
+    (asked, unread)
+}
+
+impl KillsGoOn {
+    fn takes(&self, default: bool, hash: u64) -> bool {
+        match self {
+            KillsGoOn::ByHost => default && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
+            KillsGoOn::None => false,
+            KillsGoOn::All => true,
+            KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    fn key(&self, default: bool) -> Option<String> {
+        match self {
+            KillsGoOn::ByHost => default.then(|| "all-except-5".to_owned()),
+            KillsGoOn::None => None,
+            KillsGoOn::All => Some("all".to_owned()),
+            KillsGoOn::Named(named) => {
+                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn kills_go_on_read() -> &'static (KillsGoOn, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(KillsGoOn, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+fn kills_go_on() -> &'static KillsGoOn {
+    &kills_go_on_read().0
+}
+
+fn kills_go_on_default_for(is_amd: bool, rdna2: bool, wine: bool) -> bool {
+    is_amd && !rdna2 && !wine
+}
+
+fn kills_go_on_default() -> bool {
+    let (amd, rdna2, _) = lower::host_amd_family();
+    kills_go_on_default_for(amd, rdna2, on_wine())
+}
+
+fn kills_go_on_takes(asked: &KillsGoOn, host_amd: bool, default: bool, hash: u64) -> bool {
+    host_amd && asked.takes(default, hash)
+}
+
+/// Unreadable entries of `LARP_KILLS_GO_ON`, for startup diagnostics.
+pub fn kills_go_on_unread() -> &'static [String] {
+    &kills_go_on_read().1
+}
+
+/// Effective `LARP_KILLS_GO_ON` key for the translation cache and startup log (`None` on
+/// NVIDIA/Intel, Wine, RDNA 2 default, or when `LARP_NO_LIVE_QUADS=0`).
+pub fn kills_go_on_key() -> Option<String> {
+    let (amd, rdna2, _) = lower::host_amd_family();
+    if !amd || no_live_quads_key().is_none() {
+        return None;
+    }
+    kills_go_on().key(kills_go_on_default_for(amd, rdna2, on_wine()))
+}
+
+/// Effective pixel-shader kill lowering mode chosen by [`translate_built`] for `hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsKillMode {
+    LiveQuads,
+    KillsGoOn,
+    WithoutLiveQuads,
+}
+
+/// Returns which pixel-shader kill lowering mode [`translate_built`] uses for `hash`.
+pub fn ps_kill_mode_for(hash: u64) -> PsKillMode {
+    if no_live_quads().takes(live_quads_host(), hash) {
+        let (amd, _, _) = lower::host_amd_family();
+        if kills_go_on_takes(kills_go_on(), amd, kills_go_on_default(), hash) {
+            PsKillMode::KillsGoOn
+        } else {
+            PsKillMode::WithoutLiveQuads
+        }
+    } else {
+        PsKillMode::LiveQuads
+    }
+}
+
+/// Runs `f` with `kills_go_on` active (`lower::with_kills_going_on`), for offline batch
+/// validation in `apps/larp/src/translate.rs`.
+pub fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_kills_going_on(f)
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
-/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
+/// leaving at the kill ([`structure::without_live_quads`]). When [`NoLiveQuads`] takes the
+/// program (default on all pixel shaders on Windows AMD), raw `live_quads` is never tried:
+/// if [`KillsGoOn`] takes it (default on Windows RDNA 3 & RDNA 4 minus 5 exclusions), lanes
+/// continue past kills to export ([`lower::with_kills_going_on`]); otherwise killed lanes
+/// leave at the kill (`without_live_quads`, the default on RDNA 2 / RX 6000).
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let hash = by_hash::hash(c);
+    if no_live_quads().takes(live_quads_host(), hash) {
+        let (amd, _, _) = lower::host_amd_family();
+        if kills_go_on_takes(kills_go_on(), amd, kills_go_on_default(), hash)
+            && !structure::live_quad_sources(p).is_empty()
+        {
+            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, native, p))
+                }
+                r => r,
+            };
+        }
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -1665,76 +1917,98 @@ mod w32_switch_tests {
     }
 
     #[test]
-    fn no_live_quads_amd_default_excludes_only_known_unsafe_pixel_shaders() {
-        assert!(AMD_UNSAFE_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]));
-        let (by_host, unread) = read_no_live_quads(None);
-        assert_eq!(by_host, NoLiveQuads::ByHost);
+    fn no_live_quads_and_kills_go_on_amd_defaults() {
+        assert!(AMD_UNSAFE_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]));
+        let (nlq, unread) = read_no_live_quads(None);
+        assert_eq!(nlq, NoLiveQuads::ByHost);
         assert!(unread.is_empty());
         // On NVIDIA (host_amd=false): never disables live quads.
-        for &h in &AMD_UNSAFE_LIVE_QUADS {
-            assert!(!by_host.takes(false, h));
+        assert!(!nlq.takes(false, 0x47ec_4323_5084_505f));
+        assert_eq!(nlq.key(false), None);
+        // On Windows AMD (host_amd=true): disables raw live_quads on ALL pixel shaders.
+        assert!(nlq.takes(true, 0x47ec_4323_5084_505f));
+        assert!(nlq.takes(true, AMD_UNSAFE_KILLS_GO_ON[0]));
+        assert_eq!(nlq.key(true).as_deref(), Some("all"));
+
+        // RDNA 2 detection: RX 6000 Navi 21-24 only.
+        assert!(rdna2_device(0x73bf) && rdna2_device(0x73df) && rdna2_device(0x743f));
+        assert!(!rdna2_device(0x744c) && !rdna2_device(0x7550) && !rdna2_device(0x2684));
+
+        // KillsGoOn default: OFF on RDNA 2 / NVIDIA / Wine, ON minus 5 unsafe on Windows RDNA 3/4.
+        let (kgo, kgo_unread) = read_kills_go_on(None);
+        assert_eq!(kgo, KillsGoOn::ByHost);
+        assert!(kgo_unread.is_empty());
+        assert!(!kills_go_on_default_for(true, true, false)); // RDNA 2 off
+        assert!(kills_go_on_default_for(true, false, false)); // RDNA 3/4 on
+        assert!(!kills_go_on_default_for(true, false, true)); // Wine off
+        assert!(!kills_go_on_default_for(false, false, false)); // NVIDIA off
+
+        for &h in &AMD_UNSAFE_KILLS_GO_ON {
+            assert!(!kills_go_on_takes(&kgo, true, true, h), "{h:016x} must stay excluded");
         }
-        assert_eq!(by_host.key(false), None);
-        // On Windows AMD (host_amd=true): disables ONLY the 5 known device-removing shaders;
-        // safe pixel shaders like 47ec43235084505f keep live quads enabled.
-        for &h in &AMD_UNSAFE_LIVE_QUADS {
-            assert!(by_host.takes(true, h), "{h:016x} must be excluded on AMD");
-        }
-        assert!(!by_host.takes(true, 0x47ec_4323_5084_505f));
-        assert!(!by_host.takes(true, 0x3989_71d1_222d_8f95));
-        assert_eq!(by_host.key(true).as_deref(), Some("amd-unsafe-5"));
-        // Explicit override "all" / "0" still works identically.
-        let (all, _) = read_no_live_quads(Some("all"));
-        assert!(all.takes(true, 0x47ec_4323_5084_505f));
-        let (none, _) = read_no_live_quads(Some("0"));
-        assert!(!none.takes(true, AMD_UNSAFE_LIVE_QUADS[0]));
+        assert!(kills_go_on_takes(&kgo, true, true, 0x47ec_4323_5084_505f));
+        assert!(!kills_go_on_takes(&kgo, true, false, 0x47ec_4323_5084_505f));
+        assert_eq!(kgo.key(true).as_deref(), Some("all-except-5"));
+        assert_eq!(kgo.key(false), None);
+
+        let (kgo_all, _) = read_kills_go_on(Some("all"));
+        assert!(kills_go_on_takes(&kgo_all, true, false, AMD_UNSAFE_KILLS_GO_ON[0]));
+        assert_eq!(kgo_all.key(false).as_deref(), Some("all"));
+        let (kgo_none, _) = read_kills_go_on(Some("0"));
+        assert!(!kills_go_on_takes(&kgo_none, true, true, 0x47ec_4323_5084_505f));
     }
 
     #[test]
-    fn amd_fast_fp_defaults_on_rdna4_only_and_never_off_amd() {
-        // RX 9060 XT (0x7590), RX 9070 XT (0x7550) are RDNA 4; RX 7900 XTX (0x744c),
-        // RX 6800 XT (0x73bf) are not.
+    fn amd_fast_fp_tiered_defaults_and_never_on_nvidia() {
         assert!(rdna4_device(0x7590) && rdna4_device(0x7550) && rdna4_device(0x759f));
         assert!(!rdna4_device(0x744c) && !rdna4_device(0x73bf) && !rdna4_device(0x2684));
-        assert_eq!(read_amd_fast_fp(Some(" 1 ")), Some(true));
-        assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
-        assert_eq!(read_amd_fast_fp(Some("yes")), None);
+        assert_eq!(read_amd_fast_fp(Some(" 1 ")), Some(AmdFastFpMode::Full));
+        assert_eq!(read_amd_fast_fp(Some("safe")), Some(AmdFastFpMode::Safe));
+        assert_eq!(read_amd_fast_fp(Some("0")), Some(AmdFastFpMode::Off));
+        assert_eq!(read_amd_fast_fp(Some("invalid")), None);
         assert_eq!(read_amd_fast_fp(None), None);
-        // Unset: on for RDNA 4 only.
-        assert!(amd_fast_fp_for(true, true, None));
-        assert!(!amd_fast_fp_for(true, false, None));
-        // Switch: forces either way on AMD...
-        assert!(amd_fast_fp_for(true, false, Some(true)));
-        assert!(!amd_fast_fp_for(true, true, Some(false)));
-        // ...and never turns it on for NVIDIA/Intel.
-        assert!(!amd_fast_fp_for(false, false, Some(true)));
-        assert!(!amd_fast_fp_for(false, true, None));
-        // Not a cache-keyed env name (its effective value is keyed instead), so the
-        // keys of hosts without it stay unchanged.
+        // Unset on Windows AMD: Safe (0x19) on RDNA 2/3, Full (0x1f) on RDNA 4, Off on Wine.
+        assert_eq!(amd_fast_fp_mode_for(true, true, false, None), AmdFastFpMode::Full);
+        assert_eq!(amd_fast_fp_mode_for(true, false, false, None), AmdFastFpMode::Safe);
+        assert_eq!(amd_fast_fp_mode_for(true, false, true, None), AmdFastFpMode::Off);
+        // Explicit override works on AMD...
+        assert_eq!(amd_fast_fp_mode_for(true, false, false, Some(AmdFastFpMode::Full)), AmdFastFpMode::Full);
+        assert_eq!(amd_fast_fp_mode_for(true, true, false, Some(AmdFastFpMode::Off)), AmdFastFpMode::Off);
+        assert_eq!(amd_fast_fp_mode_for(true, true, false, Some(AmdFastFpMode::Safe)), AmdFastFpMode::Safe);
+        // ...and NEVER activates on NVIDIA/Intel.
+        assert_eq!(amd_fast_fp_mode_for(false, false, false, Some(AmdFastFpMode::Full)), AmdFastFpMode::Off);
+        assert_eq!(amd_fast_fp_mode_for(false, true, false, None), AmdFastFpMode::Off);
         assert!(!crate::SWITCHES.contains(&"LARP_AMD_FAST_FP"));
+        assert!(!crate::SWITCHES.contains(&"LARP_KILLS_GO_ON"));
     }
 
     #[test]
-    fn rdna4_fast_fp_picks_full_fast_legacy_mul_when_unset() {
-        struct Reset(Option<(bool, bool)>);
+    fn amd_fast_fp_picks_guarded_fast_legacy_mul_on_rdna4_only() {
+        struct Reset(Option<(bool, bool, bool)>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                lower::TEST_HOST_AMD_RDNA4.set(self.0);
+                lower::TEST_HOST_AMD_FAMILY.set(self.0);
             }
         }
-        let _guard = Reset(lower::TEST_HOST_AMD_RDNA4.get());
-        // (The test process leaves LARP_AMD_FAST_FP / LARP_FAST_LEGACY_MUL unset.)
+        let _guard = Reset(lower::TEST_HOST_AMD_FAMILY.get());
         if std::env::var_os("LARP_AMD_FAST_FP").is_some() || std::env::var_os("LARP_FAST_LEGACY_MUL").is_some() {
             return;
         }
-        lower::TEST_HOST_AMD_RDNA4.set(Some((true, true)));
-        assert!(amd_fast_fp());
-        assert_eq!(fast_legacy_mul_mode(), 2);
-        lower::TEST_HOST_AMD_RDNA4.set(Some((true, false)));
-        assert!(!amd_fast_fp());
-        assert_eq!(fast_legacy_mul_mode(), 0);
-        lower::TEST_HOST_AMD_RDNA4.set(Some((false, false)));
-        assert!(!amd_fast_fp());
+        // RDNA 4 (Windows): Full 0x1f + smart finite-guarded fast_legacy_mul = 1
+        lower::TEST_HOST_AMD_FAMILY.set(Some((true, false, true)));
+        if !on_wine() {
+            assert_eq!(amd_fast_fp_mode(), AmdFastFpMode::Full);
+            assert_eq!(fast_legacy_mul_mode(), 1);
+        }
+        // RDNA 2 / RDNA 3 (Windows): Safe 0x19 + exact fast_legacy_mul = 0
+        lower::TEST_HOST_AMD_FAMILY.set(Some((true, true, false)));
+        if !on_wine() {
+            assert_eq!(amd_fast_fp_mode(), AmdFastFpMode::Safe);
+            assert_eq!(fast_legacy_mul_mode(), 0);
+        }
+        // NVIDIA: Off + exact fast_legacy_mul = 0
+        lower::TEST_HOST_AMD_FAMILY.set(Some((false, false, false)));
+        assert_eq!(amd_fast_fp_mode(), AmdFastFpMode::Off);
         assert_eq!(fast_legacy_mul_mode(), 0);
     }
 }

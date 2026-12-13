@@ -297,12 +297,12 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
-    /// LLVM `fast` (`0x1f`) flags on f32 `fadd`/`fsub`/`fmul`/`fdiv` outside
-    /// [`Self::strict_fp_insts`] ([`super::amd_fast_fp`]): set only by
-    /// `Shader::finish`, read only by [`Self::write`].
-    fast_fp: bool,
+    /// LLVM fast-math flags (`0` off, `0x19` safe without `nnan`/`ninf`, `0x1f` full)
+    /// on f32 `fadd`/`fsub`/`fmul`/`fdiv` outside [`Self::strict_fp_insts`]
+    /// ([`super::amd_fast_fp_mode`]): set only by `Shader::finish`, read only by [`Self::write`].
+    fast_fp_flags: u64,
     /// Output signature ids whose backward cone stays IEEE-exact under
-    /// [`Self::fast_fp`] (`SV_Position`, clip/cull distances, `SV_Depth*`).
+    /// [`Self::fast_fp_flags`] (`SV_Position`, clip/cull distances, `SV_Depth*`).
     strict_outputs: Vec<u32>,
 }
 
@@ -310,8 +310,16 @@ impl Module {
     /// Emits LLVM `fast` (`0x1f`: `UnsafeAlgebra | nnan | ninf | nsz | arcp`)
     /// on f32 binary arithmetic outside [`Self::strict_fp_insts`]. Only the
     /// written flags change: no instruction is added, removed or reordered.
+    #[cfg(test)]
     pub fn set_fast_fp(&mut self, on: bool) {
-        self.fast_fp = on;
+        self.fast_fp_flags = if on { FAST_MATH_FLAGS } else { 0 };
+    }
+
+    /// Emits explicit LLVM 3.7 fast-math flags (`0` off, `0x19` NaN/Inf-safe
+    /// `UnsafeAlgebra | nsz | arcp`, `0x1f` full `fast`) on f32 binary
+    /// arithmetic outside [`Self::strict_fp_insts`].
+    pub fn set_fast_fp_flags(&mut self, flags: u64) {
+        self.fast_fp_flags = flags;
     }
 
     /// Output signature ids whose backward dataflow cone gets no fast flags.
@@ -1453,7 +1461,7 @@ impl Module {
         }
         w.exit();
 
-        let strict_fp = if self.fast_fp { self.strict_fp_insts() } else { Vec::new() };
+        let strict_fp = if self.fast_fp_flags != 0 { self.strict_fp_insts() } else { Vec::new() };
 
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
@@ -1470,13 +1478,13 @@ impl Module {
                     Op::Bin(op, a, b) => {
                         // `fsub -0.0, x` / `fsub 0.0, x` (a sign flip) keeps its exact bits.
                         let negation = *op == Bin::Sub && self.float_k(*a).is_some_and(|k| k == 0.0);
-                        if self.fast_fp
+                        if self.fast_fp_flags != 0
                             && !strict_fp[i as usize]
                             && !negation
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                         {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, FAST_MATH_FLAGS]);
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_fp_flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }
@@ -1545,6 +1553,7 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 /// LLVM 3.7 `FastMathFlags` of a binary op record: `UnsafeAlgebra` (1) | `NoNaNs` (2) |
 /// `NoInfs` (4) | `NoSignedZeros` (8) | `AllowReciprocal` (16).
+#[cfg(test)]
 const FAST_MATH_FLAGS: u64 = 0x1f;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;

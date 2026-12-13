@@ -91,6 +91,40 @@ const RETIRED_GRAPHICS: [&str; 19] = [
     "e732a8b4bea4c0dd.vertex",
 ];
 
+/// Hurricane-only NVIDIA-authored `[WaveSize(32)]` compute replacements that are absent from
+/// both `larpcity/larp`, `vodka-rdna`, and `larp-amd`. Several write packed `RGB9E5` / bitmask
+/// integers via `asfloat(...)` into `RWTexture2D<float4>` or force Wave32 across 3D volumetric
+/// clouds/fluid and GI passes. Skipped automatically on AMD hosts so AMD runs the verified
+/// translator output (NVIDIA keeps all 7 active). Opt back in on AMD with `LARP_AMD_EXTRA_REPLACE=1`.
+const AMD_SKIP_NVIDIA_COMPUTE: [&str; 7] = [
+    "0908c3a85098c08c", // CS_CloudDensityField (WaveSize 32)
+    "2dc364df5d3278b8", // Screen-Space Radiance Probe GI (asfloat(pack_rgb9e5) -> RWTexture2D<float4>)
+    "34fb51b8a0312e82", // Temporal GI diffuse/specular/translucent (asfloat(pack_rgb9e5) -> RWTexture2D<float4>)
+    "940c2635dc1312f4", // SSS/translucent GI (asfloat(pack_rgb9e5) -> RWTexture2D<float4>)
+    "a25ed0e3d4d521ba", // CS_ProjectionIteration 3D fluid/volumetric (WaveSize 32)
+    "b1317a69b11072be", // 256-bucket radix histogram (RWBuffer<float4>)
+    "f0c91b4d2578f5bf", // CS_GenerateMaterialMasks (WaveSize 32, asfloat -> RWTexture2D<float4>)
+];
+
+fn amd_extra_replace_opt_in() -> bool {
+    static OPT_IN: OnceLock<bool> = OnceLock::new();
+    *OPT_IN.get_or_init(|| {
+        std::env::var("LARP_AMD_EXTRA_REPLACE").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+/// Whether this run skips [`AMD_SKIP_NVIDIA_COMPUTE`] on AMD hosts (always `false` on NVIDIA).
+pub(crate) fn amd_skip_nvidia_compute_enabled() -> bool {
+    larp_shader::emit::host_is_amd() && !amd_extra_replace_opt_in()
+}
+
+fn amd_skips_replacement(hash: &str, stage: &str) -> bool {
+    stage == "compute" && amd_skip_nvidia_compute_enabled() && AMD_SKIP_NVIDIA_COMPUTE.contains(&hash)
+}
+
 /// Whether `name` (file name with `.dxil`, `.views`, or `.interface` suffix)
 /// belongs to [`RETIRED_GRAPHICS`].
 fn is_retired(name: &str) -> bool {
@@ -243,6 +277,9 @@ pub(crate) fn identity() -> [u8; 32] {
         Some(Ok(_)) => {
             hash.update(b"read");
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            if amd_skip_nvidia_compute_enabled() {
+                hash.update(b"amd-skip-nvidia-compute-7");
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -1053,6 +1090,17 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if amd_skips_replacement(hash, stage) {
+        static HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !HB.swap(true, Relaxed) {
+            tracing::info!(
+                count = AMD_SKIP_NVIDIA_COMPUTE.len(),
+                "shader replacements (v87): skipping NVIDIA-only Wave32 compute replacements on AMD host (set LARP_AMD_EXTRA_REPLACE=1 to opt in)"
+            );
+        }
+        tracing::info!(hash, stage, "shader replacement skipped on AMD host (using translated DXIL)");
+        return None;
+    }
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
@@ -1584,5 +1632,18 @@ mod env_tests {
 
         let _ = std::fs::remove_dir_all(&dir_clean);
         let _ = std::fs::remove_dir_all(&dir_stale);
+    }
+
+    #[test]
+    fn amd_skip_nvidia_compute_list_has_exact_7_non_upstream_hashes() {
+        use super::AMD_SKIP_NVIDIA_COMPUTE;
+        assert_eq!(AMD_SKIP_NVIDIA_COMPUTE.len(), 7);
+        for h in AMD_SKIP_NVIDIA_COMPUTE {
+            assert!(super::ReplacementHash::parse(h).is_some(), "{h} must be valid 16-hex hash");
+        }
+        // Upstream AMD-validated replacements must never be skipped.
+        assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"191ecaed66eea3b1"));
+        assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"eae3498e6553afa8"));
+        assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"0aa7934094794dbf"));
     }
 }
