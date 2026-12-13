@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 78 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 79 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, and readable settings that respect both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v78`
+## What's Inside `Hurricane-v79`
 
 ### 1. Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -52,7 +52,11 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v78`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v79`)
+- **Fresh Zero-Mismatch PGO Build & Landing Screen Polish (`v79`):**
+  - **Fresh Real-Gameplay PGO Profile (`x86-64-v3`):** Re-profiled from scratch on `v79` across live driving, combat, explosions, World Map, and `F10` sessions — reclaiming all `366` previously hash-mismatched `larp-gpu` functions for lower CPU frame-prep time and tighter `1%` / `0.1%` lows.
+  - **Cleaner Landing Screen Prompt (`xuser.rs`):** Renamed the offline local landing prompt from `PLAYER` to **`PLAY`** (`XUserGetGamertag`) while keeping `XUID` (`0009000000000001`) and all save paths 100% untouched.
+  - **Automatic Game Folder Detection (`Hurricane.exe`):** Automatically locates `game_scarlett_master.exe` on startup, `RE-SCAN PC`, and parent-folder `BROWSE` picks.
 - **Native `PC SETUP` System Health-Check Tab & Update-Ready Patch Notes (`v78`):**
   - **Built-In `PC SETUP` Diagnostics Tab (`Hurricane.exe`):** Live, vendor-adaptive system health checks with color-coded `OK` / `WARN` / `FIX` pills, a live tab status dot, and 1-click fixes — inspects GPU driver version (NVIDIA GeForce / AMD Adrenalin / Intel), Windows Pagefile mode & commit headroom, NVIDIA Shader Cache Profile (or AMD FSR + `amdxc64.dll` Anti-Lag 2 readiness on AMD — zero NVIDIA clutter), Hardware-Accelerated GPU Scheduling (HAGS), Game Files, Hurricane Shader Replacements (flags stale `shader-replace.defines` or foreign packs), running Controller Remappers (`DS4Windows`, `reWASD`, `JoyToKey`, `x360ce`, `BetterJoy`, `DSX`, etc.), and RAM / free disk space / core DLLs, plus a **`RE-SCAN PC`** button.
   - **Automatic Update-Ready Patch-Notes Dialog:** Pops up scrollable GitHub release notes with **`UPDATE NOW`** / **`GITHUB`** / **`LATER`** actions whenever a newer release is available.
@@ -88,7 +92,7 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
   - **Intel `clzero` Fast-Path (`#4991`):** Queries `QueryWorkingSetEx` before `VirtualQuery` in `writable_end` to cut emulated `clzero` loop overhead on Intel CPUs.
   - **AMD `0x887A0006` Cold-Start RT Crash & FFX Safety Guards:** Drops ray-query dispatches targeting unbuilt TLAS blocks instead of binding an empty TLAS (`SousaTrashBin/larp` `747eec1`), and guards FidelityFX Frame Gen against lost devices & mismatched frame sizes (`vodka-rdna` `1d23ea2e`).
   - **Native First-Person (`F7`) Overhaul (`#2767`):** Uses native `view_state` transitions, unlocks the native 1P/3P prompt, and eliminates redundant 1P transition blinks while preserving cutscenes & wardrobe cameras.
-- **Measured PGO-Optimized `x86-64-v3` Release (`110.8B` execution-count profile across `38,618` functions):**
+- **Measured PGO-Optimized `x86-64-v3` Release (`187.2B` execution-count profile across `39,357` functions, freshly captured on `v79`):**
   - `1.3 – 3.2 ms` CPU frame prep even at **`10,000 – 13,951 draws/frame`** (`0` dropped frames, `1.6 – 2.7 ms` median frame-to-frame delta).
 - **CPU / D3D12 Translation Pipeline:**
   - Latency-aware deferred command-list coalescing (`192w` early close, scoped critical-path `wait_with_help`, 8 P-core defer workers, upload-list merging).
@@ -104,7 +108,7 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 
 ## Quick Start (Portable Release)
 
-1. Download **`Hurricane-v78-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v79-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
 2. Double-click **`Hurricane.exe`**.
 3. On the **PLAY** tab, select your unpacked game directory (`game_scarlett_master.exe` folder).
 4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).
@@ -128,7 +132,7 @@ cargo test -p larp-gpu --lib overlay::
 cargo test -p larp-hle --lib settings::
 
 # 2. Build the native Hurricane launcher (embeds Flower-in-a-Hurricane icon + VERSIONINFO)
-$env:LARP_BUILD = "Hurricane-v78"
+$env:LARP_BUILD = "Hurricane-v79"
 $env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"
 cargo build --release -p hurricane-launcher
 
