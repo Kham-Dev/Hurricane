@@ -54,7 +54,7 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
@@ -146,25 +146,68 @@ const PUSHED: usize = 1;
 const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
-/// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// views (must be 0: `crate::texevents::freed_held` and [`waits`] keep them
+/// until [`send`]), and of buffer views (expected 0: [`waits`] keeps freed
+/// buffer slots intact while in-flight lists may still read them, PR #2187).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// The slots in [`QUEUE`], by their record's address, so host descriptor
+/// mirroring keeps showing a freed slot's view (including buffer views) until
+/// [`send`] finishes waiting for in-flight GPU submissions (PR #2187).
+static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Runtime telemetry counters for premature descriptor nulls prevented by
+/// [`waits`] (PR #2187).
+static HELD_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static HELD_SAVED_MADE: AtomicU64 = AtomicU64::new(0);
+static HELD_SAVED_BUF: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether the `desc_view_pool_free` detour is installed and holding freed
+/// view slots back until in-flight GPU work finishes (PR #2187).
+#[inline]
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its push
+/// back to the title's pool (PR #2187).
+#[inline]
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+}
+
+/// Records that `HostHeap::make_from` preserved a freed slot's live host
+/// descriptor while it was still waiting in `slotfree` (PR #2187).
+#[inline]
+pub(crate) fn note_held_saved(was_made: bool, is_buffer: bool) {
+    let total = HELD_SAVED_TOTAL.fetch_add(1, Relaxed) + 1;
+    let made = if was_made {
+        HELD_SAVED_MADE.fetch_add(1, Relaxed) + 1
+    } else {
+        HELD_SAVED_MADE.load(Relaxed)
+    };
+    let buf = if is_buffer {
+        HELD_SAVED_BUF.fetch_add(1, Relaxed) + 1
+    } else {
+        HELD_SAVED_BUF.load(Relaxed)
+    };
+    if total == 1 || (total >= 64 && total.is_power_of_two()) {
+        tracing::info!(
+            total,
+            live_descriptors_saved = made,
+            buffer_slots_saved = buf,
+            waiting = WAITING_COUNT.load(Relaxed),
+            "slotfree (PR #2187): kept freed buffer/non-registry view slots intact while GPU work was in flight"
+        );
+    }
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -177,6 +220,18 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Register in WAITING before clearing the record's tag word so a concurrent
+    // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
+    // and preserves the live host descriptor until in-flight GPU work finishes
+    // (PR #2187). Ordered via `crate::descriptor::writing(slot)`'s stripe.
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot)
+    {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -188,8 +243,6 @@ pub fn defer(slot: u64) {
     }
     let _ = crate::tablefill::written(slot, 32);
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,10 +306,15 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let mut removed = 0usize;
         for &slot in &ready {
-            w.remove(&slot);
+            if w.remove(&slot) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            WAITING_COUNT.fetch_sub(removed, Release);
         }
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
@@ -488,6 +546,27 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn waiting_fast_path_tracks_insert_and_removal() {
+        let slot = 0xDEAD_BEEF_1234_0000u64;
+        assert!(!waits(slot));
+        if WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(slot)
+        {
+            WAITING_COUNT.fetch_add(1, Release);
+        }
+        assert!(waits(slot));
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && w.remove(&slot)
+        {
+            WAITING_COUNT.fetch_sub(1, Release);
+        }
+        assert!(!waits(slot));
     }
 
     #[test]
