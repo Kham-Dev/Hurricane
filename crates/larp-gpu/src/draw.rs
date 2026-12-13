@@ -3115,7 +3115,7 @@ unsafe fn defer_rect_read(
                     crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len).then_some(())
                 })?;
                 // Expansion only needs the snapshot, so release can proceed now.
-                crate::primitive::expand_rects(&src[..len], dst, stride, &elements);
+                crate::primitive::expand_rects(&src[..len], dst, stride, elements.iter().copied());
                 Some(())
             });
             if copied.is_none() {
@@ -3126,7 +3126,7 @@ unsafe fn defer_rect_read(
         }
         // SAFETY: the caller checked the title buffer and its mapping is held.
         let src = unsafe { std::slice::from_raw_parts(from as *const u8, len) };
-        crate::primitive::expand_rects(src, dst, stride, &elements);
+        crate::primitive::expand_rects(src, dst, stride, elements.iter().copied());
     });
     true
 }
@@ -8995,6 +8995,10 @@ impl State {
             let Some((gpu, to)) = list.scratch(scratch_len) else {
                 return false;
             };
+            let elements: Vec<(u32, u32)> = p.inputs[usize::from(start)..usize::from(end)]
+                .iter()
+                .map(|e| (e.offset, e.format))
+                .collect();
             // SAFETY: the list owns the scratch allocation for all submissions.
             if !unsafe { defer_rect_read(list, from, vertex_len, to as usize, stride as usize, elements) } {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
