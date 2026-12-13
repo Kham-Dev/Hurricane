@@ -5660,22 +5660,85 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A committed buffer of `bytes` zeros in `pool`, named `what`: what nothing writes
+/// and a shader reads in place of a view the title did not give. Its GPU
+/// address and the buffer, or `None` if it could not be made.
+fn zeros_of(
+    bytes: u64,
+    pool: crate::hostmem::Pool,
+    what: &'static str,
+) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || what.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// The value of `cell`, which `make` makes at the first ask that succeeds. A failed make (a
+/// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
+/// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
+/// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
+/// A buffer of zeros of 64 KiB, that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and the most a constant buffer view
+/// can reach. Made at the first ask that can ([`kept_once`]). Its GPU
+/// address, or `None` if this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(
+            NULL_PAGE,
+            crate::hostmem::Pool::Copies,
+            "zeros for views at a null address",
+        )
+    })
+    .map(|z| z.1)
+}
+
+/// The bytes of a table the shaders index by a view heap slot
+/// (`larp_shader::emit::SLOT_STRIDES`, `SLOT_SHIFTS`): a dword for each of
+/// the [`larp_shader::emit::SLOT_STRIDES_COUNT`] slots a shader can name.
+const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros that nothing writes, made at the first ask that can
+/// ([`kept_once`]):
+/// what a shader that picks buffers by view heap slot reads when no view
+/// heap is bound, for the stride and the shift of every slot it can name
+/// (a root view has no size, so a shorter buffer is read past its end).
+/// Its GPU address, or `None` if this ask could not make it.
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(
+            HEAP_TABLE_BYTES,
+            crate::hostmem::Pool::Bind,
+            "zeros for the tables of a view heap that is not set",
+        )
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -6563,6 +6626,144 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
+    /// is kept, and no later ask makes again.
+    #[test]
+    fn a_failed_make_is_retried_next_frame_and_a_made_value_is_kept() {
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let mut makes = 0;
+        let mut ask = |frame: u64, value: Option<u32>| {
+            kept_once(&cell, &failed, frame, || {
+                makes += 1;
+                value
+            })
+            .copied()
+        };
+        assert_eq!(ask(5, None), None);
+        // The same frame: not made again, even where it would succeed.
+        assert_eq!(ask(5, Some(7)), None);
+        // The next: made again, and it fails again.
+        assert_eq!(ask(6, None), None);
+        assert_eq!(ask(6, Some(7)), None);
+        // A later frame: made, kept.
+        assert_eq!(ask(8, Some(7)), Some(7));
+        // Kept: a later ask, whatever it would give, in any frame, does not make.
+        assert_eq!(ask(8, Some(9)), Some(7));
+        assert_eq!(ask(9, None), Some(7));
+        assert_eq!(makes, 3);
+        // Frame 0 is a frame like any other.
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        assert_eq!(kept_once(&cell, &failed, 0, || None::<u32>), None);
+        assert_eq!(kept_once(&cell, &failed, 0, || Some(1)), None);
+        assert_eq!(kept_once(&cell, &failed, 1, || Some(1)), Some(&1));
+    }
+
+    /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT - 1`
+    /// and reads that dword of each table through a root view, which has no
+    /// size: the buffer of zeros standing for a table holds the dword of
+    /// every index it can name, which the 64 KiB buffer of zeros does not.
+    #[test]
+    fn the_zeros_of_a_heap_table_hold_every_index_a_shader_can_name() {
+        let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        assert!((last + 1) * 4 <= HEAP_TABLE_BYTES);
+        assert!(HEAP_TABLE_BYTES > NULL_PAGE);
+    }
+
+    /// A placed copy with no first upload is never the answer: the zeroed
+    /// copy stands for it, or nothing does, and it is let go in both cases.
+    #[test]
+    fn an_unfilled_placed_copy_is_never_stored() {
+        // What happened, in order: the placed copy goes before the zeroed
+        // one is asked for.
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = |made: Option<&'static str>| {
+            did.borrow_mut().push("zeroed asked for");
+            made
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("placed", true, || make(Some("zeroed")), let_go);
+        assert_eq!(stored, Some("zeroed"));
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+        did.borrow_mut().clear();
+        let stored = in_place_of_unfilled("placed", true, || make(None), let_go);
+        assert_eq!(stored, None, "no committed buffer: no copy, not the placed one");
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+    }
+
+    /// What an upload leaves of a copy: the tail past the object's bytes,
+    /// none where the object fills its buffer or (never made so) is longer.
+    #[test]
+    fn the_unfilled_tail_is_the_buffer_past_the_upload() {
+        assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
+        assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
+        assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);
+        assert_eq!(unfilled_tail(1 << 16, (1 << 16) + 1), 0);
+    }
+
+    /// A copy made zeroed (committed, or packed) with no first upload stays
+    /// the answer, as before the placed copies: it is not let go and no
+    /// second buffer is asked for, where memory is short already.
+    #[test]
+    fn an_unfilled_zeroed_copy_is_kept_and_nothing_else_is_made() {
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = || {
+            did.borrow_mut().push("zeroed asked for");
+            None
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("committed", false, make, let_go);
+        assert_eq!(stored, Some("committed"));
+        assert!(did.borrow().is_empty(), "nothing let go, nothing made: {:?}", did.borrow());
+    }
+
+    /// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
+    /// fits a piece is placed and nothing is committed for it; only a copy
+    /// past the largest piece (32 MiB) falls to the committed buffer.
+    /// Skipped without a D3D12 device.
+    #[test]
+    fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
+        let _card_pool = crate::heaps::CARD_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        for size in [1u64 << 16, 3 << 16, 32 << 20] {
+            let mut committed = false;
+            let buffer = uploaded_buffer(&device, size, false, || {
+                committed = true;
+                None
+            });
+            let (buffer, made_zeroed) = buffer.expect("a placed copy");
+            assert!(!committed, "a copy of {size} bytes is placed, not committed");
+            assert!(!made_zeroed, "a piece is not made zeroed");
+            // SAFETY: a live buffer.
+            assert_eq!(unsafe { buffer.GetDesc() }.Width, size);
+            // The copy with no first upload: the committed, zeroed buffer,
+            // and no piece is taken for it.
+            let mut committed = false;
+            let none = uploaded_buffer(&device, size, true, || {
+                committed = true;
+                None
+            });
+            assert!(committed && none.is_none(), "a copy of {size} bytes that must be zeroed is the committed one");
+        }
+        let mut committed = false;
+        let none = uploaded_buffer(&device, (32 << 20) + (1 << 16), false, || {
+            committed = true;
+            None
+        });
+        assert!(committed && none.is_none(), "past the largest piece the copy is the committed one");
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
