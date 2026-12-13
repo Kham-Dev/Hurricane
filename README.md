@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v82-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v82)
+[![Build](https://img.shields.io/badge/release-Hurricane--v83-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v83)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 82 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 83 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v82`
+## What's Inside `Hurricane-v83`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,11 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v82`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v83`)
+- **AMD Cloud, Sky & Volumetric Shader Accuracy Pack (`v83`):**
+  - **2×2 Quad Thread Mapping & Divergent Active-Pair Gradient Guard (`CS_ApplyCombinedDeferred` `57724872`, Heat Haze `731a3917` & 2D Compute `image_sample*`):** Fixes linear `(f%8, f/8)` compute thread ordering (which previously computed `ddy = 2 × ddx`) into exact 2×2 quad layout `(qx<<1 | (f&1), qy<<1 | ((f>>1)&1))` and guards divergent `sampleGrad` lane reads with `waveActiveBallot(true)` active-pair fallbacks so inactive AMD RDNA lanes (`ds_bpermute_b32 -> 0.0`) cannot blow out cloud-edge/fog gradients into blocky violet/purple artifacts.
+  - **Targeted AMD `NoLiveQuads` Allowlist (5 Known Unsafe Shaders Instead of Global Disable):** Restores `quadReadLaneAt` / whole-quad pixel derivatives across ~3,400 alpha-tested & sky pixel shaders (including `47ec43235084505f`) on Windows AMD while still excluding the 5 verified `amdxc64.dll`-crashing hashes.
+  - **`[WaveSize(32)]` Volumetric Replacements & `amdxc64` Negated-Branch Elimination:** Pins the 4 volumetric compute replacements (`13698681`, `6871d6e4`, `926c46ba`, `a10179ab`) to `[WaveSize(32)]` (keeping exact integer f16 rounding), folds `br (xor c, true)` into swapped branch targets across all emitted DXIL, keeps `nonuniform` heap handles intact on AMD Wave64 (`!host_is_amd()` in `split_join`), aligns the 3 sun-shadow tile list replacements (`191ecaed`, `b8f3f797`, `eae3498e`) to `RWBuffer<uint>`, preserves heap index kinds across `FOLD`, applies cube `_cl` least-mip clamps, and adds `Rule::WaveWide` for `26206188` & `eb9a057a`. Affected shader caches rebuild automatically on update.
 - **Zero-Config Native PC Controls, Hold-LMB Mouse Flight & Instant Controller Auto-Handoff (`v82`):**
   - **Natively ON Out of the Box (Zero Launcher Toggles Required):** Keyboard driving (`W/S` gas & brake, `A/D` steer, `Space` handbrake on land, `Space` jump on boats), progressive smooth keyboard steering (`120 ms` ramp), `auto` vehicle camera free-look (1.5 s hold after mouse move), and Classic PC aircraft flight keys (`W/S` throttle, `A/D` yaw, `Num8/5` or `I/K` pitch, `Num4/6` or `J/L` roll, `Space` fire, `G` gear) are all natively enabled by default in the engine — with zero launcher toggles needed.
   - **Native Hold-LMB Mouse Flight (Pilot Seat):** While flying planes or helicopters on PC, hold **Left Mouse Button** and move the mouse to steer pitch & roll smoothly (without jamming throttle), then release LMB to immediately orbit the camera freely — works simultaneously alongside `W/S`, `A/D`, Numpad, and `I/J/K/L` (and still respects any custom `flight_fire = Mouse1` bind or full-time `flight_mouse` in `F10`).
@@ -118,7 +122,7 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 
 ## Quick Start (Portable Release)
 
-1. Download **`Hurricane-v82-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v83-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a folder (e.g. `C:\Games\Hurricane\`).
 2. Double-click **`Hurricane.exe`**.
 3. On the **PLAY** tab, select your unpacked game directory (`game_scarlett_master.exe` folder).
 4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).

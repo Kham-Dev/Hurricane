@@ -689,6 +689,7 @@ impl Module {
                     changed |= self.simplify_guarded_uses();
                     changed |= self.fold_select_trees();
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                     if passes & DEAD != 0 {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
@@ -720,6 +721,7 @@ impl Module {
                     let mut changed = self.merge(passes);
                     if passes & FOLD != 0 {
                         changed |= self.prune();
+                        changed |= self.branch_on_plain_conditions();
                         if passes & DEAD != 0 {
                             self.drop_dead_insts();
                         }
@@ -3485,6 +3487,14 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // FOLD must preserve the same uniform/non-uniform distinction as REUSE (#6121).
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                // The phi may be the only source of this kind.
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -4080,6 +4090,47 @@ impl Module {
             }
         }
         true
+    }
+
+    /// If `v` is `xor i1 x, true` (or `xor i1 true, x`), returns `Some(x)`.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        let Op::Bin(Bin::Xor, x, y) = self.insts[id as usize].op else { return None };
+        if self.int_k(y).is_some_and(|(b, k)| b == 1 && k == 1) {
+            Some(x)
+        } else if self.int_k(x).is_some_and(|(b, k)| b == 1 && k == 1) {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
+    /// A branch on the negation of a condition goes on the condition, its two
+    /// ways exchanged: `br (xor c, true), a, b` -> `br c, b, a`. Fixes AMD
+    /// `amdxc64` miscompilation of negated branch conditions in shadow tile
+    /// classifiers and volumetric passes (`iceboerg00/larp-amd` `5414ec2`,
+    /// `vodka-rdna` `6b35050b`).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Simplifies the CFG in place by folding identical-target conditional
@@ -6572,5 +6623,94 @@ mod tests {
         // All of one kind: one value.
         let [a, b, c] = three_handle_indices([true, true, true]);
         assert!(a == b && b == c);
+    }
+
+    #[test]
+    fn branch_on_plain_conditions_eliminates_negated_condbr() {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let entry = m.new_block();
+        let then_b = m.new_block();
+        let else_b = m.new_block();
+        let (k95, k0, k1, k2) = (m.i32(95), m.i32(0), m.i32(1), m.i32(2));
+        let lane = m.call(entry, tid, vec![k95, k0]);
+        let cmp = m.cmp(entry, pred::NE, lane, k0);
+        let yes = m.bool(true);
+        let neg = m.bin(entry, Bin::Xor, cmp, yes);
+        m.terminate(entry, Term::CondBr(neg, then_b, else_b));
+        m.call(then_b, sink, vec![k1]);
+        m.terminate(then_b, Term::Ret);
+        m.call(else_b, sink, vec![k2]);
+        m.terminate(else_b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        assert!(
+            matches!(m.blocks[entry].term, Some(Term::CondBr(c, t, f)) if c == cmp && t == else_b && f == then_b),
+            "expected inverted branch to target (else, then) on raw cmp, got {:?}",
+            m.blocks[entry].term,
+        );
+    }
+
+    #[test]
+    fn fold_preserves_heap_index_kinds_across_single_value_phis() {
+        let mut m = Module::default();
+        let (i32t, void, i1t) = (m.int(32), m.void(), m.int(1));
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let join = m.new_block();
+        let (k95, k0, k1, k218) = (m.i32(95), m.i32(0), m.i32(1), m.i32(218));
+        let x = m.call(b0, tid, vec![k95, k0]);
+        let cond = m.cmp(b0, pred::IULT, x, k1);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+        m.terminate(b1, Term::Br(join));
+        m.terminate(b2, Term::Br(join));
+
+        let p_u = m.phi(join, i32t);
+        m.set_phi(p_u, vec![(x, b1), (x, b2)]);
+        let p_nu = m.phi(join, i32t);
+        m.set_phi(p_nu, vec![(x, b1), (x, b2)]);
+
+        let no = m.bool(false);
+        let yes = m.bool(true);
+        let hu = m.call(join, heap, vec![k218, p_u, no, no]);
+        let hnu = m.call(join, heap, vec![k218, p_nu, no, yes]);
+        m.call(join, sink, vec![hu, hnu]);
+        m.terminate(join, Term::Ret);
+
+        m.optimise(FOLD);
+        let idx = |h: V| {
+            let V::Inst(i) = h else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            args[1]
+        };
+        assert_ne!(
+            idx(hu),
+            idx(hnu),
+            "FOLD must not merge a uniform and non-uniform heap index into one value (#6121)"
+        );
     }
 }

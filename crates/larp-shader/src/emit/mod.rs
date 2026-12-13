@@ -566,10 +566,24 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     (asked, unread)
 }
 
+/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
+/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
+/// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9000 reports
+/// (`vodka-rdna` `e48536bc`). Keeping live quads active on all other pixel programs
+/// (such as `47ec43235084505f`, foliage/sky silhouettes, glass, and lights) avoids
+/// coarse blocky edges and coloured/purple quad-derivative halos (`larp-amd` #632).
+const AMD_UNSAFE_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
 impl NoLiveQuads {
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host_amd && AMD_UNSAFE_LIVE_QUADS.binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -578,7 +592,7 @@ impl NoLiveQuads {
 
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host_amd.then(|| "amd-unsafe-5".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -1610,5 +1624,31 @@ mod w32_switch_tests {
         // Raw env var must not be hashed unconditionally via crate::SWITCHES;
         // shader_cache::build hashes the effective w32_barrier_opt() bit instead.
         assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
+    }
+
+    #[test]
+    fn no_live_quads_amd_default_excludes_only_known_unsafe_pixel_shaders() {
+        assert!(AMD_UNSAFE_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]));
+        let (by_host, unread) = read_no_live_quads(None);
+        assert_eq!(by_host, NoLiveQuads::ByHost);
+        assert!(unread.is_empty());
+        // On NVIDIA (host_amd=false): never disables live quads.
+        for &h in &AMD_UNSAFE_LIVE_QUADS {
+            assert!(!by_host.takes(false, h));
+        }
+        assert_eq!(by_host.key(false), None);
+        // On Windows AMD (host_amd=true): disables ONLY the 5 known device-removing shaders;
+        // safe pixel shaders like 47ec43235084505f keep live quads enabled.
+        for &h in &AMD_UNSAFE_LIVE_QUADS {
+            assert!(by_host.takes(true, h), "{h:016x} must be excluded on AMD");
+        }
+        assert!(!by_host.takes(true, 0x47ec_4323_5084_505f));
+        assert!(!by_host.takes(true, 0x3989_71d1_222d_8f95));
+        assert_eq!(by_host.key(true).as_deref(), Some("amd-unsafe-5"));
+        // Explicit override "all" / "0" still works identically.
+        let (all, _) = read_no_live_quads(Some("all"));
+        assert!(all.takes(true, 0x47ec_4323_5084_505f));
+        let (none, _) = read_no_live_quads(Some("0"));
+        assert!(!none.takes(true, AMD_UNSAFE_LIVE_QUADS[0]));
     }
 }

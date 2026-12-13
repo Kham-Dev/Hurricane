@@ -261,4 +261,11 @@
     // wave carrying console lanes `n` and `n + 32`), lanes 0..31 execute both atomics together
     // followed by lanes 32..63 together with zero inter-wave race and zero LDS-meeting barriers.
     (0x369c_be90_6ea7_2764, Rule::LanePairs),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave):
+    // classifier of constant-cost RT local shadows (`rt_local_shadows` medium+), one thread per
+    // 2 x 2 tiles (16 x 16 render pixels). Without a rule it runs per-half-wave on 32-lane hosts.
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path (`s_bcnt1_i32_b64` of VCC chooses the whole tile's path).
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]
