@@ -133,7 +133,7 @@ impl App {
                 CheckOutcome::UpdateAvailable(rel) => {
                     let tag = rel.tag.clone();
                     self.ui.update_state = UpdateState::Available(rel);
-                    self.ui.status_text = format!("Update available on GitHub: {tag} — open BUILDS & SAVES or click the mint UPDATE pill");
+                    self.ui.status_text = format!("Update available on GitHub: {tag} — open UPDATES & SAVES or click the green UPDATE READY button");
                     self.ui.status_is_error = false;
                 }
                 CheckOutcome::UpToDate(tag) => {

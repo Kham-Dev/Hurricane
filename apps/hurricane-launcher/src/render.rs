@@ -81,7 +81,7 @@ impl Tab {
             Tab::Play => "PLAY",
             Tab::Graphics => "GRAPHICS",
             Tab::Engine => "ENGINE",
-            Tab::Builds => "BUILDS & SAVES",
+            Tab::Builds => "UPDATES & SAVES",
             Tab::Mods => "MODS",
             Tab::Credits => "CREDITS",
         }
@@ -1081,49 +1081,49 @@ pub fn rows_for_tab_with_update(
             let (upd_val, upd_btn, upd_act, upd_ok, upd_desc) = match update_state {
                 crate::updater::UpdateState::Idle => (
                     format!("{BUILD_TAG} · GitHub Releases"),
-                    "CHECK".to_owned(),
+                    "CHECK NOW".to_owned(),
                     Action::CheckUpdates,
                     true,
                     "Checks GitHub for a newer Hurricane update. Automatically downloads and installs the latest build while keeping all your saves, mods, and settings untouched.".to_owned(),
                 ),
                 crate::updater::UpdateState::Checking => (
                     "Checking GitHub Releases...".to_owned(),
-                    "CHECK".to_owned(),
+                    "CHECKING".to_owned(),
                     Action::CheckUpdates,
                     false,
                     "Contacting GitHub Releases over HTTPS to check for a newer version...".to_owned(),
                 ),
                 crate::updater::UpdateState::UpToDate(tag) => (
                     format!("Up to date ({tag})"),
-                    "CHECK".to_owned(),
+                    "CHECK NOW".to_owned(),
                     Action::CheckUpdates,
                     true,
-                    format!("You are already running the latest release ({tag}). Click CHECK anytime to re-check."),
+                    format!("You are already running the latest release ({tag}). Click CHECK NOW anytime to re-check."),
                 ),
                 crate::updater::UpdateState::Available(rel) => {
                     let mb = rel.size_bytes as f64 / 1_048_576.0;
                     let sz = if mb >= 1.0 { format!(" ({mb:.0} MB)") } else { String::new() };
                     (
                         format!("{} available{sz}", rel.tag),
-                        "UPDATE".to_owned(),
+                        "UPDATE NOW".to_owned(),
                         Action::InstallUpdate,
                         true,
                         format!(
-                            "New release {} is ready! Click UPDATE to download {} and install automatically (keeps all saves, caches, and settings untouched).",
+                            "New release {} is ready! Click UPDATE NOW to download {} and install automatically (keeps all saves, caches, and settings untouched).",
                             rel.tag, rel.asset_name
                         ),
                     )
                 }
                 crate::updater::UpdateState::Downloading(msg) => (
                     msg.clone(),
-                    "BUSY".to_owned(),
+                    "UPDATING".to_owned(),
                     Action::CheckUpdates,
                     false,
                     "Downloading and installing the latest Hurricane release from GitHub. Do not close the launcher until finished.".to_owned(),
                 ),
                 crate::updater::UpdateState::Installed(msg) => (
                     msg.clone(),
-                    "CHECK".to_owned(),
+                    "CHECK NOW".to_owned(),
                     Action::CheckUpdates,
                     true,
                     "Update installed cleanly! Your previous version was archived so you can roll back anytime from Archived Engine Build.".to_owned(),
@@ -1139,7 +1139,7 @@ pub fn rows_for_tab_with_update(
             vec![
                 UiRow {
                     id: RowId::GitHubUpdate,
-                    label: "Check for Updates".into(),
+                    label: "Hurricane Updates (1-Click)".into(),
                     desc_title: "1-CLICK GITHUB AUTO-UPDATER".into(),
                     desc_body: upd_desc,
                     impact: None,
@@ -2726,30 +2726,77 @@ impl Canvas {
         self.circle(bx0 + s(10.5), head_mid, s(3.0), PINK, 0.98);
         self.text(bx0 + s(18.5), head_mid, &badge_txt, badge_font, BODY_TEXT);
 
-        // Optional mint dark-glass UPDATE AVAILABLE pill when GitHub has a newer release.
-        let mut left_end = bx1;
-        if let crate::updater::UpdateState::Available(ref rel) = ui.update_state {
-            let upd_txt = format!("UPDATE: {}", rel.tag.to_ascii_uppercase());
-            let upd_tw = self.width(&upd_txt, badge_font);
-            let ux0 = bx1 + s(8.0);
-            let ux1 = ux0 + upd_tw + s(28.0);
-            let upd_hover = !modal_open && ui.hover_action == Some(Action::OpenUpdateTab);
-            self.rounded_rect(ux0, by0, ux1, by0 + pill_h, pill_r, MINT_BG, if upd_hover { 1.0 } else { 0.94 });
-            self.rounded_outline(ux0, by0, ux1, by0 + pill_h, pill_r, one, MINT, if upd_hover { 0.92 } else { 0.58 });
-            self.circle(ux0 + s(10.5), head_mid, s(3.0), MINT, 0.98);
-            self.text(ux0 + s(18.5), head_mid, &upd_txt, badge_font, if upd_hover { WHITE } else { MINT });
-            if !modal_open {
-                hits.push(HitRect {
-                    x0: ux0,
-                    y0: by0 - s(2.0),
-                    x1: ux1,
-                    y1: by0 + pill_h + s(2.0),
-                    action: Action::OpenUpdateTab,
-                    row_idx: None,
-                });
-            }
-            left_end = ux1;
+        // Always-visible clickable UPDATES pill right beside the version badge so anyone can
+        // immediately spot and open 1-click updates from any tab.
+        let (upd_txt, upd_bg, upd_rim, upd_dot, upd_fg, upd_rim_a) = match ui.update_state {
+            crate::updater::UpdateState::Available(ref rel) => (
+                format!("UPDATE READY: {}", rel.tag.to_ascii_uppercase()),
+                MINT_BG,
+                MINT,
+                MINT,
+                MINT,
+                0.68,
+            ),
+            crate::updater::UpdateState::Downloading(_) => (
+                "UPDATING...".to_owned(),
+                AMBER_BG,
+                AMBER,
+                AMBER,
+                AMBER,
+                0.68,
+            ),
+            crate::updater::UpdateState::Checking => (
+                "CHECKING UPDATES...".to_owned(),
+                PILL_BG,
+                LILAC,
+                LILAC,
+                LILAC,
+                0.38,
+            ),
+            crate::updater::UpdateState::UpToDate(_) | crate::updater::UpdateState::Installed(_) => (
+                "UPDATES".to_owned(),
+                PILL_BG,
+                MINT,
+                MINT,
+                BODY_TEXT,
+                0.45,
+            ),
+            crate::updater::UpdateState::Error(_) => (
+                "UPDATES".to_owned(),
+                WARN_BG,
+                AMBER,
+                AMBER,
+                AMBER,
+                0.55,
+            ),
+            crate::updater::UpdateState::Idle => (
+                "UPDATES".to_owned(),
+                PILL_BG,
+                PINK,
+                PINK,
+                BODY_TEXT,
+                0.42,
+            ),
+        };
+        let upd_tw = self.width(&upd_txt, badge_font);
+        let ux0 = bx1 + s(8.0);
+        let ux1 = ux0 + upd_tw + s(28.0);
+        let upd_hover = !modal_open && ui.hover_action == Some(Action::OpenUpdateTab);
+        self.rounded_rect(ux0, by0, ux1, by0 + pill_h, pill_r, if upd_hover { TAB_ACTIVE } else { upd_bg }, if upd_hover { 1.0 } else { 0.94 });
+        self.rounded_outline(ux0, by0, ux1, by0 + pill_h, pill_r, one, upd_rim, if upd_hover { 0.95 } else { upd_rim_a });
+        self.circle(ux0 + s(10.5), head_mid, s(3.0), upd_dot, 0.98);
+        self.text(ux0 + s(18.5), head_mid, &upd_txt, badge_font, if upd_hover { WHITE } else { upd_fg });
+        if !modal_open {
+            hits.push(HitRect {
+                x0: ux0,
+                y0: by0 - s(2.0),
+                x1: ux1,
+                y1: by0 + pill_h + s(2.0),
+                action: Action::OpenUpdateTab,
+                row_idx: None,
+            });
         }
+        let left_end = ux1;
 
         // Right-aligned dark-glass vendor/heap pill + width-budgeted hardware readout.
         let heap_txt = ui.heap_status.pill_text(hw.vendor);
