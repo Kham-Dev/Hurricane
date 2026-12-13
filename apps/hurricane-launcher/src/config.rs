@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v79",
+    _ => "Hurricane-v80",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -39,10 +39,22 @@ pub fn parse_res_pair(s: &str) -> Option<(u32, u32)> {
 }
 
 pub fn resolution_choices(hw: &HardwareInfo) -> Vec<String> {
-    let mut out: Vec<String> = RESOLUTION_PRESETS.iter().map(|s| (*s).to_owned()).collect();
+    let mut out = Vec::new();
+    for &preset in RESOLUTION_PRESETS {
+        if preset == "default" {
+            out.push(preset.to_owned());
+            continue;
+        }
+        if let Some((w, h)) = parse_res_pair(preset)
+            && w <= hw.monitor_w
+            && h <= hw.monitor_h
+        {
+            out.push(preset.to_owned());
+        }
+    }
     let native = hw.monitor_res_str();
     if !out.iter().any(|r| r.eq_ignore_ascii_case(&native)) {
-        out.insert(1, native);
+        out.push(native);
     }
     out
 }
@@ -1255,29 +1267,29 @@ impl LauncherConfig {
         }
     }
 
-    pub fn effective_resolution(&self) -> (u32, u32) {
+    pub fn effective_resolution_for(&self, hw: &HardwareInfo) -> (u32, u32) {
         if let Some(pair) = parse_res_pair(&self.resolution) {
             return pair;
         }
+        let (dw, dh) = (hw.monitor_w.max(640), hw.monitor_h.max(480));
         if self.console == "series-s" {
-            (1920, 1080)
-        } else {
+            if dw >= 1920 && dh >= 1080 { (1920, 1080) } else { (dw, dh) }
+        } else if dw >= 3840 && dh >= 2160 {
             (3840, 2160)
+        } else {
+            (dw, dh)
         }
     }
 
     pub fn resolution_exceeds_monitor(&self, hw: &HardwareInfo) -> bool {
-        let (w, h) = self.effective_resolution();
+        let (w, h) = self.effective_resolution_for(hw);
         w > hw.monitor_w || h > hw.monitor_h
     }
 
     pub fn resolution_display_label(&self, hw: &HardwareInfo) -> String {
         if self.resolution.eq_ignore_ascii_case("default") {
-            if self.console == "series-s" {
-                "Default (1920×1080 · Series S)".to_owned()
-            } else {
-                "Default (3840×2160 · Series X)".to_owned()
-            }
+            let (w, h) = self.effective_resolution_for(hw);
+            format!("Auto ({w}×{h} · Your Display)")
         } else if let Some((w, h)) = parse_res_pair(&self.resolution) {
             if w == hw.monitor_w && h == hw.monitor_h {
                 format!("{w}×{h} (Native)")

@@ -557,7 +557,7 @@ pub fn rows_for_tab_full(
         ],
         Tab::Graphics => {
             let exceeds = cfg.resolution_exceeds_monitor(hw);
-            let (eff_w, _) = cfg.effective_resolution();
+            let (eff_w, _) = cfg.effective_resolution_for(hw);
             let res_impact = if exceeds {
                 (
                     format!("TEMP WARNING: EXCEEDS {}×{} SCREEN — HIGHER GPU HEAT & LOWER FPS", hw.monitor_w, hw.monitor_h),
@@ -1847,21 +1847,21 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 .map(|(i, r)| {
                     let is_nat = r.eq_ignore_ascii_case(&native);
                     let lbl = if r == "default" {
-                        "Console Default (4K / 1440p)".into()
+                        format!("Auto ({}×{} · Your Display)", hw.monitor_w, hw.monitor_h)
                     } else {
                         r.replace('x', " × ")
                     };
                     let badge = if is_nat {
                         Some("NATIVE".to_owned())
                     } else if r == "default" {
-                        Some("STOCK".to_owned())
+                        Some("AUTO".to_owned())
                     } else {
                         None
                     };
                     let sub = if is_nat {
                         Some("Matches your desktop display (Recommended)".into())
                     } else if r == "default" {
-                        Some("Series X: 4K · Series S: 1440p".into())
+                        Some("Automatically adapts to your display (no 4K supersampling)".into())
                     } else {
                         None
                     };
@@ -1937,7 +1937,7 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
             })
         }
         RowId::UpscalerMode => {
-            let (ew, eh) = cfg.effective_resolution();
+            let (ew, eh) = cfg.effective_resolution_for(hw);
             let scaled = |asked: f64| -> (u32, u32) {
                 let longest = f64::from(ew.max(eh).max(1));
                 let r = asked.min(4096.0 / longest);

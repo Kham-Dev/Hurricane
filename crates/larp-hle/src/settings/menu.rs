@@ -280,6 +280,16 @@ pub(super) fn visible_picks_for_vendor(
     vendor: larp_gpu::HostVendor,
     def: &larp_game::settings::Setting,
 ) -> Vec<Pick> {
+    visible_picks_for_host(vendor, super::display_native_size(), def)
+}
+
+/// Visible `Pick` values filtered for both GPU `vendor` and host `display` resolution
+/// (hiding 4K / super-native output sizes in F10 that exceed the user's monitor).
+pub(super) fn visible_picks_for_host(
+    vendor: larp_gpu::HostVendor,
+    display: Option<(u32, u32)>,
+    def: &larp_game::settings::Setting,
+) -> Vec<Pick> {
     let non_nvidia = matches!(
         vendor,
         larp_gpu::HostVendor::Amd | larp_gpu::HostVendor::Intel | larp_gpu::HostVendor::Other
@@ -288,6 +298,10 @@ pub(super) fn visible_picks_for_vendor(
     picks.push(None);
     for (i, ch) in def.choices.iter().enumerate() {
         let hide = match def.key {
+            "resolution" => display.is_some_and(|(dw, dh)| {
+                let (w, h) = larp_game::settings::size_of(ch.value);
+                w > dw || h > dh
+            }),
             "upscaler" | "frame_generator" => {
                 (non_nvidia && ch.text.eq_ignore_ascii_case("dlss"))
                     || (ch.text.eq_ignore_ascii_case("dittosr") && !larp_gpu::dlss::dittosr_ready())

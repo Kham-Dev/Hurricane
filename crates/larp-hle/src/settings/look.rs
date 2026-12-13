@@ -1094,12 +1094,20 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
     }
 }
 
-/// The output size chosen (at the next start), else the console's default.
+/// The output size chosen (at the next start), else the display-adapted default.
 fn output_size(s: &State) -> (u32, u32) {
     match opt_of(s, "resolution").and_then(value_of) {
         Some(v) => larp_game::settings::size_of(v),
-        None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
-        None => (3840, 2160),
+        None => {
+            if let Some(adapted) = opt_of(s, "resolution").and_then(|o| super::effective_default_resolution(o.def)) {
+                return adapted;
+            }
+            if crate::console::current() == crate::console::Console::SeriesS {
+                (1920, 1080)
+            } else {
+                (3840, 2160)
+            }
+        }
     }
 }
 
@@ -3122,5 +3130,17 @@ mod tests {
         let uq_i = mode_def.choices.iter().position(|c| c.text == "ultra quality").unwrap();
         assert_eq!(with_size(&state, mode_opt, Some(native_i), "native".into()), "native · 1920 × 1072");
         assert_eq!(with_size(&state, mode_opt, Some(uq_i), "ultra quality".into()), "ultra quality · 1472 × 832");
+
+        // Verify F10 Resolution picker hides resolutions larger than the user's monitor (no 4K on 1080p/1440p).
+        let res_def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "resolution").unwrap();
+        let picks_1080 = menu::visible_picks_for_host(HostVendor::Nvidia, Some((1920, 1080)), res_def);
+        assert!(!picks_1080.iter().flatten().any(|&i| res_def.choices[i].text == "3840x2160"));
+        assert!(!picks_1080.iter().flatten().any(|&i| res_def.choices[i].text == "2560x1440"));
+        assert!(picks_1080.iter().flatten().any(|&i| res_def.choices[i].text == "1920x1080"));
+        let picks_1440 = menu::visible_picks_for_host(HostVendor::Amd, Some((2560, 1440)), res_def);
+        assert!(!picks_1440.iter().flatten().any(|&i| res_def.choices[i].text == "3840x2160"));
+        assert!(picks_1440.iter().flatten().any(|&i| res_def.choices[i].text == "2560x1440"));
+        let picks_4k = menu::visible_picks_for_host(HostVendor::Nvidia, Some((3840, 2160)), res_def);
+        assert!(picks_4k.iter().flatten().any(|&i| res_def.choices[i].text == "3840x2160"));
     }
 }

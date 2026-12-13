@@ -139,6 +139,18 @@ impl Opt {
                 let title_word = larp_core::i18n::text("menu.value.title");
                 format!("{title_word} ({})", larp_core::i18n::text("menu.value.console_default"))
             }
+            None if matches!(self.def.target, Target::OutputSize { .. }) => {
+                if let Some((w, h)) = effective_default_resolution(self.def) {
+                    let default_word = larp_core::i18n::text("menu.value.default");
+                    format!("{default_word} ({w}x{h})")
+                } else {
+                    let title_word = larp_core::i18n::text("menu.value.title");
+                    match self.title_in_effect() {
+                        Some(v) => format!("{title_word} ({})", self.number(v)),
+                        None => title_word.to_owned(),
+                    }
+                }
+            }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
                 match self.title_in_effect() {
@@ -692,11 +704,85 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// Queries the host primary monitor's physical pixel resolution (`width x height`),
+/// immune to Windows DPI scaling (uses `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`).
+pub(crate) fn display_native_size() -> Option<(u32, u32)> {
+    static CACHED: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Graphics::Gdi::{
+                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            // SAFETY: zero-initialized DEVMODEW with exact dmSize.
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0
+                && dm.dmPelsWidth >= 640
+                && dm.dmPelsHeight >= 480
+            {
+                return Some((dm.dmPelsWidth, dm.dmPelsHeight));
+            }
+            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            if w >= 640 && h >= 480 {
+                return Some((w as u32, h as u32));
+            }
+        }
+        None
+    })
+}
+
+/// Picks the best supported title output resolution for `display` when `resolution = default`,
+/// returning `Some((w, h))` whenever the console's native default (e.g. 4K on Series X) would
+/// exceed the user's monitor and waste GPU fillrate on supersampling.
+pub(crate) fn adapted_default_resolution_for_display(
+    choices: &[larp_game::settings::Choice],
+    display: (u32, u32),
+    console: crate::console::Console,
+) -> Option<(u32, u32)> {
+    let (dw, dh) = display;
+    if dw < 640 || dh < 480 {
+        return None;
+    }
+    let (cw, ch) = match console {
+        crate::console::Console::SeriesS => (1920, 1080),
+        crate::console::Console::SeriesX => (3840, 2160),
+    };
+    if dw >= cw && dh >= ch {
+        return None;
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for ch_opt in choices {
+        let (w, h) = size_of(ch_opt.value);
+        if w <= dw && h <= dh {
+            let replace = match best {
+                None => true,
+                Some((bw, bh)) => u64::from(w) * u64::from(h) > u64::from(bw) * u64::from(bh),
+            };
+            if replace {
+                best = Some((w, h));
+            }
+        }
+    }
+    Some(best.unwrap_or((1280, 720)))
+}
+
+/// Display-adapted resolution when `resolution` is left at `default`, or `None` if the
+/// host display already fits the console's native output (e.g. a 4K display on Series X).
+pub(crate) fn effective_default_resolution(def: &Setting) -> Option<(u32, u32)> {
+    let display = display_native_size()?;
+    adapted_default_resolution_for_display(def.choices, display, crate::console::current())
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
-/// Returns the explicitly requested output resolution `(width, height)` from
-/// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// Returns the active output resolution `(width, height)` from `LARP_RESOLUTION`,
+/// `settings.ini`, or the host-display-adapted default (preventing silent 4K on
+/// sub-4K monitors).
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -709,6 +795,9 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
                 .or_else(|| o.running.map(|i| o.def.choices[i].value));
             if let Some(v) = val {
                 return Some(size_of(v));
+            }
+            if let Some(adapted) = effective_default_resolution(o.def) {
+                return Some(adapted);
             }
         }
     }
@@ -834,14 +923,30 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        let adapted_default = if o.written().is_none() {
+            effective_default_resolution(o.def)
+        } else {
+            None
+        };
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
+        } else if let Some((width, height)) = adapted_default {
+            larp_gpu::set_present_size(width, height);
+            let (dw, dh) = display_native_size().unwrap_or((width, height));
+            tracing::info!(
+                display_w = dw,
+                display_h = dh,
+                chosen_w = width,
+                chosen_h = height,
+                "resolution: default adapted to host display (preventing 4K supersampling)"
+            );
         }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {safe_path}", o.def.choices[i].text),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.running, adapted_default) {
+            (Some((_, v)), _, _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i), _) => format!("{} from {safe_path}", o.def.choices[i].text),
+            (None, None, Some((w, h))) => format!("{w}x{h} (auto-adapted to host display)"),
+            (None, None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -1219,7 +1324,14 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let effective = match o.written() {
+            Some(v) => Some(v),
+            None if matches!(o.def.target, Target::OutputSize { .. }) => {
+                effective_default_resolution(o.def).map(|(w, h)| larp_game::settings::size(w, h))
+            }
+            None => None,
+        };
+        match effective {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1463,6 +1575,31 @@ mod tests {
     #[test]
     fn legacy_ui_size_only_uses_active_virtual_hud() {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
+        let res = super::SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert_eq!(
+            super::adapted_default_resolution_for_display(res.choices, (1920, 1080), crate::console::Console::SeriesX),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            super::adapted_default_resolution_for_display(res.choices, (2560, 1440), crate::console::Console::SeriesX),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            super::adapted_default_resolution_for_display(res.choices, (2560, 1600), crate::console::Console::SeriesX),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            super::adapted_default_resolution_for_display(res.choices, (3440, 1440), crate::console::Console::SeriesX),
+            Some((3440, 1440))
+        );
+        assert_eq!(
+            super::adapted_default_resolution_for_display(res.choices, (3840, 2160), crate::console::Console::SeriesX),
+            None
+        );
+        assert_eq!(
+            super::adapted_default_resolution_for_display(res.choices, (1920, 1080), crate::console::Console::SeriesS),
+            None
+        );
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
     }
 
