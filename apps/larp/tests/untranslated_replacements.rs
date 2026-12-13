@@ -74,17 +74,14 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
         );
         return;
     }
-    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
     // (the control's replacement is built: its refusal below is for its missing interface)
     for hash in [DECAL_RESOLVE, NO_INTERFACE] {
         assert!(
-            built
-                .lines()
-                .any(|name| name == format!("{hash}.compute.dxil")),
+            dir.join(format!("{hash}.compute.dxil")).is_file(),
             "{hash} is not built"
         );
     }
-    shader_replace::open(built).unwrap();
+    shader_replace::open().unwrap();
     let native = decal_resolve_layout();
     for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
         emit::set_view_heap_limit(limit);
