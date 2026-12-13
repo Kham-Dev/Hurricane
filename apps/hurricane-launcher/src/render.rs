@@ -117,6 +117,9 @@ pub enum Action {
     CheckUpdates,
     InstallUpdate,
     OpenUpdateTab,
+    CloseUpdatePopup,
+    UpdatePopupScroll(i32),
+    OpenReleasePage,
     OpenHurricaneGitHub,
     OpenUpstreamGitHub,
 }
@@ -294,6 +297,8 @@ pub struct UiState {
     pub hover_action: Option<Action>,
     pub hover_row: Option<usize>,
     pub picker: Option<PickerState>,
+    pub update_popup_open: bool,
+    pub update_popup_scroll: usize,
     pub heap_status: HeapStatus,
     pub update_state: crate::updater::UpdateState,
     pub running_pid: Option<u32>,
@@ -327,6 +332,8 @@ impl UiState {
             hover_action: None,
             hover_row: None,
             picker: None,
+            update_popup_open: false,
+            update_popup_scroll: 0,
             heap_status,
             update_state: crate::updater::UpdateState::Idle,
             running_pid: None,
@@ -2216,6 +2223,7 @@ pub struct Canvas {
     fonts: HashMap<Font, *mut c_void>,
     metrics: HashMap<Font, (i32, i32)>,
     cached_bg: Vec<u8>,
+    pub update_popup_max_scroll: usize,
 }
 
 impl Canvas {
@@ -2259,6 +2267,7 @@ impl Canvas {
                 fonts: HashMap::new(),
                 metrics: HashMap::new(),
                 cached_bg: Vec::new(),
+                update_popup_max_scroll: 0,
             };
             c.bake_background();
             Some(c)
@@ -2688,7 +2697,8 @@ impl Canvas {
         let px = |v: f32| (v * k).round().max(9.0) as u32;
         let one = s(1.0).max(1.0);
         let margin = s(28.0);
-        let modal_open = ui.picker.is_some();
+        let modal_open = ui.picker.is_some()
+            || (ui.update_popup_open && matches!(ui.update_state, crate::updater::UpdateState::Available(_)));
 
         // ============================================== 1. Unified Studio Obsidian Header + Tab Rail
         let top_bar_h = s(52.0);
@@ -3604,6 +3614,11 @@ impl Canvas {
         {
             hits.clear();
             self.paint_picker_modal(picker, &meta, ui, k, &mut hits);
+        } else if ui.update_popup_open
+            && let crate::updater::UpdateState::Available(ref rel) = ui.update_state
+        {
+            hits.clear();
+            self.paint_update_modal(rel, ui, k, &mut hits);
         }
 
         hits
@@ -3845,6 +3860,330 @@ impl Canvas {
         hits.push(HitRect { x0: 0.0, y0: 0.0, x1: fw, y1: fh, action: Action::ClosePicker, row_idx: None });
     }
 
+    fn paint_update_modal(
+        &mut self,
+        rel: &crate::updater::ReleaseInfo,
+        ui: &UiState,
+        k: f32,
+        hits: &mut Vec<HitRect>,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum NoteKind {
+            Blank,
+            Heading,
+            Bullet,
+            SubBullet,
+            Body,
+        }
+
+        let fw = self.w as f32;
+        let fh = self.h as f32;
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+
+        // Deep obsidian backdrop scrim
+        self.fill(0.0, 0.0, fw, fh, (0x08, 0x03, 0x10), 0.78);
+
+        let mw = s(700.0).min(fw - s(44.0));
+        let mh = s(510.0).min(fh - s(44.0));
+        let mx0 = ((fw - mw) * 0.5).floor();
+        let my0 = ((fh - mh) * 0.5).floor();
+        let mx1 = mx0 + mw;
+        let my1 = my0 + mh;
+        let mhdr_h = s(64.0);
+        let mfoot_h = s(56.0);
+
+        // Modal shadow + Obsidian-Plum body with bright MINT top accent stripe
+        self.fill(mx0 + s(8.0), my0 + s(10.0), mx1 + s(8.0), my1 + s(10.0), (0x05, 0x01, 0x0A), 0.68);
+        self.fill(mx0, my0, mx1, my1, MODAL_BG, 0.99);
+        self.stroke_rect(mx0, my0, mx1, my1, one, MINT, 0.55);
+        self.fill(mx0, my0, mx1, my0 + s(3.4).max(2.0), MINT, 1.0);
+
+        // Header
+        self.fill_grad_y(mx0 + one, my0 + s(3.4).max(2.0), mx1 - one, my0 + mhdr_h, BAR_TOP, BAR_BOT, 0.98);
+        self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, WHITE, 0.14);
+
+        let close_w = s(66.0);
+        let close_h = s(24.0);
+        let close_x1 = mx1 - s(16.0);
+        let close_x0 = close_x1 - close_w;
+        let close_y0 = my0 + s(16.0);
+        let close_y1 = close_y0 + close_h;
+        let close_hov = ui.hover_action == Some(Action::CloseUpdatePopup);
+        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(4.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
+        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(4.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
+        self.text_center((close_x0 + close_x1) * 0.5, (close_y0 + close_y1) * 0.5, "ESC · ×", (HEAD_FACE, px(12.0), 700), if close_hov { PINK } else { WHITE });
+        hits.push(HitRect {
+            x0: close_x0,
+            y0: close_y0,
+            x1: close_x1,
+            y1: close_y1,
+            action: Action::CloseUpdatePopup,
+            row_idx: None,
+        });
+
+        let title_font = (HEAD_FACE, px(20.0), 700);
+        let title_x = mx0 + s(18.0);
+        let title_y = my0 + s(24.0);
+        self.circle(title_x + s(5.0), title_y, s(4.2), MINT, 0.98);
+        let heading_txt = "UPDATE READY";
+        self.text(title_x + s(16.0), title_y, heading_txt, title_font, WHITE);
+        let heading_w = self.width(heading_txt, title_font);
+
+        // Version transition pill (e.g. HURRICANE-V76 → HURRICANE-V77)
+        let ver_txt = format!("{} → {}", BUILD_TAG.to_ascii_uppercase(), rel.tag.to_ascii_uppercase());
+        let ver_font = (HEAD_FACE, px(12.5), 700);
+        let ver_x0 = title_x + s(16.0) + heading_w + s(12.0);
+        let ver_max_w = (close_x0 - ver_x0 - s(12.0)).max(s(80.0));
+        let ver_fit = self.fitted(&ver_txt, ver_font, (ver_max_w - s(18.0)).max(s(40.0)));
+        let ver_tw = self.width(&ver_fit, ver_font);
+        let ver_x1 = (ver_x0 + ver_tw + s(18.0)).min(close_x0 - s(10.0));
+        let ver_h = s(21.0);
+        let ver_y0 = title_y - ver_h * 0.5;
+        self.rounded_rect(ver_x0, ver_y0, ver_x1, ver_y0 + ver_h, s(4.5), MINT_BG, 0.98);
+        self.rounded_outline(ver_x0, ver_y0, ver_x1, ver_y0 + ver_h, s(4.5), one, MINT, 0.65);
+        self.text_center((ver_x0 + ver_x1) * 0.5, title_y, &ver_fit, ver_font, MINT);
+
+        let size_txt = if rel.size_bytes > 0 {
+            format!("{:.1} MB · ", rel.size_bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            String::new()
+        };
+        let sub_txt = format!("{size_txt}Saves, mods, shader cache & settings stay untouched");
+        let sub_room = (close_x0 - mx0 - s(30.0)).max(s(120.0));
+        let sub_fit = self.fitted(&sub_txt, (BODY_FACE, px(12.0), 400), sub_room);
+        self.text(mx0 + s(18.0), my0 + s(46.0), &sub_fit, (BODY_FACE, px(12.0), 400), LILAC);
+
+        // Scrollable Patch Notes Viewport
+        let pad_x = s(16.0);
+        let pad_y = s(12.0);
+        let box_x0 = mx0 + pad_x;
+        let box_y0 = my0 + mhdr_h + pad_y;
+        let box_x1 = mx1 - pad_x;
+        let box_y1 = my1 - mfoot_h - pad_y;
+        self.rounded_rect(box_x0, box_y0, box_x1, box_y1, s(6.0), RECESS_BG, 0.95);
+        self.rounded_outline(box_x0, box_y0, box_x1, box_y1, s(6.0), one, WHITE, 0.12);
+
+        // Pre-wrap patch notes into renderable visual lines
+        let head_f = (HEAD_FACE, px(15.0), 700);
+        let bullet_f = (BODY_FACE, px(13.2), 600);
+        let sub_f = (BODY_FACE, px(12.4), 400);
+        let body_f = (BODY_FACE, px(13.0), 400);
+        let sb_w = s(22.0);
+        let text_room = (box_x1 - box_x0 - sb_w - s(32.0)).max(s(160.0));
+
+        let mut visual_lines: Vec<(NoteKind, bool, String)> = Vec::new();
+        for raw_line in rel.notes.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                if visual_lines.last().is_some_and(|(k, _, _)| *k != NoteKind::Blank) {
+                    visual_lines.push((NoteKind::Blank, false, String::new()));
+                }
+                continue;
+            }
+            if let Some(h) = trimmed.strip_prefix('§') {
+                for (idx, seg) in self.wrap(h.trim(), head_f, text_room).into_iter().enumerate() {
+                    visual_lines.push((NoteKind::Heading, idx == 0, seg));
+                }
+            } else if let Some(sb) = raw_line.strip_prefix("  · ") {
+                for (idx, seg) in self.wrap(sb.trim(), sub_f, (text_room - s(24.0)).max(s(120.0))).into_iter().enumerate() {
+                    visual_lines.push((NoteKind::SubBullet, idx == 0, seg));
+                }
+            } else if let Some(b) = trimmed.strip_prefix("• ") {
+                for (idx, seg) in self.wrap(b.trim(), bullet_f, (text_room - s(16.0)).max(s(120.0))).into_iter().enumerate() {
+                    visual_lines.push((NoteKind::Bullet, idx == 0, seg));
+                }
+            } else {
+                for (idx, seg) in self.wrap(trimmed, body_f, text_room).into_iter().enumerate() {
+                    visual_lines.push((NoteKind::Body, idx == 0, seg));
+                }
+            }
+        }
+        if visual_lines.is_empty() {
+            visual_lines.push((
+                NoteKind::Body,
+                true,
+                "A new Hurricane update is ready to download and install.".to_owned(),
+            ));
+        }
+
+        let line_h = s(20.5).max(14.0);
+        let inner_y0 = box_y0 + s(10.0);
+        let inner_y1 = box_y1 - s(10.0);
+        let vis_lines = (((inner_y1 - inner_y0) / line_h).floor() as usize).max(1);
+        let total_lines = visual_lines.len();
+        let max_scroll = total_lines.saturating_sub(vis_lines);
+        self.update_popup_max_scroll = max_scroll;
+        let need_scroll = total_lines > vis_lines;
+        let scroll = ui.update_popup_scroll.min(max_scroll);
+
+        let text_x = box_x0 + s(14.0);
+        let end_idx = (scroll + vis_lines).min(total_lines);
+        for (slot, idx) in (scroll..end_idx).enumerate() {
+            let (kind, first_wrap, ref line) = visual_lines[idx];
+            let ly = inner_y0 + (slot as f32 + 0.5) * line_h;
+            match kind {
+                NoteKind::Blank => {}
+                NoteKind::Heading => {
+                    if first_wrap {
+                        self.fill(text_x, ly - s(6.5), text_x + s(3.0).max(2.0), ly + s(6.5), PINK, 0.95);
+                    }
+                    self.text(text_x + s(9.0), ly, line, head_f, PINK_LIGHT);
+                }
+                NoteKind::Bullet => {
+                    if first_wrap {
+                        self.circle(text_x + s(4.5), ly, s(2.6), MINT, 0.95);
+                    }
+                    self.text(text_x + s(14.0), ly, line, bullet_f, WHITE);
+                }
+                NoteKind::SubBullet => {
+                    if first_wrap {
+                        self.circle(text_x + s(17.5), ly, s(1.8), LILAC, 0.78);
+                    }
+                    self.text(text_x + s(25.0), ly, line, sub_f, LILAC);
+                }
+                NoteKind::Body => {
+                    self.text(text_x, ly, line, body_f, BODY_TEXT);
+                }
+            }
+        }
+
+        // Proportional Scrollbar inside Patch Notes box
+        if need_scroll {
+            let sx0 = box_x1 - sb_w;
+            let sx1 = box_x1 - one;
+            let sy0 = box_y0 + one;
+            let sy1 = box_y1 - one;
+            self.fill(sx0, sy0, sx0 + one, sy1, WHITE, 0.10);
+
+            let btn_h = s(22.0);
+            let up_hov = ui.hover_action == Some(Action::UpdatePopupScroll(-3));
+            self.fill(sx0 + one, sy0, sx1, sy0 + btn_h, if up_hov { TAB_ACTIVE } else { PILL_BG }, 0.85);
+            self.chevron_v((sx0 + sx1) * 0.5, sy0 + btn_h * 0.5, s(7.5), -1.0, if up_hov { MINT } else { LILAC }, 0.95);
+            hits.push(HitRect {
+                x0: sx0,
+                y0: sy0,
+                x1: sx1,
+                y1: sy0 + btn_h,
+                action: Action::UpdatePopupScroll(-3),
+                row_idx: None,
+            });
+
+            let dn_hov = ui.hover_action == Some(Action::UpdatePopupScroll(3));
+            self.fill(sx0 + one, sy1 - btn_h, sx1, sy1, if dn_hov { TAB_ACTIVE } else { PILL_BG }, 0.85);
+            self.chevron_v((sx0 + sx1) * 0.5, sy1 - btn_h * 0.5, s(7.5), 1.0, if dn_hov { MINT } else { LILAC }, 0.95);
+            hits.push(HitRect {
+                x0: sx0,
+                y0: sy1 - btn_h,
+                x1: sx1,
+                y1: sy1,
+                action: Action::UpdatePopupScroll(3),
+                row_idx: None,
+            });
+
+            let track_y0 = sy0 + btn_h + s(4.0);
+            let track_y1 = sy1 - btn_h - s(4.0);
+            let track_h = (track_y1 - track_y0).max(s(24.0));
+            let thumb_h = (track_h * (vis_lines as f32 / total_lines as f32)).clamp(s(24.0), track_h);
+            let frac = (scroll as f32 / max_scroll.max(1) as f32).clamp(0.0, 1.0);
+            let thumb_y0 = track_y0 + (track_h - thumb_h) * frac;
+            self.rounded_rect(sx0 + s(6.0), thumb_y0, sx1 - s(5.0), thumb_y0 + thumb_h, s(4.0), MINT, 0.86);
+
+            let page = (vis_lines as i32 - 2).max(1);
+            if thumb_y0 > track_y0 + 1.0 {
+                hits.push(HitRect { x0: sx0, y0: track_y0, x1: sx1, y1: thumb_y0, action: Action::UpdatePopupScroll(-page), row_idx: None });
+            }
+            if thumb_y0 + thumb_h < track_y1 - 1.0 {
+                hits.push(HitRect { x0: sx0, y0: thumb_y0 + thumb_h, x1: sx1, y1: track_y1, action: Action::UpdatePopupScroll(page), row_idx: None });
+            }
+        }
+
+        // Modal Footer
+        let fy0 = my1 - mfoot_h;
+        let fmid = (fy0 + my1) * 0.5;
+        self.fill(mx0 + one, fy0, mx1 - one, my1 - one, MODAL_FOOT, 0.98);
+        self.fill(mx0 + one, fy0, mx1 - one, fy0 + one, WHITE, 0.12);
+
+        let btn_h = s(32.0);
+        let btn_y0 = fmid - btn_h * 0.5;
+        let btn_y1 = btn_y0 + btn_h;
+        let btn_font = (HEAD_FACE, px(13.5), 700);
+        let mut rx = mx1 - s(16.0);
+
+        // Primary CTA: UPDATE NOW (bright mint gradient)
+        let upd_w = s(142.0);
+        let upd_x0 = rx - upd_w;
+        let upd_hov = ui.hover_action == Some(Action::InstallUpdate);
+        let mint_hi: Rgb = (0xA8, 0xF7, 0xCC);
+        let mint_deep: Rgb = (0x56, 0xC9, 0x90);
+        self.rounded_rect_grad_h(
+            upd_x0,
+            btn_y0,
+            rx,
+            btn_y1,
+            s(5.5),
+            if upd_hov { mint_hi } else { MINT },
+            if upd_hov { MINT } else { mint_deep },
+            1.0,
+        );
+        self.rounded_outline(upd_x0, btn_y0, rx, btn_y1, s(5.5), one, WHITE, 0.42);
+        self.text_center((upd_x0 + rx) * 0.5, fmid, "UPDATE NOW", btn_font, SELECT_INK);
+        hits.push(HitRect {
+            x0: upd_x0,
+            y0: btn_y0,
+            x1: rx,
+            y1: btn_y1,
+            action: Action::InstallUpdate,
+            row_idx: None,
+        });
+        rx = upd_x0 - s(10.0);
+
+        // Secondary: GITHUB release notes page
+        let gh_w = s(92.0);
+        let gh_x0 = rx - gh_w;
+        let gh_hov = ui.hover_action == Some(Action::OpenReleasePage);
+        self.rounded_rect(gh_x0, btn_y0, rx, btn_y1, s(5.5), if gh_hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+        self.rounded_outline(gh_x0, btn_y0, rx, btn_y1, s(5.5), one, if gh_hov { PINK } else { WHITE }, if gh_hov { 0.80 } else { 0.28 });
+        self.text_center((gh_x0 + rx) * 0.5, fmid, "GITHUB", btn_font, if gh_hov { WHITE } else { BODY_TEXT });
+        hits.push(HitRect {
+            x0: gh_x0,
+            y0: btn_y0,
+            x1: rx,
+            y1: btn_y1,
+            action: Action::OpenReleasePage,
+            row_idx: None,
+        });
+        rx = gh_x0 - s(10.0);
+
+        // Dismiss: LATER
+        let lat_w = s(84.0);
+        let lat_x0 = rx - lat_w;
+        let lat_hov = ui.hover_action == Some(Action::CloseUpdatePopup);
+        self.rounded_rect(lat_x0, btn_y0, rx, btn_y1, s(5.5), if lat_hov { TAB_ACTIVE } else { PILL_BG }, 0.94);
+        self.rounded_outline(lat_x0, btn_y0, rx, btn_y1, s(5.5), one, if lat_hov { PINK } else { WHITE }, if lat_hov { 0.75 } else { 0.24 });
+        self.text_center((lat_x0 + rx) * 0.5, fmid, "LATER", btn_font, if lat_hov { WHITE } else { LILAC });
+        hits.push(HitRect {
+            x0: lat_x0,
+            y0: btn_y0,
+            x1: rx,
+            y1: btn_y1,
+            action: Action::CloseUpdatePopup,
+            row_idx: None,
+        });
+
+        let hint = if need_scroll {
+            "Scroll or ↑/↓ for patch notes · Enter to update"
+        } else {
+            "Press Enter to update now · Esc for later"
+        };
+        let hint_fit = self.fitted(hint, (BODY_FACE, px(12.0), 400), (lat_x0 - mx0 - s(24.0)).max(s(80.0)));
+        self.text(mx0 + s(16.0), fmid, &hint_fit, (BODY_FACE, px(12.0), 400), DIM);
+
+        hits.push(HitRect { x0: mx0, y0: my0, x1: mx1, y1: my1, action: Action::UpdatePopupScroll(0), row_idx: None });
+        hits.push(HitRect { x0: 0.0, y0: 0.0, x1: fw, y1: fh, action: Action::CloseUpdatePopup, row_idx: None });
+    }
+
     #[cfg(test)]
     fn write_ppm(&mut self, path: &std::path::Path) {
         let (w, h) = (self.w as usize, self.h as usize);
@@ -4044,11 +4383,12 @@ mod tests {
         ui.preview_launch_ready = true;
         ui.heap_status = HeapStatus::Ok(2048);
         ui.update_state = crate::updater::UpdateState::Available(crate::updater::ReleaseInfo {
-            tag: "Hurricane-v74".into(),
-            asset_name: "Hurricane-v74-portable-x86_64-v3.zip".into(),
-            download_url: "https://github.com/Kham-Dev/Hurricane/releases/download/Hurricane-v74/Hurricane-v74-portable-x86_64-v3.zip".into(),
+            tag: "Hurricane-v77".into(),
+            asset_name: "Hurricane-v77-portable-x86_64-v3.zip".into(),
+            download_url: "https://github.com/Kham-Dev/Hurricane/releases/download/Hurricane-v77/Hurricane-v77-portable-x86_64-v3.zip".into(),
             size_bytes: 138_412_032,
-            html_url: "https://github.com/Kham-Dev/Hurricane/releases/tag/Hurricane-v74".into(),
+            html_url: "https://github.com/Kham-Dev/Hurricane/releases/tag/Hurricane-v77".into(),
+            notes: "§What's New in Hurricane-v77\n• Heavy-Action Smoke & Fire Plume Pop-in Fix (CS_Visibility Wave32 LanePairs).\n  · Eliminates giant black smoke pop-ins during 3+ vehicle explosions on NVIDIA.\n• Native Full-Resolution Crispness when Upscaler = Off (#5288 + Auto 1/1).\n• AMD First-Mission Driver-Crash & GPU-Hang Stability Suite (10 fixes).".into(),
         });
         ui.selected = 1;
         ui.status_text = format!("Ready — {BUILD_TAG} (-Kham-) · NVIDIA DLSS + Cool Thermal Defaults active");
@@ -4223,6 +4563,21 @@ mod tests {
                     "modal hit rect {hit:?} out of bounds for {w}x{h}"
                 );
             }
+            // Verify Update Ready patch-notes modal hit rects stay strictly in bounds too.
+            ui.picker = None;
+            ui.update_popup_open = true;
+            ui.update_popup_scroll = 0;
+            let uhits = resized.paint(&cfg, &hw, &ui);
+            assert!(uhits.iter().any(|h| h.action == Action::InstallUpdate));
+            assert!(uhits.iter().any(|h| h.action == Action::OpenReleasePage));
+            assert!(uhits.iter().any(|h| h.action == Action::CloseUpdatePopup));
+            for hit in &uhits {
+                assert!(
+                    hit.x0 >= 0.0 && hit.y0 >= 0.0 && hit.x1 <= w as f32 + 1.0 && hit.y1 <= h as f32 + 1.0,
+                    "update modal hit rect {hit:?} out of bounds for {w}x{h}"
+                );
+            }
+            ui.update_popup_open = false;
         }
 
         // Verify AMD FSR Upscaler Quality picker exposes all 6 modes including Ultra Quality & Native AA with 16px-grid sizes.

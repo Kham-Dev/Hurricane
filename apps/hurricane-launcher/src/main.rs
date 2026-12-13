@@ -133,7 +133,9 @@ impl App {
                 CheckOutcome::UpdateAvailable(rel) => {
                     let tag = rel.tag.clone();
                     self.ui.update_state = UpdateState::Available(rel);
-                    self.ui.status_text = format!("Update available on GitHub: {tag} — open UPDATES & SAVES or click the green UPDATE READY button");
+                    self.ui.update_popup_open = true;
+                    self.ui.update_popup_scroll = 0;
+                    self.ui.status_text = format!("Update available on GitHub: {tag} — review patch notes or click UPDATE NOW");
                     self.ui.status_is_error = false;
                 }
                 CheckOutcome::UpToDate(tag) => {
@@ -624,10 +626,41 @@ impl App {
                 self.ui.tab = Tab::Builds;
                 self.ui.selected = 0;
                 self.ui.hover_row = None;
+                if matches!(self.ui.update_state, UpdateState::Available(_)) {
+                    self.ui.update_popup_open = true;
+                    self.ui.update_popup_scroll = 0;
+                }
                 self.cfg.scan_builds();
                 self.cfg.scan_saves();
                 self.cfg.scan_save_backups();
                 self.cfg.scan_cache();
+                self.repaint();
+            }
+            Action::CloseUpdatePopup => {
+                self.ui.update_popup_open = false;
+                self.ui.hover_action = None;
+                self.repaint();
+            }
+            Action::UpdatePopupScroll(delta) => {
+                if delta == 0 || !self.ui.update_popup_open {
+                    return;
+                }
+                let max_s = self.canvas.update_popup_max_scroll;
+                let cur = self.ui.update_popup_scroll.min(max_s) as i32;
+                let next = (cur + delta).clamp(0, max_s as i32) as usize;
+                if next != self.ui.update_popup_scroll {
+                    self.ui.update_popup_scroll = next;
+                    self.repaint();
+                }
+            }
+            Action::OpenReleasePage => {
+                let url = match &self.ui.update_state {
+                    UpdateState::Available(rel) if !rel.html_url.is_empty() => rel.html_url.clone(),
+                    _ => format!("https://github.com/{}/{}/releases", updater::GITHUB_OWNER, updater::GITHUB_REPO),
+                };
+                shell_open_url(self.hwnd, &url);
+                self.ui.status_text = format!("Opened {url}");
+                self.ui.status_is_error = false;
                 self.repaint();
             }
             Action::CheckUpdates => {
@@ -654,6 +687,10 @@ impl App {
                 let UpdateState::Available(rel) = self.ui.update_state.clone() else {
                     return;
                 };
+                self.ui.update_popup_open = false;
+                self.ui.picker = None;
+                self.ui.tab = Tab::Builds;
+                self.ui.selected = 0;
                 self.ui.update_state = UpdateState::Downloading(format!("Downloading {}...", rel.tag));
                 self.ui.status_text = format!("Downloading {} from GitHub Releases...", rel.tag);
                 self.ui.status_is_error = false;
@@ -1117,6 +1154,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let step = if wheel_delta > 0 { -3 } else { 3 };
                 if app.ui.picker.is_some() {
                     app.handle_action(Action::PickerScroll(step));
+                } else if app.ui.update_popup_open {
+                    app.handle_action(Action::UpdatePopupScroll(step));
                 }
             }
             0
@@ -1157,6 +1196,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             app.repaint();
                         }
                         0x0D => app.handle_action(Action::PickerConfirm), // VK_RETURN
+                        _ => {}
+                    }
+                    return 0;
+                }
+                if app.ui.update_popup_open {
+                    match vk {
+                        0x1B => app.handle_action(Action::CloseUpdatePopup),     // VK_ESCAPE
+                        0x26 => app.handle_action(Action::UpdatePopupScroll(-1)), // VK_UP
+                        0x28 => app.handle_action(Action::UpdatePopupScroll(1)),  // VK_DOWN
+                        0x21 => app.handle_action(Action::UpdatePopupScroll(-8)), // VK_PRIOR (PgUp)
+                        0x22 => app.handle_action(Action::UpdatePopupScroll(8)),  // VK_NEXT (PgDn)
+                        0x0D => app.handle_action(Action::InstallUpdate),         // VK_RETURN
                         _ => {}
                     }
                     return 0;

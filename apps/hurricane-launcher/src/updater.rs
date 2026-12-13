@@ -104,6 +104,7 @@ pub struct ReleaseInfo {
     pub download_url: String,
     pub size_bytes: u64,
     pub html_url: String,
+    pub notes: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -383,6 +384,28 @@ fn find_json_string_after(src: &str, key: &str, from: usize) -> Option<(String, 
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
+                        b'u' if i + 4 < bytes.len() => {
+                            if let Ok(code) = u16::from_str_radix(&src[i + 1..i + 5], 16) {
+                                i += 4;
+                                if (0xD800..=0xDBFF).contains(&code)
+                                    && i + 6 < bytes.len()
+                                    && bytes[i + 1] == b'\\'
+                                    && bytes[i + 2] == b'u'
+                                    && let Ok(low) = u16::from_str_radix(&src[i + 3..i + 7], 16)
+                                    && (0xDC00..=0xDFFF).contains(&low)
+                                {
+                                    i += 6;
+                                    let cp = 0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    }
+                                } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                                    out.push(ch);
+                                }
+                            } else {
+                                out.push('u');
+                            }
+                        }
                         other => out.push(other as char),
                     }
                     i += 1;
@@ -466,13 +489,96 @@ fn split_json_array_objects(src: &str, array_open: usize) -> Vec<&str> {
     out
 }
 
+/// Turns a GitHub Markdown release body into clean, readable plain-text patch notes
+/// for the in-launcher Update Ready popup (stopping before Downloads / Legal / Credits).
+pub fn clean_release_notes(raw: &str) -> String {
+    fn strip_md_links(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        while let Some(open_b) = rest.find('[') {
+            out.push_str(&rest[..open_b]);
+            let after_b = &rest[open_b + 1..];
+            if let Some(close_b) = after_b.find("](") {
+                let label = &after_b[..close_b];
+                let after_p = &after_b[close_b + 2..];
+                if let Some(close_p) = after_p.find(')') {
+                    out.push_str(label);
+                    rest = &after_p[close_p + 1..];
+                    continue;
+                }
+            }
+            out.push('[');
+            rest = after_b;
+        }
+        out.push_str(rest);
+        out
+    }
+
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("### downloads")
+            || lower.starts_with("## downloads")
+            || lower.starts_with("### legal")
+            || lower.starts_with("## legal")
+            || lower.starts_with("### credits")
+            || lower.starts_with("## credits")
+            || lower.starts_with("### zero donations")
+        {
+            break;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if lines.last().is_some_and(|l| !l.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let stripped = strip_md_links(raw_line)
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        let t = stripped.trim_start();
+        let cleaned = if let Some(h) = t.strip_prefix("### ").or_else(|| t.strip_prefix("## ")).or_else(|| t.strip_prefix("# ")) {
+            format!("§{}", h.trim())
+        } else if let Some(q) = t.strip_prefix("> ") {
+            q.trim().to_owned()
+        } else if raw_line.starts_with("  - ") || raw_line.starts_with("    - ") || raw_line.starts_with("\t- ") {
+            format!("  · {}", t.trim_start_matches("- ").trim())
+        } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            format!("• {}", b.trim())
+        } else {
+            t.trim().to_owned()
+        };
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        "A new Hurricane update is ready to download and install. All saves, mods, and settings stay untouched.".to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Parses GitHub's `/releases/latest` JSON payload into [`ReleaseInfo`],
-/// picking the portable `.zip` release asset.
+/// picking the update/portable `.zip` release asset and extracting patch notes.
 pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
     let (tag, _) = find_json_string_after(json, "tag_name", 0)?;
     let html_url = find_json_string_after(json, "html_url", 0)
         .map(|(s, _)| s)
         .unwrap_or_else(|| format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}"));
+    let raw_body = find_json_string_after(json, "body", 0)
+        .map(|(s, _)| s)
+        .unwrap_or_default();
+    let notes = clean_release_notes(&raw_body);
 
     let assets_key = json.find("\"assets\"")?;
     let array_open = assets_key + json[assets_key..].find('[')? + 1;
@@ -510,6 +616,7 @@ pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
         download_url,
         size_bytes,
         html_url,
+        notes,
     })
 }
 
@@ -802,9 +909,10 @@ mod tests {
 
     #[test]
     fn parses_github_releases_latest_json() {
-        let sample = r#"{
+        let sample = r####"{
             "tag_name": "Hurricane-v72",
             "html_url": "https://github.com/Kham-Dev/Hurricane/releases/tag/Hurricane-v72",
+            "body": "### What's New\r\n- **Smoke fix**: `CS_Visibility` \u2014 fixed.\r\n\r\n### Downloads\r\n- zip link",
             "assets": [
                 {
                     "name": "SHA256SUMS.txt",
@@ -818,12 +926,15 @@ mod tests {
                     "browser_download_url": "https://github.com/Kham-Dev/Hurricane/releases/download/Hurricane-v72/Hurricane-v72-portable-x86_64-v3.zip"
                 }
             ]
-        }"#;
+        }"####;
         let rel = parse_release_json(sample).expect("parsed release");
         assert_eq!(rel.tag, "Hurricane-v72");
         assert_eq!(rel.asset_name, "Hurricane-v72-portable-x86_64-v3.zip");
         assert_eq!(rel.size_bytes, 138_412_032);
         assert!(rel.download_url.ends_with(".zip"));
+        assert!(rel.notes.contains("§What's New"));
+        assert!(rel.notes.contains("Smoke fix: CS_Visibility — fixed."));
+        assert!(!rel.notes.contains("Downloads"));
         assert!(is_newer_tag("Hurricane-v71", &rel.tag));
     }
 
