@@ -1368,12 +1368,13 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
-    // The cap now in the block, ours or the title's: the frame clock's (PR #3563).
+    // Explicit user frame-rate cap -> live host display-FPS pacer (0 = Default/Unlimited).
+    // When unset (`o.written().is_none()`), keep the pacer uncapped (`0`) rather than enforcing
+    // the console's stock 60 Hz block field so Default runs unlocked while explicit 30..120 caps
+    // accurately limit displayed FPS (including with FSR / DLSS Frame Generation).
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
-        // SAFETY: the caller's block.
-        if let Some(cap) = unsafe { get(block, o.def.target) } {
-            larp_gpu::frame::set_cap(cap as u32);
-        }
+        let cap = o.written().map_or(0, |v| v.max(0.0) as u32);
+        larp_gpu::frame::set_cap(cap);
     }
     if first {
         println!(

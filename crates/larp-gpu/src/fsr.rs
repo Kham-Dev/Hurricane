@@ -631,6 +631,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
+        // Resolve aliased host resources BEFORE recording COMPUTE_READ/UAV transitions
+        // so barriers always target the active host texture (vodka-rdna v1.4.1-pre.2).
+        let host = std::array::from_fn(|i| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        });
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
@@ -638,7 +644,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut count = 0usize;
         for (i, &resource) in named.iter().enumerate() {
             if !resource.is_null()
-                && crate::resource::host_side(resource).is_some()
+                && host[i].is_some()
                 && title.resources[i].state & needs(i) == 0
             {
                 transitions[count] = (i, legacy_state(title.resources[i].state), legacy_state(needs(i)));
@@ -649,10 +655,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host = std::array::from_fn(|i| match i {
-            OUTPUT => crate::dlss::output_resource(list, named[i]),
-            _ => crate::dlss::input_resource(list, named[i]),
-        });
         let mut slots = [0usize; REQUIRED.len()];
         let missing = missing_slots(&host, &mut slots);
         let mut result = None;

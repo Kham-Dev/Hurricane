@@ -502,8 +502,16 @@ pub fn rows_for_tab_full(
             let res_count = crate::config::resolution_choices(hw).len();
             let fps_impact = match cfg.frame_rate.as_str() {
                 "30" => ("GPU & CPU: LOW · COOLEST & QUIETEST".into(), ImpactLevel::Cool),
-                "40" => ("GPU & CPU: MEDIUM · COOLER (GREAT FOR LAPTOPS)".into(), ImpactLevel::Cool),
-                _ => ("GPU & CPU: HIGH · SMOOTHEST 60 FPS".into(), ImpactLevel::Warm),
+                "40" | "45" => ("GPU & CPU: MEDIUM · COOLER (GREAT FOR LAPTOPS)".into(), ImpactLevel::Cool),
+                "60" => ("EXACT 60 FPS CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Cool),
+                "90" => ("EXACT 90 FPS CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Warm),
+                "120" => ("EXACT 120 FPS CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Warm),
+                _ => ("UNCAPPED · MAXIMUM PC FRAME RATE".into(), ImpactLevel::Warm),
+            };
+            let fps_display = if cfg.frame_rate == "default" {
+                "Unlimited".to_owned()
+            } else {
+                format!("{} FPS", cfg.frame_rate)
             };
             let upscaler_mode_impact = match cfg.upscaler_mode.as_str() {
                 "native" => ("100% NATIVE RENDER — MAX SHARPNESS & HIGHEST GPU LOAD".into(), ImpactLevel::Hot),
@@ -550,10 +558,10 @@ pub fn rows_for_tab_full(
                 UiRow {
                     id: RowId::FrameRate,
                     label: "Frame-Rate Cap".into(),
-                    desc_title: "MAXIMUM FPS LIMIT".into(),
-                    desc_body: "60 FPS feels smoothest; 40 or 30 FPS lowers fan noise and temperatures. Menus & loading automatically cap to 30 FPS to save power.".into(),
+                    desc_title: "MAXIMUM FPS LIMIT (FG-AWARE)".into(),
+                    desc_body: "Caps your total displayed FPS — including Frame Generation. Pick Unlimited for max FPS, or 60 / 90 / 120 for steady pacing. Menus & loading auto-cap to 30 FPS.".into(),
                     impact: Some(fps_impact),
-                    kind: RowKind::Picker { value: format!("{} FPS", cfg.frame_rate), count: 3 },
+                    kind: RowKind::Picker { value: fps_display, count: 7 },
                 },
                 UiRow {
                     id: RowId::Upscaler,
@@ -1605,8 +1613,12 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
         }
         RowId::FrameRate => {
             let vals = [
-                ("60", "60 FPS", "Smoothest gameplay · higher GPU & CPU heat", true),
-                ("40", "40 FPS", "Balanced smoothness · cooler temps & quieter fans", false),
+                ("default", "Unlimited", "Uncapped PC frame rate · lowest latency", true),
+                ("120", "120 FPS", "Exact 120 FPS output limit (60 base w/ 2x FG)", false),
+                ("90", "90 FPS", "Exact 90 FPS output limit (45 base w/ 2x FG)", false),
+                ("60", "60 FPS", "Exact 60 FPS output limit (30 base w/ 2x FG)", false),
+                ("45", "45 FPS", "Steady 45 FPS cap · balanced quality & smoothness", false),
+                ("40", "40 FPS", "Smooth 40 FPS cap · cooler temps & quieter fans", false),
                 ("30", "30 FPS", "Console stock pace · coolest temps (ideal for laptops)", false),
             ];
             let cur = vals.iter().position(|(k, _, _, _)| *k == cfg.frame_rate).unwrap_or(0);
@@ -1617,7 +1629,7 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 .collect();
             Some(PickerMeta {
                 title: "FRAME-RATE CAP".into(),
-                subtitle: "Lower caps reduce GPU/CPU temperatures and fan noise".into(),
+                subtitle: "Limits total displayed FPS (automatically accounts for FSR / DLSS Frame Gen)".into(),
                 confirm_label: None,
                 options,
                 current: cur,
@@ -1864,7 +1876,7 @@ pub fn apply_picker_index(
             cfg.display_mode = if idx == 1 { "windowed" } else { "borderless" }.to_owned();
         }
         RowId::FrameRate => {
-            if let Some(&v) = ["60", "40", "30"].get(idx) {
+            if let Some(&v) = ["default", "120", "90", "60", "45", "40", "30"].get(idx) {
                 cfg.frame_rate = v.to_owned();
             }
         }
@@ -1975,7 +1987,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
             cfg.display_mode = cycle_str(&cfg.display_mode, &["borderless", "windowed"], dir);
         }
         RowId::FrameRate => {
-            cfg.frame_rate = cycle_str(&cfg.frame_rate, &["60", "40", "30"], dir);
+            cfg.frame_rate = cycle_str(&cfg.frame_rate, &["default", "120", "90", "60", "45", "40", "30"], dir);
         }
         RowId::Upscaler => {
             let list: &[&str] = if is_nvidia { &["dlss", "fsr", "off"] } else { &["fsr", "off"] };
@@ -3535,8 +3547,13 @@ impl Canvas {
                 _ => "Console Scaler".to_owned(),
             };
             let res_col = if cfg.resolution_exceeds_monitor(hw) { WARN_RED } else { WHITE };
+            let cap_lbl = if cfg.frame_rate == "default" {
+                "Unlimited".to_owned()
+            } else {
+                format!("{} FPS", cfg.frame_rate)
+            };
             vec![
-                ("Resolution & Cap", format!("{} · {} FPS", cfg.resolution_display_label(hw), cfg.frame_rate), res_col),
+                ("Resolution & Cap", format!("{} · {}", cfg.resolution_display_label(hw), cap_lbl), res_col),
                 ("Upscaling & FG", upsc_str, BODY_TEXT),
                 ("Quality Preset", if cfg.console == "series-s" { "Xbox Series S (Cooler)".into() } else { "Xbox Series X (Full)".into() }, WHITE),
                 ("Controls", "Native PC KB+M & Controller (Auto)".into(), MINT),

@@ -280,6 +280,9 @@ pub(crate) fn identity() -> [u8; 32] {
             if amd_skip_nvidia_compute_enabled() {
                 hash.update(b"amd-skip-nvidia-compute-7");
             }
+            if !face_rig_allowed_now() {
+                hash.update(b"skip-radv-face-rig-0aa79340");
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -340,7 +343,27 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// `CS_FormulaOperation` (0aa7934094794dbf) is a Linux/RADV VKD3D-Proton groupshared
+/// workaround that embeds the portable heap layout (`NULL_SLOT == 999_999`). Restrict it
+/// to AMD + Wine + Wave64 with matching portable heap slots so native Windows uses
+/// the clean translator output (vodka-rdna #51 / VODKA #1192).
+fn face_rig_supported(amd: bool, wine: bool, wave32: bool, null_slot: u32) -> bool {
+    amd && wine && !wave32 && null_slot == 999_999
+}
+
+fn face_rig_allowed_now() -> bool {
+    face_rig_supported(
+        larp_shader::emit::host_is_amd(),
+        crate::host::on_wine(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::view_heap_limit(),
+    )
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if hash == "0aa7934094794dbf" && stage == "compute" && !face_rig_allowed_now() {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
@@ -1645,5 +1668,18 @@ mod env_tests {
         assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"191ecaed66eea3b1"));
         assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"eae3498e6553afa8"));
         assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"0aa7934094794dbf"));
+    }
+
+    #[test]
+    fn face_rig_replacement_restricted_to_wine_amd_wave64_portable_heap() {
+        use super::face_rig_supported;
+        assert!(face_rig_supported(true, true, false, 999_999));
+        // Native Windows AMD uses clean translated DXIL instead of the RADV workaround.
+        assert!(!face_rig_supported(true, false, false, 999_999));
+        assert!(!face_rig_supported(true, false, true, 999_999));
+        // Wide heap layout (NULL_SLOT != 999_999) or Wave32 or NVIDIA must not use it.
+        assert!(!face_rig_supported(true, true, false, (1 << 21) - 1));
+        assert!(!face_rig_supported(true, true, true, 999_999));
+        assert!(!face_rig_supported(false, true, false, 999_999));
     }
 }

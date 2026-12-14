@@ -90,6 +90,26 @@ fn parse_unlock_frame_wait(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// Monotonic timestamp (ns since menu/pacer epoch) of the last gameplay FPS-cap wake.
+static LAST_GAMEPLAY_WAKE_NS: AtomicU64 = AtomicU64::new(0);
+/// Packed `(cap_fps << 8) | fg_mult` last logged by the gameplay display-FPS cap heartbeat.
+static LAST_CAP_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Effective base render-frame interval for a displayed `cap_fps` limit when
+/// Frame Generation inserts `generated_each` extra frames per title frame
+/// (`0` = FG off -> 1x, `1` = 2x, `2` = 3x, `3` = 4x).
+/// Returns `None` when `cap_fps == 0` (Default / Unlimited).
+fn effective_gameplay_cap_interval(cap_fps: u32, generated_each: u32) -> Option<Duration> {
+    if cap_fps == 0 {
+        return None;
+    }
+    let mult = u64::from(generated_each.saturating_add(1));
+    let interval_ns = 1_000_000_000u64
+        .saturating_mul(mult)
+        / u64::from(cap_fps);
+    Some(Duration::from_nanos(interval_ns.max(1)))
+}
+
 /// Whether blocking non-origin frame waits (`FLIP` / `VBLANK`) skip the console
 /// 60 Hz `std::thread::sleep` during active gameplay (`LARP_UNLOCK_FRAME_WAIT`,
 /// default `1`). Menus and loading screens remain capped at 60 Hz to prevent
@@ -404,31 +424,86 @@ pub(crate) extern "system" fn wait(
         crate::framewaits::slept(started.elapsed().as_micros() as u64);
         return S_OK;
     }
-    // During active gameplay (>= 250 draws/frame), skip the console 60 Hz
-    // blocking flip/vblank sleep (`LARP_UNLOCK_FRAME_WAIT=1`) UNLESS the user
-    // explicitly selected a sub-60 FPS cap (e.g. 30 or 40 FPS in F10 / launcher
-    // for rock-solid Frame Generation pacing or lower temperatures).
+    // During active gameplay (>= 250 draws/frame):
+    // - If the user explicitly set a Display FPS cap (`CAP > 0`, e.g. 30/40/45/60/90/120),
+    //   enforce a drift-free hybrid (sleep + sub-ms spin) pacer scaled by active Frame
+    //   Generation (`generated_each + 1`), so e.g. 60 FPS cap + 2x FSR/DLSS FG paces base
+    //   renders at 30 FPS -> exact 60 displayed FPS, and 90/120 FPS caps work cleanly.
+    // - If uncapped (`CAP == 0`, Default/Unlimited) and `LARP_UNLOCK_FRAME_WAIT=1`, skip
+    //   the console 60 Hz wait completely for full PC frame rates.
     let active_cap = CAP.load(Ordering::Relaxed);
-    let explicit_low_cap = active_cap > 0 && active_cap < 60;
     if !origin
-        && !explicit_low_cap
         && limit >= interval_hint
-        && unlock_frame_wait_on()
         && IN_GAME.load(Ordering::Relaxed)
     {
-        let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
-        static HEARTBEAT: AtomicBool = AtomicBool::new(false);
-        if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                "frame: unlocked gameplay frame::wait active (LARP_UNLOCK_FRAME_WAIT=1, menus stay 60 Hz capped)"
-            );
+        let fg_gen = if crate::slfg::live() {
+            crate::slfg::shown_per_frame().saturating_sub(1)
+        } else {
+            crate::dlssfg::generated_each()
+        };
+        if let Some(cap_interval) = effective_gameplay_cap_interval(active_cap, fg_gen) {
+            let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
+            let fg_mult = fg_gen.saturating_add(1);
+            let tag = (u64::from(active_cap) << 8) | u64::from(fg_mult);
+            if LAST_CAP_LOGGED.swap(tag, Ordering::Relaxed) != tag {
+                tracing::info!(
+                    cap_fps = active_cap,
+                    fg_mult,
+                    base_interval_ms = format_args!("{:.2}", cap_interval.as_secs_f64() * 1000.0),
+                    "frame (v88): display FPS cap pacing active (FG-aware hybrid pacer)"
+                );
+            }
+            let cap_ns = cap_interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64;
+            let started = Instant::now();
+            let now_ns = menu_epoch_ns();
+            let prev_ns = LAST_GAMEPLAY_WAKE_NS.load(Ordering::Relaxed);
+            let target_ns = compute_menu_target_ns(now_ns, prev_ns, cap_ns);
+            let max_sleep = limit.min(cap_interval);
+            let mut reached_target = false;
+            while started.elapsed() < max_sleep && !crate::host::window_minimized() {
+                let cur_ns = menu_epoch_ns();
+                if cur_ns >= target_ns {
+                    reached_target = true;
+                    break;
+                }
+                let rem_ns = target_ns.saturating_sub(cur_ns);
+                let rem = Duration::from_nanos(rem_ns).min(max_sleep.saturating_sub(started.elapsed()));
+                if rem.is_zero() {
+                    reached_target = true;
+                    break;
+                }
+                // Coarse OS sleep until ~2 ms left, then yield/spin for tight sub-ms accuracy.
+                if rem > Duration::from_millis(2) {
+                    std::thread::sleep((rem - Duration::from_millis(2)).min(Duration::from_millis(4)));
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            let wake_ns = menu_epoch_ns();
+            let anchor_ns = if reached_target && wake_ns.saturating_sub(target_ns) < cap_ns {
+                target_ns
+            } else {
+                wake_ns
+            };
+            LAST_GAMEPLAY_WAKE_NS.store(anchor_ns, Ordering::Relaxed);
+            crate::framewaits::slept(started.elapsed().as_micros() as u64);
+            return S_OK;
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::PaceWaits, 1);
+        if unlock_frame_wait_on() {
+            let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
+            static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+            if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "frame: unlocked gameplay frame::wait active (LARP_UNLOCK_FRAME_WAIT=1, Default/Unlimited cap)"
+                );
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::PaceWaits, 1);
+            }
+            return S_OK;
         }
-        return S_OK;
     }
     let (mut tick, mut wait, interval) = next_tick(kind);
     // A poll: its time is up before the clock's next tick can come.
@@ -619,5 +694,23 @@ mod tests {
         // Shader / Pipeline warmup (holding_input): capped
         assert!(should_cap_menu_fps(false, false, true, true));
         assert!(should_cap_menu_fps(false, false, false, true));
+    }
+
+    #[test]
+    fn gameplay_display_cap_accounts_for_frame_generation_multiplier() {
+        // Default / Unlimited (0) returns None (uncapped).
+        assert_eq!(effective_gameplay_cap_interval(0, 0), None);
+        assert_eq!(effective_gameplay_cap_interval(0, 1), None);
+        // FG off (generated_each = 0 -> 1x): exact display FPS interval.
+        assert_eq!(effective_gameplay_cap_interval(60, 0), Some(Duration::from_nanos(16_666_666)));
+        assert_eq!(effective_gameplay_cap_interval(90, 0), Some(Duration::from_nanos(11_111_111)));
+        assert_eq!(effective_gameplay_cap_interval(120, 0), Some(Duration::from_nanos(8_333_333)));
+        // 2x FG (FSR 2x / DLSS 2x -> generated_each = 1): paces base renders at cap / 2.
+        assert_eq!(effective_gameplay_cap_interval(60, 1), Some(Duration::from_nanos(33_333_333)));
+        assert_eq!(effective_gameplay_cap_interval(90, 1), Some(Duration::from_nanos(22_222_222)));
+        assert_eq!(effective_gameplay_cap_interval(120, 1), Some(Duration::from_nanos(16_666_666)));
+        // 3x / 4x MFG: paces base renders at cap / 3 and cap / 4.
+        assert_eq!(effective_gameplay_cap_interval(120, 2), Some(Duration::from_millis(25)));
+        assert_eq!(effective_gameplay_cap_interval(120, 3), Some(Duration::from_nanos(33_333_333)));
     }
 }

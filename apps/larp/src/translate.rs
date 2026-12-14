@@ -203,13 +203,14 @@ pub fn run(
     }
     if larp_shader::emit::host_is_amd() {
         println!(
-            "host         AMD (rdna2={}, rdna4={}, amd_fast_fp={}, fast_legacy_mul={}, no_live_quads={:?}, kills_go_on={:?})",
+            "host         AMD (rdna2={}, rdna4={}, amd_fast_fp={}, fast_legacy_mul={}, no_live_quads={:?}, kills_go_on={:?}, heap_nonuniform={:?})",
             larp_shader::emit::host_is_rdna2(),
             larp_shader::emit::host_is_rdna4(),
             larp_shader::emit::amd_fast_fp_mode().as_str(),
             larp_shader::emit::fast_legacy_mul_mode(),
             larp_shader::emit::no_live_quads_key(),
             larp_shader::emit::kills_go_on_key(),
+            larp_shader::emit::heap_nonuniform_key(),
         );
     }
     let dll = validate.then(Validator::default_path).flatten();

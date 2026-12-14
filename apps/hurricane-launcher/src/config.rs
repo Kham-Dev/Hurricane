@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v87",
+    _ => "Hurricane-v88",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -108,7 +108,7 @@ pub struct LauncherConfig {
     // Graphics
     pub resolution: String,       // "default" | "1920x1080" | "2560x1440" | ...
     pub display_mode: String,     // "borderless" | "windowed"
-    pub frame_rate: String,       // "60" | "40" | "30"
+    pub frame_rate: String,       // "default" (Unlimited) | "30" | "40" | "45" | "60" | "90" | "120"
     pub upscaler: String,         // "dlss" | "fsr" | "off"
     pub upscaler_mode: String,    // "native" | "ultra quality" | "quality" | "balanced" | "performance" | "ultra performance"
     pub frame_generation: String, // "2x" | "3x" | "4x" | "off"
@@ -266,8 +266,8 @@ impl LauncherConfig {
 
         let frame_rate = pick_one(
             ini_get(&set_text, "frame_rate").or_else(|| ini_get(&opts_text, "frame_rate")),
-            &["60", "40", "30"],
-            "60",
+            &["default", "120", "90", "60", "45", "40", "30"],
+            "default",
         );
         let stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
 
@@ -1131,7 +1131,7 @@ impl LauncherConfig {
         // options.ini (preserve comments)
         let opts_path = self.root_dir.join("options.ini");
         let mut opts_text = fs::read_to_string(&opts_path).unwrap_or_else(|_| {
-            "; Hurricane launch options\r\nframe_rate = 60\r\nstream_budget = default\r\n".to_owned()
+            "; Hurricane launch options\r\nframe_rate = default\r\nstream_budget = default\r\n".to_owned()
         });
         opts_text = ini_upsert(&opts_text, None, "frame_rate", &self.frame_rate);
         opts_text = ini_upsert(&opts_text, None, "stream_budget", &self.stream_budget);
@@ -2002,6 +2002,25 @@ pub fn diagnose_exit_text(text: &str, exit_code: i32) -> String {
     if driver_fault {
         return format!("GPU driver fault (code {exit_code}) — check driver version or click PLAY.LOG");
     }
+    if (exit_code as u32 == 0x8000_0003 || lower.contains("0x80000003"))
+        && (lower.contains("xmemvirtualalloc")
+            || lower.contains("status_no_memory")
+            || lower.contains("address_32bit")
+            || lower.contains("low-4gib")
+            || lower.contains("low 4 gib"))
+    {
+        return "Low-4GiB memory space exhausted (0x80000003) — close overlays/mods or click PLAY.LOG".to_owned();
+    }
+    if lower.contains("d3d12createdevice") || lower.contains("enhanced barriers") || lower.contains("no host d3d12 device") {
+        return "D3D12 initialization failed — update Windows/GPU driver or click PLAY.LOG".to_owned();
+    }
+    if exit_code as u32 == 0xC000_0135
+        || lower.contains("status_dll_not_found")
+        || lower.contains("missing import")
+        || (lower.contains("could not load") && lower.contains(".dll"))
+    {
+        return format!("Missing runtime DLL / import error (code {exit_code}) — check PC Setup or click PLAY.LOG");
+    }
     if lower.contains("unhandled exception 0xc0000005") {
         return format!("Access violation (0xC0000005) — click PLAY.LOG to inspect");
     }
@@ -2509,6 +2528,40 @@ mod tests {
         let real_drv = "larp: unhandled exception 0xc0000005 at amdxc64.dll+0x123456";
         let diag4 = diagnose_exit_text(real_drv, -1073741819);
         assert!(diag4.contains("GPU driver fault"), "got: {diag4}");
+
+        // Low-4GiB VA exhaustion (0x80000003) gives actionable overlay/cushion hint.
+        let low4g = "error: out of low 4 GiB address space during allocation";
+        let diag5 = diagnose_exit_text(low4g, -2147483645);
+        assert!(diag5.contains("low-4GiB") || diag5.contains("0x80000003"), "got: {diag5}");
+
+        // D3D12 Enhanced Barriers / init failure gives driver update hint.
+        let d3d_err = "failed to create D3D12 device: Enhanced Barriers unsupported";
+        let diag6 = diagnose_exit_text(d3d_err, 1);
+        assert!(diag6.contains("D3D12"), "got: {diag6}");
+
+        // Missing runtime DLL gives reinstall/redist hint.
+        let dll_err = "STATUS_DLL_NOT_FOUND: missing dxil.dll";
+        let diag7 = diagnose_exit_text(dll_err, -1073741515);
+        assert!(diag7.contains("DLL"), "got: {diag7}");
+    }
+
+    #[test]
+    fn frame_rate_caps_support_unlimited_45_60_90_120() {
+        let base = std::env::temp_dir().join(format!("hurricane_fps_caps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_384, 1920, 1080);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.frame_rate, "default", "fresh install defaults to Unlimited");
+
+        for cap in ["30", "40", "45", "60", "90", "120", "default"] {
+            cfg.frame_rate = cap.to_owned();
+            cfg.save_all().expect("save_all");
+            let reloaded = LauncherConfig::load(base.clone(), &hw);
+            assert_eq!(reloaded.frame_rate, cap, "roundtrip failed for {cap}");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

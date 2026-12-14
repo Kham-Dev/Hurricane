@@ -1402,16 +1402,28 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// world's load ([`Pending::world`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown (#6458).
+const WORLD_LOAD_FLOOR: usize = 256;
+
+/// The larger caps, highest first: from this much Windows commit headroom
+/// (bytes), at most this many creations are kept during world load (#6458).
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
+/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
 /// same 4 GiB floor that pauses drawn-pipeline retention).
 fn try_mark(marked: &AtomicU64, cap: u64, low: &AtomicBool, refresh: impl FnOnce()) -> bool {
     let count = marked.load(Ordering::Relaxed);
@@ -1425,7 +1437,7 @@ fn try_mark(marked: &AtomicU64, cap: u64, low: &AtomicBool, refresh: impl FnOnce
         }
     }
     marked
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then(|| n + 1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then(|| n + 1))
         .is_ok()
 }
 
@@ -1433,19 +1445,25 @@ fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
-    try_mark(&WORLD_LOAD_MARKED, WORLD_LOAD_MAX, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed) as u64;
+    try_mark(&WORLD_LOAD_MARKED, cap, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
 #[cfg(test)]
 fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+    kept_under_commit_guard(marked < WORLD_LOAD_FLOOR as u64, commit_low)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
+/// load: on by default (#6458), off on `0`/`off`/`false`/`no`.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 fn keep_world_load() -> bool {
@@ -1465,10 +1483,12 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+/// The menu's hold ended: opens the world-load window ([`in_world_load`]) and
+/// sizes `WORLD_LOAD_CAP` from current Windows commit headroom (#6458).
 fn note_hold_ended() {
     if keep_world_load() {
+        let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
 }
@@ -2598,7 +2618,7 @@ pub fn set_glass_safe_device(device: u32) {
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    matches!(device, 0x7440..=0x74FF)
+    device == 0x73F0 || matches!(device, 0x7440..=0x74FF)
 }
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
@@ -3079,9 +3099,13 @@ mod tests {
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
+        assert!(world_load_may_mark(WORLD_LOAD_FLOOR as u64 - 1, false));
+        assert!(!world_load_may_mark(WORLD_LOAD_FLOOR as u64, false));
         assert!(!world_load_may_mark(0, true));
+        assert_eq!(world_load_cap(None), 256);
+        assert_eq!(world_load_cap(Some(4 << 30)), 256);
+        assert_eq!(world_load_cap(Some(8 << 30)), 512);
+        assert_eq!(world_load_cap(Some(16 << 30)), 1024);
     }
 
     #[test]
@@ -3118,14 +3142,24 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
-        assert!(!parse_keep_world_load(None));
+    fn keep_world_load_is_on_by_default_and_respects_off_words() {
+        assert!(parse_keep_world_load(None));
         assert!(parse_keep_world_load(Some("1")));
         assert!(parse_keep_world_load(Some(" 1 ")));
-        assert!(!parse_keep_world_load(Some("")));
-        assert!(!parse_keep_world_load(Some("junk")));
-        assert!(!parse_keep_world_load(Some("0")));
-        assert!(!parse_keep_world_load(Some(" 0 ")));
+        assert!(parse_keep_world_load(Some("")));
+        assert!(parse_keep_world_load(Some("junk")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_keep_world_load(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn glass_safe_device_includes_rx_7600m_xt_and_excludes_rdna2() {
+        assert!(glass_safe_device(0x73F0)); // RX 7600M XT (Navi 33)
+        assert!(glass_safe_device(0x744C)); // RX 7900 XTX (Navi 31)
+        assert!(glass_safe_device(0x7480)); // RX 7600 (Navi 33)
+        assert!(!glass_safe_device(0x73BF)); // RX 6800/6900 XT (Navi 21)
+        assert!(!glass_safe_device(0x73DF)); // RX 6700 XT (Navi 22)
     }
 
     #[test]

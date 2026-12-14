@@ -280,6 +280,9 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
+                // Reserve low-4GiB VA cushion before mods, D3D12, or shader caches can
+                // fragment 32-bit address space needed by ADDRESS_32BIT title pools.
+                larp_hle::modules::xmem::reserve_low4g_cushion();
                 advisor::check(heap);
                 mods::load_all(host);
             }

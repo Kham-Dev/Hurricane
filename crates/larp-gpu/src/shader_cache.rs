@@ -139,12 +139,13 @@ fn build() -> &'static [u8; 32] {
             larp_shader::emit::shader_opt(),
             |name| std::env::var_os(name),
         );
-        // AMD-only modes (`LARP_KILLS_GO_ON`, tiered `LARP_AMD_FAST_FP`: safe-0x19 / full-0x1f)
-        // change translations without a switch being set: keyed only when active, so NVIDIA/Intel
-        // cache keys stay byte-identical.
+        // AMD-only modes (`LARP_KILLS_GO_ON`, tiered `LARP_AMD_FAST_FP`: safe-0x19 / full-0x1f,
+        // RDNA 2 `LARP_HEAP_NONUNIFORM`) change translations without a switch being set: keyed
+        // only when active, so NVIDIA/Intel cache keys stay byte-identical.
         let kgo = larp_shader::emit::kills_go_on_key();
         let fast_fp = larp_shader::emit::amd_fast_fp_mode().key();
-        if kgo.is_some() || fast_fp.is_some() {
+        let nonu = larp_shader::emit::heap_nonuniform_key();
+        if kgo.is_some() || fast_fp.is_some() || nonu.is_some() {
             let mut hash = blake3::Hasher::new();
             hash.update(&base);
             if let Some(k) = kgo {
@@ -155,6 +156,11 @@ fn build() -> &'static [u8; 32] {
             if let Some(fp) = fast_fp {
                 hash.update(b"LARP_AMD_FAST_FP=");
                 hash.update(fp.as_bytes());
+                hash.update(&[0]);
+            }
+            if let Some(nu) = nonu {
+                hash.update(b"LARP_HEAP_NONUNIFORM=");
+                hash.update(nu.as_bytes());
                 hash.update(&[0]);
             }
             *hash.finalize().as_bytes()

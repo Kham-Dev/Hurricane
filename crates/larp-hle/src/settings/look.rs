@@ -2684,17 +2684,31 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
 
     // 1. Deep cinematic obsidian-plum scrim over the live frame (respects `v.see` transparency).
+    // Fixed-point 16.16 horizontal stepping avoids 8.3M float mix_rgb calls at 4K.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(165.0, 255.0) as u8;
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
+        let (wu, hu) = (w as usize, h as usize);
+        let denom_x = (wu.saturating_sub(1)).max(1) as i32;
+        let fh = (h.max(2) - 1) as f32;
         let px = c.px();
-        for y in 0..h as usize {
+        for y in 0..hu {
             let ty = y as f32 / fh;
             let (l, r) = (mix_rgb(BG_TL, BG_BL, ty), mix_rgb(BG_TR, BG_BR, ty));
-            for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
+            let mut cr = (i32::from(l.0) << 16) + 32768;
+            let mut cg = (i32::from(l.1) << 16) + 32768;
+            let mut cb = (i32::from(l.2) << 16) + 32768;
+            let dr = ((i32::from(r.0) - i32::from(l.0)) << 16) / denom_x;
+            let dg = ((i32::from(r.1) - i32::from(l.1)) << 16) / denom_x;
+            let db = ((i32::from(r.2) - i32::from(l.2)) << 16) / denom_x;
+            let row = &mut px[y * wu * 4..(y + 1) * wu * 4];
+            for chunk in row.chunks_exact_mut(4) {
+                chunk[0] = (cb >> 16) as u8;
+                chunk[1] = (cg >> 16) as u8;
+                chunk[2] = (cr >> 16) as u8;
+                chunk[3] = alpha;
+                cr += dr;
+                cg += dg;
+                cb += db;
             }
         }
     }

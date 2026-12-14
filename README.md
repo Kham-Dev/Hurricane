@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v87-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v87)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v88)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 87 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 88 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v87`
+## What's Inside `Hurricane-v88`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,13 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v87`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88`)
+- **Cross-Vendor Stability, Performance, AMD Wave64/RDNA2 Parity & FG-Aware Frame-Rate Caps (`v88`):**
+  - **Frame-Gen-Aware Display-FPS Cap (`Unlimited / 30 / 40 / 45 / 60 / 90 / 120`):** Fixes the bug where setting `60` was skipped (`active_cap < 60`) and where Frame Generation doubled past the cap (e.g., `~35` base -> `~70` displayed with FSR 2×). Now paces displayed frames accurately across both native rendering and FSR/DLSS `2×`/`3×`/`4×` Frame Generation (`F10 → Frames` + `Hurricane.exe → GRAPHICS`).
+  - **Core D3D12 / Ray-Tracing / Async Stability (`#6494`, `#6491`, `#6653`, `#6533`, `#6531`, `#6493`, `#6369`, `vodka-rdna` RT sync, `Legend` trail map):** Bounds `GetCopyableFootprints` & depth/stencil planes, retires staged descriptor views cleanly on resource release, wires CPU-watch writes into `heapfeed::layer_wrote`, guards self-copy / `ClearDepthStencilView` / `ExecuteIndirect` / `ResolveQueryData` edges, sanitizes sampler `BorderColor` & `D3D12_OPTIONS19` aniso point-mip support, fixes zeroed `XAsyncBlock` reuse, bounds RT AS builds with deferred in-place TLAS slot swaps & pre-decode AMD UAV barriers, and splits `TrailMapBlitBlurCombineFade` (`0f303afc7d91c03a`) cleanly.
+  - **AMD RDNA 2 / 3 / 4 & Startup Hardening (`LARP_HEAP_NONUNIFORM`, `Legend` Wave64 `half_sum`/`fsrc`, `0x73F0`, `0aa7934094794dbf`, `LARP_TILES_AFTER_COPIES`, early low-4GiB cushion, FSR aliased barrier fix):** Marks RDNA 2 `0x3e28ebd6128bd351` divergent heap handles nonuniform by default, widens Wave64 `half_sum` + `MASK_ELSEWHERE` (recovering 4 previously dropped AMD Wave64 compute shaders), fixes Wave64 `fsrc`/`v_fmac` `uniform_rfl` Case 2B, classifies RX 7600M XT (`0x73F0`) as RDNA 3, restricts `0aa7934094794dbf` to Wine/RADV portable heaps, orders sparse geometry tile updates after copy-queue uploads, reserves the low-4GiB VA cushion before loading mods, and fixes FSR aliased-resource barrier ordering.
+  - **Performance & Load-Time Wins (`#6433`, `#6453`, `#6555`, `#6611`, `#6458`, `#3426`, 4K `F10` Scrim):** Creates owned-copy slab heaps outside the slab mutex, eliminates per-list draw-counter atomic false sharing, adds AVX2 streaming WC reads (`_mm256_stream_load_si256`) for tight mip uploads, defaults DLSS to Preset K on RTX 20/30 (Preset M on Ada/Blackwell), keeps world-load pipelines warm with commit-headroom caps (`LARP_KEEP_WORLD_LOAD`), batches phi retries in shader lowering, and uses integer fixed-point stepping for the 4K `F10` background scrim.
+  - **Input & Crash-Diagnostics Polish (`#6508` + `Hurricane.exe`):** Prevents controller-opened maps from popping the Windows OS cursor (`mapmouse.rs`/`mouse.rs`), and adds clear crash-banner diagnostics for `0x80000003` low-4GiB exhaustion, D3D12 init/Enhanced Barriers errors, and missing runtime DLLs.
 - **AMD RDNA 2 / 3 / 4 Stability, Frame-Gen Retirement & Visual Parity Overhaul (`v87`):**
   - **Fix `v83` AMD `0x887A0006` Raw `live_quads` Regression & Port `kills_go_on` (`larp #3535` / `vodka-rdna`):** Disables raw `live_quads` (`isHelperLane` + quad-all-dead early branches) across **100% of pixel shaders on Windows AMD**, runs safe `without_live_quads` on **RDNA 2 (RX 6000)** by default, and runs `kills_go_on` (minus the 5 verified `amdxc64.dll`-crashing exclusions) on **RDNA 3 (RX 7000)** & **RDNA 4 (RX 9000)** (`LARP_KILLS_GO_ON` override).
   - **Defer GPU Resource Retirement During Frame Generation (`origin/main #6189`):** Tracks Frame Generation `run_own` command lists as real graphics flights in submission order and caps cross-queue flight scans to committed fence marks so title textures/heaps cannot retire while FSR/DLSS Frame Generation is still reading them.

@@ -131,9 +131,16 @@ pub use lower::{
 
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 2 card
 /// (RX 6000): Navi 21 (`0x73A0`-`0x73BF`), Navi 22 (`0x73C0`-`0x73DF`), Navi 23
-/// (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`). RDNA 3 begins at `0x7440` (Navi 31).
+/// (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`). RDNA 3 begins at `0x7440` (Navi 31),
+/// with RX 7600M XT (`0x73F0`, Navi 33) excluded from the Navi 23 range.
 pub fn rdna2_device(device: u32) -> bool {
-    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Active `LARP_HEAP_NONUNIFORM` shader hashes for cache keying (`None` on NVIDIA/Intel/RDNA3/4
+/// when unset so non-RDNA2 cache keys stay unchanged).
+pub fn heap_nonuniform_key() -> Option<String> {
+    shader::nonuniform::cache_key()
 }
 
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 4 card
@@ -1386,6 +1393,57 @@ fn forms(
             }
         }
     }
+    // A console wave64 compute program on a native wave64 host (AMD RDNA / Intel Xe):
+    // a 16-bit wave sum (`half_sum`) or a mask holding lanes outside EXEC (`MASK_ELSEWHERE`)
+    // requires every lane of the 64-lane wave at the block where it runs. Widening the
+    // enclosing per-lane branches to wave-wide EXEC masking (`widen_with`) uses zero group
+    // barriers on a native 64-lane host and matches console hardware execution directly
+    // (ported from fixafail/Legend 3328ebfd).
+    if matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && !host_uses_wave32()
+    {
+        let initial_needs = lower::take_needs();
+        let initial_wide = if initial_needs.is_empty() {
+            Vec::new()
+        } else {
+            lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
+        };
+        let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
+        if again.is_ok() {
+            return again.map(|(shader, _)| shader);
+        }
+        for stripped in [
+            ir::without_early_outs(p),
+            ir::without_skips(p, false),
+            ir::without_skips(p, true),
+        ] {
+            let Some(sp) = stripped else { continue };
+            let Ok(sst) = structure::structure(&sp) else { continue };
+            let Ok(sio) = io::raise(&sp, native) else { continue };
+            let Ok(sres) = resource::track(&sp, &native.layout, native.stage, Some(&sst)) else {
+                continue;
+            };
+            lower::take_needs();
+            let attempt = emit_program(c, native, &sp, &sst, &sio, &sres);
+            if attempt.is_ok() {
+                return attempt.map(|(shader, _)| shader);
+            }
+            if matches!(&attempt, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)) {
+                let needs = lower::take_needs();
+                let init_w = if needs.is_empty() {
+                    Vec::new()
+                } else {
+                    lower::branches_around_of(&sp, &sst, &sres, &needs).unwrap_or_default()
+                };
+                let widened = widen_with(c, native, &sp, false, init_w, Some((&sst, &sio, &sres)));
+                if widened.is_ok() {
+                    return widened.map(|(shader, _)| shader);
+                }
+            }
+        }
+    }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
     // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
@@ -1930,9 +1988,9 @@ mod w32_switch_tests {
         assert!(nlq.takes(true, AMD_UNSAFE_KILLS_GO_ON[0]));
         assert_eq!(nlq.key(true).as_deref(), Some("all"));
 
-        // RDNA 2 detection: RX 6000 Navi 21-24 only.
+        // RDNA 2 detection: RX 6000 Navi 21-24 only (RX 7600M XT 0x73F0 is Navi 33 / RDNA 3).
         assert!(rdna2_device(0x73bf) && rdna2_device(0x73df) && rdna2_device(0x743f));
-        assert!(!rdna2_device(0x744c) && !rdna2_device(0x7550) && !rdna2_device(0x2684));
+        assert!(!rdna2_device(0x73f0) && !rdna2_device(0x744c) && !rdna2_device(0x7550) && !rdna2_device(0x2684));
 
         // KillsGoOn default: OFF on RDNA 2 / NVIDIA / Wine, ON minus 5 unsafe on Windows RDNA 3/4.
         let (kgo, kgo_unread) = read_kills_go_on(None);
