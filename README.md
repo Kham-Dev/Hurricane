@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.2-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v882)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.3-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v883)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.2`
+## What's Inside `Hurricane-v88.3`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,12 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.2`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.3`)
+- **Upstream Transient GPU Data-Corruption Fixes & Fresh 0-Mismatch PGO (`v88.3`):**
+  - **Hold Freed Buffer-View Host Slots Until Pool Return (`#6652` — `descriptor.rs`, `descriptor/host.rs`, `draw.rs`):** Adds lock-free `buffer_held` protection across `HostHeap::make_from` and all `draw::State::heap_buffers` mirror paths so freed buffer-view descriptors, `SLOT_STRIDES`, and `picks` entries stay intact while in-flight GPU submissions can still index them, and cleanly clear once `slotfree` returns the slot.
+  - **Refresh Format-Aliased Textures After Source Writes (`#6697` / `#6694` — `host.rs`, `texture.rs`):** Tracks per-list `write_epoch` and `AliasCopyState` across `HostList::uses` and `HostList::stated` so an intervening SRV read no longer masks a prior source write and leaves stale frame pixels in format-aliased views.
+  - **Reject Unsafe Taken-Range Shadow Fallbacks (`#6706` — `host.rs`, `regions.rs`, `shadow.rs`):** Clamps loose WC shadow windows outside `Owner::Taken` GPU buffers, refuses new fallback windows over taken ranges, and guards unowned window copies via `regions::guard_not_taken` + `copy_mapped_unowned` so CPU shadow copies never read stale bytes from GPU-owned buffers.
+  - **Fresh 0-Mismatch PGO Build (`x86-64-v3`):** Rebuilt on `Hurricane-v88.3` final code with `0` LLVM profile hash mismatches. Zero shader/pipeline cache rebuild.
 - **Fresh 0-Mismatch PGO, Vendor-Gated GPU Barriers, Zero-Stall Async `F10` Painter & True Borderless Fullscreen (`v88.2`):**
   - **Fresh `184.75B`-Count 0-Mismatch PGO Build:** Rebuilt on `v88.2` final code with `0` LLVM profile hash mismatches across `39,423` functions (`x86-64-v3`). Zero shader/pipeline cache rebuild.
   - **Vendor-Gated Pre-RT & `SYNC_NONE` GPU Barriers (`rt.rs` + `barriers.rs`):** Gates `v88`'s pre-decoder / first-instance global `NULL` UAV drains and `v87`'s non-twin defined `SYNC_NONE` widening to AMD hosts (`host_is_amd()`), preserving 100% of AMD RDNA stability fixes while restoring full NVIDIA RT/pass overlap (`depth_unordered` depth-to-UAV twins remain protected on all GPUs).

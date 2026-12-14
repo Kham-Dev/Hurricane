@@ -137,6 +137,12 @@ pub(crate) struct HostHeap {
     /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
     /// views skip locking `buffers` and `changed`.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// View heaps: 1 bit per title slot, set while a buffer view slot the
+    /// title freed is held back from its pool (`crate::slotfree`, #6652): lists
+    /// in flight may still pick it by an index from before the free, so no
+    /// making or `heap_buffers` pass lets go of its host slot, stride, or
+    /// `picks` entry until the hold ends.
+    buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -596,6 +602,9 @@ impl HostHeap {
             shifts,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
@@ -1462,28 +1471,92 @@ impl HostHeap {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
     }
 
+    /// Lock-free read of `index`'s bit in `is_buffer` (updated under `buffers`).
+    #[inline]
+    fn is_buffer_bit(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        self.is_buffer
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    /// Whether title slot `index` is a buffer view slot the title freed that
+    /// is held back from its pool ([`HostHeap::buffer_slot_freeing`], #6652).
+    #[inline]
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        self.buffer_held
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    /// Sets or clears the hold of title slot `index`; returns whether it was set.
+    fn set_buffer_held(&self, index: u32, held: bool) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let bit = 1u64 << (index & 63);
+        let Some(w) = self.buffer_held.get((index as usize) >> 6) else {
+            return false;
+        };
+        let was = if held { w.fetch_or(bit, AcqRel) } else { w.fetch_and(!bit, AcqRel) };
+        was & bit != 0
+    }
+
+    /// Marks a freed buffer view slot held back from the title's pool (#6652)
+    /// so `make_from` and `draw::State::heap_buffers` preserve its live host
+    /// descriptor, stride, and `picks` entry until [`HostHeap::buffer_slot_returning`].
+    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
+        if index >= self.count {
+            return;
+        }
+        let _stripe = self.made_locks[self.stripes.at(index)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_buffer_bit(index) {
+            self.set_buffer_held(index, true);
+            static HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !HB.load(std::sync::atomic::Ordering::Relaxed)
+                && !HB.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::info!(
+                    "descriptor (v88.3): lock-free buffer_held slotfree protection active (#6652)"
+                );
+            }
+        }
+    }
+
+    /// Ends the hold of [`HostHeap::buffer_slot_freeing`] as `slotfree` returns
+    /// `index` to the title's pool and queues `index` as changed for `heap_buffers` (#6652).
+    pub(crate) fn buffer_slot_returning(&self, index: u32) {
+        let was_held = self.set_buffer_held(index, false);
+        if was_held || self.is_buffer_bit(index) {
+            mark_changed_slot(
+                &self.changed,
+                &self.is_changed,
+                index,
+                crate::perf_flags::opt_view_mirror(),
+            );
+        }
+    }
+
     /// The title gave title slot `index` back to its view pool
     /// (`super::view_slot_freed`): counted in `FREED_SLOTS`. When `queue_change`
     /// is true (i.e. `slotfree` is not active) and the slot holds a buffer view,
     /// the next [`HostHeap::buffer_changes`] gives it so the pass over heap
-    /// buffers clears it; when `queue_change` is false, `slotfree` defers
-    /// clearing until `view_slot_returning` (PR #2187).
+    /// buffers clears it; when `queue_change` is false or the slot is held,
+    /// clearing is deferred until `view_slot_returning` (PR #2187 / #6652).
     pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         let opt = crate::perf_flags::opt_view_mirror();
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
         let is_buf = if !queue_change || opt {
-            self.is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(Acquire) & bit != 0)
+            self.is_buffer_bit(index)
         } else {
             self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
         };
         if is_buf {
             FREED_SLOTS[1].fetch_add(1, SeqCst);
-            if queue_change {
+            if queue_change && !self.buffer_slot_held(index) {
                 mark_changed_slot(&self.changed, &self.is_changed, index, opt);
             }
         }
@@ -2106,8 +2179,8 @@ impl HostHeap {
         }
         // Keep freed buffer and non-registry slots showing their valid host
         // descriptor, kept resource, and stride entry while waiting in
-        // `slotfree` for in-flight GPU submissions to finish (PR #2187).
-        if view.is_none() && crate::slotfree::waits(handle) {
+        // `slotfree` for in-flight GPU submissions to finish (PR #2187 / #6652).
+        if view.is_none() && (self.buffer_slot_held(index) || crate::slotfree::waits(handle)) {
             crate::slotfree::note_held_saved(prev_made != 0, self.is_buffer_slot(index));
             return None;
         }
@@ -6042,5 +6115,80 @@ mod tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// A buffer view slot freed while held in `slotfree` keeps its host slot,
+    /// stride, and buffer-slot membership until `buffer_slot_returning` (#6652).
+    #[test]
+    fn a_held_freed_buffer_slot_keeps_its_view_until_it_returns() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let stride = |index: u32| {
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            // SAFETY: inside the table's mapping, which the heap owns.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+        };
+        let listed = |index: u32| heap.buffer_slots().contains(&index);
+        let made = |index: u32| heap.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let view = View::Unordered(0, 0, Some([41, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        let (held, unheld, kept) = (5u32, 9u32, 7u32);
+        let mut records = [[0u32; 8]; 3];
+        let handles: Vec<u64> = records.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
+        for (&index, &handle) in [held, unheld, kept].iter().zip(&handles) {
+            assert!(super::super::write_record(handle, view.clone()));
+            assert!(heap.make_from(index, handle, By::Draw, false).is_some());
+            assert_ne!(made(index), 0, "slot {index} host descriptor made");
+            assert_eq!(stride(index), 4, "slot {index} made");
+            assert!(listed(index), "slot {index} made");
+        }
+        let (held_made, kept_made) = (made(held), made(kept));
+        let _ = heap.buffer_changes();
+
+        let free = |index: u32, handle: u64, hold: bool| {
+            if hold {
+                heap.buffer_slot_freeing(index);
+            }
+            // SAFETY: the record's first word, the tag, of a live array.
+            unsafe { (handle as *mut u32).write_volatile(0) };
+            heap.buffer_slot_freed(index, !hold);
+        };
+        free(held, handles[0], true);
+        free(unheld, handles[1], false);
+        let changes = heap.buffer_changes();
+        assert!(!changes.contains(&held), "a held slot is no change while held: {changes:?}");
+        assert!(changes.contains(&unheld), "a slot freed with no hold is a change: {changes:?}");
+        assert!(!changes.contains(&kept), "{changes:?}");
+        assert!(heap.buffer_slot_held(held));
+        assert!(!heap.buffer_slot_held(unheld) && !heap.buffer_slot_held(kept));
+
+        for (by, again) in [(By::Draw, false), (By::Drain, false), (By::Drain, true), (By::Write, true)] {
+            assert!(heap.make_from(held, handles[0], by, again).is_none());
+            assert_eq!(made(held), held_made, "held host descriptor nulled by {by:?}");
+            assert_eq!(stride(held), 4, "held slot made by {by:?}");
+            assert!(listed(held), "held slot made by {by:?}");
+        }
+        assert!(heap.make_from(unheld, handles[1], By::Draw, false).is_none());
+        assert_eq!(made(unheld), 0, "unheld host descriptor must be nulled");
+        assert_eq!(stride(unheld), 0);
+        assert!(!listed(unheld));
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
+
+        heap.buffer_slot_returning(held);
+        assert!(!heap.buffer_slot_held(held));
+        let changes = heap.buffer_changes();
+        assert!(changes.contains(&held), "a slot whose hold ended is a change: {changes:?}");
+        assert!(!changes.contains(&kept), "{changes:?}");
+        assert!(heap.make_from(held, handles[0], By::Drain, false).is_none());
+        assert_eq!(made(held), 0, "returned host descriptor must be nulled");
+        assert_eq!(stride(held), 0);
+        assert!(!listed(held));
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
     }
 }
