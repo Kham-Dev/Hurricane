@@ -616,22 +616,10 @@ impl LauncherConfig {
         if dest_zip.is_file() {
             let _ = fs::remove_file(dest_zip);
         }
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:KHAM_SRC_DIR, $env:KHAM_DST_ZIP, [System.IO.Compression.CompressionLevel]::Optimal, $false)",
-            ])
-            .env("KHAM_SRC_DIR", &saves_dir)
-            .env("KHAM_DST_ZIP", dest_zip)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed running zip export: {e}"))?;
-        if !out.status.success() || !dest_zip.is_file() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Save export failed: {}", err.trim()));
+        crate::zipio::create_zip_from_dir(&saves_dir, dest_zip)
+            .map_err(|e| format!("Save export failed: {e}"))?;
+        if !dest_zip.is_file() {
+            return Err("Save export failed: zip archive was not created".to_owned());
         }
         Ok(format!(
             "Exported {count} save file(s) to {}",
@@ -776,23 +764,9 @@ impl LauncherConfig {
             let stage = std::env::temp_dir().join(format!("hurricane-import-{}-{stamp}", std::process::id()));
             let _ = fs::remove_dir_all(&stage);
             fs::create_dir_all(&stage).map_err(|e| format!("Failed creating staging dir: {e}"))?;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let out = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:HURR_SRC_ZIP, $env:HURR_DST_DIR)",
-                ])
-                .env("HURR_SRC_ZIP", picked)
-                .env("HURR_DST_DIR", &stage)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
             let res = (|| -> Result<String, String> {
-                let out = out.map_err(|e| format!("Failed running zip extractor: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!("Failed extracting zip: {}", String::from_utf8_lossy(&out.stderr).trim()));
-                }
+                crate::zipio::extract_zip_to_dir(picked, &stage)
+                    .map_err(|e| format!("Failed extracting zip: {e}"))?;
                 let Some(found_exe) = find_engine_exe_in_dir(&stage, 3) else {
                     return Err("No bin\\larp-hurricane.exe or larp.exe found inside the selected .zip".to_owned());
                 };

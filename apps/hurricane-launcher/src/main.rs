@@ -8,6 +8,7 @@ mod hw;
 mod render;
 mod setup;
 mod updater;
+mod zipio;
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};

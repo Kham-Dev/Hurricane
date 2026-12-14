@@ -12,9 +12,7 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const GITHUB_OWNER: &str = "Kham-Dev";
 pub const GITHUB_REPO: &str = "Hurricane";
@@ -760,24 +758,9 @@ pub fn apply_update_zip(root_dir: &Path, zip_path: &Path, tag: &str) -> Result<A
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("Failed creating staging folder: {e}"))?;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:HURR_SRC_ZIP, $env:HURR_DST_DIR)",
-        ])
-        .env("HURR_SRC_ZIP", zip_path)
-        .env("HURR_DST_DIR", &stage)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
     let applied = (|| -> Result<ApplyResult, String> {
-        let out = out.map_err(|e| format!("Failed starting zip extractor: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("Zip extraction failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        crate::zipio::extract_zip_to_dir(zip_path, &stage)
+            .map_err(|e| format!("Zip extraction failed: {e}"))?;
 
         let bin_dir = root_dir.join("bin");
         fs::create_dir_all(&bin_dir).map_err(|e| format!("Cannot create bin\\: {e}"))?;
@@ -967,18 +950,8 @@ mod tests {
         fs::write(pkg.join("Hurricane.exe"), &new_launcher).unwrap();
 
         let zip_path = base.join("Hurricane-v72-portable.zip");
-        let st = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:T_SRC, $env:T_ZIP)",
-            ])
-            .env("T_SRC", base.join("pkg"))
-            .env("T_ZIP", &zip_path)
-            .status()
-            .unwrap();
-        assert!(st.success());
+        crate::zipio::create_zip_from_dir(&base.join("pkg"), &zip_path)
+            .expect("create update zip");
 
         let res = apply_update_zip(&root, &zip_path, "Hurricane-v72").expect("update applied");
         assert!(res.relaunch_exe.is_some());

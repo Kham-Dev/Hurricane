@@ -12,6 +12,7 @@ name = "Hurricane"
 path = "src/main.rs"
 
 [dependencies]
+zlib-rs = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",

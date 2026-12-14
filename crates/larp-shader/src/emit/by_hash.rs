@@ -1150,7 +1150,7 @@ mod tests {
         p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
 
         let base: [[u8; 32]; 8] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
-        let eval = |d: &[[u8; 32]; 8]| -> Vec<[u8; 32]> {
+        let compute = |d: &[[u8; 32]; 8]| -> Vec<[u8; 32]> {
             vec![
                 rules_digest_with_scoped(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
                 rules_digest_with_scoped(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
@@ -1163,7 +1163,7 @@ mod tests {
             ]
         };
 
-        let ref_out = eval(&base);
+        let ref_out = compute(&base);
         // Expected changed indices when each scoped module digest flips:
         // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
         // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
@@ -1171,7 +1171,7 @@ mod tests {
         for (slot, want_changed) in expected.iter().enumerate() {
             let mut mutated = base;
             mutated[slot][0] ^= 1;
-            let got = eval(&mutated);
+            let got = compute(&mutated);
             for (idx, (g, r)) in got.iter().zip(ref_out.iter()).enumerate() {
                 assert_eq!(
                     g != r,

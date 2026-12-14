@@ -173,7 +173,7 @@ struct Motion {
 }
 
 impl Motion {
-    fn eval(self, t: f32) -> (f32, [f32; 2]) {
+    fn sample(self, t: f32) -> (f32, [f32; 2]) {
         let u = t.clamp(0.0, 1.0);
         let s = u * u * (3.0 - 2.0 * u);
         let z = self.zoom_from + (self.zoom_to - self.zoom_from) * s;
@@ -1226,8 +1226,8 @@ pub(crate) fn composite_back(
 
     let prog_a = (in_slide / SLIDE_HOLD_SECS).clamp(0.0, 1.0);
     let prog_b = ((in_slide - fade_start).max(0.0) / SLIDE_HOLD_SECS).clamp(0.0, 1.0);
-    let (zoom_a, pan_a) = slide_a.motion.eval(prog_a);
-    let (zoom_b, pan_b) = slide_b.motion.eval(prog_b);
+    let (zoom_a, pan_a) = slide_a.motion.sample(prog_a);
+    let (zoom_b, pan_b) = slide_b.motion.sample(prog_b);
 
     retained.push(snapshot.clone());
     retained.push(slide_a.tex.clone());
@@ -1808,8 +1808,8 @@ mod tests {
         // 4. Subtle Ken Burns motion range.
         let mut rng = Rng::seeded();
         let m = rng.random_motion();
-        let (z0, _) = m.eval(0.0);
-        let (z1, _) = m.eval(1.0);
+        let (z0, _) = m.sample(0.0);
+        let (z1, _) = m.sample(1.0);
         assert!((z0 - z1).abs() > 0.01);
     }
 }
