@@ -505,7 +505,7 @@ pub fn rows_for_tab_full(
                 "40" | "45" => ("GPU & CPU: MEDIUM · COOLER (GREAT FOR LAPTOPS)".into(), ImpactLevel::Cool),
                 "60" => ("EXACT 60 FPS CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Cool),
                 "90" => ("EXACT 90 FPS CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Warm),
-                "120" => ("EXACT 120 FPS CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Warm),
+                "120" | "144" | "165" | "240" => ("HIGH-REFRESH DISPLAY CAP (WORKS WITH FRAME GEN)".into(), ImpactLevel::Warm),
                 _ => ("UNCAPPED · MAXIMUM PC FRAME RATE".into(), ImpactLevel::Warm),
             };
             let fps_display = if cfg.frame_rate == "default" {
@@ -559,9 +559,9 @@ pub fn rows_for_tab_full(
                     id: RowId::FrameRate,
                     label: "Frame-Rate Cap".into(),
                     desc_title: "MAXIMUM FPS LIMIT (FG-AWARE)".into(),
-                    desc_body: "Caps your total displayed FPS — including Frame Generation. Pick Unlimited for max FPS, or 60 / 90 / 120 for steady pacing. Menus & loading auto-cap to 30 FPS.".into(),
+                    desc_body: "Caps your total displayed FPS — including Frame Generation. Pick Unlimited for max FPS, or 60–240 for steady pacing. Menus & loading auto-cap to 30 FPS.".into(),
                     impact: Some(fps_impact),
-                    kind: RowKind::Picker { value: fps_display, count: 7 },
+                    kind: RowKind::Picker { value: fps_display, count: 10 },
                 },
                 UiRow {
                     id: RowId::Upscaler,
@@ -1614,9 +1614,12 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
         RowId::FrameRate => {
             let vals = [
                 ("default", "Unlimited", "Uncapped PC frame rate · lowest latency", true),
-                ("120", "120 FPS", "Exact 120 FPS output limit (60 base w/ 2x FG)", false),
-                ("90", "90 FPS", "Exact 90 FPS output limit (45 base w/ 2x FG)", false),
-                ("60", "60 FPS", "Exact 60 FPS output limit (30 base w/ 2x FG)", false),
+                ("240", "240 FPS", "Exact 240 FPS cap (120 base w/ 2x · 60 w/ 4x)", false),
+                ("165", "165 FPS", "Exact 165 FPS cap for 165 Hz displays", false),
+                ("144", "144 FPS", "Exact 144 FPS cap (72 base w/ 2x FG)", false),
+                ("120", "120 FPS", "Exact 120 FPS cap (60 base w/ 2x FG)", false),
+                ("90", "90 FPS", "Exact 90 FPS cap (45 base w/ 2x FG)", false),
+                ("60", "60 FPS", "Exact 60 FPS cap (30 base w/ 2x FG)", false),
                 ("45", "45 FPS", "Steady 45 FPS cap · balanced quality & smoothness", false),
                 ("40", "40 FPS", "Smooth 40 FPS cap · cooler temps & quieter fans", false),
                 ("30", "30 FPS", "Console stock pace · coolest temps (ideal for laptops)", false),
@@ -1629,7 +1632,7 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 .collect();
             Some(PickerMeta {
                 title: "FRAME-RATE CAP".into(),
-                subtitle: "Limits total displayed FPS (automatically accounts for FSR / DLSS Frame Gen)".into(),
+                subtitle: "Limits total displayed FPS (automatically accounts for Frame Generation)".into(),
                 confirm_label: None,
                 options,
                 current: cur,
@@ -1876,7 +1879,7 @@ pub fn apply_picker_index(
             cfg.display_mode = if idx == 1 { "windowed" } else { "borderless" }.to_owned();
         }
         RowId::FrameRate => {
-            if let Some(&v) = ["default", "120", "90", "60", "45", "40", "30"].get(idx) {
+            if let Some(&v) = ["default", "240", "165", "144", "120", "90", "60", "45", "40", "30"].get(idx) {
                 cfg.frame_rate = v.to_owned();
             }
         }
@@ -1987,7 +1990,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
             cfg.display_mode = cycle_str(&cfg.display_mode, &["borderless", "windowed"], dir);
         }
         RowId::FrameRate => {
-            cfg.frame_rate = cycle_str(&cfg.frame_rate, &["default", "120", "90", "60", "45", "40", "30"], dir);
+            cfg.frame_rate = cycle_str(&cfg.frame_rate, &["default", "240", "165", "144", "120", "90", "60", "45", "40", "30"], dir);
         }
         RowId::Upscaler => {
             let list: &[&str] = if is_nvidia { &["dlss", "fsr", "off"] } else { &["fsr", "off"] };

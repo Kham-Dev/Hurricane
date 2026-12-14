@@ -150,6 +150,23 @@ fn menu_epoch_ns() -> u64 {
     epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+/// Computes the absolute nanosecond wake target for gameplay display-FPS capping.
+/// Never stalls frame 1 (`prev_wake_ns == 0`) and NEVER adds a full extra `cap_ns`
+/// penalty sleep after a slow/hitched frame (`now_ns >= prev + cap_ns` wakes immediately
+/// and re-anchors cleanly).
+#[inline]
+fn compute_gameplay_target_ns(now_ns: u64, prev_wake_ns: u64, cap_ns: u64) -> u64 {
+    if prev_wake_ns == 0 {
+        return now_ns;
+    }
+    let next = prev_wake_ns.saturating_add(cap_ns);
+    if now_ns >= next {
+        now_ns
+    } else {
+        next
+    }
+}
+
 /// Computes the absolute nanosecond wake target for the menu/loading FPS cap so
 /// frame render time + sleep time equals the exact target interval (e.g. 33.33 ms = 30.0 FPS).
 #[inline]
@@ -243,6 +260,8 @@ pub fn set_cap(fps: u32) {
     if CAP.swap(fps, Ordering::Relaxed) == fps {
         return;
     }
+    LAST_GAMEPLAY_WAKE_NS.store(0, Ordering::Relaxed);
+    LAST_CAP_LOGGED.store(0, Ordering::Relaxed);
     let interval = current_interval();
     INTERVAL_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
     if let Some(c) = clock.as_mut() {
@@ -457,10 +476,10 @@ pub(crate) extern "system" fn wait(
             let started = Instant::now();
             let now_ns = menu_epoch_ns();
             let prev_ns = LAST_GAMEPLAY_WAKE_NS.load(Ordering::Relaxed);
-            let target_ns = compute_menu_target_ns(now_ns, prev_ns, cap_ns);
+            let target_ns = compute_gameplay_target_ns(now_ns, prev_ns, cap_ns);
             let max_sleep = limit.min(cap_interval);
-            let mut reached_target = false;
-            while started.elapsed() < max_sleep && !crate::host::window_minimized() {
+            let mut reached_target = now_ns >= target_ns;
+            while !reached_target && started.elapsed() < max_sleep && !crate::host::window_minimized() {
                 let cur_ns = menu_epoch_ns();
                 if cur_ns >= target_ns {
                     reached_target = true;
@@ -491,8 +510,7 @@ pub(crate) extern "system" fn wait(
         }
         if unlock_frame_wait_on() {
             let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
-            static HEARTBEAT: AtomicBool = AtomicBool::new(false);
-            if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
+            if LAST_CAP_LOGGED.swap(u64::MAX, Ordering::Relaxed) != u64::MAX {
                 tracing::info!(
                     "frame: unlocked gameplay frame::wait active (LARP_UNLOCK_FRAME_WAIT=1, Default/Unlimited cap)"
                 );
@@ -712,5 +730,20 @@ mod tests {
         // 3x / 4x MFG: paces base renders at cap / 3 and cap / 4.
         assert_eq!(effective_gameplay_cap_interval(120, 2), Some(Duration::from_millis(25)));
         assert_eq!(effective_gameplay_cap_interval(120, 3), Some(Duration::from_nanos(33_333_333)));
+        assert_eq!(effective_gameplay_cap_interval(144, 1), Some(Duration::from_nanos(13_888_888)));
+        assert_eq!(effective_gameplay_cap_interval(240, 1), Some(Duration::from_nanos(8_333_333)));
+    }
+
+    #[test]
+    fn gameplay_target_ns_never_penalizes_first_or_late_frames() {
+        let cap_ns = 22_222_222u64;
+        // First frame (prev = 0): zero stall, anchor immediately.
+        assert_eq!(compute_gameplay_target_ns(100_000_000, 0, cap_ns), 100_000_000);
+        // Ahead of schedule (12 ms render < 22.22 ms budget): pace to exact prev + cap_ns.
+        assert_eq!(compute_gameplay_target_ns(112_000_000, 100_000_000, cap_ns), 100_000_000 + cap_ns);
+        // Slightly late (25 ms render > 22.22 ms budget): 0 ms sleep, wake now!
+        assert_eq!(compute_gameplay_target_ns(125_000_000, 100_000_000, cap_ns), 125_000_000);
+        // Very late after a hitch (130 ms > 2 * cap_ns): 0 ms sleep, NEVER add another full cap_ns!
+        assert_eq!(compute_gameplay_target_ns(230_000_000, 100_000_000, cap_ns), 230_000_000);
     }
 }

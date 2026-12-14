@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v88",
+    _ => "Hurricane-v88.1",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -135,6 +135,9 @@ pub struct LauncherConfig {
     pub audio_force_stereo: bool,
     pub diagnostics_mode: bool,
     pub pgo_gen_mode: bool,
+    /// One-time migration flag so legacy v1-v87 `frame_rate = 60` (which used to run uncapped)
+    /// migrates once to `default` (Unlimited) without overriding deliberate post-v88 `60` picks.
+    pub fps_cap_migrated_v88: bool,
     // Mods, Saves, Builds & Cache
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
@@ -264,11 +267,17 @@ impl LauncherConfig {
             }
         };
 
-        let frame_rate = pick_one(
+        let mut frame_rate = pick_one(
             ini_get(&set_text, "frame_rate").or_else(|| ini_get(&opts_text, "frame_rate")),
-            &["default", "120", "90", "60", "45", "40", "30"],
+            &["default", "240", "165", "144", "120", "90", "60", "45", "40", "30"],
             "default",
         );
+        let mut fps_cap_migrated_v88 = ini_bool(&kham_text, "fps_cap_migrated_v88", false);
+        let migrated_legacy_60 = !fps_cap_migrated_v88 && frame_rate == "60";
+        if migrated_legacy_60 {
+            frame_rate = "default".to_owned();
+        }
+        fps_cap_migrated_v88 = true;
         let stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
 
         let console = pick_one(ini_get(&menu_text, "console"), &["series-x", "series-s"], "series-x");
@@ -389,6 +398,7 @@ impl LauncherConfig {
             audio_force_stereo,
             diagnostics_mode,
             pgo_gen_mode,
+            fps_cap_migrated_v88,
             mods: Vec::new(),
             has_vice_hook: false,
             save_file_count: 0,
@@ -406,6 +416,11 @@ impl LauncherConfig {
         cfg.scan_builds();
         cfg.scan_cache();
         cfg.scan_console_overrides();
+        if migrated_legacy_60 {
+            // Persist migrated `frame_rate = default` (Unlimited) + `fps_cap_migrated_v88 = 1`
+            // immediately so clicking PLAY right after upgrading unlocks full PC frame rate.
+            let _ = cfg.save_all();
+        }
         cfg
     }
 
@@ -1213,7 +1228,8 @@ impl LauncherConfig {
              kept_mips_mb = {}\r\n\
              audio_force_stereo = {}\r\n\
              diagnostics_mode = {}\r\n\
-             pgo_gen_mode = {}\r\n",
+             pgo_gen_mode = {}\r\n\
+             fps_cap_migrated_v88 = {}\r\n",
             self.profile.as_ini(),
             b01(self.skip_intro),
             b01(self.advanced_info),
@@ -1227,6 +1243,7 @@ impl LauncherConfig {
             b01(self.audio_force_stereo),
             b01(self.diagnostics_mode),
             b01(self.pgo_gen_mode),
+            b01(self.fps_cap_migrated_v88),
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
@@ -2555,12 +2572,36 @@ mod tests {
         let mut cfg = LauncherConfig::load(base.clone(), &hw);
         assert_eq!(cfg.frame_rate, "default", "fresh install defaults to Unlimited");
 
-        for cap in ["30", "40", "45", "60", "90", "120", "default"] {
+        for cap in ["30", "40", "45", "60", "90", "120", "144", "165", "240", "default"] {
             cfg.frame_rate = cap.to_owned();
             cfg.save_all().expect("save_all");
             let reloaded = LauncherConfig::load(base.clone(), &hw);
             assert_eq!(reloaded.frame_rate, cap, "roundtrip failed for {cap}");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_v87_frame_rate_60_migrates_once_to_unlimited_then_respects_explicit_60() {
+        let base = std::env::temp_dir().join(format!("hurricane_v87_fps_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("settings.ini"), "[picture]\r\nframe_rate = 60\r\n").unwrap();
+        fs::write(base.join("hurricane.ini"), "profile = auto\r\n").unwrap();
+
+        let hw = test_hw(GpuVendor::Nvidia, 24_576, 2560, 1440);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.frame_rate, "default", "legacy v87 frame_rate=60 must migrate to Unlimited");
+        assert!(cfg.fps_cap_migrated_v88);
+        let saved_set = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(saved_set.contains("frame_rate = default"), "migration must persist to settings.ini: {saved_set}");
+
+        // Deliberately picking 60 FPS after migration must stick permanently.
+        cfg.frame_rate = "60".to_owned();
+        cfg.save_all().expect("save explicit 60");
+        let reloaded = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(reloaded.frame_rate, "60", "explicit post-v88 60 FPS cap must persist");
         let _ = fs::remove_dir_all(&base);
     }
 

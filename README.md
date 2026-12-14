@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v88)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.1-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v881)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88`
+## What's Inside `Hurricane-v88.1`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,10 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.1`)
+- **Zero-Cache-Rebuild Hotfix: Uncapped `0x660` Clock, Late-Frame Pacer Fix, `144/165/240` Caps & Fast `F10` Menu (`v88.1`):**
+  - **Decoupled Title Clock (`0x660`) & Auto-Migration From `v87`:** Always unlocks the title's internal `video.frameRateLimit` (`0x660`) to `60` under **`Default (Unlimited)`** and caps `>= 60` (fixing `Default` reverting to console `30` / `Title (30)`), applies live `F10` cap changes immediately in `asking()`, auto-migrates legacy `v87` `frame_rate = 60` to **`Unlimited`** once (`fps_cap_migrated_v88`), and expands cap choices to **`Unlimited / 30 / 40 / 45 / 60 / 90 / 120 / 144 / 165 / 240`**.
+  - **Zero Late-Frame Penalty Sleep & Fast `F10` Menu (`look.rs` + `overlay.rs`):** Fixes `compute_gameplay_target_ns()` so slow/hitched frames wake immediately (`0 ms` extra penalty sleep), caches `F10`'s GDI probe once, ports `#5165` row-copying + fast opaque span fills + branchless word-at-a-time `to_rgba()`, and eliminates the redundant multi-million-pixel `rgba → rgb` copy on the `Present` thread (eliminating `130–160 ms` `F10` Streamline stalls). Zero shader/pipeline cache rebuild.
 - **Cross-Vendor Stability, Performance, AMD Wave64/RDNA2 Parity & FG-Aware Frame-Rate Caps (`v88`):**
   - **Frame-Gen-Aware Display-FPS Cap (`Unlimited / 30 / 40 / 45 / 60 / 90 / 120`):** Fixes the bug where setting `60` was skipped (`active_cap < 60`) and where Frame Generation doubled past the cap (e.g., `~35` base -> `~70` displayed with FSR 2×). Now paces displayed frames accurately across both native rendering and FSR/DLSS `2×`/`3×`/`4×` Frame Generation (`F10 → Frames` + `Hurricane.exe → GRAPHICS`).
   - **Core D3D12 / Ray-Tracing / Async Stability (`#6494`, `#6491`, `#6653`, `#6533`, `#6531`, `#6493`, `#6369`, `vodka-rdna` RT sync, `Legend` trail map):** Bounds `GetCopyableFootprints` & depth/stencil planes, retires staged descriptor views cleanly on resource release, wires CPU-watch writes into `heapfeed::layer_wrote`, guards self-copy / `ClearDepthStencilView` / `ExecuteIndirect` / `ResolveQueryData` edges, sanitizes sampler `BorderColor` & `D3D12_OPTIONS19` aniso point-mip support, fixes zeroed `XAsyncBlock` reuse, bounds RT AS builds with deferred in-place TLAS slot swaps & pre-decode AMD UAV barriers, and splits `TrailMapBlitBlurCombineFade` (`0f303afc7d91c03a`) cleanly.

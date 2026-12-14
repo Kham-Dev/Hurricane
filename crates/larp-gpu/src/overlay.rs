@@ -632,33 +632,47 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let write_pixel = |out: *mut u8, x: usize, r: u8, g: u8, b: u8| unsafe {
+        match texel {
+            Texel::Rgba8 => out
+                .add(4 * x)
+                .cast::<[u8; 4]>()
+                .write_unaligned([r, g, b, 255]),
+            Texel::Bgra8 => out
+                .add(4 * x)
+                .cast::<[u8; 4]>()
+                .write_unaligned([b, g, r, 255]),
+            Texel::Rgb10a2 => {
+                let ten = |v: u8| u32::from(v) * 1023 / 255;
+                let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                out.add(4 * x).cast::<u32>().write_unaligned(v);
+            }
+            Texel::Rgba16f => {
+                let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
+            }
+        }
+    };
+    let w = picture.width as usize;
+    if picture.pixels.is_empty()
+        && let Some(rgba) = picture.rgba.as_deref()
+    {
+        for y in 0..picture.height as usize {
+            let row = &rgba[y * w..(y + 1) * w];
+            // SAFETY: inside the caller's rows.
+            let out = unsafe { to.add(y * pitch) };
+            for (x, &[r, g, b, _]) in row.iter().enumerate() {
+                write_pixel(out, x, r, g, b);
+            }
+        }
+        return;
+    }
     for y in 0..picture.height as usize {
-        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
+        let row = &picture.pixels[y * w..(y + 1) * w];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
         for (x, &[r, g, b]) in row.iter().enumerate() {
-            // SAFETY: as above; `x` is below the width.
-            unsafe {
-                match texel {
-                    Texel::Rgba8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([b, g, r, 255]),
-                    Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
-                    }
-                    Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
-                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
-                    }
-                }
-            }
+            write_pixel(out, x, r, g, b);
         }
     }
 }
@@ -692,8 +706,9 @@ fn picture(
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            // Keep `pixels` empty when `rgba` is present: the D3D12 blend path uses `rgba`
+            // directly, avoiding a redundant 3.7M-8.3M pixel RGB copy on the Present thread.
+            let picture = Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
     }
@@ -756,9 +771,10 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         pixels
     }
     let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
-    let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
-        None => resample(&picture.pixels, (w, h), (nw, nh)),
+    let pixels = if rgba.is_some() {
+        Vec::new()
+    } else {
+        resample(&picture.pixels, (w, h), (nw, nh))
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
 }

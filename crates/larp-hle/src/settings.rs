@@ -140,6 +140,10 @@ impl Opt {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 format!("{default_word} ({SCALING_DEFAULT})")
             }
+            None if self.def.key == "frame_rate" => {
+                let default_word = larp_core::i18n::text("menu.value.default");
+                format!("{default_word} (Unlimited)")
+            }
             None if matches!(self.def.target, Target::OutputSize { .. }) => {
                 if let Some((w, h)) = effective_default_resolution(self.def) {
                     let default_word = larp_core::i18n::text("menu.value.default");
@@ -1311,6 +1315,18 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
     Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
+/// The `video.frameRateLimit` (`0x660`) value written into the title's console settings block.
+/// The Xbox title defaults `0x660` to `30`, which locks its internal game timer step to 30 FPS
+/// if left untouched. Always write `60.0` for `Default (Unlimited)` and caps `>= 60` so the
+/// console timer stays unlocked while `larp_gpu::frame::set_cap()` enforces any explicit PC cap.
+fn title_frame_rate_for(written: Option<f64>) -> f64 {
+    match written {
+        None => 60.0,
+        Some(v) if v >= 60.0 => 60.0,
+        Some(v) => v.max(30.0),
+    }
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -1338,7 +1354,9 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         let effective = match o.written() {
+            Some(v) if o.def.key == "frame_rate" => Some(title_frame_rate_for(Some(v))),
             Some(v) => Some(v),
+            None if o.def.key == "frame_rate" => Some(title_frame_rate_for(None)),
             None if matches!(o.def.target, Target::OutputSize { .. }) => {
                 effective_default_resolution(o.def).map(|(w, h)| larp_game::settings::size(w, h))
             }
@@ -1472,6 +1490,17 @@ pub unsafe fn asking(manager: usize) {
         // title's own `1`.
         if o.def.key == LOD_KEY {
             lod_want(pick.map(|i| o.def.choices[i].value));
+        }
+        if o.def.key == "frame_rate" {
+            // Apply live host display-FPS cap immediately (0 = Default/Unlimited), even if
+            // the title's internal 0x660 block already holds 60 and skips `applying()`.
+            let chosen = pick.map(|i| o.def.choices[i].value);
+            larp_gpu::frame::set_cap(chosen.map_or(0, |v| v.max(0.0) as u32));
+            let title_v = title_frame_rate_for(chosen);
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, o.def.target, title_v) };
+            given.push(format!("{}={}", o.def.key, o.number(title_v)));
+            continue;
         }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
@@ -1942,5 +1971,30 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn frame_rate_default_unlocks_title_clock_to_60_and_displays_unlimited() {
+        use super::title_frame_rate_for;
+        assert_eq!(title_frame_rate_for(None), 60.0);
+        assert_eq!(title_frame_rate_for(Some(60.0)), 60.0);
+        assert_eq!(title_frame_rate_for(Some(90.0)), 60.0);
+        assert_eq!(title_frame_rate_for(Some(144.0)), 60.0);
+        assert_eq!(title_frame_rate_for(Some(240.0)), 60.0);
+        assert_eq!(title_frame_rate_for(Some(45.0)), 45.0);
+        assert_eq!(title_frame_rate_for(Some(30.0)), 30.0);
+
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let opt = Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: Some(30.0),
+            env: None,
+        };
+        let shown = opt.display_text(None);
+        assert!(shown.contains("Unlimited"), "expected Unlimited label, got: {shown}");
+        assert!(!shown.contains("30"), "must not show Title (30): {shown}");
     }
 }

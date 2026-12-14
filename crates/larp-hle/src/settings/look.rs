@@ -1543,6 +1543,7 @@ fn build_meta_tag() -> String {
 }
 
 static LOGGED_GTA_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GDI_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Shows the menu as it stands in the native GTA look, from the next present on.
 /// False if it cannot be (the caller falls back to the classic panel).
@@ -1554,9 +1555,12 @@ pub(super) fn show(s: &State) -> bool {
         tracing::info!("settings: Hurricane obsidian studio F10 menu active");
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
-        return false;
+    // Probe GDI once per process instead of re-painting 320x180 on every keypress.
+    if !GDI_VERIFIED.load(std::sync::atomic::Ordering::Relaxed) {
+        if paint(&v, 320, 180).is_none() {
+            return false;
+        }
+        GDI_VERIFIED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
     true
@@ -1877,6 +1881,10 @@ impl Canvas {
         let a = a.min(1.0);
         let i = (y * w + x) as usize * 4;
         let p = &mut px[i..i + 4];
+        if a == 1.0 {
+            Self::fill(p, (r, g, b), solid);
+            return;
+        }
         p[0] = mix(p[0], b, a);
         p[1] = mix(p[1], g, a);
         p[2] = mix(p[2], r, a);
@@ -1886,14 +1894,36 @@ impl Canvas {
         }
     }
 
+    /// Fast opaque span fill (#5165): sets BGRA pixels without per-pixel float math.
+    fn fill(px: &mut [u8], (r, g, b): Rgb, solid: bool) {
+        for p in px.chunks_exact_mut(4) {
+            p[0] = b;
+            p[1] = g;
+            p[2] = r;
+            if solid {
+                p[3] = 255;
+            }
+        }
+    }
+
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
+        let (left, right) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
+        let (inner_left, inner_right) = ((x0.ceil() as i32).max(left), (x1.floor() as i32).min(right));
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
             let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-            for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let mut x = left;
+            while x < right {
+                if x == inner_left && inner_left < inner_right && a * cy >= 1.0 {
+                    let at = (y * w) as usize * 4;
+                    Self::fill(&mut px[at + inner_left as usize * 4..at + inner_right as usize * 4], rgb, solid);
+                    x = inner_right;
+                    continue;
+                }
                 let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
                 Self::put(px, w, h, x, y, rgb, a * cx * cy, solid);
+                x += 1;
             }
         }
     }
@@ -2053,7 +2083,23 @@ impl Canvas {
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
-        self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
+        to_rgba(self.px())
+    }
+}
+
+/// Branchless word-at-a-time BGRA->RGBA conversion (#5165), fixing GDI's 0 alpha to 255.
+fn to_rgba(px: &[u8]) -> Vec<[u8; 4]> {
+    #[inline]
+    fn rgba(bgra: u32) -> [u8; 4] {
+        let rgba = (bgra & 0xFF00_FF00) | ((bgra >> 16) & 0xFF) | ((bgra & 0xFF) << 16);
+        (rgba | (u32::from(rgba >> 24 == 0) * 0xFF00_0000)).to_le_bytes()
+    }
+    // SAFETY: `align_to` is safe on initialized bytes for plain `u32` reads.
+    let (head, words, tail) = unsafe { px.align_to::<u32>() };
+    if head.is_empty() && tail.is_empty() {
+        words.iter().map(|&w| rgba(u32::from_le(w))).collect()
+    } else {
+        px.chunks_exact(4).map(|p| rgba(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))).collect()
     }
 }
 
@@ -2684,23 +2730,31 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
 
     // 1. Deep cinematic obsidian-plum scrim over the live frame (respects `v.see` transparency).
-    // Fixed-point 16.16 horizontal stepping avoids 8.3M float mix_rgb calls at 4K.
+    // Row reuse (#5165) + 16.16 fixed-point horizontal stepping cuts scrim paint time dramatically.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(165.0, 255.0) as u8;
         let (wu, hu) = (w as usize, h as usize);
+        let row_bytes = wu * 4;
         let denom_x = (wu.saturating_sub(1)).max(1) as i32;
         let fh = (h.max(2) - 1) as f32;
         let px = c.px();
+        let mut above: Option<(Rgb, Rgb)> = None;
         for y in 0..hu {
             let ty = y as f32 / fh;
-            let (l, r) = (mix_rgb(BG_TL, BG_BL, ty), mix_rgb(BG_TR, BG_BR, ty));
+            let ends = (mix_rgb(BG_TL, BG_BL, ty), mix_rgb(BG_TR, BG_BR, ty));
+            if above == Some(ends) {
+                px.copy_within((y - 1) * row_bytes..y * row_bytes, y * row_bytes);
+                continue;
+            }
+            above = Some(ends);
+            let (l, r) = ends;
             let mut cr = (i32::from(l.0) << 16) + 32768;
             let mut cg = (i32::from(l.1) << 16) + 32768;
             let mut cb = (i32::from(l.2) << 16) + 32768;
             let dr = ((i32::from(r.0) - i32::from(l.0)) << 16) / denom_x;
             let dg = ((i32::from(r.1) - i32::from(l.1)) << 16) / denom_x;
             let db = ((i32::from(r.2) - i32::from(l.2)) << 16) / denom_x;
-            let row = &mut px[y * wu * 4..(y + 1) * wu * 4];
+            let row = &mut px[y * row_bytes..(y + 1) * row_bytes];
             for chunk in row.chunks_exact_mut(4) {
                 chunk[0] = (cb >> 16) as u8;
                 chunk[1] = (cg >> 16) as u8;
@@ -3740,5 +3794,15 @@ mod tests {
         assert!(picks_1440.iter().flatten().any(|&i| res_def.choices[i].text == "2560x1440"));
         let picks_4k = menu::visible_picks_for_host(HostVendor::Nvidia, Some((3840, 2160)), res_def);
         assert!(picks_4k.iter().flatten().any(|&i| res_def.choices[i].text == "3840x2160"));
+    }
+
+    #[test]
+    fn to_rgba_handles_aligned_and_unaligned_slices_and_zero_alpha() {
+        // BGRA pixels: (B=10, G=20, R=30, A=0 -> 255) and (B=40, G=50, R=60, A=180 -> 180).
+        let raw = [0u8, 10, 20, 30, 0, 40, 50, 60, 180];
+        let expected = vec![[30, 20, 10, 255], [60, 50, 40, 180]];
+        assert_eq!(to_rgba(&raw[1..]), expected);
+        let aligned = [10u8, 20, 30, 0, 40, 50, 60, 180];
+        assert_eq!(to_rgba(&aligned), expected);
     }
 }
