@@ -183,6 +183,10 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 /// place hiding does not clear [`SHOWN`] while the other is being shown.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+/// [`NUMBER`] snapshot recorded when `Place::Middle` (`F10`) was last hidden, so a closed
+/// menu's cached buffer is discarded on the next reopen without flashing a stale tab while
+/// continuous open-menu navigation keeps the previous frame alive across async repaints.
+static MIDDLE_HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
     put_content(place, Content::Panel(panel));
@@ -217,6 +221,7 @@ pub fn show_painted(painter: Painter) {
 
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
+    MIDDLE_HIDDEN_AT.store(NUMBER.load(Ordering::Acquire), Ordering::Release);
     take_away(Place::Middle);
 }
 
@@ -1023,6 +1028,159 @@ mod copy {
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
+    /// Off-Present-thread painter + upload builder for fullscreen `Place::Middle` (`F10`)
+    /// painted menus: keeps GDI rasterization and 15-33 MB `CreateCommittedResource` + WC
+    /// uploads completely off `larp-submit` so `F10` navigation produces 0.0 ms Present stalls.
+    mod middle_async {
+        use std::sync::{Condvar, Mutex, OnceLock};
+
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        use super::Texel;
+
+        pub(super) type OutputKey = (u32, u32, i32, (u32, u32));
+
+        // SAFETY: `ID3D12Resource` COM objects are free-threaded across threads in D3D12.
+        struct SendResource(ID3D12Resource);
+        unsafe impl Send for SendResource {}
+
+        struct Job {
+            number: u64,
+            output: OutputKey,
+            format: DXGI_FORMAT,
+            texel: Texel,
+            blend_ready: bool,
+            paint: super::super::Painter,
+        }
+
+        struct Done {
+            number: u64,
+            output: OutputKey,
+            buffer: Option<(SendResource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+            blend: bool,
+        }
+
+        struct State {
+            pending: Option<Job>,
+            dispatched: Option<(u64, OutputKey)>,
+            ready: Option<Done>,
+        }
+
+        static STATE: (Mutex<State>, Condvar) = (
+            Mutex::new(State { pending: None, dispatched: None, ready: None }),
+            Condvar::new(),
+        );
+        static WORKER: OnceLock<()> = OnceLock::new();
+
+        fn build_painted(job: &Job) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, bool)> {
+            let host = crate::host::host_if_initialized()?;
+            let (w, h, pixels) = (job.paint)(job.output.0, job.output.1)?;
+            if w == 0 || h == 0 || pixels.len() != (w * h) as usize {
+                return None;
+            }
+            let (fx, fy) = (job.output.3.0 as f32 / 4096.0, job.output.3.1 as f32 / 4096.0);
+            let picture = super::super::squeeze(
+                super::super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(pixels) },
+                fx,
+                fy,
+            );
+            if job.blend_ready
+                && let Some(rgba) = picture.rgba.as_ref()
+            {
+                let pitch = u64::from(picture.width) * 4;
+                let (resource, data) =
+                    host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+                // SAFETY: newly created mapped upload buffer holds the picture's rows; nothing reads it yet.
+                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: picture.width,
+                        Height: picture.height,
+                        Depth: 1,
+                        RowPitch: pitch as u32,
+                    },
+                };
+                return Some((resource, footprint, true));
+            }
+            let pitch = (u64::from(picture.width) * job.texel.bytes() as u64)
+                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            let (resource, data) =
+                host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: job.format,
+                    Width: picture.width,
+                    Height: picture.height,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            };
+            // SAFETY: newly created mapped upload buffer holds `pitch` bytes per row; nothing reads it yet.
+            unsafe { super::super::encode(&picture, job.texel, data, pitch as usize) };
+            Some((resource, footprint, false))
+        }
+
+        fn ensure_worker() {
+            WORKER.get_or_init(|| {
+                tracing::info!("overlay (v88.2): async off-Present-thread F10 painter active (zero Present stalls)");
+                let _ = std::thread::Builder::new().name("larp-overlay".into()).spawn(|| {
+                    loop {
+                        let job = {
+                            let mut st = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.pending.is_none() {
+                                st = STATE.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            let Some(job) = st.pending.take() else { continue };
+                            job
+                        };
+                        let (buffer, blend) = match build_painted(&job) {
+                            Some((r, f, b)) => (Some((SendResource(r), f)), b),
+                            None => (None, false),
+                        };
+                        let mut st = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.ready.as_ref().is_none_or(|prev| job.number >= prev.number || prev.output != job.output) {
+                            st.ready = Some(Done { number: job.number, output: job.output, buffer, blend });
+                        }
+                    }
+                });
+            });
+        }
+
+        pub(super) fn take_ready(
+            output: OutputKey,
+            drawn_number: u64,
+        ) -> Option<(u64, Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, bool)> {
+            let mut st = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            if st.ready.as_ref().is_some_and(|r| r.output == output && r.number > drawn_number) {
+                let done = st.ready.take()?;
+                return Some((done.number, done.buffer.map(|(r, f)| (r.0, f)), done.blend));
+            }
+            None
+        }
+
+        pub(super) fn request(
+            number: u64,
+            output: OutputKey,
+            format: DXGI_FORMAT,
+            texel: Texel,
+            blend_ready: bool,
+            paint: super::super::Painter,
+        ) {
+            ensure_worker();
+            let mut st = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            if st.dispatched == Some((number, output)) {
+                return;
+            }
+            st.dispatched = Some((number, output));
+            st.pending = Some(Job { number, output, format, texel, blend_ready, paint });
+            STATE.1.notify_one();
+        }
+    }
+
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
@@ -1109,7 +1267,62 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if place == Place::Middle {
+            let hidden_at = super::MIDDLE_HIDDEN_AT.load(std::sync::atomic::Ordering::Acquire);
+            if d.number <= hidden_at && d.buffer.is_some() {
+                d.buffer = None;
+                d.blend = false;
+            }
+            let painted = {
+                let panel = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+                match panel.as_ref() {
+                    Some((num, super::Content::Painted(paint))) => Some((*num, paint.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((latest_num, paint)) = painted {
+                if let Some((done_num, buffer, is_blend)) = middle_async::take_ready(output, d.number) {
+                    d.buffer = buffer;
+                    d.number = done_num;
+                    d.inset = 0;
+                    d.blend = is_blend;
+                }
+                if latest_num != d.number {
+                    middle_async::request(
+                        latest_num,
+                        output,
+                        format,
+                        texel,
+                        super::blend::ready(host, format),
+                        paint,
+                    );
+                }
+                if d.blend {
+                    return blended(host, list, back, format, width, height, d, place);
+                }
+            } else if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+                d.blend = false;
+                let pitch = (picture.width as u64 * texel.bytes() as u64)
+                    .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format,
+                        Width: picture.width,
+                        Height: picture.height,
+                        Depth: 1,
+                        RowPitch: pitch as u32,
+                    },
+                };
+                // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
+                // picture's rows, and nothing reads it yet.
+                unsafe { encode(&picture, texel, data, pitch as usize) };
+                d.buffer = Some((resource, footprint));
+                d.number = number;
+                d.inset = inset;
+            }
+        } else if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;

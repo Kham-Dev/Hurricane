@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.1-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v881)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.2-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v882)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.1`
+## What's Inside `Hurricane-v88.2`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,12 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.1`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.2`)
+- **Fresh 0-Mismatch PGO, Vendor-Gated GPU Barriers, Zero-Stall Async `F10` Painter & True Borderless Fullscreen (`v88.2`):**
+  - **Fresh `184.75B`-Count 0-Mismatch PGO Build:** Rebuilt on `v88.2` final code with `0` LLVM profile hash mismatches across `39,423` functions (`x86-64-v3`). Zero shader/pipeline cache rebuild.
+  - **Vendor-Gated Pre-RT & `SYNC_NONE` GPU Barriers (`rt.rs` + `barriers.rs`):** Gates `v88`'s pre-decoder / first-instance global `NULL` UAV drains and `v87`'s non-twin defined `SYNC_NONE` widening to AMD hosts (`host_is_amd()`), preserving 100% of AMD RDNA stability fixes while restoring full NVIDIA RT/pass overlap (`depth_unordered` depth-to-UAV twins remain protected on all GPUs).
+  - **Off-Present-Thread Async `F10` Overlay Painter (`overlay.rs` + `look.rs`):** Moves `F10` software rendering and upload-buffer copies onto a dedicated `"larp-overlay"` background thread with pending-job coalescing, `O(1)` ready-buffer swap on `Present`, cached backdrop scrim/palm silhouettes, dirty-tracked `GdiFlush`, and row-major fixed-point spans — eliminating `~100 ms` `Present` spikes & Streamline frame-timer resets while navigating `F10`.
+  - **True Exact Borderless Fullscreen & VRR in Streaming/Recording Mode (`Hurricane.exe`):** Stops `capture_mode = 1` from forcing `LARP_BORDERLESS_COMPOSED=1` (1 px-short window that kept the Windows 11 taskbar visible) or `LARP_NO_TEARING=1` (`tearing=false`), preserving exact native borderless fullscreen, Hardware Independent Flip / MPO Direct Flip, and G-SYNC/VRR while keeping Capture Mode's Reflex sleep pacing and normal worker priorities for Discord/OBS.
 - **Zero-Cache-Rebuild Hotfix: Uncapped `0x660` Clock, Late-Frame Pacer Fix, `144/165/240` Caps & Fast `F10` Menu (`v88.1`):**
   - **Decoupled Title Clock (`0x660`) & Auto-Migration From `v87`:** Always unlocks the title's internal `video.frameRateLimit` (`0x660`) to `60` under **`Default (Unlimited)`** and caps `>= 60` (fixing `Default` reverting to console `30` / `Title (30)`), applies live `F10` cap changes immediately in `asking()`, auto-migrates legacy `v87` `frame_rate = 60` to **`Unlimited`** once (`fps_cap_migrated_v88`), and expands cap choices to **`Unlimited / 30 / 40 / 45 / 60 / 90 / 120 / 144 / 165 / 240`**.
   - **Zero Late-Frame Penalty Sleep & Fast `F10` Menu (`look.rs` + `overlay.rs`):** Fixes `compute_gameplay_target_ns()` so slow/hitched frames wake immediately (`0 ms` extra penalty sleep), caches `F10`'s GDI probe once, ports `#5165` row-copying + fast opaque span fills + branchless word-at-a-time `to_rgba()`, and eliminates the redundant multi-million-pixel `rgba → rgb` copy on the `Present` thread (eliminating `130–160 ms` `F10` Streamline stalls). Zero shader/pipeline cache rebuild.

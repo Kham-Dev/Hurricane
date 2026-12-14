@@ -258,16 +258,40 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 
 /// `SyncAfter = NONE` forbids even an in-list copy of the subresource later in
 /// the same `ExecuteCommandLists` call (Debug Layer ID 1417 — e.g. a depth-to-UAV
-/// twin copy recorded after the title's barrier). Widen a defined destination's
-/// `SYNC_NONE` to `ACCESS_COMMON` / `SYNC_ALL` without turning an `UNDEFINED`
-/// discard into an access (`origin/main` `after_side`).
-fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+/// twin copy recorded after the title's barrier). Always widen `depth_unordered`
+/// textures (whose twin copy runs immediately after the barrier) and widen non-twin
+/// defined destinations on AMD (`widen_non_twin_none = true`), while letting NVIDIA
+/// keep non-blocking `SYNC_NONE` pass overlap on ordinary textures.
+fn after_side_for(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    widen_non_twin_none: bool,
+) -> (u32, u32, u32) {
     let (layout, access, sync) = side(layout, access, sync, depth_unordered);
-    if layout != LAYOUT_UNDEFINED && sync == SYNC_NONE {
+    if layout != LAYOUT_UNDEFINED && sync == SYNC_NONE && (depth_unordered || widen_non_twin_none) {
         (layout, ACCESS_COMMON, SYNC_ALL)
     } else {
         (layout, access, sync)
     }
+}
+
+fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let widen_non_twin = larp_shader::emit::host_is_amd();
+    static HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if layout != LAYOUT_UNDEFINED
+        && sync == SYNC_NONE
+        && !HB.load(std::sync::atomic::Ordering::Relaxed)
+        && !HB.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        tracing::info!(
+            widen_non_twin,
+            depth_unordered,
+            "barriers (v88.2): vendor-gated after_side SYNC_NONE active (NVIDIA keeps non-twin pass overlap)"
+        );
+    }
+    after_side_for(layout, access, sync, depth_unordered, widen_non_twin)
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -2346,16 +2370,27 @@ mod tests {
 
     #[test]
     fn after_side_widens_defined_sync_none_and_keeps_undefined_discard() {
+        // AMD (`widen_non_twin_none = true`): widens all defined SYNC_NONE destinations.
         assert_eq!(
-            after_side(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            after_side_for(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+        // NVIDIA (`widen_non_twin_none = false`): preserves non-blocking SYNC_NONE on ordinary textures...
+        assert_eq!(
+            after_side_for(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        // ...while still widening depth-to-UAV twins whose in-list copy follows the barrier.
+        assert_eq!(
+            after_side_for(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true, false),
             (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
         );
         assert_eq!(
-            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            after_side_for(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(
-            after_side(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false),
+            after_side_for(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false, false),
             (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY)
         );
     }

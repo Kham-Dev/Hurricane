@@ -3161,15 +3161,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         .sum();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
+    let pre_uav = needs_pre_rt_global_uav(larp_shader::emit::host_is_amd());
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
-        // Global UAV barrier before decoders: decoders read title vertex/index
+        // Global UAV barrier before decoders on AMD: decoders read title vertex/index
         // buffers whose prior compute writes (skinning/deformation) are not known
-        // by resource (prevents deterministic AMD first-frame RT hangs).
+        // by resource (prevents deterministic AMD first-frame RT hangs). NVIDIA runs
+        // without this full-pipeline drain.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            if pre_uav {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+            }
             out.GetGPUVirtualAddress()
         };
         let mut at = 0u64;
@@ -3273,9 +3277,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // Global UAV barrier on the first instance pass (reads title compute-written
-            // instance descriptors); pool barrier between subsequent passes on this list.
-            if !instances_synced {
+            // Global UAV barrier on the first instance pass on AMD (reads title compute-written
+            // instance descriptors); NVIDIA and subsequent passes use the targeted pool barrier.
+            if pre_uav && !instances_synced {
                 l.list.ResourceBarrier(&[uav_barrier()]);
                 instances_synced = true;
             } else {
@@ -3658,7 +3662,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tracing::info!(
             has_post = post.is_some(),
             tops = tops.len(),
-            "rt (v88): SwapShown deferred TLAS holds, build_room bounds (#6369) & AMD decoder/instance UAV barriers active"
+            amd_pre_uav = pre_uav,
+            "rt (v88.2): SwapShown deferred TLAS holds, build_room bounds (#6369) & vendor-gated pre-RT UAV barriers active"
         );
     }
     for (dest, resource, gpu, span, holds, build_gen) in &tops {
@@ -3691,9 +3696,23 @@ fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
     span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
 }
 
+/// Whether pre-decoder and first-instance global `NULL` UAV barriers are emitted
+/// before RT builds: needed on AMD RDNA to prevent deterministic first-frame RT
+/// hangs, omitted on NVIDIA/Intel to avoid per-build full-pipeline L2 drains.
+#[inline]
+fn needs_pre_rt_global_uav(amd: bool) -> bool {
+    amd
+}
+
 #[cfg(test)]
 mod build_bounds_tests {
-    use super::{build_room, build_writes};
+    use super::{build_room, build_writes, needs_pre_rt_global_uav};
+
+    #[test]
+    fn pre_rt_global_uav_is_amd_only() {
+        assert!(needs_pre_rt_global_uav(true));
+        assert!(!needs_pre_rt_global_uav(false));
+    }
 
     #[test]
     fn a_build_never_writes_past_the_range_the_title_gave_it() {

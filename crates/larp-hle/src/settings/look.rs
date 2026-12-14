@@ -1725,6 +1725,8 @@ struct Canvas {
     h: i32,
     fonts: HashMap<Font, *mut c_void>,
     chinese: bool,
+    /// True once GDI text has been drawn into `dc` since the last `GdiFlush`.
+    gdi_dirty: bool,
 }
 
 impl Canvas {
@@ -1759,15 +1761,28 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
+            Some(Canvas {
+                dc,
+                bitmap,
+                old,
+                bits: bits.cast(),
+                w: w as i32,
+                h: h as i32,
+                fonts: HashMap::new(),
+                chinese,
+                gdi_dirty: false,
+            })
         }
     }
 
     fn px(&mut self) -> &mut [u8] {
-        // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives; GDI's
-        // drawing so far is finished first.
+        // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives;
+        // flush queued GDI text commands only when GDI actually drew since last access.
         unsafe {
-            GdiFlush();
+            if self.gdi_dirty {
+                GdiFlush();
+                self.gdi_dirty = false;
+            }
             std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize)
         }
     }
@@ -1813,6 +1828,7 @@ impl Canvas {
             SetTextColor(self.dc, u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
             TextOutW(self.dc, x.round() as i32, top.round() as i32, wide.as_ptr(), wide.len() as i32);
         }
+        self.gdi_dirty = true;
     }
 
     fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
@@ -2003,19 +2019,70 @@ impl Canvas {
         });
     }
 
-    /// Vertical gradient rectangle with crisp edges.
+    /// Fast integer fixed-point horizontal alpha blend for a uniform `(rgb, a)` span.
+    #[inline]
+    fn blend_span(px: &mut [u8], (r, g, b): Rgb, a: f32, solid: bool) {
+        if a <= 0.0 {
+            return;
+        }
+        if a >= 1.0 {
+            Self::fill(px, (r, g, b), solid);
+            return;
+        }
+        let ia = (a * 256.0).round().clamp(0.0, 256.0) as u32;
+        if ia == 0 {
+            return;
+        }
+        if ia >= 256 {
+            Self::fill(px, (r, g, b), solid);
+            return;
+        }
+        let inv = 256 - ia;
+        let rb = u32::from(b) * ia;
+        let rg = u32::from(g) * ia;
+        let rr = u32::from(r) * ia;
+        if solid {
+            let ra = 255 * ia;
+            for p in px.chunks_exact_mut(4) {
+                p[0] = ((u32::from(p[0]) * inv + rb + 128) >> 8) as u8;
+                p[1] = ((u32::from(p[1]) * inv + rg + 128) >> 8) as u8;
+                p[2] = ((u32::from(p[2]) * inv + rr + 128) >> 8) as u8;
+                let old = if p[3] == 0 { 255u32 } else { u32::from(p[3]) };
+                p[3] = ((old * inv + ra + 128) >> 8).clamp(1, 255) as u8;
+            }
+        } else {
+            for p in px.chunks_exact_mut(4) {
+                p[0] = ((u32::from(p[0]) * inv + rb + 128) >> 8) as u8;
+                p[1] = ((u32::from(p[1]) * inv + rg + 128) >> 8) as u8;
+                p[2] = ((u32::from(p[2]) * inv + rr + 128) >> 8) as u8;
+            }
+        }
+    }
+
+    /// Vertical gradient rectangle with crisp edges (fast row-constant interior span blend).
     #[allow(clippy::too_many_arguments)]
     fn fill_rect_grad_y(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, top: Rgb, bot: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let span = (y1 - y0).max(1.0);
+        let (left, right) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
+        let (inner_left, inner_right) = ((x0.ceil() as i32).max(left), (x1.floor() as i32).min(right));
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
             let t = ((y as f32 + 0.5 - y0) / span).clamp(0.0, 1.0);
             let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
             let c = mix_rgb(top, bot, t);
-            for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let row_a = a * cy;
+            let mut x = left;
+            while x < right {
+                if x == inner_left && inner_left < inner_right {
+                    let at = (y * w) as usize * 4;
+                    Self::blend_span(&mut px[at + inner_left as usize * 4..at + inner_right as usize * 4], c, row_a, solid);
+                    x = inner_right;
+                    continue;
+                }
                 let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
-                Self::put(px, w, h, x, y, c, a * cx * cy, solid);
+                Self::put(px, w, h, x, y, c, row_a * cx, solid);
+                x += 1;
             }
         }
     }
@@ -2050,6 +2117,7 @@ impl Canvas {
     }
 
     /// Horizontal gradient rectangle interpolating both RGB and opacity from left to right.
+    /// Iterates row-major with a precomputed column LUT to stay sequential in L1 cache.
     #[allow(clippy::too_many_arguments)]
     fn fade_rect_x(
         &mut self,
@@ -2066,17 +2134,47 @@ impl Canvas {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let span = (x1 - x0).max(1.0);
-        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
-            let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
-            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
-            let c = mix_rgb(left, right, t);
-            let a = a0 + (a1 - a0) * t;
-            if a <= 0.001 {
-                continue;
-            }
-            for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
-                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-                Self::put(px, w, h, x, y, c, a * cx * cy, solid);
+        let (xl, xr) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
+        let (yt, yb) = ((y0.floor() as i32).max(0), (y1.ceil() as i32).min(h));
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let cols: Vec<(u8, u8, u8, f32)> = (xl..xr)
+            .map(|x| {
+                let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+                let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                let c = mix_rgb(left, right, t);
+                let a = (a0 + (a1 - a0) * t) * cx;
+                (c.0, c.1, c.2, a)
+            })
+            .collect();
+        for y in yt..yb {
+            let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            let row = (y * w + xl) as usize * 4;
+            for (dx, &(r, g, b, a_col)) in cols.iter().enumerate() {
+                let a = (a_col * cy).min(1.0);
+                if a <= 0.001 {
+                    continue;
+                }
+                let p = &mut px[row + dx * 4..row + dx * 4 + 4];
+                if a >= 1.0 {
+                    p[0] = b;
+                    p[1] = g;
+                    p[2] = r;
+                    if solid {
+                        p[3] = 255;
+                    }
+                } else {
+                    let ia = (a * 256.0).round() as u32;
+                    let inv = 256 - ia;
+                    p[0] = ((u32::from(p[0]) * inv + u32::from(b) * ia + 128) >> 8) as u8;
+                    p[1] = ((u32::from(p[1]) * inv + u32::from(g) * ia + 128) >> 8) as u8;
+                    p[2] = ((u32::from(p[2]) * inv + u32::from(r) * ia + 128) >> 8) as u8;
+                    if solid {
+                        let old = if p[3] == 0 { 255u32 } else { u32::from(p[3]) };
+                        p[3] = ((old * inv + 255 * ia + 128) >> 8).clamp(1, 255) as u8;
+                    }
+                }
             }
         }
     }
@@ -2729,46 +2827,58 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
 
-    // 1. Deep cinematic obsidian-plum scrim over the live frame (respects `v.see` transparency).
-    // Row reuse (#5165) + 16.16 fixed-point horizontal stepping cuts scrim paint time dramatically.
+    // 1. Deep cinematic obsidian-plum scrim + Vice palm silhouettes, cached per (w, h, see)
+    // so arrow-key / tab navigation reuses the pre-rendered static backdrop in a single memcpy
+    // instead of rasterizing 5 procedural Bezier palm trees on every keypress.
     {
-        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(165.0, 255.0) as u8;
-        let (wu, hu) = (w as usize, h as usize);
-        let row_bytes = wu * 4;
-        let denom_x = (wu.saturating_sub(1)).max(1) as i32;
-        let fh = (h.max(2) - 1) as f32;
-        let px = c.px();
-        let mut above: Option<(Rgb, Rgb)> = None;
-        for y in 0..hu {
-            let ty = y as f32 / fh;
-            let ends = (mix_rgb(BG_TL, BG_BL, ty), mix_rgb(BG_TR, BG_BR, ty));
-            if above == Some(ends) {
-                px.copy_within((y - 1) * row_bytes..y * row_bytes, y * row_bytes);
-                continue;
+        static BACKDROP_CACHE: std::sync::Mutex<Option<(u32, u32, u8, Vec<u8>)>> = std::sync::Mutex::new(None);
+        let mut cache = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cw, ch, csee, bytes)) = cache.as_ref()
+            && *cw == w
+            && *ch == h
+            && *csee == v.see
+            && bytes.len() == (w as usize) * (h as usize) * 4
+        {
+            c.px().copy_from_slice(bytes);
+        } else {
+            let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(165.0, 255.0) as u8;
+            let (wu, hu) = (w as usize, h as usize);
+            let row_bytes = wu * 4;
+            let denom_x = (wu.saturating_sub(1)).max(1) as i32;
+            let fh = (h.max(2) - 1) as f32;
+            let px = c.px();
+            let mut above: Option<(Rgb, Rgb)> = None;
+            for y in 0..hu {
+                let ty = y as f32 / fh;
+                let ends = (mix_rgb(BG_TL, BG_BL, ty), mix_rgb(BG_TR, BG_BR, ty));
+                if above == Some(ends) {
+                    px.copy_within((y - 1) * row_bytes..y * row_bytes, y * row_bytes);
+                    continue;
+                }
+                above = Some(ends);
+                let (l, r) = ends;
+                let mut cr = (i32::from(l.0) << 16) + 32768;
+                let mut cg = (i32::from(l.1) << 16) + 32768;
+                let mut cb = (i32::from(l.2) << 16) + 32768;
+                let dr = ((i32::from(r.0) - i32::from(l.0)) << 16) / denom_x;
+                let dg = ((i32::from(r.1) - i32::from(l.1)) << 16) / denom_x;
+                let db = ((i32::from(r.2) - i32::from(l.2)) << 16) / denom_x;
+                let row = &mut px[y * row_bytes..(y + 1) * row_bytes];
+                for chunk in row.chunks_exact_mut(4) {
+                    chunk[0] = (cb >> 16) as u8;
+                    chunk[1] = (cg >> 16) as u8;
+                    chunk[2] = (cr >> 16) as u8;
+                    chunk[3] = alpha;
+                    cr += dr;
+                    cg += dg;
+                    cb += db;
+                }
             }
-            above = Some(ends);
-            let (l, r) = ends;
-            let mut cr = (i32::from(l.0) << 16) + 32768;
-            let mut cg = (i32::from(l.1) << 16) + 32768;
-            let mut cb = (i32::from(l.2) << 16) + 32768;
-            let dr = ((i32::from(r.0) - i32::from(l.0)) << 16) / denom_x;
-            let dg = ((i32::from(r.1) - i32::from(l.1)) << 16) / denom_x;
-            let db = ((i32::from(r.2) - i32::from(l.2)) << 16) / denom_x;
-            let row = &mut px[y * row_bytes..(y + 1) * row_bytes];
-            for chunk in row.chunks_exact_mut(4) {
-                chunk[0] = (cb >> 16) as u8;
-                chunk[1] = (cg >> 16) as u8;
-                chunk[2] = (cr >> 16) as u8;
-                chunk[3] = alpha;
-                cr += dr;
-                cg += dg;
-                cb += db;
-            }
+            // Subtle atmospheric Vice palm silhouettes in the bottom-right backdrop.
+            draw_palm_silhouettes(&mut c, geo);
+            *cache = Some((w, h, v.see, c.px().to_vec()));
         }
     }
-
-    // Subtle atmospheric Vice palm silhouettes in the bottom-right backdrop.
-    draw_palm_silhouettes(&mut c, geo);
 
     let line_t = geo.s(1.2).max(1.0);
     let content_l = 36.0f32;

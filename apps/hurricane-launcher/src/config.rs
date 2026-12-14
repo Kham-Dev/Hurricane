@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v88.1",
+    _ => "Hurricane-v88.2",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -104,7 +104,7 @@ pub struct LauncherConfig {
     pub profile: ProfileChoice, // Auto / Enthusiast / Balanced / LowVram
     pub skip_intro: bool,
     pub advanced_info: bool, // false = simple everyday UI (default), true = unlocks Advanced tab + technical details
-    pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing, worker priority, and Composed Flip
+    pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing and worker priority (keeps exact borderless + VRR)
     // Graphics
     pub resolution: String,       // "default" | "1920x1080" | "2560x1440" | ...
     pub display_mode: String,     // "borderless" | "windowed"
@@ -1397,10 +1397,10 @@ impl LauncherConfig {
             .env("LARP_FSR_PATH", bin_dir.join("fsr"))
             .env("LARP_DISPLAY_MODE", &self.display_mode)
             // Keep exact monitor height on native-resolution displays so Windows 11 uses
-            // hardware Independent Flip / MPO Direct Flip instead of DWM Composed Flip
-            // (in Streaming/Recording Mode, use DWM Composed Flip + no tearing so Discord/OBS
-            // Windows Graphics Capture never thrashes Independent Flip transitions).
-            .env("LARP_BORDERLESS_COMPOSED", if self.capture_mode { "1" } else { "0" })
+            // true borderless fullscreen (auto-hiding the taskbar) and hardware Independent Flip /
+            // MPO Direct Flip + VRR/G-SYNC even when Streaming/Recording Mode is enabled
+            // (Windows 11 WGC captures exact borderless cleanly without a 1px-short composed window).
+            .env("LARP_BORDERLESS_COMPOSED", "0")
             .env("LARP_CAPTURE_MODE", if self.capture_mode { "1" } else { "0" })
             // Leave LARP_PROMPTS unset so larp defaults to `auto` with live controller <-> M&K
             // prompt switching AND keeps F10 -> Controls -> Button icons unlocked for live edits.
@@ -1436,9 +1436,9 @@ impl LauncherConfig {
             cmd.env("LARP_PRELOAD_THREADS", self.effective_preload_threads(hw).to_string());
         }
 
-        if self.capture_mode {
-            cmd.env("LARP_NO_TEARING", "1");
-        }
+        // Leave LARP_NO_TEARING unset even in capture_mode so DXGI ALLOW_TEARING stays
+        // enabled for VRR/G-SYNC and Hardware Independent Flip (capture_mode protects
+        // Discord/OBS via Reflex sleep pacing + Normal worker priorities instead).
 
         if is_nvidia {
             // In Capture Mode, keep Reflex sleep pacing ON so NVENC + DWM capture always
