@@ -48,14 +48,17 @@ pub(crate) fn wanted() -> bool {
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
         let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         OFF.store(off, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
         if off {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    // Under Streamline's frame generation too, which larp's own
+    // (`generated_each`) is off for.
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0 || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures

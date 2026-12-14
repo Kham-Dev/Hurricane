@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v88.3",
+    _ => "Hurricane-v88.4",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -1447,7 +1447,7 @@ impl LauncherConfig {
             cmd.env("LARP_DLSS_PATH", bin_dir.join("dlss"))
                 .env("LARP_STREAMLINE_DIR", bin_dir.join("streamline"))
                 .env("LARP_FG_BACKEND", &self.fg_backend)
-                .env("LARP_FG_HUDLESS", if self.fg_backend == "streamline" { "0" } else { "1" })
+                .env("LARP_FG_HUDLESS", "1")
                 .env("LARP_REFLEX_SLEEP", reflex_sleep);
         } else {
             // AMD / Intel: do not pass NVIDIA Streamline/DLSS/Reflex env vars; enable hudless for FSR FG.

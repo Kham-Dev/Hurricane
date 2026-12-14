@@ -84,6 +84,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FG_BACKEND",
     "LARP_FG_HUDLESS",
     "LARP_FG_MIDFRAME",
+    "LARP_SL_UI",
     "LARP_ANTILAG2",
     "LARP_ANTILAG2_WITH_FG",
     "LARP_FSR_VERSION",
@@ -906,6 +907,7 @@ mod tests {
             "LARP_LOADING_BG",
             "LARP_DATA_DIR",
             "LARP_CACHE_DIR",
+            "LARP_SL_UI",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must stay runtime-only");
         }

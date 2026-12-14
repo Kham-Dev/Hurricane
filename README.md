@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.3-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v883)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.4-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v884)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.3`
+## What's Inside `Hurricane-v88.4`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,12 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.3`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.4`)
+- **DLSS Ultra Quality Blackscreen Fix & Streamline DLSS-G HUD-Less Tagging (`v88.4`):**
+  - **Fix `DLSS Ultra Quality` (`0.77x`) Black Screen on NVIDIA (`dlss.rs`):** Maps `0.77` (`Ultra Quality`, e.g. `1968×1104 → 2560×1440`) to NGX `MaxQuality` (`2`) instead of the unimplemented NGX enum `4` (`UltraQuality`) that caused `0xBAD00010 (UnsupportedParameter)` black screens when creating the DLSS feature.
+  - **Clean HUD & Prompts Under Streamline DLSS Frame Generation (`#3369` — `slfg.rs`, `slfg/abi.rs`, `hudless.rs`, `host.rs`, `Hurricane.exe`):** Enables `LARP_FG_HUDLESS=1` on Streamline DLSS-G, draws the pre-HUD capture through the exact same `planes::record` pass as the back buffer (matching exposure, letterboxing, and HDR10 pixel-for-pixel) into a `buffers() + 1` ring, and tags `kBufferTypeHUDLessColor` (with null-tagging whenever absent; separate UI recomposition is opt-in via `LARP_SL_UI=1` to avoid `~300 ms` Streamline rebuild stalls when opening `F10`).
+  - **Ultrawide / Letterbox Motion-Vector Extent & GPU-Timeline Lifetime (`slfg.rs`):** Tags `kBufferTypeBackbuffer` with the active aspect viewport (`picture_in`) so letterboxed/pillarboxed Streamline DLSS-G frames stop producing edge halos, and holds tagged inputs across `buffers() + 2` presents with `host::retire` cleanup.
+  - **Fresh 0-Mismatch PGO Build (`x86-64-v3`):** Rebuilt on `Hurricane-v88.4` final code with `0` LLVM profile hash mismatches. Zero shader/pipeline cache rebuild.
 - **Upstream Transient GPU Data-Corruption Fixes & Fresh 0-Mismatch PGO (`v88.3`):**
   - **Hold Freed Buffer-View Host Slots Until Pool Return (`#6652` — `descriptor.rs`, `descriptor/host.rs`, `draw.rs`):** Adds lock-free `buffer_held` protection across `HostHeap::make_from` and all `draw::State::heap_buffers` mirror paths so freed buffer-view descriptors, `SLOT_STRIDES`, and `picks` entries stay intact while in-flight GPU submissions can still index them, and cleanly clear once `slotfree` returns the slot.
   - **Refresh Format-Aliased Textures After Source Writes (`#6697` / `#6694` — `host.rs`, `texture.rs`):** Tracks per-list `write_epoch` and `AliasCopyState` across `HostList::uses` and `HostList::stated` so an intervening SRV read no longer masks a prior source write and leaves stale frame pixels in format-aliased views.

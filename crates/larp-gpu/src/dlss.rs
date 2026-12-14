@@ -1646,12 +1646,14 @@ fn once_failed(what: &str, result: u32) {
 
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+/// ratio. NVIDIA NGX rejects `PerfQualityValue = 4` (reserved `UltraQuality`)
+/// with `0xBAD00010` (`UnsupportedParameter`), so ratios in `[0.65, 0.98)`
+/// (including `0.77` Ultra Quality) use `MaxQuality` (`2`) with the exact
+/// requested render dimensions.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.72 => 4,  // UltraQuality (0.77)
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
+        r if r >= 0.65 => 2,  // MaxQuality (0.667 + 0.77 Ultra Quality)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
         _ => 3,               // UltraPerformance (0.333)
@@ -2225,14 +2227,14 @@ mod tests {
     const NGX_FAIL: u32 = 0xBAD0_0000;
 
     #[test]
-    fn ultra_quality_render_scale_uses_the_ngx_ultra_quality_value() {
+    fn ultra_quality_render_scale_uses_max_quality_to_avoid_ngx_unsupported_parameter() {
         assert_eq!(perf_quality(0.667), 2);
         assert_eq!(perf_quality(0.70), 2);
-        assert_eq!(perf_quality(0.72), 4);
-        assert_eq!(perf_quality(0.77), 4);
+        assert_eq!(perf_quality(0.72), 2);
+        assert_eq!(perf_quality(0.77), 2);
         assert_eq!(perf_quality(0.98), 5);
-        assert_eq!(perf_quality_for_sizes([1968, 1104], [2560, 1440]), 4);
-        assert_eq!(perf_quality_for_sizes([1472, 832], [1920, 1080]), 4);
+        assert_eq!(perf_quality_for_sizes([1968, 1104], [2560, 1440]), 2);
+        assert_eq!(perf_quality_for_sizes([1472, 832], [1920, 1080]), 2);
         assert_eq!(perf_quality_for_sizes([1712, 960], [2560, 1440]), 2);
         assert_eq!(perf_quality_for_sizes([2560, 1440], [2560, 1440]), 5);
     }
