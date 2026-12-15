@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v88.4",
+    _ => "Hurricane-v88.5",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -23,11 +23,11 @@ pub const RESOLUTION_PRESETS: &[&str] = &[
     "1600x900",
     "1920x1080",
     "1920x1200",
-    "2560x1080",
     "2560x1440",
     "2560x1600",
     "3440x1440",
     "3840x2160",
+    "5120x1440",
 ];
 
 pub fn parse_res_pair(s: &str) -> Option<(u32, u32)> {
@@ -106,8 +106,9 @@ pub struct LauncherConfig {
     pub advanced_info: bool, // false = simple everyday UI (default), true = unlocks Advanced tab + technical details
     pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing and worker priority (keeps exact borderless + VRR)
     // Graphics
-    pub resolution: String,       // "default" | "1920x1080" | "2560x1440" | ...
-    pub display_mode: String,     // "borderless" | "windowed"
+    pub resolution: String,         // "default" | "1920x1080" | "2560x1440" | ...
+    pub ultrawide_virtual_hud: bool, // Experimental LARP_EXPERIMENTAL_VIRTUAL_HUD=1 (Series X 3440x1440 / 5120x1440)
+    pub display_mode: String,       // "borderless" | "windowed"
     pub frame_rate: String,       // "default" (Unlimited) | "30" | "40" | "45" | "60" | "90" | "120"
     pub upscaler: String,         // "dlss" | "fsr" | "off"
     pub upscaler_mode: String,    // "native" | "ultra quality" | "quality" | "balanced" | "performance" | "ultra performance"
@@ -129,7 +130,7 @@ pub struct LauncherConfig {
     pub feed_direct: bool,
     pub shader_suite: bool,
     pub async_compute_mode: bool,
-    pub kept_mips_override: String, // "auto" | "1024" | "2048" | "4096" | "6144"
+    pub kept_mips_override: String, // "auto" | "256" | "512" | "1024" | "1536" | "2048" | "4096" | "6144"
     pub stream_budget: String,      // "default" | "2000" | "3000" | "4000" | "5000"
     pub audio_buffer: String,       // "default" | "low" | "normal" | "high" | "safe"
     pub audio_force_stereo: bool,
@@ -151,6 +152,10 @@ pub struct LauncherConfig {
     /// Number of non-default engine/F10 graphics overrides in `settings.ini`
     /// (excluding launcher-managed display/upscaler/FG/HDR/density keys).
     pub custom_f10_overrides: usize,
+    /// Specific `settings.ini` overrides known to cause blocky 16x16 black shadow
+    /// artifacts (`taa=0` with FSR/DLSS, `directional_screen_space_shadow_quality > 0`,
+    /// or `rt_directional_shadows`/`rt_local_shadows` raised to `high`/`ultra`).
+    pub risky_shadow_overrides: Vec<String>,
 }
 
 impl LauncherConfig {
@@ -355,9 +360,10 @@ impl LauncherConfig {
         let async_compute_mode = false;
         let kept_mips_override = pick_one(
             ini_get(&kham_text, "kept_mips_mb"),
-            &["auto", "1024", "2048", "4096", "6144"],
+            &["auto", "256", "512", "1024", "1536", "2048", "4096", "6144"],
             "auto",
         );
+        let ultrawide_virtual_hud = ini_bool(&kham_text, "ultrawide_virtual_hud", false);
         let audio_force_stereo = ini_bool(&kham_text, "audio_force_stereo", false);
         let diagnostics_mode = ini_bool(&kham_text, "diagnostics_mode", false);
         let pgo_gen_mode = ini_bool(&kham_text, "pgo_gen_mode", false);
@@ -371,6 +377,7 @@ impl LauncherConfig {
             advanced_info,
             capture_mode,
             resolution,
+            ultrawide_virtual_hud,
             display_mode,
             frame_rate,
             upscaler,
@@ -409,6 +416,7 @@ impl LauncherConfig {
             cache_pipelines_mb: 0,
             cache_shaders_mb: 0,
             custom_f10_overrides: 0,
+            risky_shadow_overrides: Vec::new(),
         };
         cfg.scan_mods();
         cfg.scan_saves();
@@ -450,6 +458,8 @@ impl LauncherConfig {
         let set_path = self.data_title_dir().join("settings.ini");
         let text = read_text_no_bom(&set_path);
         let mut count = 0usize;
+        let mut risky = Vec::new();
+        let upscaler_active = matches!(self.upscaler.as_str(), "fsr" | "dlss");
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with('[') {
@@ -463,10 +473,27 @@ impl LauncherConfig {
                 }
                 if !val.is_empty() && !val.eq_ignore_ascii_case("default") {
                     count += 1;
+                    match key.as_str() {
+                        "taa" if upscaler_active && val == "0" => {
+                            risky.push("taa=0 with FSR/DLSS".to_owned());
+                        }
+                        "directional_screen_space_shadow_quality" => {
+                            if val.parse::<f32>().is_ok_and(|n| n > 0.0) {
+                                risky.push(format!("{key}={val}"));
+                            }
+                        }
+                        "rt_directional_shadows" | "rt_local_shadows" => {
+                            if val.eq_ignore_ascii_case("ultra") || val.eq_ignore_ascii_case("high") {
+                                risky.push(format!("{key}={val}"));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
         self.custom_f10_overrides = count;
+        self.risky_shadow_overrides = risky;
     }
 
     /// Restores all engine/F10 graphics overrides (`taa`, `object_detail_distance`, shadows,
@@ -1200,6 +1227,7 @@ impl LauncherConfig {
              shader_suite = {}\r\n\
              async_compute_mode = {}\r\n\
              kept_mips_mb = {}\r\n\
+             ultrawide_virtual_hud = {}\r\n\
              audio_force_stereo = {}\r\n\
              diagnostics_mode = {}\r\n\
              pgo_gen_mode = {}\r\n\
@@ -1214,6 +1242,7 @@ impl LauncherConfig {
             b01(self.shader_suite),
             b01(self.async_compute_mode),
             self.kept_mips_override,
+            b01(self.ultrawide_virtual_hud),
             b01(self.audio_force_stereo),
             b01(self.diagnostics_mode),
             b01(self.pgo_gen_mode),
@@ -1224,11 +1253,25 @@ impl LauncherConfig {
         Ok(())
     }
 
-    pub fn effective_kept_mips_mb(&self, hw: &HardwareInfo) -> u32 {
+    /// Value to pass in `LARP_KEPT_MIPS_MB`, or `None` when `auto` on Balanced /
+    /// LowVram so `larp-gpu::mips` dynamically scales to the live DXGI budget.
+    pub fn launch_kept_mips_mb(&self, hw: &HardwareInfo) -> Option<u32> {
         if let Ok(v) = self.kept_mips_override.parse::<u32>() {
-            return v;
+            return Some(v);
         }
-        compute_tuning(self.profile.resolved(hw), hw).kept_mips_mb
+        let tier = self.profile.resolved(hw);
+        match tier {
+            crate::hw::RigTier::Enthusiast => Some(compute_tuning(tier, hw).kept_mips_mb),
+            crate::hw::RigTier::Balanced | crate::hw::RigTier::LowVram => None,
+        }
+    }
+
+    pub fn ultrawide_virtual_hud_supported(&self, hw: &HardwareInfo) -> bool {
+        matches!(self.effective_resolution_for(hw), (3440, 1440) | (5120, 1440))
+    }
+
+    pub fn ultrawide_virtual_hud_active(&self, hw: &HardwareInfo) -> bool {
+        self.ultrawide_virtual_hud && self.console == "series-x" && self.ultrawide_virtual_hud_supported(hw)
     }
 
     /// Startup shader-compiler thread count for a preset (`"low" | "medium" | "high" | "max"`).
@@ -1349,7 +1392,7 @@ impl LauncherConfig {
 
         let tier = self.profile.resolved(hw);
         let plan = compute_tuning(tier, hw);
-        let kept_mips = self.effective_kept_mips_mb(hw);
+        let kept_mips = self.launch_kept_mips_mb(hw);
         let bin_dir = self.root_dir.join("bin");
 
         let mut cmd = Command::new(&live_exe);
@@ -1391,7 +1434,6 @@ impl LauncherConfig {
             .env("LARP_DSTORAGE_STAGING_MB", plan.dstorage_staging_mb.to_string())
             // Leave LARP_DSTORAGE_WORKERS unset so hybrid Intel CPUs pin decompression 100%
             // to E-cores (pinned_bg=true) and homogeneous AMD CPUs auto-scale cleanly by RAM/cores.
-            .env("LARP_KEPT_MIPS_MB", kept_mips.to_string())
             .env("LARP_TEXTURE_AT_CACHE", "1")
             .env("LARP_COPY_MEMO", "1")
             .env("LARP_OPT_RECORD_PRIORITY", if self.capture_mode { "0" } else { "1" })
@@ -1401,6 +1443,13 @@ impl LauncherConfig {
             // Keep larp-list workers at +1 ABOVE_NORMAL normally, or NORMAL in Capture Mode
             // so Discord Clips / OBS Studio encoders get clean CPU scheduling headroom.
             .env("LARP_WORKER_PRIORITY", if self.capture_mode { "normal" } else { "above_normal" });
+
+        if let Some(mb) = kept_mips {
+            cmd.env("LARP_KEPT_MIPS_MB", mb.to_string());
+        }
+        if self.ultrawide_virtual_hud_active(hw) {
+            cmd.env("LARP_EXPERIMENTAL_VIRTUAL_HUD", "1");
+        }
 
         // Leave LARP_PRELOAD_THREADS unset on default ("medium" / Auto) so larp-gpu's own
         // RAM + CPU + RDNA4 auto-scaler runs (12T on 32 GB NVIDIA, 16T on 64 GB NVIDIA,
@@ -2753,6 +2802,61 @@ mod tests {
 
         let after = fs::read_to_string(&ctrl_path).unwrap();
         assert_eq!(after, original, "launcher must leave controls.ini completely untouched");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn risky_shadow_and_taa_overrides_detected_and_cleared_by_reset() {
+        let base = std::env::temp_dir().join(format!("hurricane_shadow_health_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            "[picture]\r\nupscaler = fsr\r\ntaa = 0\r\ndirectional_screen_space_shadow_quality = 3\r\nrt_directional_shadows = ultra\r\nrt_local_shadows = ultra\r\n",
+        )
+        .unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_176, 1920, 1080);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.risky_shadow_overrides.len(), 4);
+        assert!(cfg.risky_shadow_overrides.iter().any(|s| s.contains("taa=0")));
+        assert!(cfg.risky_shadow_overrides.iter().any(|s| s.contains("directional_screen_space_shadow_quality=3")));
+        assert!(cfg.risky_shadow_overrides.iter().any(|s| s.contains("rt_directional_shadows=ultra")));
+        assert!(cfg.risky_shadow_overrides.iter().any(|s| s.contains("rt_local_shadows=ultra")));
+
+        cfg.reset_graphics_to_console_standard().expect("reset clears risky shadow overrides");
+        assert!(cfg.risky_shadow_overrides.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kept_mips_omits_balanced_and_lowvram_auto_while_keeping_enthusiast_and_ultrawide_hud_gate() {
+        let base = std::env::temp_dir().join(format!("hurricane_v885_vram_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
+
+        let hw24 = test_hw(GpuVendor::Nvidia, 24_576, 3440, 1440);
+        let hw16 = test_hw(GpuVendor::Nvidia, 16_300, 3440, 1440);
+        let hw8 = test_hw(GpuVendor::Nvidia, 8_188, 1920, 1080);
+
+        let mut cfg = LauncherConfig::load(base.clone(), &hw16);
+        assert_eq!(cfg.launch_kept_mips_mb(&hw24), Some(1536));
+        assert_eq!(cfg.launch_kept_mips_mb(&hw16), None);
+        assert_eq!(cfg.launch_kept_mips_mb(&hw8), None);
+        cfg.kept_mips_override = "512".into();
+        assert_eq!(cfg.launch_kept_mips_mb(&hw16), Some(512));
+
+        assert!(RESOLUTION_PRESETS.contains(&"5120x1440"));
+        assert!(!RESOLUTION_PRESETS.contains(&"2560x1080"));
+        assert!(!cfg.ultrawide_virtual_hud);
+        assert!(!cfg.ultrawide_virtual_hud_active(&hw16));
+        cfg.ultrawide_virtual_hud = true;
+        assert!(cfg.ultrawide_virtual_hud_active(&hw16));
+        cfg.console = "series-s".into();
+        assert!(!cfg.ultrawide_virtual_hud_active(&hw16));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

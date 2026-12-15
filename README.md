@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.4-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v884)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.5-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v885)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.4`
+## What's Inside `Hurricane-v88.5`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,13 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.4`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.5`)
+- **16 GB / Ultrawide VRAM Collapse Fix, GameSir Pad Stability, AMD Shadow Parity & `#6576`/`#6582` (`v88.5`):**
+  - **16 GB / Ultrawide VRAM Collapse Fix (`sparse.rs`, `dlss.rs`, `mips.rs`, `slfg.rs`, `hw.rs`, `config.rs`, `render.rs`):** Raises `GEOMETRY_WHOLE_VRAM` from `14 GiB` to `20 GiB` so 16 GB GPUs stay on Tier-2 sparse tile-mapping; lowers default `kept_mips_mb` tiers to `1536/512/256` and omits `LARP_KEPT_MIPS_MB` on `auto` for Balanced/Low-VRAM rigs so DXGI-budget scaling governs (`Auto (DXGI)`); drains FG resources (`dlssfg::before_reset`, `slfg::before_reset`) and trims kept mips (`mips::trim_on_reset`) on every `dlss::resetting()`; omits `DLSSG_RETAIN_RESOURCES_WHEN_OFF` when FG is off, resetting, or after `RESULT_WARN_OUT_OF_VRAM` (`code=39`); adds `5120×1440` preset and opt-in `Ultrawide Virtual HUD (Exp.)` (`LARP_EXPERIMENTAL_VIRTUAL_HUD=1`).
+  - **GameSir Controller Disconnect-Loop Fix & `#6582` (`sdl.rs`, `gameinput.rs`, `drop_pause.rs`, `mouse.rs`):** Restores the upstream 3-hint SDL3 baseline while respecting user `SDL_*` env vars, adds `LARP_PADS=xinput` / `LARP_SDL=0` direct native XInput bypass, ports `DropPause` (`#6582`), and adds 150 ms hiccup / 500 ms disconnect grace windows to motion-based KB+M handoff.
+  - **AMD 16×16 Black-Spot Shadow Mitigation (`191ecaed66eea3b1.compute.hlsl`, `setup.rs`, `config.rs`, `render.rs`, `settings.rs`):** Restores the bit-exact `ac3d2108` `CS_ShadowRenderTiledCascades` replacement across all 4 `.dxil` variants, adds the `PC SETUP` Shadow & TAA health check + one-click reset for risky `settings.ini` overrides (`taa=0` with FSR/DLSS, `directional_screen_space_shadow_quality > 0`, `rt_directional_shadows`/`rt_local_shadows` = `high`/`ultra`), and expands F10 warnings.
+  - **Upstream Ports (`#6576`, `#6640`) & Doc Cleanup:** Ports `cullfirst.rs` to protect dependent depth-pyramid and culling pipelines from skip lists and first-draw budget drops, preserves warm pipeline manifests across runtime knobs (`manifest.rs`), and removes obsolete `.bat`/Defender references from docs.
+  - **Fresh 0-Mismatch PGO Build (`124.66B` Profile Counts, `x86-64-v3`):** Rebuilt on `Hurricane-v88.5` final code across `39,765` functions.
 - **DLSS Ultra Quality Blackscreen Fix & Streamline DLSS-G HUD-Less Tagging (`v88.4`):**
   - **Fix `DLSS Ultra Quality` (`0.77x`) Black Screen on NVIDIA (`dlss.rs`):** Maps `0.77` (`Ultra Quality`, e.g. `1968×1104 → 2560×1440`) to NGX `MaxQuality` (`2`) instead of the unimplemented NGX enum `4` (`UltraQuality`) that caused `0xBAD00010 (UnsupportedParameter)` black screens when creating the DLSS feature.
   - **Clean HUD & Prompts Under Streamline DLSS Frame Generation (`#3369` — `slfg.rs`, `slfg/abi.rs`, `hudless.rs`, `host.rs`, `Hurricane.exe`):** Enables `LARP_FG_HUDLESS=1` on Streamline DLSS-G, draws the pre-HUD capture through the exact same `planes::record` pass as the back buffer (matching exposure, letterboxing, and HDR10 pixel-for-pixel) into a `buffers() + 1` ring, and tags `kBufferTypeHUDLessColor` (with null-tagging whenever absent; separate UI recomposition is opt-in via `LARP_SL_UI=1` to avoid `~300 ms` Streamline rebuild stalls when opening `F10`).

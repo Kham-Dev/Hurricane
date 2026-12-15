@@ -2617,7 +2617,7 @@ pub(super) fn ingest_raw_mouse_delta(dx: i32, dy: i32, dated_on_arrival: bool) {
     add_raw_motion(dx, dy);
     crate::vehicle::note_mouse_motion();
     if deliberate_motion(dx, dy) {
-        super::note_input(super::LastInput::KeyboardMouse);
+        super::note_motion_input();
     }
     // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
     if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -3081,8 +3081,7 @@ pub fn handle_window_message(
         if next != prev {
             PAD_RELEASE_POS.store(next, Ordering::Relaxed);
         }
-        if moved {
-            super::yield_pad_to_mnk();
+        if moved && super::yield_pad_to_mnk_from_motion() {
             if super::maps_keys() && set_capture(hwnd, true) {
                 PAD_RELEASED.store(false, Ordering::Relaxed);
                 PAD_RELEASE_POS.store(0, Ordering::Relaxed);

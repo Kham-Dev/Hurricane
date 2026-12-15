@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod drop_pause;
 mod raw_mouse;
 mod haptics;
 mod taps;
@@ -371,6 +372,17 @@ fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether any host pad is actively pressed on the most recent poll tick.
 static PAD_HELD_NOW: AtomicBool = AtomicBool::new(false);
+/// Whether `drop_pause` is currently holding back the keyboard stand-in pad
+/// after the controller in use disconnected.
+static DROP_PAUSE_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Minimum quiet time after physical pad activity before mouse movement alone
+/// can yield priority to KB+M (150 ms).
+const PAD_HICCUP_GRACE_US: u64 = 150_000;
+/// Minimum quiet time after a physical pad disconnects before mouse movement
+/// alone can yield priority to KB+M (500 ms), protecting brief USB/dongle
+/// reconnect hiccups from stealing Player 1.
+const PAD_DISCONNECT_GRACE_US: u64 = 500_000;
 
 struct PadActivity {
     until: [AtomicU64; PADS],
@@ -381,6 +393,10 @@ struct PadActivity {
     ever_pressed: [AtomicBool; PADS],
     /// Most recently active physical pad slot (`usize::MAX` if none).
     active_slot: AtomicUsize,
+    /// Timestamp (us) of the most recent real physical pad press.
+    last_pad_us: AtomicU64,
+    /// Timestamp (us) of the most recent disconnect of a previously active physical pad.
+    last_gone_us: AtomicU64,
 }
 
 impl PadActivity {
@@ -389,6 +405,8 @@ impl PadActivity {
             until: [const { AtomicU64::new(0) }; PADS],
             ever_pressed: [const { AtomicBool::new(false) }; PADS],
             active_slot: AtomicUsize::new(usize::MAX),
+            last_pad_us: AtomicU64::new(0),
+            last_gone_us: AtomicU64::new(0),
         }
     }
 
@@ -397,13 +415,20 @@ impl PadActivity {
             self.until[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
             self.ever_pressed[slot].store(true, Ordering::Relaxed);
             self.active_slot.store(slot, Ordering::Relaxed);
+            self.last_pad_us.store(now, Ordering::Relaxed);
         }
     }
 
     fn gone(&self, slot: usize) {
+        self.gone_at(slot, now());
+    }
+
+    fn gone_at(&self, slot: usize, now_us: u64) {
         if slot < PADS {
             self.until[slot].store(0, Ordering::Relaxed);
-            self.ever_pressed[slot].store(false, Ordering::Relaxed);
+            if self.ever_pressed[slot].swap(false, Ordering::Relaxed) {
+                self.last_gone_us.store(now_us, Ordering::Relaxed);
+            }
             let _ = self.active_slot.compare_exchange(
                 slot,
                 usize::MAX,
@@ -411,6 +436,26 @@ impl PadActivity {
                 Ordering::Relaxed,
             );
         }
+    }
+
+    fn can_yield_from_motion(
+        &self,
+        pad_held_now: bool,
+        drop_pause_held: bool,
+        now_us: u64,
+    ) -> bool {
+        if pad_held_now || drop_pause_held {
+            return false;
+        }
+        let last_pad = self.last_pad_us.load(Ordering::Relaxed);
+        if last_pad != 0 && now_us.saturating_sub(last_pad) < PAD_HICCUP_GRACE_US {
+            return false;
+        }
+        let last_gone = self.last_gone_us.load(Ordering::Relaxed);
+        if last_gone != 0 && now_us.saturating_sub(last_gone) < PAD_DISCONNECT_GRACE_US {
+            return false;
+        }
+        true
     }
 
     /// Immediately clears the 300 ms post-pad hold when no physical controller is
@@ -459,10 +504,44 @@ pub(crate) fn maps_keys() -> bool {
 }
 
 /// Immediately releases the 300 ms post-pad cooldown when the player interacts with
-/// KB+M while no physical controller button or stick is actively held.
+/// KB+M via a deliberate click or key press while no physical controller button
+/// or stick is actively held.
 pub(crate) fn yield_pad_to_mnk() {
     if !PAD_HELD_NOW.load(Ordering::Relaxed) {
         ACTIVITY.yield_to_mnk();
+    }
+}
+
+/// Mouse-motion handoff guard: rejects passive cursor jitter during `DropPause`,
+/// active pad input, or brief pad hiccup/disconnect grace windows so temporary
+/// controller drops never steal Player 1 via accidental mouse movement.
+pub(crate) fn yield_pad_to_mnk_from_motion() -> bool {
+    let pad_held = PAD_HELD_NOW.load(Ordering::Relaxed);
+    let drop_held = DROP_PAUSE_HELD.load(Ordering::Relaxed);
+    if !ACTIVITY.can_yield_from_motion(pad_held, drop_held, now()) {
+        static GUARD_HB: std::sync::Once = std::sync::Once::new();
+        GUARD_HB.call_once(|| {
+            tracing::info!(
+                pad_held,
+                drop_held,
+                "input: motion handoff guard kept pad priority during pad activity/disconnect grace (first)"
+            );
+        });
+        return false;
+    }
+    ACTIVITY.yield_to_mnk();
+    true
+}
+
+/// Records `LastInput::KeyboardMouse` from raw mouse motion only when motion is
+/// permitted to claim priority over an active/recently-dropped pad.
+pub(crate) fn note_motion_input() {
+    if ACTIVITY.can_yield_from_motion(
+        PAD_HELD_NOW.load(Ordering::Relaxed),
+        DROP_PAUSE_HELD.load(Ordering::Relaxed),
+        now(),
+    ) {
+        note_input(LastInput::KeyboardMouse);
     }
 }
 
@@ -538,6 +617,28 @@ fn phantom_slot_mirrors_active_physical_pad_and_routes_rumble_until_independentl
     activity.gone(1);
     assert_eq!(activity.mirror_source(0), None);
     assert_eq!(activity.rumble_target(0), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn motion_yield_blocks_pad_hiccup_and_disconnect_grace_while_allowing_quiet_handoff() {
+    let activity = PadActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+
+    // Idle start: motion can yield immediately.
+    assert!(activity.can_yield_from_motion(false, false, 1_000));
+
+    // Active press + 150 ms hiccup grace window blocks passive mouse motion.
+    activity.observe(0, &pressed, 100_000);
+    assert!(!activity.can_yield_from_motion(true, false, 100_001));
+    assert!(!activity.can_yield_from_motion(false, false, 249_999));
+    assert!(activity.can_yield_from_motion(false, false, 250_000));
+
+    // Physical pad disconnect starts a 500 ms grace window and DropPause blocks motion too.
+    activity.gone_at(0, 300_000);
+    assert!(!activity.can_yield_from_motion(false, true, 900_000));
+    assert!(!activity.can_yield_from_motion(false, false, 799_999));
+    assert!(activity.can_yield_from_motion(false, false, 800_000));
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -1062,6 +1163,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    drop_pause: drop_pause::DropPause,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1118,6 +1220,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                drop_pause: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1293,6 +1396,14 @@ impl State {
             }
         }
         let any_pad = pads.iter().any(Option::is_some);
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(drop_pause::Seen {
+            any_pad,
+            last: last_input(),
+            blocked,
+        });
+        DROP_PAUSE_HELD.store(held_back, Ordering::Relaxed);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1306,7 +1417,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad && !held_back).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1370,15 +1481,59 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// Returns why native Windows XInput was requested directly instead of SDL3.
+fn xinput_forced_reason(pads: Option<&str>, sdl: Option<&str>) -> Option<&'static str> {
+    if pads
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("xinput"))
+    {
+        return Some("LARP_PADS=xinput");
+    }
+    if sdl.map(str::trim).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    }) {
+        return Some("LARP_SDL=0");
+    }
+    None
+}
+
+/// The host's input: pads from SDL when it starts (unless `LARP_PADS=xinput` or
+/// `LARP_SDL=0` forces native XInput directly), else from XInput; the keyboard
+/// either way.
 fn host() -> Box<dyn Source> {
+    let pads = std::env::var("LARP_PADS").ok();
+    let sdl = std::env::var("LARP_SDL").ok();
+    if let Some(reason) = xinput_forced_reason(pads.as_deref(), sdl.as_deref()) {
+        static LOGGED_XINPUT: std::sync::Once = std::sync::Once::new();
+        LOGGED_XINPUT.call_once(|| {
+            tracing::info!(
+                reason,
+                "host pads: bypassing SDL3 and using native Windows XInput directly"
+            );
+        });
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
             Box::new(host::Host::default())
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn xinput_fallback_switches_bypass_sdl_only_when_explicitly_requested() {
+    assert_eq!(xinput_forced_reason(None, None), None);
+    assert_eq!(xinput_forced_reason(Some("auto"), Some("1")), None);
+    assert_eq!(xinput_forced_reason(Some(" xinput "), None), Some("LARP_PADS=xinput"));
+    assert_eq!(xinput_forced_reason(Some("XINPUT"), None), Some("LARP_PADS=xinput"));
+    for off in ["0", " 0 ", "off", "false", "no"] {
+        assert_eq!(xinput_forced_reason(None, Some(off)), Some("LARP_SDL=0"), "{off:?}");
     }
 }
 

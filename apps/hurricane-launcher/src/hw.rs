@@ -184,7 +184,7 @@ pub fn compute_tuning(tier: RigTier, hw: &HardwareInfo) -> TuningPlan {
     let w32_barrier_opt = matches!(hw.vendor, GpuVendor::Nvidia | GpuVendor::Amd);
     match tier {
         RigTier::Enthusiast => TuningPlan {
-            kept_mips_mb: 6144,
+            kept_mips_mb: 1536,
             defer_threads,
             dstorage_staging_mb: 128,
             descriptor_stripes: 2,
@@ -192,7 +192,7 @@ pub fn compute_tuning(tier: RigTier, hw: &HardwareInfo) -> TuningPlan {
             stream_budget_hint_mb: None,
         },
         RigTier::Balanced => TuningPlan {
-            kept_mips_mb: 2560,
+            kept_mips_mb: 512,
             defer_threads,
             dstorage_staging_mb: 96,
             descriptor_stripes: 2,
@@ -200,7 +200,7 @@ pub fn compute_tuning(tier: RigTier, hw: &HardwareInfo) -> TuningPlan {
             stream_budget_hint_mb: None,
         },
         RigTier::LowVram => TuningPlan {
-            kept_mips_mb: 1024,
+            kept_mips_mb: 256,
             defer_threads: defer_threads.min(6),
             dstorage_staging_mb: 64,
             descriptor_stripes: 1,
@@ -384,7 +384,7 @@ mod tests {
         };
         assert_eq!(hw24.recommended_profile(), RigTier::Enthusiast);
         let plan24 = compute_tuning(RigTier::Enthusiast, &hw24);
-        assert_eq!(plan24.kept_mips_mb, 6144);
+        assert_eq!(plan24.kept_mips_mb, 1536);
         assert_eq!(plan24.defer_threads, 8);
 
         let hw16 = HardwareInfo {
@@ -398,6 +398,7 @@ mod tests {
             monitor_h: 1080,
         };
         let plan16 = compute_tuning(RigTier::Balanced, &hw16);
+        assert_eq!(plan16.kept_mips_mb, 512);
         assert_eq!(plan16.defer_threads, 8);
 
         let hw8 = HardwareInfo {
@@ -414,7 +415,7 @@ mod tests {
         assert!(hw16.commit_ok());
         assert_eq!(hw8.recommended_profile(), RigTier::LowVram);
         let plan8 = compute_tuning(RigTier::LowVram, &hw8);
-        assert_eq!(plan8.kept_mips_mb, 1024);
+        assert_eq!(plan8.kept_mips_mb, 256);
         assert_eq!(plan8.stream_budget_hint_mb, Some(3000));
     }
 

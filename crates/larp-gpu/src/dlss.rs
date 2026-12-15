@@ -314,12 +314,21 @@ pub fn resetting() {
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    // Cleanly drain & release active FSR/MVFG/DLSS FG + Streamline FG resources
+    // and trim kept mip textures on EVERY frame reset (including motion_blur /
+    // graphics toggles where upscaler scale is unchanged) BEFORE the title
+    // reallocates render targets, preventing VRAM spikes and Streamline code=39.
+    crate::dlssfg::before_reset();
+    crate::slfg::before_reset();
+    crate::mips::trim_on_reset();
+    static RESET_HB: std::sync::Once = std::sync::Once::new();
+    RESET_HB.call_once(|| {
+        tracing::info!(
+            upscaler_changed = (was != asked),
+            "upscaler: frame reset drained FG and trimmed kept mips (first)"
+        );
+    });
     if was != asked {
-        // Cleanly drain & release any active FSR/MVFG/DLSS FG context and
-        // input copies BEFORE the title reallocates render targets for the new
-        // resolution (e.g. Balanced -> Native AA), preventing overlapping ML
-        // contexts and VRAM spikes during live frame resets.
-        crate::dlssfg::before_reset();
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),

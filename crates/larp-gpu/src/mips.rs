@@ -552,6 +552,36 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     result
 }
 
+/// Drops evicted `Stored` (`Arc<Hosted>`) outside the global `MIPS` mutex so GPU texture
+/// retirement never blocks concurrent streaming or render threads waiting on `MIPS`.
+pub(crate) fn trim_on_reset() {
+    let (dropped_count, dropped_bytes) = with_mips(|m| {
+        let frame = crate::frame::current();
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        while let Some(dropped) = m.store.drop_oldest(frame) {
+            count += 1;
+            bytes += dropped;
+        }
+        (count, bytes)
+    });
+    static HEARTBEAT: std::sync::Once = std::sync::Once::new();
+    HEARTBEAT.call_once(|| {
+        tracing::info!(
+            dropped_count,
+            dropped_mb = dropped_bytes >> 20,
+            "kept mip levels: frame-reset trim hook active (first)"
+        );
+    });
+    if dropped_bytes > 0 {
+        tracing::info!(
+            dropped_count,
+            dropped_mb = dropped_bytes >> 20,
+            "kept mip levels: trimmed kept textures for live frame reset"
+        );
+    }
+}
+
 /// Buffers registered and not landed: with none, a request's destination
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);

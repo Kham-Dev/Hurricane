@@ -1205,6 +1205,16 @@ struct State {
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
+    /// Whether Streamline currently retains DLSS-G VRAM buffers while off.
+    retained: bool,
+    /// Sticky flag set on Streamline `RESULT_WARN_OUT_OF_VRAM` (`code=39`) and
+    /// cleared on a subsequent `DLSSG_ON` returning `RESULT_OK`; disables
+    /// `DLSSG_RETAIN_RESOURCES_WHEN_OFF` while VRAM pressure persists.
+    out_of_vram: bool,
+    /// Queued by `before_reset()` when the title triggers a live frame reset:
+    /// forces a non-retaining `DLSSG_OFF` (`flags = 0`) on the presenting thread
+    /// before recreating FG at the new render targets.
+    reset_pending: bool,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
     /// The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
@@ -1235,10 +1245,47 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether Streamline should pass `DLSSG_RETAIN_RESOURCES_WHEN_OFF`: only when
+/// the user wants FG (`wanted != 0`), Streamline has not hit `OUT_OF_VRAM`, and
+/// a live frame reset is not releasing FG buffers.
+fn should_retain_when_off(wanted: u32, out_of_vram: bool, force_release: bool) -> bool {
+    wanted != 0 && !out_of_vram && !force_release
+}
+
+/// The title is about to perform a live frame reset (`crate::dlss::resetting`):
+/// retire kept Streamline tagged copies and request a non-retaining FG release
+/// on the presenting thread before render targets are reallocated.
+pub(crate) fn before_reset() {
+    if !live() {
+        return;
+    }
+    let kept = {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        state.reset_pending = true;
+        state.previous_sizes = None;
+        state.ui_run = 0;
+        std::mem::take(&mut state.kept)
+    };
+    for old in kept {
+        crate::host::retire(old);
+    }
+    once!(
+        info,
+        "Streamline: queued non-retaining FG resource release for title frame reset (first)"
+    );
+}
+
 /// Where the picture is in a back buffer of `size`: the part `bars` (the
-/// window's aspect viewport) covers, or all of it where there are no bars.
+/// window's aspect viewport) covers, or all of it where there are no bars or
+/// when the clipped viewport collapses to a zero dimension.
 fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
-    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+    match bars.map(|v| picture_extent(&v)) {
+        Some(e) if e.width > 0 && e.height > 0 => e,
+        _ => abi::Extent::sized(size),
+    }
 }
 
 /// The back buffer's pixels a viewport covers (the pixels whose centres
@@ -1435,7 +1482,59 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     // it (a panel of the layer's shown, a frame whose interface is the title's
     // own): it is set before that present.
     let ui_format = ui_format();
+    let force_release = std::mem::take(&mut state.reset_pending);
+    let retain = should_retain_when_off(wanted, state.out_of_vram, force_release);
     let recompose = on && !state.recompose_refused && wants_recomposition(state.ui_run, state.recompose);
+
+    let try_set = |enable: bool, gen_count: u32, recompose: bool, retain_when_off: bool| -> i32 {
+        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+        options.num_frames_to_generate = gen_count.max(1);
+        options.flags = if retain_when_off { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
+        options.num_back_buffers = buffers();
+        options.color_width = size[0];
+        options.color_height = size[1];
+        options.hud_less_buffer_format = format;
+        options.ui_buffer_format = ui_format;
+        options.enable_user_interface_recomposition = abi::boolean(recompose);
+        options.on_error_callback = Some(present_error);
+        // SAFETY: filled options for viewport 0, on the presenting thread.
+        unsafe { set_options(&viewport, &options) }
+    };
+
+    // During a live frame reset (`dlss::resetting()`), explicitly turn DLSS-G
+    // off WITHOUT `DLSSG_RETAIN_RESOURCES_WHEN_OFF` so Streamline drops old
+    // render-target allocations before re-initializing at the next frame.
+    if force_release && (state.on || state.retained) {
+        let code = try_set(false, 0, false, false);
+        tracing::info!(
+            code,
+            result = abi::result_name(code),
+            "Streamline: DLSS Frame Generation released FG VRAM before live frame reset"
+        );
+        state.on = false;
+        state.generated = 0;
+        state.recompose = false;
+        state.retained = false;
+        FG_PER.store(1, Relaxed);
+    }
+
+    if !on && !state.on {
+        if state.retained && !retain {
+            let code = try_set(false, 0, false, false);
+            tracing::info!(
+                wanted,
+                out_of_vram = state.out_of_vram,
+                code,
+                result = abi::result_name(code),
+                "Streamline: DLSS Frame Generation released retained VRAM"
+            );
+            state.retained = false;
+        }
+        state.hudless_format = format;
+        state.ui_format = ui_format;
+        return;
+    }
+
     if on == state.on
         && generated == state.generated
         && format == state.hudless_format
@@ -1447,23 +1546,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32, recompose: bool| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = buffers();
-        options.color_width = size[0];
-        options.color_height = size[1];
-        options.hud_less_buffer_format = format;
-        options.ui_buffer_format = ui_format;
-        options.enable_user_interface_recomposition = abi::boolean(recompose);
-        options.on_error_callback = Some(present_error);
-        // SAFETY: filled options for viewport 0, on the presenting thread.
-        unsafe { set_options(&viewport, &options) }
-    };
     let was_on = state.on;
+    let retain_for_call = if on {
+        should_retain_when_off(wanted, state.out_of_vram, false)
+    } else {
+        retain
+    };
     let mut recompose = recompose;
-    let mut code = try_set(on, generated, recompose);
+    let mut code = try_set(on, generated, recompose, retain_for_call);
     if recompose && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
         tracing::warn!(
             code,
@@ -1472,7 +1562,16 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         );
         state.recompose_refused = true;
         recompose = false;
-        code = try_set(on, generated, false);
+        code = try_set(on, generated, false, retain_for_call);
+    }
+    if code == abi::RESULT_WARN_OUT_OF_VRAM {
+        state.out_of_vram = true;
+        once!(
+            warn,
+            "Streamline: OUT_OF_VRAM (code=39) detected; disabling DLSSG_RETAIN_RESOURCES_WHEN_OFF so FG VRAM frees immediately when off"
+        );
+    } else if on && code == abi::RESULT_OK && state.out_of_vram {
+        state.out_of_vram = false;
     }
     if recompose != state.recompose {
         tracing::info!(recompose, "Streamline: DLSS Frame Generation: the interface laid over the generated frames again");
@@ -1484,6 +1583,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        state.retained = if on { true } else { retain_for_call };
         state.hudless_format = format;
         state.ui_format = ui_format;
         state.recompose = recompose;
@@ -1511,7 +1611,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback, recompose);
+            let code = try_set(true, fallback, recompose, retain_for_call);
+            if code == abi::RESULT_WARN_OUT_OF_VRAM {
+                state.out_of_vram = true;
+            }
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -1522,6 +1625,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.retained = true;
                 state.hudless_format = format;
                 state.ui_format = ui_format;
                 state.recompose = recompose;
@@ -1582,6 +1686,8 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.retained = false;
+        s.reset_pending = false;
         s.recompose = false;
         s.ui_run = 0;
         s.previous_sizes = None;
@@ -1748,6 +1854,24 @@ mod tests {
             MaxDepth: 1.0,
         };
         assert_eq!(picture_extent(&whole), abi::Extent::sized([2560, 1440]));
+        let zero_vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 0.0,
+            Height: 0.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(picture_in(Some(zero_vp), [3440, 1440]), abi::Extent::sized([3440, 1440]));
+    }
+
+    #[test]
+    fn retain_resources_flag_clears_when_off_out_of_vram_or_resetting() {
+        assert!(should_retain_when_off(1, false, false));
+        assert!(!should_retain_when_off(0, false, false));
+        assert!(!should_retain_when_off(1, true, false));
+        assert!(!should_retain_when_off(1, false, true));
+        assert!(!should_retain_when_off(0, true, true));
     }
 
     #[test]

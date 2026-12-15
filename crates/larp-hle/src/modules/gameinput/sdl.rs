@@ -91,8 +91,10 @@ fn is_playstation_gamepad_type(ty: c_int) -> bool {
 }
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
-/// (`SDL_hints.h`).
-const HINTS: [(&CStr, &CStr); 7] = [
+/// (`SDL_hints.h`). Kept at upstream's 3-hint baseline so third-party pads
+/// (e.g. GameSir) do not hit WGI/HIDAPI multi-enumeration disconnect loops;
+/// user-set `SDL_*` environment variables are always respected.
+const HINTS: [(&CStr, &CStr); 3] = [
     // SDL would set the system timer to 1 ms for the process: the title's
     // timing would then differ with SDL3.dll there or not.
     (c"SDL_TIMER_RESOLUTION", c"0"),
@@ -102,14 +104,11 @@ const HINTS: [(&CStr, &CStr); 7] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
-    // Enable SDL3 HIDAPI + GameSir + Windows.Gaming.Input + enhanced reports so
-    // GameSir G7 Pro (GIP / dongle / Bluetooth / HID), DualSense, DS4, and
-    // Xbox pads all enumerate cleanly with live prompt auto-detection.
-    (c"SDL_JOYSTICK_HIDAPI", c"1"),
-    (c"SDL_JOYSTICK_HIDAPI_GAMESIR", c"1"),
-    (c"SDL_JOYSTICK_WGI", c"1"),
-    (c"SDL_JOYSTICK_ENHANCED_REPORTS", c"1"),
 ];
+
+fn should_apply_default_hint(name: &CStr, has_env: impl Fn(&str) -> bool) -> bool {
+    name.to_str().is_ok_and(|key| !has_env(key))
+}
 
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
@@ -318,9 +317,26 @@ fn sdl() -> Result<(Api, String), String> {
     unsafe {
         // SDL_Init refuses a process whose entry point is not SDL's without it.
         (api.set_main_ready)();
+        let mut applied = Vec::new();
+        let mut preserved = Vec::new();
         for (name, value) in HINTS {
-            (api.set_hint)(name.as_ptr(), value.as_ptr());
+            if should_apply_default_hint(name, |k| std::env::var_os(k).is_some()) {
+                (api.set_hint)(name.as_ptr(), value.as_ptr());
+                if let Ok(key) = name.to_str() {
+                    applied.push(key);
+                }
+            } else if let Ok(key) = name.to_str() {
+                preserved.push(key);
+            }
         }
+        static LOGGED_HINTS: std::sync::Once = std::sync::Once::new();
+        LOGGED_HINTS.call_once(|| {
+            tracing::info!(
+                ?applied,
+                ?preserved,
+                "host pads: SDL3 3-hint baseline configured (user SDL_* env vars respected)"
+            );
+        });
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
             (api.quit)();
@@ -675,5 +691,31 @@ mod tests {
         for ty in [4, 5, 6] {
             assert!(is_playstation_gamepad_type(ty), "type {ty} should be PlayStation");
         }
+    }
+
+    #[test]
+    fn hints_match_upstream_three_hint_baseline_and_respect_user_env() {
+        let names: Vec<&str> = HINTS.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "SDL_TIMER_RESOLUTION",
+                "SDL_NO_SIGNAL_HANDLERS",
+                "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS",
+            ]
+        );
+        for removed in [
+            "SDL_JOYSTICK_HIDAPI",
+            "SDL_JOYSTICK_HIDAPI_GAMESIR",
+            "SDL_JOYSTICK_WGI",
+            "SDL_JOYSTICK_ENHANCED_REPORTS",
+        ] {
+            assert!(!names.contains(&removed), "{removed} must stay unset by default");
+        }
+        assert!(should_apply_default_hint(c"SDL_TIMER_RESOLUTION", |_| false));
+        assert!(!should_apply_default_hint(
+            c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS",
+            |k| k == "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"
+        ));
     }
 }

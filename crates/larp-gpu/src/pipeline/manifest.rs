@@ -148,6 +148,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_PROBE",
     "LARP_DLSS_KEEP_SR",
     "LARP_TITLE_DENOISERS",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    "LARP_CULL_FIRST",
+    "LARP_PADS",
+    "LARP_SDL",
+    "LARP_EXPERIMENTAL_VIRTUAL_HUD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -908,6 +913,13 @@ mod tests {
             "LARP_DATA_DIR",
             "LARP_CACHE_DIR",
             "LARP_SL_UI",
+            "LARP_DESCRIPTOR_STRIPES",
+            "LARP_COPY_MEMO",
+            "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+            "LARP_CULL_FIRST",
+            "LARP_PADS",
+            "LARP_SDL",
+            "LARP_EXPERIMENTAL_VIRTUAL_HUD",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must stay runtime-only");
         }

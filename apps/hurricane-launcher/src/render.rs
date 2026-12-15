@@ -175,6 +175,7 @@ pub enum RowId {
     AdvancedInfo,
     // Graphics (clean essential rows)
     Resolution,
+    UltrawideVirtualHud,
     DisplayMode,
     FrameRate,
     Upscaler,
@@ -225,6 +226,7 @@ pub enum RowId {
     SetupShaders,
     SetupRemappers,
     SetupMemoryDisk,
+    SetupGraphicsHealth,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -525,7 +527,7 @@ pub fn rows_for_tab_full(
                 "2x" => ("2X SMOOTHNESS · RECOMMENDED BALANCE".into(), ImpactLevel::Cool),
                 _ => ("3X–4X SMOOTHNESS · HIGHER GPU LOAD & INPUT LAG".into(), ImpactLevel::Warm),
             };
-            vec![
+            let mut rows = vec![
                 UiRow {
                     id: RowId::Resolution,
                     label: "Resolution".into(),
@@ -544,6 +546,27 @@ pub fn rows_for_tab_full(
                     impact: Some(res_impact),
                     kind: RowKind::Picker { value: cfg.resolution_display_label(hw), count: res_count },
                 },
+            ];
+            if cfg.ultrawide_virtual_hud_supported(hw)
+                || matches!((hw.monitor_w, hw.monitor_h), (3440, 1440) | (5120, 1440))
+            {
+                let eligible = cfg.console == "series-x" && cfg.ultrawide_virtual_hud_supported(hw);
+                rows.push(UiRow {
+                    id: RowId::UltrawideVirtualHud,
+                    label: "Ultrawide Virtual HUD (Exp.)".into(),
+                    desc_title: "EXPERIMENTAL ULTRAWIDE VIRTUAL HUD".into(),
+                    desc_body: "Widens the HUD canvas via LARP_EXPERIMENTAL_VIRTUAL_HUD=1 on 3440×1440 and 5120×1440 with Xbox Series X. Default Off (experimental — may need extra UI VRAM).".into(),
+                    impact: Some(if cfg.ultrawide_virtual_hud && !eligible {
+                        ("REQUIRES XBOX SERIES X & 3440×1440 / 5120×1440".into(), ImpactLevel::Warm)
+                    } else if cfg.ultrawide_virtual_hud {
+                        ("EXPERIMENTAL · WIDENED ULTRAWIDE HUD".into(), ImpactLevel::Warm)
+                    } else {
+                        ("OFF BY DEFAULT · STOCK 16:9 HUD".into(), ImpactLevel::Neutral)
+                    }),
+                    kind: RowKind::Toggle(cfg.ultrawide_virtual_hud),
+                });
+            }
+            rows.extend([
                 UiRow {
                     id: RowId::DisplayMode,
                     label: "Display Mode".into(),
@@ -643,7 +666,8 @@ pub fn rows_for_tab_full(
                     impact: Some(("NO PERFORMANCE OR HEAT IMPACT".into(), ImpactLevel::Neutral)),
                     kind: RowKind::Toggle(cfg.hdr),
                 },
-            ]
+            ]);
+            rows
         }
         Tab::Advanced => {
             let preload_n = cfg.effective_preload_threads(hw);
@@ -781,24 +805,39 @@ pub fn rows_for_tab_full(
                     id: RowId::ResetConsoleDefaults,
                     label: "Reset Console Graphics".into(),
                     desc_title: "RESTORE STOCK CONSOLE VISUALS".into(),
-                    desc_body: "Resets custom F10 engine tweaks (TAA, shadows, LOD, water, densities) back to stock Xbox Series X/S defaults while keeping saves, resolution, and upscaler.".into(),
+                    desc_body: if cfg.risky_shadow_overrides.is_empty() {
+                        "Resets custom F10 engine tweaks (TAA, shadows, LOD, water, densities) back to stock Xbox Series X/S defaults while keeping saves, resolution, and upscaler.".into()
+                    } else {
+                        format!(
+                            "Warning — risky settings.ini overrides ({}) can cause blocky 16×16 black shadow squares around characters. Click RESET to restore clean stock console defaults while keeping saves and upscaler.",
+                            cfg.risky_shadow_overrides.join(", ")
+                        )
+                    },
                     impact: Some((
-                        if cfg.custom_f10_overrides == 0 {
+                        if !cfg.risky_shadow_overrides.is_empty() {
+                            "RISKY SHADOW / TAA OVERRIDE — CLICK RESET".into()
+                        } else if cfg.custom_f10_overrides == 0 {
                             "CLEAN CONSOLE STANDARD ACTIVE".into()
                         } else {
                             format!("{} CUSTOM F10 OVERRIDE(S) DETECTED", cfg.custom_f10_overrides)
                         },
-                        if cfg.custom_f10_overrides == 0 { ImpactLevel::Cool } else { ImpactLevel::Warm },
+                        if cfg.custom_f10_overrides == 0 && cfg.risky_shadow_overrides.is_empty() {
+                            ImpactLevel::Cool
+                        } else {
+                            ImpactLevel::Warm
+                        },
                     )),
                     kind: RowKind::ActionButton {
-                        value: if cfg.custom_f10_overrides == 0 {
+                        value: if !cfg.risky_shadow_overrides.is_empty() {
+                            format!("{} Risky Override(s)", cfg.risky_shadow_overrides.len())
+                        } else if cfg.custom_f10_overrides == 0 {
                             "Stock Console Default".into()
                         } else {
                             format!("{} Custom Override(s)", cfg.custom_f10_overrides)
                         },
                         button: "RESET".into(),
                         action: Action::ResetConsoleDefaults,
-                        ok: cfg.custom_f10_overrides == 0,
+                        ok: cfg.custom_f10_overrides == 0 && cfg.risky_shadow_overrides.is_empty(),
                     },
                 },
                 UiRow {
@@ -1267,6 +1306,13 @@ fn build_setup_rows(
         format!("{} GB RAM · {} GB free", hw.ram_gb, setup.disk_free_gb)
     };
 
+    let gh_lvl = setup.graphics_health_level(cfg);
+    let gh_val = if cfg.risky_shadow_overrides.is_empty() {
+        "Clean console defaults".into()
+    } else {
+        format!("{} risky override(s)", cfg.risky_shadow_overrides.len())
+    };
+
     let impact_for = |lvl: CheckLevel, ok_msg: &str, warn_msg: &str, fix_msg: &str| match lvl {
         CheckLevel::Ok => Some((ok_msg.to_owned(), ImpactLevel::Cool)),
         CheckLevel::Warn => Some((warn_msg.to_owned(), ImpactLevel::Warm)),
@@ -1431,6 +1477,26 @@ fn build_setup_rows(
                 badge: mem_lvl.badge().into(),
                 value: mem_val,
                 action: None,
+            },
+        },
+        UiRow {
+            id: RowId::SetupGraphicsHealth,
+            label: "Shadow & TAA Settings".into(),
+            desc_title: "SETTINGS.INI SHADOW & TAA HEALTH".into(),
+            desc_body: if cfg.risky_shadow_overrides.is_empty() {
+                "Stock console TAA and shadow defaults are active in data\\7952987A\\settings.ini — clean shadow edges with no known 16×16 black-tile shadow overrides.".into()
+            } else {
+                format!(
+                    "Detected risky settings.ini override(s): {}. Forcing taa=0 under FSR/DLSS or raising screen-space / RT shadows above stock defaults can cause coarse 16×16 black shadow blocks around characters. Click RESET to restore clean console defaults.",
+                    cfg.risky_shadow_overrides.join(", ")
+                )
+            },
+            impact: impact_for(gh_lvl, "STOCK SHADOW & TAA DEFAULTS", "RISKY OVERRIDE — CLICK RESET", "CLICK RESET"),
+            kind: RowKind::HealthCheck {
+                status: gh_lvl,
+                badge: gh_lvl.badge().into(),
+                value: gh_val,
+                action: (gh_lvl != CheckLevel::Ok).then(|| ("RESET".into(), Action::ResetConsoleDefaults)),
             },
         },
     ]
@@ -1916,6 +1982,7 @@ pub fn apply_picker_index(
         _ => return Ok((true, None)),
     }
     cfg.save_all()?;
+    cfg.scan_console_overrides();
     Ok((true, Some("Settings saved".to_owned())))
 }
 
@@ -1952,6 +2019,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         | RowId::SetupShaders
         | RowId::SetupRemappers
         | RowId::SetupMemoryDisk
+        | RowId::SetupGraphicsHealth
         | RowId::ResetConsoleDefaults => return Ok(None),
         RowId::SelectArchivedBuild => {
             if !cfg.archived_builds.is_empty() {
@@ -1986,6 +2054,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
             let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
             cfg.resolution = cycle_str(&cfg.resolution, &refs, dir);
         }
+        RowId::UltrawideVirtualHud => cfg.ultrawide_virtual_hud = !cfg.ultrawide_virtual_hud,
         RowId::DisplayMode => {
             cfg.display_mode = cycle_str(&cfg.display_mode, &["borderless", "windowed"], dir);
         }
@@ -2028,6 +2097,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         }
     }
     cfg.save_all()?;
+    cfg.scan_console_overrides();
     Ok(Some("Settings saved".to_owned()))
 }
 
@@ -3535,10 +3605,14 @@ impl Canvas {
             } else {
                 format!("{} GB LOW (<48 GB!)", hw.commit_gb)
             };
+            let mips_lbl = match cfg.launch_kept_mips_mb(hw) {
+                Some(mb) => format!("{mb} MB"),
+                None => "Auto (DXGI)".to_owned(),
+            };
             vec![
                 ("GPU / Output", format!("{} ({:.0} GB) · {}", hw.vendor.label(), hw.vram_gb().round(), cfg.resolution_display_label(hw)), WHITE),
                 ("Active Build", cfg.archived_builds.iter().find(|b| b.is_active).map(|b| b.label.clone()).unwrap_or_else(|| BUILD_TAG.to_owned()), WHITE),
-                ("Mips / Workers", format!("{} MB · {} list / {} compile", cfg.effective_kept_mips_mb(hw), plan.defer_threads, cfg.effective_preload_threads(hw)), BODY_TEXT),
+                ("Mips / Workers", format!("{mips_lbl} · {} list / {} compile", plan.defer_threads, cfg.effective_preload_threads(hw)), BODY_TEXT),
                 (fg_lbl, fg_val, fg_col),
                 ("Commit / Cache", commit_txt, if hw.commit_ok() { MINT } else { WARN_RED }),
                 ("Saves / Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }),
@@ -4684,7 +4758,7 @@ mod tests {
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Ultra Quality") && o.label.contains("1472×832")));
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Quality") && o.label.contains("1280×720")));
 
-        // Verify PC Setup tab is strictly vendor-adaptive (zero NVIDIA strings on AMD) and renders 8 health checks.
+        // Verify PC Setup tab is strictly vendor-adaptive (zero NVIDIA strings on AMD) and renders 9 health checks.
         let amd_setup = rows_for_tab_full(
             Tab::Setup,
             &amd_cfg,
@@ -4693,7 +4767,7 @@ mod tests {
             HeapStatus::NotNvidia,
             &crate::setup::PcSetupReport::mock_clean(),
         );
-        assert_eq!(amd_setup.len(), 8);
+        assert_eq!(amd_setup.len(), 9);
         for row in &amd_setup {
             assert!(!row.label.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA label: {}", row.label);
             assert!(!row.desc_body.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA desc: {}", row.desc_body);

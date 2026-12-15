@@ -190,6 +190,14 @@ impl PcSetupReport {
         }
     }
 
+    pub fn graphics_health_level(&self, cfg: &LauncherConfig) -> CheckLevel {
+        if cfg.risky_shadow_overrides.is_empty() {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Warn
+        }
+    }
+
     /// Overall worst check level for the `PC SETUP` tab indicator dot and summary footer.
     pub fn overall_summary(&self, cfg: &LauncherConfig, hw: &HardwareInfo, heap: HeapStatus) -> (CheckLevel, usize, usize) {
         let levels = [
@@ -201,6 +209,7 @@ impl PcSetupReport {
             self.shaders_level(),
             self.remappers_level(),
             self.memory_disk_level(hw),
+            self.graphics_health_level(cfg),
         ];
         let total = levels.len();
         let ok_count = levels.iter().filter(|&&l| l == CheckLevel::Ok).count();
@@ -610,7 +619,11 @@ mod tests {
         let mut cfg = LauncherConfig::load(std::env::temp_dir().join("hurricane-setup-test"), &hw);
         let mut rep = PcSetupReport::mock_clean();
         let (lvl, _, total) = rep.overall_summary(&cfg, &hw, HeapStatus::Ok(2048));
-        assert_eq!(total, 8);
+        assert_eq!(total, 9);
+        assert_eq!(rep.graphics_health_level(&cfg), CheckLevel::Ok);
+        cfg.risky_shadow_overrides.push("taa=0 with FSR/DLSS".into());
+        assert_eq!(rep.graphics_health_level(&cfg), CheckLevel::Warn);
+        cfg.risky_shadow_overrides.clear();
         // Game dir isn't valid in temp dir, so game_files triggers Fix
         assert_eq!(lvl, CheckLevel::Fix);
         rep.remappers.push("DS4Windows".into());
