@@ -230,7 +230,7 @@ pub fn add_raw_motion_dated(dx: i32, dy: i32) {
         let mut even = EVEN.lock().unwrap_or_else(|e| e.into_inner());
         even.add(dx, dy);
         if even_on() {
-            even.pump(now_us());
+            even.pump_dated(now_us(), MAX_HID_SPAN_US);
         }
     }
 }
@@ -238,6 +238,7 @@ pub fn add_raw_motion_dated(dx: i32, dy: i32) {
 /// Drops motion not yet given to the camera (the mouse was let go). Under the lock every other
 /// change of the motion takes: nothing from before it is left in anybody's hands.
 pub fn clear_motion() {
+    clear_blend_latch();
     EVEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -264,6 +265,8 @@ const EVEN_DELAY_DECAY: f64 = 0.02;
 const EVEN_LONG: f64 = 1.75;
 /// Behind its place by this many ask intervals, the hand-out catches up at once.
 const EVEN_BEHIND: f64 = 0.75;
+/// Maximum arrival span (us) attributed to a single 1000-Hz HID packet (125 Hz floor).
+const MAX_HID_SPAN_US: f64 = 8_000.0;
 
 /// The mouse motion not yet given to the camera, and its even hand-out
 /// (`LARP_MOUSE_CAMERA_EVEN=1`; off unless asked for).
@@ -285,6 +288,8 @@ struct Even {
     delay: f64,
     /// Motion was waiting for its pump at the last ask and no pump has ended since.
     waiting: bool,
+    /// True once packets have arrived via the dedicated 1000-Hz dated raw-input path.
+    raw_dated: bool,
 }
 
 impl Even {
@@ -293,20 +298,35 @@ impl Even {
         self.pending = (self.pending.0.saturating_add(dx), self.pending.1.saturating_add(dy));
     }
 
+    fn pump_with_max_span(&mut self, now: u64, max_span_us: f64) {
+        let mut to = (now.max(self.pumped + 1)) as f64;
+        let floor_t = self.tau.max(self.pumped as f64);
+        if to < floor_t + 1.0 {
+            to = floor_t + 1.0;
+        }
+        let (dx, dy) = std::mem::take(&mut self.pending);
+        if self.last_ask == 0 || (to as u64).saturating_sub(self.last_ask) >= LIVE_US {
+            self.lumps.clear();
+        } else if (dx, dy) != (0, 0) {
+            let from = floor_t.max(to - max_span_us).min(to - 1.0);
+            self.lumps.push_back((from, to, dx as f32, dy as f32));
+        }
+        self.pumped = to as u64;
+        self.waiting = false;
+    }
+
     /// The pump at `now` emptied the queue: what its messages brought came since the pump before.
     /// Motion gathered while the camera was not asked for (menus, the map) is dropped.
     fn pump(&mut self, now: u64) {
-        let now = now.max(self.pumped + 1);
-        let (dx, dy) = std::mem::take(&mut self.pending);
-        if self.last_ask == 0 || now.saturating_sub(self.last_ask) >= LIVE_US {
-            self.lumps.clear();
-        } else if (dx, dy) != (0, 0) {
-            let to = now as f64;
-            let from = (self.pumped as f64).max(to - 4.0 * self.step).min(to - 1.0);
-            self.lumps.push_back((from, to, dx as f32, dy as f32));
-        }
-        self.pumped = now;
-        self.waiting = false;
+        let max_span = (4.0 * self.step).max(1.0);
+        self.pump_with_max_span(now, max_span);
+    }
+
+    /// Immediate dating from the 1000-Hz Raw Input thread: bounds a packet's span
+    /// to `max_span_us` so a stationary pause never smears the next flick across 4 frames.
+    fn pump_dated(&mut self, now: u64, max_span_us: f64) {
+        self.raw_dated = true;
+        self.pump_with_max_span(now, max_span_us.max(1.0));
     }
 
     /// Drops the motion not yet handed out.
@@ -339,7 +359,8 @@ impl Even {
     fn take(&mut self, now: u64) -> (f32, f32) {
         if self.last_ask == 0 || now.saturating_sub(self.last_ask) >= LIVE_US {
             let tau = self.pumped.min(now) as f64;
-            *self = Even { pumped: self.pumped, last_ask: now, tau, step: self.step, ..Default::default() };
+            let raw_dated = self.raw_dated;
+            *self = Even { pumped: self.pumped, last_ask: now, tau, step: self.step, raw_dated, ..Default::default() };
             return (0.0, 0.0);
         }
         let interval = now.saturating_sub(self.last_ask) as f64;
@@ -350,10 +371,15 @@ impl Even {
             self.step + (interval.min(EVEN_LONG * self.step) - self.step) / 8.0
         };
         self.last_ask = now;
-        if self.pumped == 0 || now.saturating_sub(self.pumped) >= LIVE_US || self.waiting {
+        let dated_up_to = if self.raw_dated && self.pending == (0, 0) {
+            now.max(self.pumped)
+        } else {
+            self.pumped
+        };
+        if dated_up_to == 0 || now.saturating_sub(dated_up_to) >= LIVE_US || self.waiting {
             return self.whole();
         }
-        let pumped = self.pumped.min(now);
+        let pumped = dated_up_to.min(now);
         let decayed = self.delay - self.step * EVEN_DELAY_DECAY;
         self.delay = if long { decayed.max(0.0) } else { ((now - pumped) as f64).min(2.0 * self.step).max(decayed) };
         let target = now as f64 - self.delay;
@@ -398,6 +424,10 @@ fn even_on() -> bool {
 
 static EVEN: LazyLock<Mutex<Even>> = LazyLock::new(|| Mutex::new(Even::default()));
 
+fn clear_blend_latch() {
+    *BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0.0, 0.0);
+}
+
 /// The motion for this ask; repeated for the second camera that asks within [`BLEND_US`].
 /// Motion gathered while the camera was not asked for (menus, the map) is dropped, so the view
 /// does not jump afterwards.
@@ -437,6 +467,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         || !crate::modules::gameinput::maps_keys()
     {
         let now = now_us();
+        clear_blend_latch();
         EVEN.lock().unwrap_or_else(|e| e.into_inner()).rest(now);
         LAST_LOOK_US.store(now, Ordering::Relaxed);
         return;
@@ -938,6 +969,50 @@ mod tests {
         assert!((normalize_zoom_scale(0.0) - 1.0).abs() < f32::EPSILON);
         assert!((normalize_zoom_scale(100.0) - 1.0).abs() < f32::EPSILON);
         assert!((normalize_zoom_scale(f32::NAN) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn pump_dated_avoids_idle_smear_and_delay_ratchet_and_conserves_motion() {
+        let mut even = Even::default();
+        let mut t = 1_000_000u64;
+        assert_eq!(even.take(t), (0.0, 0.0));
+        // Establish 28 ms (~35 fps) cadence with one initial raw packet.
+        for _ in 0..4 {
+            t += 14_000;
+            even.add(5, 0);
+            even.pump_dated(t, super::MAX_HID_SPAN_US);
+            t += 14_000;
+            let _ = even.take(t);
+        }
+        // Sit stationary for 150 ms (< LIVE_US) while asks continue at ~28 ms intervals.
+        for _ in 0..5 {
+            t += 28_000;
+            assert_eq!(even.take(t), (0.0, 0.0));
+        }
+        assert!(
+            even.delay < 5_000.0,
+            "1000-Hz idle asks must not ratchet delay up to 2 * step: delay={}",
+            even.delay
+        );
+        // Immediate flick after stationary pause must deliver full counts on the very next ask
+        // (zero 4 * step = 112 ms smear and zero lost counts behind tau).
+        t += 10_000;
+        even.add(42, -12);
+        even.pump_dated(t, super::MAX_HID_SPAN_US);
+        let span = even.lumps.back().map_or(0.0, |l| l.1 - l.0);
+        assert!(span <= super::MAX_HID_SPAN_US && span >= 1.0, "span={span}");
+        t += 18_000;
+        let (dx, dy) = even.take(t);
+        let (rem_x, rem_y) = even.whole();
+        assert!((dx + rem_x - 42.0).abs() < 1e-3 && (dy + rem_y + 12.0).abs() < 1e-3);
+        assert!((dx - 42.0).abs() < 1e-3 && (dy + 12.0).abs() < 1e-3, "got ({dx}, {dy})");
+    }
+
+    #[test]
+    fn clear_motion_resets_blend_latch() {
+        *super::BLEND_LATCH.lock().unwrap() = (0x1234, 999, 15.0, -7.0);
+        super::clear_motion();
+        assert_eq!(*super::BLEND_LATCH.lock().unwrap(), (0, 0, 0.0, 0.0));
     }
 
     #[test]

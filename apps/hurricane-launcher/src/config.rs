@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v88.5",
+    _ => "Hurricane-v88.6",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -450,6 +450,7 @@ impl LauncherConfig {
         "reflex",
         "texture_detail",
         "nvapi_cvv",
+        "hud_placement",
         "audio_buffer",
         "language",
     ];
@@ -1208,6 +1209,11 @@ impl LauncherConfig {
             "depth_of_field",
             if self.depth_of_field { "on" } else { "off" },
         );
+        if self.ultrawide_virtual_hud {
+            set_text = ini_upsert(&set_text, Some("picture"), "hud_placement", "screen edges");
+        } else if ini_get(&set_text, "hud_placement").is_some_and(|v| v.trim().eq_ignore_ascii_case("screen edges")) {
+            set_text = ini_upsert(&set_text, Some("picture"), "hud_placement", "centered");
+        }
         set_text = ini_upsert(&set_text, Some("layer"), "audio_buffer", &self.audio_buffer);
         set_text = ini_upsert(&set_text, Some("picture"), "hdr", if self.hdr { "on" } else { "off" });
         set_text = ini_upsert(&set_text, Some("picture"), "ped_density", &self.ped_density);
@@ -2854,6 +2860,14 @@ mod tests {
         assert!(!cfg.ultrawide_virtual_hud_active(&hw16));
         cfg.ultrawide_virtual_hud = true;
         assert!(cfg.ultrawide_virtual_hud_active(&hw16));
+        cfg.save_all().unwrap();
+        let saved_ini = fs::read_to_string(cfg.data_title_dir().join("settings.ini")).unwrap();
+        assert_eq!(ini_get(&saved_ini, "hud_placement").as_deref(), Some("screen edges"));
+        cfg.ultrawide_virtual_hud = false;
+        cfg.save_all().unwrap();
+        let saved_ini = fs::read_to_string(cfg.data_title_dir().join("settings.ini")).unwrap();
+        assert_eq!(ini_get(&saved_ini, "hud_placement").as_deref(), Some("centered"));
+        cfg.ultrawide_virtual_hud = true;
         cfg.console = "series-s".into();
         assert!(!cfg.ultrawide_virtual_hud_active(&hw16));
 

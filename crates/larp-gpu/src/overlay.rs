@@ -797,7 +797,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, record_ui};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -852,7 +852,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         root: ID3D12RootSignature,
         vs: Vec<u8>,
         ps: Vec<u8>,
-        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+        made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
     }
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Pass {}
@@ -874,23 +874,39 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         .as_ref()
     }
 
-    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT, with_alpha: bool) -> Option<ID3D12PipelineState> {
         let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+        if let Some((_, _, p)) = made.iter().find(|m| (m.0, m.1) == (format.0, with_alpha)) {
             return p.clone();
         }
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
-        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            SrcBlend: D3D12_BLEND_SRC_ALPHA,
-            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
-            ..Default::default()
+        blend.RenderTarget[0] = if with_alpha {
+            // Premultiplied destination for Streamline's `UI` target (`ONE, INV_SRC_ALPHA`):
+            // straight `c` blends as `c.rgb * c.a + dst * (1 - c.a)`, `c.a + dst.a * (1 - c.a)`.
+            D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D12_BLEND_SRC_ALPHA,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            }
+        } else {
+            D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D12_BLEND_SRC_ALPHA,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ZERO,
+                DestBlendAlpha: D3D12_BLEND_ONE,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: 0x7,
+                ..Default::default()
+            }
         };
         let mut formats = [DXGI_FORMAT(0); 8];
         formats[0] = format;
@@ -916,9 +932,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             };
             host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
         }
-        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for this format"))
+        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, with_alpha, "overlay: no blend pipeline for this format"))
         .ok();
-        made.push((format.0, p.clone()));
+        made.push((format.0, with_alpha, p.clone()));
         p
     }
 
@@ -929,31 +945,31 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
     /// Whether a picture can be blended over a back buffer of `format`.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
-        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format, false).is_some())
     }
 
-    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw(
+    fn draw_common(
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+        target: &ID3D12Resource,
         format: DXGI_FORMAT,
         (width, height): (u32, u32),
         picture: &ID3D12Resource,
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        with_alpha: bool,
+        barrier_copy_dest: bool,
+        linear: u32,
+        pq: u32,
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
-        let Some(pipeline) = pipeline(host, pass, format) else { return false };
-        let rtv = host.rtv(0, Some(back), None);
-        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let Some(pipeline) = pipeline(host, pass, format, with_alpha) else { return false };
+        let rtv = host.rtv(0, Some(target), None);
         let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
         let rect = RECT {
             left: at.0 as i32,
@@ -963,7 +979,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if barrier_copy_dest {
+                list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
@@ -980,9 +998,47 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.RSSetScissorRects(&[rect]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
             list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            if barrier_copy_dest {
+                list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
         }
         true
+    }
+
+    /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
+    /// blended over `back` (a copy destination, left so) at `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        output: (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> bool {
+        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        draw_common(host, list, back, format, output, picture, pitch, at, size, false, true, linear, pq)
+    }
+
+    /// Records `picture` composited into Streamline's `UI` target (`R8G8B8A8_UNORM`,
+    /// already in `RENDER_TARGET` state) with premultiplied alpha output.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_ui(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        output: (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> bool {
+        let pq = u32::from(crate::hdr::hdr_active());
+        draw_common(host, list, target, DXGI_FORMAT_R8G8B8A8_UNORM, output, picture, pitch, at, size, true, false, 0, pq)
     }
 }
 
@@ -1231,6 +1287,44 @@ mod copy {
         (!buffers.is_empty()).then_some(buffers)
     }
 
+    /// Composites already-prepared overlay panels into Streamline's `UI` target
+    /// (`R8G8B8A8_UNORM`, already in `RENDER_TARGET` state) so `kBufferTypeUIColorAndAlpha`
+    /// stays continuously active with zero F9/F10 toggle rebuild stall. Returns `None` if an
+    /// active backdrop or non-blended fallback cannot be composited into `UI`.
+    pub(crate) fn record_ui(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<ID3D12Resource>> {
+        if super::loading_bg::active() {
+            return None;
+        }
+        let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+        let mut buffers = Vec::new();
+        for &place in &PLACES {
+            if menu_open && matches!(place, Place::Top | Place::PauseDock) {
+                continue;
+            }
+            if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+            let Some(d) = drawn.as_ref() else { continue };
+            if d.buffer.is_none() {
+                continue;
+            }
+            if !d.blend {
+                return None;
+            }
+            if let Some(buf) = blended_ui(host, list, target, width, height, d, place) {
+                buffers.push(buf);
+            }
+        }
+        Some(buffers)
+    }
+
     /// [`record`] for the panel at `place`.
     #[allow(clippy::too_many_arguments)]
     fn record_one(
@@ -1400,6 +1494,25 @@ mod copy {
         Some(buffer.clone())
     }
 
+    fn blend_placement(width: u32, height: u32, fw: u32, fh: u32, place: Place) -> (u32, u32) {
+        match place {
+            Place::Corner => {
+                let margin = (14 * height).div_ceil(941);
+                if super::CORNER_FORCE_TOP_RIGHT.load(std::sync::atomic::Ordering::Acquire) {
+                    super::panels::place_sides((fw, fh), (width, height), margin, true, false)
+                } else {
+                    super::panels::place((fw, fh), (width, height), margin)
+                }
+            }
+            Place::Top => ((width - fw) / 2, (26 * height).div_ceil(1080).min(height.saturating_sub(fh))),
+            Place::Middle => ((width - fw) / 2, (height - fh) / 2),
+            Place::PauseDock => super::painted::pause_dock::rect(width, height)
+                .map_or((0, height.saturating_sub(fh)), |(rx, ry, _, _)| {
+                    (rx.min(width.saturating_sub(fw)), ry.min(height.saturating_sub(fh)))
+                }),
+        }
+    }
+
     /// The painted picture in `d`, blended over the middle of the output.
     fn blended(
         host: &crate::host::Host,
@@ -1416,23 +1529,27 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => {
-                let margin = (14 * height).div_ceil(941);
-                if super::CORNER_FORCE_TOP_RIGHT.load(std::sync::atomic::Ordering::Acquire) {
-                    super::panels::place_sides((f.Width, f.Height), (width, height), margin, true, false)
-                } else {
-                    super::panels::place((f.Width, f.Height), (width, height), margin)
-                }
-            }
-            Place::Top => ((width - f.Width) / 2, (26 * height).div_ceil(1080).min(height.saturating_sub(f.Height))),
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::PauseDock => super::painted::pause_dock::rect(width, height)
-                .map_or((0, height.saturating_sub(f.Height)), |(rx, ry, _, _)| {
-                    (rx.min(width.saturating_sub(f.Width)), ry.min(height.saturating_sub(f.Height)))
-                }),
-        };
+        let at = blend_placement(width, height, f.Width, f.Height, place);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
+            .then(|| buffer.clone())
+    }
+
+    fn blended_ui(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        d: &Drawn,
+        place: Place,
+    ) -> Option<ID3D12Resource> {
+        let (buffer, footprint) = d.buffer.as_ref()?;
+        let f = footprint.Footprint;
+        if f.Width > width || f.Height > height {
+            return None;
+        }
+        let at = blend_placement(width, height, f.Width, f.Height, place);
+        super::blend::draw_ui(host, list, target, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
 

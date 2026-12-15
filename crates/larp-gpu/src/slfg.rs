@@ -312,25 +312,21 @@ const UI_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
     windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 /// Draws the interface alone for DLSS-G ([`UI`]) after
-/// [`draw_hudless`], with `draw` (the interface planes drawn as over the
-/// window's picture, into the target and format it is given; false if
-/// none was drawn). Only where the frame without the interface was drawn
-/// from the title's picture with the interface in planes of its own (not
-/// a capture, whose interface the title drew into the picture), and not
-/// while a panel of the layer's own is shown (`overlay`: drawn into the
-/// back buffer alone, it would be in neither texture and missing from the
-/// generated frames). `LARP_SL_UI=0` leaves it out.
+/// [`draw_hudless`], with `draw` (the interface planes + any active layer
+/// overlay drawn into the target and format it is given; false if none was
+/// drawn). Only where the frame without the interface was drawn from the
+/// title's picture with the interface in planes of its own (not a capture,
+/// whose interface the title drew into the picture). `LARP_SL_UI=0` leaves it out.
 pub(crate) fn draw_ui(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
-    overlay: bool,
     draw: impl FnOnce(&ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool,
 ) {
     let mut held = UI.lock().unwrap_or_else(|e| e.into_inner());
     held.drawn = None;
     held.age_retired();
-    if overlay || !ui_wanted() {
+    if !ui_wanted() {
         return;
     }
     let bare = {
@@ -366,23 +362,32 @@ pub(crate) fn draw_ui(
     }
 }
 
-/// Parses `LARP_SL_UI`: opt-in (`1`/`on`/`true`/`yes`), default off.
-/// Toggling Streamline UI recomposition when F10 opens/closes forces a
-/// ~300 ms `slDLSSGSetOptions` rebuild stall; HUD-less (`kBufferTypeHUDLessColor`)
-/// stays active by default without that stall.
+/// Parses `LARP_SL_UI`: default ON now that active F9/F10 overlay panels composite
+/// directly into `UI` (zero F9/F10 rebuild stall); opt-out via `0`/`off`/`false`/`no`.
 fn parse_ui_wanted(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value else {
-        return false;
+        return true;
     };
     let word = raw.to_string_lossy();
-    matches!(word.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    let trimmed = word.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
-/// `LARP_SL_UI=1` opts in to drawing & recomposing the separate UI texture
-/// ([`draw_ui`]); default off to avoid F10 toggle rebuild stalls. Read once.
+/// Enables drawing & recomposing the separate `UI` texture (`kBufferTypeUIColorAndAlpha`)
+/// by default (`LARP_SL_UI=0` opts out). Read once.
 fn ui_wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| parse_ui_wanted(std::env::var_os("LARP_SL_UI").as_deref()))
+    *WANTED.get_or_init(|| {
+        let on = parse_ui_wanted(std::env::var_os("LARP_SL_UI").as_deref());
+        tracing::info!(
+            on,
+            "Streamline: separate UI recomposition configured (LARP_SL_UI; overlays composited without F10 stall)"
+        );
+        on
+    })
 }
 
 /// The interface alone drawn for the present about to be made, once.
@@ -399,8 +404,10 @@ fn take_ui() -> Option<(ID3D12Resource, [u32; 2])> {
 /// with `buffers` slots the oldest in-flight present's texture would be the
 /// one redrawn. One slot more than the back buffers keeps it out of reach of
 /// every present that can still be in flight.
+/// Matches [`kept_limit`] (`buffers + 2`) so the HUD-less / UI ring never
+/// overwrites a texture while Streamline's oldest in-flight frame still reads it.
 fn ring_len(buffers: u32) -> usize {
-    buffers as usize + 1
+    (buffers as usize).saturating_add(2)
 }
 
 /// Where the frame without the interface comes from ([`draw_hudless`]).
@@ -1875,13 +1882,13 @@ mod tests {
     }
 
     #[test]
-    fn sl_ui_switch_defaults_off_and_honors_on_words() {
-        assert!(!parse_ui_wanted(None));
-        for off in ["", " ", "0", "0 ", "off", "OFF", "false", "no"] {
-            assert!(!parse_ui_wanted(Some(std::ffi::OsStr::new(off))), "{off:?}");
-        }
-        for on in ["1", "1 ", "on", "ON", "TRUE", "yes"] {
+    fn sl_ui_switch_defaults_on_and_honors_off_words() {
+        assert!(parse_ui_wanted(None));
+        for on in ["", " ", "1", "1 ", "on", "ON", "TRUE", "yes"] {
             assert!(parse_ui_wanted(Some(std::ffi::OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_ui_wanted(Some(std::ffi::OsStr::new(off))), "{off:?}");
         }
     }
 }

@@ -822,9 +822,10 @@ struct Inputs {
 }
 
 /// Rotating ring of depth + motion-vector copy pairs so pipelined frames (and
-/// Streamline DLSS-G's asynchronous frame evaluation, which keeps up to 4 frames
-/// in flight) never overwrite a pair while an earlier frame is still reading it.
-const INPUT_COPY_SLOTS: usize = 4;
+/// Streamline DLSS-G's asynchronous frame evaluation with `kept_limit(4) = 6`
+/// plus recorded-ahead frames) never overwrite a pair while an earlier frame
+/// is still reading it.
+const INPUT_COPY_SLOTS: usize = 8;
 
 struct CopyRing<K, V, const N: usize> {
     key: Option<K>,
@@ -871,29 +872,29 @@ mod copy_ring_tests {
 
     #[test]
     fn copy_ring_allocates_distinct_slots_rotates_and_resets_on_key_change() {
-        let mut ring: CopyRing<u32, u32, 4> = CopyRing::new();
+        let mut ring: CopyRing<u32, u32, { super::INPUT_COPY_SLOTS }> = CopyRing::new();
         let mut made = 0u32;
-        let next = |ring: &mut CopyRing<u32, u32, 4>, made: &mut u32, k: u32| {
+        let next = |ring: &mut CopyRing<u32, u32, { super::INPUT_COPY_SLOTS }>, made: &mut u32, k: u32| {
             ring.acquire(k, || {
                 *made += 1;
                 Some(*made)
             })
         };
+        for expected in 1..=(super::INPUT_COPY_SLOTS as u32) {
+            assert_eq!(next(&mut ring, &mut made, 10), Some(expected));
+        }
+        assert_eq!(made as usize, super::INPUT_COPY_SLOTS);
+        // Rotates cleanly across all distinct slots without reallocating.
         assert_eq!(next(&mut ring, &mut made, 10), Some(1));
         assert_eq!(next(&mut ring, &mut made, 10), Some(2));
-        assert_eq!(next(&mut ring, &mut made, 10), Some(3));
-        assert_eq!(next(&mut ring, &mut made, 10), Some(4));
-        assert_eq!(made, 4);
-        // Rotates cleanly across all 4 distinct slots without reallocating.
-        assert_eq!(next(&mut ring, &mut made, 10), Some(1));
-        assert_eq!(next(&mut ring, &mut made, 10), Some(2));
-        assert_eq!(made, 4);
+        assert_eq!(made as usize, super::INPUT_COPY_SLOTS);
         // Resolution/format change resets and reallocates.
-        assert_eq!(next(&mut ring, &mut made, 20), Some(5));
-        assert_eq!(next(&mut ring, &mut made, 20), Some(6));
-        assert_eq!(made, 6);
+        let first_new = made + 1;
+        assert_eq!(next(&mut ring, &mut made, 20), Some(first_new));
+        assert_eq!(next(&mut ring, &mut made, 20), Some(first_new + 1));
+        assert_eq!(made, first_new + 1);
         ring.clear();
-        assert_eq!(next(&mut ring, &mut made, 20), Some(7));
+        assert_eq!(next(&mut ring, &mut made, 20), Some(first_new + 2));
     }
 }
 
@@ -916,10 +917,12 @@ static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
+static TURN_RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
+static OVERWRITTEN_INPUTS: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
@@ -985,7 +988,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
                 slots = INPUT_COPY_SLOTS,
                 depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
                 motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
-                "frame generation: 4-slot rotating depth/motion-vector input copy ring active"
+                "frame generation: rotating depth/motion-vector input copy ring active"
             );
         } else {
             tracing::debug!(
@@ -1094,7 +1097,16 @@ pub(crate) fn submitted(lists: &[This]) {
         if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            if let Some(earlier) = submitted.as_ref() {
+                inputs.reset |= earlier.reset;
+                OVERWRITTEN_INPUTS.fetch_add(1, Relaxed);
+                static SAID_OVERWRITE: AtomicBool = AtomicBool::new(false);
+                if !SAID_OVERWRITE.load(Relaxed) && !SAID_OVERWRITE.swap(true, Relaxed) {
+                    tracing::warn!(
+                        "frame generation: submitted upscaler inputs overwritten before present (said once; counted)"
+                    );
+                }
+            }
             *submitted = Some(inputs);
         }
     }
@@ -1217,6 +1229,84 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+
+    /// Fraction of the viewport (width or height) that the center forward ray
+    /// jumped between `earlier` and `self`, plus an equivalent roll guard.
+    /// Resolution-, aspect-, and FOV-independent: `0.12` means 12% of screen
+    /// width or height (~11.2 deg at 78.8 deg hipfire HFOV, ~6.5 deg when ADS-zoomed).
+    fn screen_turn_shift_frac(&self, earlier: &View) -> f64 {
+        let row = |m: &M4, i: usize, s: f64| [m[i][0] * s, m[i][1] * s, m[i][2] * s];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let f_prev = row(&earlier.to_world, 2, -1.0);
+        let r_prev = row(&earlier.to_world, 0, 1.0);
+        let r_now = row(&self.to_world, 0, 1.0);
+        let u_now = row(&self.to_world, 1, 1.0);
+        let f_now = row(&self.to_world, 2, -1.0);
+        let cos_f = dot(f_prev, f_now);
+        if !cos_f.is_finite() || cos_f <= 0.0 {
+            return 1.0;
+        }
+        let half_v = (f64::from(self.fov) * 0.5).tan();
+        let aspect = f64::from(self.aspect);
+        if !(half_v > 1e-4 && aspect > 0.1) {
+            return 0.0;
+        }
+        let du = dot(f_prev, r_now).abs() / (2.0 * cos_f * half_v * aspect);
+        let dv = dot(f_prev, u_now).abs() / (2.0 * cos_f * half_v);
+        let dr = dot(r_prev, u_now).abs() * 0.5;
+        du.max(dv).max(dr)
+    }
+}
+
+const DEFAULT_TURN_RESET_FRAC: f64 = 0.12;
+
+fn parse_turn_reset_frac(value: Option<&str>) -> f64 {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_TURN_RESET_FRAC;
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return 0.0;
+    }
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => v.min(1.0),
+        _ => DEFAULT_TURN_RESET_FRAC,
+    }
+}
+
+fn turn_reset_frac() -> f64 {
+    static FRAC: OnceLock<f64> = OnceLock::new();
+    *FRAC.get_or_init(|| {
+        let frac = parse_turn_reset_frac(std::env::var("LARP_FG_TURN_RESET_FRAC").ok().as_deref());
+        tracing::info!(
+            threshold_frac = frac,
+            "frame generation: fast-turn optical-flow reset configured (LARP_FG_TURN_RESET_FRAC; 0=off)"
+        );
+        frac
+    })
+}
+
+fn exceeds_turn_reset(earlier: Option<View>, now: Option<View>, threshold: f64) -> Option<f64> {
+    if threshold <= 0.0 {
+        return None;
+    }
+    let (earlier, now) = (earlier?, now?);
+    let shift = now.screen_turn_shift_frac(&earlier);
+    (shift >= threshold).then_some(shift)
+}
+
+fn note_turn_reset(shift: f64, threshold: f64, view: &View, backend: &'static str) {
+    TURN_RESETS.fetch_add(1, Relaxed);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.load(Relaxed) && !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            backend,
+            shift_frac = format_args!("{shift:.3}"),
+            threshold_frac = format_args!("{threshold:.3}"),
+            fov_deg = format_args!("{:.1}", view.fov.to_degrees()),
+            aspect = format_args!("{:.3}", view.aspect),
+            "frame generation: fast-turn optical-flow history reset triggered (said once; counted)"
+        );
     }
 }
 
@@ -2436,8 +2526,13 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let earlier = p.earlier.unwrap_or(view);
+    let threshold = turn_reset_frac();
+    let turn_shift = exceeds_turn_reset(p.earlier, Some(view), threshold);
+    if let Some(shift) = turn_shift {
+        note_turn_reset(shift, threshold, &view, "present");
+    }
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || turn_shift.is_some();
+    let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     if feature.is_none() {
@@ -2904,9 +2999,10 @@ pub(crate) fn report(frames: f64) {
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
-         {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
-         next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs",
+         {:.2} with FSR (generation, feature or list), {:.2} resets ({} fast-turn resets), {:.2} of its own \
+         pictures shown late (the next frame was there), {:.2} generated pictures let go; {} inputs of lists \
+         never submitted, {} submitted inputs overwritten; since the start {} DLSS features and {} FSR contexts \
+         made, {} input copy pairs",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
@@ -2922,9 +3018,11 @@ pub(crate) fn report(frames: f64) {
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
         take(&RESETS) / frames,
+        TURN_RESETS.swap(0, Relaxed),
         take(&LATE) / frames,
         take(&DROPPED) / frames,
         UNSUBMITTED.swap(0, Relaxed),
+        OVERWRITTEN_INPUTS.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
@@ -2992,6 +3090,22 @@ fn streamline_without_camera() -> bool {
 fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Option<StreamlineCamera>, bool) {
     let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
     (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
+}
+
+fn streamline_camera_with_turn_reset(
+    previous: Option<Option<View>>,
+    now: Option<View>,
+    threshold: f64,
+) -> (Option<StreamlineCamera>, bool, Option<f64>) {
+    let (mut camera, mut anew) = streamline_camera(previous, now);
+    let turn_shift = exceeds_turn_reset(previous.flatten(), now, threshold);
+    if turn_shift.is_some() {
+        anew = true;
+        if let Some(cam) = camera.as_mut() {
+            cam.earlier = None;
+        }
+    }
+    (camera, anew, turn_shift)
 }
 
 /// The camera part of Streamline's constants: the projection and its
@@ -3270,7 +3384,11 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         }
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
-    let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+    let threshold = turn_reset_frac();
+    let (camera, anew, turn_shift) = streamline_camera_with_turn_reset(held(&SL_EARLIER).replace(view), view, threshold);
+    if let (Some(shift), Some(v)) = (turn_shift, view) {
+        note_turn_reset(shift, threshold, &v, "streamline");
+    }
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -3443,6 +3561,108 @@ mod streamline_camera_tests {
         assert_eq!(constants.to_clip, projection.to_clip);
         assert_eq!(constants.from_clip, projection.from_clip);
         assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+    }
+
+    fn view_with(fov_degrees: f32, aspect: f32, yaw_deg: f32, pitch_deg: f32, roll_deg: f32) -> View {
+        let (sy, cy) = yaw_deg.to_radians().sin_cos();
+        let (sp, cp) = pitch_deg.to_radians().sin_cos();
+        let (sr, cr) = roll_deg.to_radians().sin_cos();
+        // Rotate yaw (Y), then pitch (X), then roll (Z) cleanly with orthonormal rows.
+        let r_y = [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]];
+        let r_x = [[1.0, 0.0, 0.0], [0.0, cp, sp], [0.0, -sp, cp]];
+        let r_z = [[cr, sr, 0.0], [-sr, cr, 0.0], [0.0, 0.0, 1.0]];
+        let mul3 = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+            let mut o = [[0.0; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+                }
+            }
+            o
+        };
+        let rot = mul3(r_z, mul3(r_x, r_y));
+        let camera = Camera {
+            matrix: [
+                [rot[0][0], rot[0][1], rot[0][2], 0.0],
+                [rot[1][0], rot[1][1], rot[1][2], 0.0],
+                [rot[2][0], rot[2][1], rot[2][2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            near: NEAR,
+            far: FAR,
+            fov_degrees,
+            aspect,
+        };
+        View::of_dispatch(&camera, [FAR, NEAR], fov_degrees.to_radians(), true).expect("orthonormal camera")
+    }
+
+    #[test]
+    fn turn_reset_threshold_parser_handles_defaults_disable_and_overrides() {
+        use super::{DEFAULT_TURN_RESET_FRAC, parse_turn_reset_frac};
+        assert!((parse_turn_reset_frac(None) - DEFAULT_TURN_RESET_FRAC).abs() < 1e-9);
+        assert!((parse_turn_reset_frac(Some("")) - DEFAULT_TURN_RESET_FRAC).abs() < 1e-9);
+        assert!((parse_turn_reset_frac(Some("bad")) - DEFAULT_TURN_RESET_FRAC).abs() < 1e-9);
+        assert!((parse_turn_reset_frac(Some("-0.5")) - DEFAULT_TURN_RESET_FRAC).abs() < 1e-9);
+        for off in ["0", "off", "FALSE", "no", " 0 "] {
+            assert_eq!(parse_turn_reset_frac(Some(off)), 0.0, "{off:?}");
+        }
+        assert!((parse_turn_reset_frac(Some("0.09")) - 0.09).abs() < 1e-9);
+        assert!((parse_turn_reset_frac(Some("2.5")) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn turn_reset_scales_universally_across_aspect_ratios_and_ads_zoom() {
+        use super::{DEFAULT_TURN_RESET_FRAC, exceeds_turn_reset, streamline_camera_with_turn_reset};
+        let thresh = DEFAULT_TURN_RESET_FRAC;
+        // Hipfire 16:9 (VFOV 49.6 deg -> HFOV 78.8 deg): 8 deg steady pan stays in FG; 13 deg flick resets.
+        let base_16_9 = view_with(49.6, 16.0 / 9.0, 0.0, 0.0, 0.0);
+        let gentle_yaw = view_with(49.6, 16.0 / 9.0, 8.0, 0.0, 0.0);
+        let whip_yaw = view_with(49.6, 16.0 / 9.0, 13.0, 0.0, 0.0);
+        assert!(exceeds_turn_reset(Some(base_16_9), Some(gentle_yaw), thresh).is_none());
+        assert!(exceeds_turn_reset(Some(base_16_9), Some(whip_yaw), thresh).is_some());
+        assert!(exceeds_turn_reset(Some(base_16_9), Some(whip_yaw), 0.0).is_none());
+
+        // Zoomed ADS (VFOV 30 deg): 8 deg exceeds the narrower HFOV threshold even though it passed hipfire!
+        let ads_base = view_with(30.0, 16.0 / 9.0, 0.0, 0.0, 0.0);
+        let ads_8deg = view_with(30.0, 16.0 / 9.0, 8.0, 0.0, 0.0);
+        assert!(exceeds_turn_reset(Some(ads_base), Some(ads_8deg), thresh).is_some());
+
+        // Ultrawide 21:9 scales horizontal shift proportionally to wider HFOV; vertical pitch stays aspect-invariant.
+        let uw_base = view_with(49.6, 3440.0 / 1440.0, 0.0, 0.0, 0.0);
+        let uw_12deg_yaw = view_with(49.6, 3440.0 / 1440.0, 12.0, 0.0, 0.0);
+        let uw_17deg_yaw = view_with(49.6, 3440.0 / 1440.0, 17.0, 0.0, 0.0);
+        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_12deg_yaw), thresh).is_none());
+        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_17deg_yaw), thresh).is_some());
+        let uw_7deg_pitch = view_with(49.6, 3440.0 / 1440.0, 0.0, 7.0, 0.0);
+        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_7deg_pitch), thresh).is_some());
+
+        // Extreme >= 90 deg whip and pure roll trigger reset cleanly.
+        let whip_95 = view_with(49.6, 16.0 / 9.0, 95.0, 0.0, 0.0);
+        let roll_16 = view_with(49.6, 16.0 / 9.0, 0.0, 0.0, 16.0);
+        assert_eq!(whip_95.screen_turn_shift_frac(&base_16_9), 1.0);
+        assert!(exceeds_turn_reset(Some(base_16_9), Some(roll_16), thresh).is_some());
+
+        // Streamline fast turn sets reset and clears `earlier` (IDENTITY transforms), then immediately recovers on next calm frame.
+        let (cam_reset, anew_reset, shift) =
+            streamline_camera_with_turn_reset(Some(Some(base_16_9)), Some(whip_yaw), thresh);
+        assert!(anew_reset && shift.is_some() && cam_reset.is_some_and(|c| c.earlier.is_none()));
+        let constants = StreamlineCameraConstants::of(cam_reset.as_ref(), &projection());
+        for (mat, name) in [
+            (constants.clip_to_prev_clip, "clip_to_prev_clip"),
+            (constants.prev_clip_to_clip, "prev_clip_to_clip"),
+        ] {
+            for (row, id) in mat.iter().zip(IDENTITY) {
+                for (got, want) in row.iter().zip(id) {
+                    assert!((got - want).abs() < 1e-4, "{name}: {mat:?}");
+                }
+            }
+        }
+
+        let calm_next = view_with(49.6, 16.0 / 9.0, 15.0, 0.0, 0.0);
+        let (cam_ok, anew_ok, shift_ok) =
+            streamline_camera_with_turn_reset(Some(Some(whip_yaw)), Some(calm_next), thresh);
+        assert!(!anew_ok && shift_ok.is_none());
+        assert!(cam_ok.is_some_and(|c| c.earlier.is_some()));
     }
 }
 

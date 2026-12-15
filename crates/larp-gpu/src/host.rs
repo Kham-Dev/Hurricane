@@ -20126,6 +20126,7 @@ impl Host {
             // interface, drawn by the same pass as the window's picture
             // (`crate::slfg::draw_hudless`), for DLSS-G to keep the
             // interface out of what it generates. Taken every present.
+            let mut ui_overlay = None;
             if streamline {
                 let copy = crate::hudless::presented(texture);
                 // The picture is readable as `reads` above made it: a copy's
@@ -20140,9 +20141,9 @@ impl Host {
                 // buffer is made in another format.
                 crate::slfg::draw_hudless(self, list, [width, height], p.format, texture, format, scene, copy);
                 // The interface alone, drawn by the same planes pass as over
-                // the picture above, into a texture of its own, for DLSS-G to
-                // lay over the generated frames (`crate::slfg::draw_ui`).
-                crate::slfg::draw_ui(self, list, [width, height], overlay_shown, |target, ui_format| {
+                // the picture above (plus active layer overlays so F9/F10 never
+                // break recomposition), into a texture of its own (`crate::slfg::draw_ui`).
+                crate::slfg::draw_ui(self, list, [width, height], |target, ui_format| {
                     let mut any = false;
                     for plane in &over {
                         any |= crate::planes::record(
@@ -20155,6 +20156,15 @@ impl Host {
                             plane.1,
                             true,
                         );
+                    }
+                    if overlay_shown {
+                        if let Some(bufs) = crate::overlay::record_ui(self, list, target, width, height) {
+                            if !bufs.is_empty() {
+                                ui_overlay = Some(bufs);
+                            }
+                        } else {
+                            return false;
+                        }
                     }
                     any
                 });
@@ -20182,6 +20192,9 @@ impl Host {
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
+                retire(panel);
+            }
+            if let Some(panel) = ui_overlay {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {

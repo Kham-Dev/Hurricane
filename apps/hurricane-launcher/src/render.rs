@@ -555,11 +555,11 @@ pub fn rows_for_tab_full(
                     id: RowId::UltrawideVirtualHud,
                     label: "Ultrawide Virtual HUD (Exp.)".into(),
                     desc_title: "EXPERIMENTAL ULTRAWIDE VIRTUAL HUD".into(),
-                    desc_body: "Widens the HUD canvas via LARP_EXPERIMENTAL_VIRTUAL_HUD=1 on 3440×1440 and 5120×1440 with Xbox Series X. Default Off (experimental — may need extra UI VRAM).".into(),
+                    desc_body: "Expands the minimap & HUD onto the full 21:9 / 32:9 canvas (sets LARP_EXPERIMENTAL_VIRTUAL_HUD=1 and syncs F10 HUD placement = screen edges) on Xbox Series X. Turn Off to restore the centered 16:9 safe zone.".into(),
                     impact: Some(if cfg.ultrawide_virtual_hud && !eligible {
                         ("REQUIRES XBOX SERIES X & 3440×1440 / 5120×1440".into(), ImpactLevel::Warm)
                     } else if cfg.ultrawide_virtual_hud {
-                        ("EXPERIMENTAL · WIDENED ULTRAWIDE HUD".into(), ImpactLevel::Warm)
+                        ("EXPERIMENTAL · FULL ULTRAWIDE HUD EDGES".into(), ImpactLevel::Warm)
                     } else {
                         ("OFF BY DEFAULT · STOCK 16:9 HUD".into(), ImpactLevel::Neutral)
                     }),

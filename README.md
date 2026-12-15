@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.5-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v885)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.6-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v886)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.5`
+## What's Inside `Hurricane-v88.6`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -49,7 +49,13 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
   - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.5`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.6`)
+- **MnK + Frame Generation Fast-Turn & UI Recomposition Fix, 8-Slot Copy Ring, 1000-Hz Mouse Timing & Ultrawide HUD Sync (`v88.6`):**
+  - **FOV-Normalized Fast-Turn Frame Generation History Reset (`dlssfg.rs`, `manifest.rs`):** Detects rapid single-frame mouse flicks above `LARP_FG_TURN_RESET_FRAC` (`0.12` default — viewport-fraction scaled across 16:9, ultrawide, and zoomed ADS; `0` disables) and signals `reset = true` + identity camera delta on both Streamline (`DLSSG.Reset`) and NGX / FSR / MVFG so characters no longer double-expose or tear during fast mouse turns while keeping Depth of Field and Motion Blur enabled.
+  - **8-Slot Depth/MV Copy Ring & Aligned Streamline Rings (`dlssfg.rs`, `slfg.rs`):** Doubles `INPUT_COPY_SLOTS` from `4` to `8`, aligns `slfg::ring_len` to `buffers + 2` (`kept_limit`), and adds `OVERWRITTEN_INPUTS` / `TURN_RESETS` diagnostics so async DLSS-G queue reads never race pipelined `CopyResource` passes.
+  - **Stall-Free Streamline UI Recomposition (`overlay.rs`, `slfg.rs`, `host.rs`):** Enables `kBufferTypeUIColorAndAlpha` by default (`LARP_SL_UI=0` to opt out) and composites active F9/F10 overlay panels with premultiplied alpha and HDR10 PQ parity into the `UI` target so compass bars/icons stay sharp without F9/F10 toggle rebuild stalls.
+  - **1000-Hz `mousehook` Timing & `Ultrawide Virtual HUD` UX (`mousehook.rs`, `Hurricane.exe`):** Bounds dated HID packet spans (`MAX_HID_SPAN_US = 8_000`) clamped at `self.tau`, prevents stationary `delay` ratcheting, clears `BLEND_LATCH` on uncaptured transitions (keeping `LARP_MOUSE_CAMERA_EVEN` off by default for zero added aim delay), and syncs `hud_placement = screen edges` in `settings.ini` when `Ultrawide Virtual HUD (Exp.)` is toggled.
+  - **Fresh PGO Build (`61.06B` Profile Counts, `x86-64-v3`):** Rebuilt with profile-guided optimization captured on `Hurricane-v88.6` final code across `39,769` functions.
 - **16 GB / Ultrawide VRAM Collapse Fix, GameSir Pad Stability, AMD Shadow Parity & `#6576`/`#6582` (`v88.5`):**
   - **16 GB / Ultrawide VRAM Collapse Fix (`sparse.rs`, `dlss.rs`, `mips.rs`, `slfg.rs`, `hw.rs`, `config.rs`, `render.rs`):** Raises `GEOMETRY_WHOLE_VRAM` from `14 GiB` to `20 GiB` so 16 GB GPUs stay on Tier-2 sparse tile-mapping; lowers default `kept_mips_mb` tiers to `1536/512/256` and omits `LARP_KEPT_MIPS_MB` on `auto` for Balanced/Low-VRAM rigs so DXGI-budget scaling governs (`Auto (DXGI)`); drains FG resources (`dlssfg::before_reset`, `slfg::before_reset`) and trims kept mips (`mips::trim_on_reset`) on every `dlss::resetting()`; omits `DLSSG_RETAIN_RESOURCES_WHEN_OFF` when FG is off, resetting, or after `RESULT_WARN_OUT_OF_VRAM` (`code=39`); adds `5120×1440` preset and opt-in `Ultrawide Virtual HUD (Exp.)` (`LARP_EXPERIMENTAL_VIRTUAL_HUD=1`).
   - **GameSir Controller Disconnect-Loop Fix & `#6582` (`sdl.rs`, `gameinput.rs`, `drop_pause.rs`, `mouse.rs`):** Restores the upstream 3-hint SDL3 baseline while respecting user `SDL_*` env vars, adds `LARP_PADS=xinput` / `LARP_SDL=0` direct native XInput bypass, ports `DropPause` (`#6582`), and adds 150 ms hiccup / 500 ms disconnect grace windows to motion-based KB+M handoff.
