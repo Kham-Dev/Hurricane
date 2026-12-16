@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v90",
+    _ => "Hurricane-v91",
 };
 
 /// Launcher-managed 5-tier PC graphics quality presets (+ auto-detected `Custom` when
@@ -353,6 +353,25 @@ pub struct LauncherConfig {
     /// artifacts (`taa=0` with FSR/DLSS, `directional_screen_space_shadow_quality > 0`,
     /// or `rt_directional_shadows`/`rt_local_shadows` raised to `high`/`ultra`).
     pub risky_shadow_overrides: Vec<String>,
+}
+
+const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
+    "LARP_SECONDARY_BIAS",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_JITTER",
+    "LARP_DLSS_REACTIVE",
+    "LARP_DLSS_LOG",
+    "LARP_FFX_MASKS",
+    "LARP_FFX_HALTON",
+    "LARP_FFX_MV_JITTERED",
+    "LARP_FFX_EXPOSURE",
+    "LARP_MIP_BIAS_FILTER",
+];
+
+fn is_inherited_env_allowed(key: &str) -> bool {
+    UPSCALER_AB_ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(key))
 }
 
 impl LauncherConfig {
@@ -1620,8 +1639,10 @@ impl LauncherConfig {
         }
         let tier = self.profile.resolved(hw);
         match tier {
-            crate::hw::RigTier::Enthusiast => Some(compute_tuning(tier, hw).kept_mips_mb),
-            crate::hw::RigTier::Balanced | crate::hw::RigTier::LowVram => None,
+            crate::hw::RigTier::Enthusiast if !(hw.is_amd_strix_halo() && hw.vram_mb < 18_000) => {
+                Some(compute_tuning(tier, hw).kept_mips_mb)
+            }
+            _ => None,
         }
     }
 
@@ -1634,21 +1655,34 @@ impl LauncherConfig {
     }
 
     /// Startup shader-compiler thread count for a preset (`"low" | "medium" | "high" | "max"`).
-    /// Mirrors `larp-gpu::pipeline::make`: caps RDNA4 AMD at 4 threads, other AMD at 8 threads
-    /// (`amdxc64` parallel compiler safety), and respects physical RAM caps (4T ≤16 GB, 6T ≤24 GB,
+    /// Mirrors `larp-gpu::pipeline::make`: caps RDNA4 AMD at 4 threads, other discrete AMD at
+    /// 8 threads, and Strix Halo UMA APUs up to 24 threads when OS RAM is sufficient (≥28 GiB
+    /// OS RAM / ≥60–96 GiB unified), while keeping physical RAM caps (4T ≤16 GB, 6T ≤24 GB,
     /// 12T ≤32 GB, 16T ≤64 GB, 24T >64 GB).
     pub fn preload_threads_for(mode: &str, hw: &HardwareInfo) -> u32 {
         let t = hw.cpu_threads.max(2);
         let is_amd = hw.vendor == GpuVendor::Amd;
-        let amd_cap = if is_amd_rdna4(hw) { 4 } else { 8 };
-        let mem_cap = preload_memory_cap(hw.ram_gb);
+        let rdna4 = is_amd_rdna4(hw);
+        let strix_halo = !rdna4 && hw.is_amd_strix_halo();
+        let amd_cap = if rdna4 {
+            4
+        } else if strix_halo {
+            strix_halo_preload_cap(hw.ram_gb, hw.vram_mb)
+        } else {
+            8
+        };
+        let mem_cap = if strix_halo { amd_cap } else { preload_memory_cap(hw.ram_gb) };
         match mode {
             "low" => (t / 4).clamp(1, 4).min(if is_amd { amd_cap } else { mem_cap }),
             "high" => (t * 3 / 4).clamp(2, if is_amd { amd_cap } else { 16 }).min(mem_cap),
             "max" => t.clamp(2, if is_amd { amd_cap } else { 24 }).min(mem_cap),
             _ => {
-                let base = t.clamp(2, 24).min(mem_cap);
-                if is_amd { base.min(amd_cap) } else { base }
+                if strix_halo {
+                    (t * 3 / 4).clamp(2, amd_cap).min(mem_cap)
+                } else {
+                    let base = t.clamp(2, 24).min(mem_cap);
+                    if is_amd { base.min(amd_cap) } else { base }
+                }
             }
         }
     }
@@ -1756,9 +1790,10 @@ impl LauncherConfig {
 
         let mut cmd = Command::new(&live_exe);
         cmd.current_dir(&self.root_dir);
-        // Strip inherited LARP_* so launch behavior is 100% deterministic.
+        // Strip inherited LARP_* so launch behavior is 100% deterministic, while
+        // forwarding the explicit upscaler A/B test env vars when set in the shell.
         for (k, _) in std::env::vars() {
-            if k.starts_with("LARP_") {
+            if k.starts_with("LARP_") && !is_inherited_env_allowed(&k) {
                 cmd.env_remove(k);
             }
         }
@@ -2451,6 +2486,18 @@ fn preload_memory_cap(ram_gb: u32) -> u32 {
     }
 }
 
+fn strix_halo_preload_cap(ram_gb: u32, vram_mb: u64) -> u32 {
+    let vram_gb = (vram_mb / 1024) as u32;
+    let total_gb = ram_gb.saturating_add(vram_gb);
+    if ram_gb >= 28 && total_gb >= 96 {
+        24
+    } else if ram_gb >= 28 && total_gb >= 60 {
+        16
+    } else {
+        preload_memory_cap(ram_gb).min(24)
+    }
+}
+
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -2725,7 +2772,9 @@ mod tests {
         HardwareInfo {
             gpu_name: "Test GPU".into(),
             vendor,
+            device_id: 0,
             vram_mb,
+            shared_vram_mb: 0,
             cpu_threads: 16,
             ram_gb: 32,
             commit_gb: 64,
@@ -2908,6 +2957,62 @@ mod tests {
         let _ = fs::remove_dir_all(&base_nv);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strix_halo_preload_threads_and_kept_mips_are_monotonic_and_ram_safe() {
+        let halo_hw = |threads: u32, ram_gb: u32, vram_mb: u64, shared_vram_mb: u64| -> HardwareInfo {
+            let mut hw = test_hw(GpuVendor::Amd, vram_mb, 2560, 1440);
+            hw.gpu_name = "AMD Radeon(TM) 8060S Graphics".into();
+            hw.device_id = 0x1586;
+            hw.shared_vram_mb = shared_vram_mb;
+            hw.cpu_threads = threads;
+            hw.ram_gb = ram_gb;
+            hw
+        };
+
+        // 128 GB split (96G VRAM / 32G OS RAM) on 32T: monotonic 4 <= 24 <= 24 <= 24, kept_mips=4096.
+        let hw_96_32 = halo_hw(32, 32, 98_304, 16_384);
+        assert_eq!(LauncherConfig::preload_threads_for("low", &hw_96_32), 4);
+        assert_eq!(LauncherConfig::preload_threads_for("medium", &hw_96_32), 24);
+        assert_eq!(LauncherConfig::preload_threads_for("high", &hw_96_32), 24);
+        assert_eq!(LauncherConfig::preload_threads_for("max", &hw_96_32), 24);
+        let cfg_96_32 = LauncherConfig::load(std::env::temp_dir().join("hurricane-halo-96-32"), &hw_96_32);
+        assert_eq!(cfg_96_32.launch_kept_mips_mb(&hw_96_32), Some(4096));
+
+        // 24T, 96G VRAM / 32G OS RAM: 4 <= 18 <= 18 <= 24.
+        let hw_24t = halo_hw(24, 32, 98_304, 16_384);
+        assert_eq!(LauncherConfig::preload_threads_for("low", &hw_24t), 4);
+        assert_eq!(LauncherConfig::preload_threads_for("medium", &hw_24t), 18);
+        assert_eq!(LauncherConfig::preload_threads_for("high", &hw_24t), 18);
+        assert_eq!(LauncherConfig::preload_threads_for("max", &hw_24t), 24);
+
+        // 16T, 32G VRAM / 32G OS RAM (64 GB split): 4 <= 12 <= 12 <= 16, kept_mips=1536.
+        let hw_32_32 = halo_hw(16, 32, 32_768, 16_384);
+        assert_eq!(LauncherConfig::preload_threads_for("low", &hw_32_32), 4);
+        assert_eq!(LauncherConfig::preload_threads_for("medium", &hw_32_32), 12);
+        assert_eq!(LauncherConfig::preload_threads_for("high", &hw_32_32), 12);
+        assert_eq!(LauncherConfig::preload_threads_for("max", &hw_32_32), 16);
+        let cfg_32_32 = LauncherConfig::load(std::env::temp_dir().join("hurricane-halo-32-32"), &hw_32_32);
+        assert_eq!(cfg_32_32.launch_kept_mips_mb(&hw_32_32), Some(1536));
+
+        // Low OS RAM splits (16G OS RAM) stay OOM-safe at 4 threads.
+        let hw_16_16 = halo_hw(16, 16, 16_384, 8_192);
+        let hw_112_16 = halo_hw(32, 16, 114_688, 8_192);
+        for hw_low_ram in [&hw_16_16, &hw_112_16] {
+            for mode in ["low", "medium", "high", "max"] {
+                assert_eq!(LauncherConfig::preload_threads_for(mode, hw_low_ram), 4);
+            }
+        }
+
+        // Auto BIOS (512 MB dedicated + 64 GB shared, 127 GB OS RAM): 24T medium/high/max, DXGI auto kept_mips (None).
+        let hw_auto = halo_hw(32, 127, 512, 65_536);
+        assert_eq!(LauncherConfig::preload_threads_for("low", &hw_auto), 4);
+        assert_eq!(LauncherConfig::preload_threads_for("medium", &hw_auto), 24);
+        assert_eq!(LauncherConfig::preload_threads_for("high", &hw_auto), 24);
+        assert_eq!(LauncherConfig::preload_threads_for("max", &hw_auto), 24);
+        let cfg_auto = LauncherConfig::load(std::env::temp_dir().join("hurricane-halo-auto"), &hw_auto);
+        assert_eq!(cfg_auto.launch_kept_mips_mb(&hw_auto), None);
     }
 
     #[test]
@@ -3358,6 +3463,27 @@ mod tests {
         assert_eq!(mutated.graphics_preset, GraphicsPreset::Custom);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inherited_ab_env_allowlist_forwards_only_diagnostic_upscaler_switches() {
+        for key in [
+            "LARP_SECONDARY_BIAS",
+            "LARP_DLSS_PRESET",
+            "LARP_DLSS_JITTER",
+            "LARP_DLSS_REACTIVE",
+            "LARP_DLSS_LOG",
+            "LARP_FFX_MASKS",
+            "LARP_FFX_HALTON",
+            "LARP_FFX_MV_JITTERED",
+            "LARP_FFX_EXPOSURE",
+            "LARP_MIP_BIAS_FILTER",
+        ] {
+            assert!(is_inherited_env_allowed(key), "{key} should be forwarded");
+        }
+        for blocked in ["LARP_FAST_LEGACY_MUL", "LARP_DATA_DIR", "LARP_UNKNOWN", "LARP_CONTROLS"] {
+            assert!(!is_inherited_env_allowed(blocked), "{blocked} must be stripped");
+        }
     }
 }
 

@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::modules::gameinput::mouse::{self, BindScope, BindSlot};
 
 use super::look::{
-    AMBER, AMBER_BG, BG_TL, BODY_FACE, BODY_TEXT, CONTEXTS, Canvas, DIM, Geo,
-    HEAD_FACE, KEYCAP_BG, LILAC, LIVE_BG, LIVE_MINT, MODAL_BG, MODAL_FOOT, PILL_BG, PINK,
-    PINK_LIGHT, RECESS_BG, ROW_OPT_ACTIVE, ROW_SEL_L, ROW_SEL_R, Rgb, SLOTS, WHITE, action,
-    action_words, boxed, draw_pad_at, slot_controls, t, upper,
+    AMBER, AMBER_BG, AMBER_HI, BG_TL, BODY_FACE, BODY_TEXT, CARD_BOT, CONTEXTS, Canvas, DIM, Geo,
+    HEAD_FACE, KEYCAP_BG, LILAC, LIVE_BG, LIVE_MINT, MODAL_BG, MODAL_FOOT, PEACH, PILL_BG, PINK,
+    PINK_LIGHT, RECESS_BG, ROW_OPT_ACTIVE, ROW_SEL_L, ROW_SEL_R, Rgb, SLOTS, TRACK_BG, WHITE,
+    action, action_words, boxed, draw_pad_at, slot_controls, t, upper,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -856,8 +856,8 @@ fn draw_pill_btn(
     };
     let border = if active || hovered { accent } else { WHITE };
     let border_a = if active { 0.90 } else if hovered { 0.68 } else { 0.16 };
-    c.rounded_rect(x0, y0, x1, y1, geo.s(4.5), bg, 0.96, true);
-    c.rounded_outline(x0, y0, x1, y1, geo.s(4.5), geo.s(1.2).max(1.0), border, border_a);
+    c.rounded_rect(x0, y0, x1, y1, geo.s(5.5), bg, 0.96, true);
+    c.rounded_outline(x0, y0, x1, y1, geo.s(5.5), geo.s(1.2).max(1.0), border, border_a);
     let ink = if active { WHITE } else { LILAC };
     c.text(x0 + (w_px - tw) * 0.5, geo.y(ymid_ref), text, f, ink);
     hits.push(([x0_ref, y0_ref, x1_ref, y1_ref], target));
@@ -1008,8 +1008,8 @@ pub(super) fn paint_keys_panel(
         geo.x(px1),
         geo.y(224.0) + geo.s(1.6).max(1.0),
         PINK,
-        PINK,
-        0.72,
+        PEACH,
+        0.80,
         0.0,
         false,
     );
@@ -1043,10 +1043,20 @@ fn paint_list_view(
         geo.y(234.0),
         geo.x(px1 - 12.0),
         geo.y(266.0),
-        geo.s(4.0),
+        geo.s(6.0),
         RECESS_BG,
         0.92,
         true,
+    );
+    c.rounded_outline(
+        geo.x(px0),
+        geo.y(234.0),
+        geo.x(px1 - 12.0),
+        geo.y(266.0),
+        geo.s(6.0),
+        line_t,
+        WHITE,
+        0.08,
     );
     let hy = geo.y(250.0);
     c.text(geo.x(598.0), hy, "ACTION", col_hdr_f, LILAC);
@@ -1068,21 +1078,23 @@ fn paint_list_view(
         let selected = p.focused_row == Some(idx);
 
         if selected {
-            c.fade_rect_x(
-                geo.x(px0),
-                geo.y(r0),
-                geo.x(px1 - 12.0),
-                geo.y(r1),
-                ROW_SEL_L,
-                ROW_SEL_R,
-                0.96,
-                0.90,
+            let rr = geo.s(6.0);
+            let (rx0, ry0, rx1, ry1) = (geo.x(px0), geo.y(r0), geo.x(px1 - 12.0), geo.y(r1));
+            c.rounded_rect_grad_x(rx0, ry0, rx1, ry1, rr, ROW_SEL_L, ROW_SEL_R, 0.96, true);
+            c.rounded_outline(rx0, ry0, rx1, ry1, rr, line_t, PINK, 0.56);
+            c.fill_grad_y_clipped(
+                rx0,
+                ry0,
+                geo.x(px0 + 4.0),
+                ry1,
+                (rx0, ry0, rx1, ry1, rr),
+                PINK,
+                PEACH,
+                1.0,
                 true,
             );
-            c.outline(geo.x(px0), geo.y(r0), geo.x(px1 - 12.0), geo.y(r1), line_t, PINK, 0.55);
-            c.rect(geo.x(px0), geo.y(r0), geo.x(px0 + 4.0), geo.y(r1), PINK, 1.0, true);
         } else if (idx & 1) == 1 {
-            c.rect(geo.x(px0), geo.y(r0), geo.x(px1 - 12.0), geo.y(r1), ROW_OPT_ACTIVE, 0.32, true);
+            c.rounded_rect(geo.x(px0), geo.y(r0), geo.x(px1 - 12.0), geo.y(r1), geo.s(4.0), ROW_OPT_ACTIVE, 0.30, true);
         } else {
             c.rect(geo.x(px0), geo.y(r1), geo.x(px1 - 12.0), geo.y(r1) + line_t, WHITE, 0.05, false);
         }
@@ -1251,23 +1263,24 @@ fn paint_list_view(
         }
     }
 
-    // Slim scrollbar when rows > LIST_VISIBLE
+    // Slim capsule scrollbar when rows > LIST_VISIBLE
     if p.rows.len() > LIST_VISIBLE {
         let total_h = LIST_VISIBLE as f32 * row_h;
         let bx0 = geo.x(px1 - 7.0);
         let bx1 = geo.x(px1 - 2.0);
-        c.rect(bx0, geo.y(row_y0), bx1, geo.y(row_y0 + total_h), WHITE, 0.08, false);
+        let sb_r = (bx1 - bx0) * 0.5;
+        c.rounded_rect(bx0, geo.y(row_y0), bx1, geo.y(row_y0 + total_h), sb_r, TRACK_BG, 0.90, true);
         let shown_frac = (LIST_VISIBLE as f32 / p.rows.len() as f32).clamp(0.12, 1.0);
         let thumb_h = total_h * shown_frac;
         let max_s = (p.rows.len() - LIST_VISIBLE).max(1) as f32;
         let t0 = row_y0 + (total_h - thumb_h) * (p.scroll as f32 / max_s);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t0 + thumb_h), PINK, 0.72, true);
+        c.rounded_rect(bx0, geo.y(t0), bx1, geo.y(t0 + thumb_h), sb_r, PINK, 0.78, true);
     }
 
     // Bottom Inspector Strip (`y = 844..958`)
     let (iy0, iy1) = (844.0f32, 958.0f32);
-    c.rounded_rect(geo.x(px0), geo.y(iy0), geo.x(px1), geo.y(iy1), geo.s(6.0), RECESS_BG, 0.92, true);
-    c.rounded_outline(geo.x(px0), geo.y(iy0), geo.x(px1), geo.y(iy1), geo.s(6.0), line_t, WHITE, 0.10);
+    c.rounded_rect(geo.x(px0), geo.y(iy0), geo.x(px1), geo.y(iy1), geo.s(8.0), RECESS_BG, 0.92, true);
+    c.rounded_outline(geo.x(px0), geo.y(iy0), geo.x(px1), geo.y(iy1), geo.s(8.0), line_t, WHITE, 0.12);
 
     let sel_idx = p.focused_row.unwrap_or(0).min(p.rows.len().saturating_sub(1));
     if let Some(sel) = p.rows.get(sel_idx) {
@@ -1550,8 +1563,8 @@ fn paint_keyboard_view(
     let kbd_bot = ky0 + 6.30 * u_ref;
     let m_y0 = (kbd_bot + 14.0).max(526.0);
     let m_y1 = 808.0f32;
-    c.rounded_rect(geo.x(kx0), geo.y(m_y0), geo.x(924.0), geo.y(m_y1), geo.s(6.0), RECESS_BG, 0.90, true);
-    c.rounded_outline(geo.x(kx0), geo.y(m_y0), geo.x(924.0), geo.y(m_y1), geo.s(6.0), line_t, WHITE, 0.10);
+    c.rounded_rect(geo.x(kx0), geo.y(m_y0), geo.x(924.0), geo.y(m_y1), geo.s(8.0), RECESS_BG, 0.90, true);
+    c.rounded_outline(geo.x(kx0), geo.y(m_y0), geo.x(924.0), geo.y(m_y1), geo.s(8.0), line_t, WHITE, 0.12);
     c.text(
         geo.x(kx0 + 14.0),
         geo.y(m_y0 + 16.0),
@@ -1602,8 +1615,8 @@ fn paint_keyboard_view(
     }
 
     // Live Physical Key Probe Card (`x = 940..1476, y = m_y0..m_y1`)
-    c.rounded_rect(geo.x(940.0), geo.y(m_y0), geo.x(kx1), geo.y(m_y1), geo.s(6.0), RECESS_BG, 0.92, true);
-    c.rounded_outline(geo.x(940.0), geo.y(m_y0), geo.x(kx1), geo.y(m_y1), geo.s(6.0), line_t, WHITE, 0.10);
+    c.rounded_rect(geo.x(940.0), geo.y(m_y0), geo.x(kx1), geo.y(m_y1), geo.s(8.0), RECESS_BG, 0.92, true);
+    c.rounded_outline(geo.x(940.0), geo.y(m_y0), geo.x(kx1), geo.y(m_y1), geo.s(8.0), line_t, WHITE, 0.12);
     let live_hdr = if let Some(vk) = p.live_vk {
         format!("LIVE KEY PRESSED: {} ({})", mouse::vk_short_label(vk), mouse::vk_name(vk))
     } else {
@@ -1659,8 +1672,8 @@ fn paint_keyboard_view(
     }
 
     // Legend strip (`y = 820..958`)
-    c.rounded_rect(geo.x(kx0), geo.y(820.0), geo.x(kx1), geo.y(958.0), geo.s(6.0), RECESS_BG, 0.88, true);
-    c.rounded_outline(geo.x(kx0), geo.y(820.0), geo.x(kx1), geo.y(958.0), geo.s(6.0), line_t, WHITE, 0.10);
+    c.rounded_rect(geo.x(kx0), geo.y(820.0), geo.x(kx1), geo.y(958.0), geo.s(8.0), RECESS_BG, 0.88, true);
+    c.rounded_outline(geo.x(kx0), geo.y(820.0), geo.x(kx1), geo.y(958.0), geo.s(8.0), line_t, WHITE, 0.12);
     let lg_f = (HEAD_FACE, ui_geo.px(14.5), 700);
     c.text(geo.x(kx0 + 16.0), geo.y(846.0), "COLOR KEY", lg_f, LILAC);
     let swatches = [
@@ -1688,8 +1701,8 @@ fn paint_keyboard_view(
 
     // ------------------------------------------------- Right-Hand Key Inspector (`1492..1860`)
     let (ix0, ix1) = (1492.0f32, 1860.0f32);
-    c.rounded_rect(geo.x(ix0), geo.y(238.0), geo.x(ix1), geo.y(958.0), geo.s(6.0), RECESS_BG, 0.92, true);
-    c.rounded_outline(geo.x(ix0), geo.y(238.0), geo.x(ix1), geo.y(958.0), geo.s(6.0), line_t, WHITE, 0.12);
+    c.rounded_rect(geo.x(ix0), geo.y(238.0), geo.x(ix1), geo.y(958.0), geo.s(8.0), RECESS_BG, 0.92, true);
+    c.rounded_outline(geo.x(ix0), geo.y(238.0), geo.x(ix1), geo.y(958.0), geo.s(8.0), line_t, WHITE, 0.12);
 
     let ins_hdr_f = (HEAD_FACE, ui_geo.px(19.0), 700);
     if let Some(vk) = active_vk {
@@ -1893,9 +1906,10 @@ pub(super) fn paint_conflict_modal(
     hits.push(([-1e6, -1e6, 1e6, 1e6], HitTarget::ModalBackdrop));
 
     let (mx0, my0, mx1, my1) = (520.0f32, 338.0f32, 1400.0f32, 742.0f32);
-    c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), MODAL_BG, 0.98, true);
-    c.outline(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), line_t, WHITE, 0.22);
-    c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my0 + 4.0), AMBER, 1.0, true);
+    let mr = geo.s(11.0);
+    let (gx0, gy0, gx1, gy1) = (geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1));
+    c.rounded_rect(gx0 + geo.s(8.0), gy0 + geo.s(10.0), gx1 + geo.s(8.0), gy1 + geo.s(10.0), geo.s(12.0), (5, 1, 10), 0.62, true);
+    c.rounded_rect_grad_y(gx0, gy0, gx1, gy1, mr, MODAL_BG, CARD_BOT, 0.98, true);
 
     let title_f = (HEAD_FACE, ui_geo.px(30.0), 700);
     let key_label = mouse::vk_name(prompt.vk);
@@ -1908,8 +1922,8 @@ pub(super) fn paint_conflict_modal(
         geo.x(mx1 - 32.0),
         geo.y(my0 + 72.0) + geo.s(1.6).max(1.0),
         AMBER,
-        AMBER,
-        0.75,
+        AMBER_HI,
+        0.78,
         0.0,
         false,
     );
@@ -1935,8 +1949,10 @@ pub(super) fn paint_conflict_modal(
     }
 
     let mf_top = my1 - 80.0;
-    c.rect(geo.x(mx0 + 1.0), geo.y(mf_top), geo.x(mx1 - 1.0), geo.y(my1 - 1.0), MODAL_FOOT, 0.98, true);
+    c.fill_grad_y_clipped(gx0, geo.y(mf_top), gx1, gy1, (gx0, gy0, gx1, gy1, mr), MODAL_FOOT, MODAL_FOOT, 0.98, true);
     c.rect(geo.x(mx0 + 1.0), geo.y(mf_top), geo.x(mx1 - 1.0), geo.y(mf_top) + line_t, WHITE, 0.14, true);
+    c.rounded_outline(gx0, gy0, gx1, gy1, mr, line_t, WHITE, 0.20);
+    c.fill_top_accent_clipped(gx0, gy0, gx1, gy1, mr, geo.s(3.5).max(2.0), AMBER, AMBER_HI, 1.0);
 
     let choices = ["SWAP KEYS", "REPLACE", "KEEP BOTH", "CANCEL"];
     let btn_w = 190.0f32;
@@ -1953,7 +1969,7 @@ pub(super) fn paint_conflict_modal(
             geo.y(by0),
             geo.x(bx + btn_w),
             geo.y(by1),
-            geo.s(5.0),
+            geo.s(6.0),
             if active { ROW_SEL_L } else { PILL_BG },
             0.98,
             true,
@@ -1963,7 +1979,7 @@ pub(super) fn paint_conflict_modal(
             geo.y(by0),
             geo.x(bx + btn_w),
             geo.y(by1),
-            geo.s(5.0),
+            geo.s(6.0),
             line_t,
             if active { PINK } else { WHITE },
             if active { 0.95 } else { 0.20 },

@@ -2254,7 +2254,7 @@ pub(super) fn show(s: &State) -> bool {
         return false;
     }
     if !LOGGED_GTA_MENU.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::info!("settings: Hurricane obsidian studio F10 menu active");
+        tracing::info!("settings: Hurricane obsidian-plum F10 menu active");
     }
     let v = view(s);
     // Probe GDI once per process instead of re-painting 320x180 on every keypress.
@@ -2278,41 +2278,43 @@ pub(super) const BG_BL: Rgb = (0x10, 0x07, 0x17);
 pub(super) const BG_TR: Rgb = (0x2D, 0x14, 0x3C);
 pub(super) const BG_BR: Rgb = (0x1C, 0x0C, 0x28);
 
-pub(super) const BAR_TOP: Rgb = (0x12, 0x08, 0x1C);
-pub(super) const BAR_BOT: Rgb = (0x1A, 0x0C, 0x26);
-pub(super) const FOOT_BG: Rgb = (0x0D, 0x06, 0x15);
+pub(super) const BAR_TOP: Rgb = (22, 11, 30);
+pub(super) const BAR_BOT: Rgb = (28, 14, 38);
+pub(super) const FOOT_BG: Rgb = (15, 8, 22);
 
-pub(super) const CARD_TOP: Rgb = (0x15, 0x0B, 0x20);
-pub(super) const CARD_BOT: Rgb = (0x0F, 0x07, 0x18);
-pub(super) const RECESS_BG: Rgb = (0x0B, 0x05, 0x12);
-pub(super) const PILL_BG: Rgb = (0x24, 0x12, 0x35);
-pub(super) const TAB_ACTIVE: Rgb = (0x2F, 0x17, 0x45);
+pub(super) const CARD_TOP: Rgb = (26, 13, 34);
+pub(super) const CARD_BOT: Rgb = (14, 8, 20);
+pub(super) const RECESS_BG: Rgb = (12, 7, 18);
+pub(super) const PILL_BG: Rgb = (44, 22, 58);
+pub(super) const TAB_ACTIVE: Rgb = (48, 24, 68);
 
 pub(super) const PALM_DARK: Rgb = (0x0A, 0x04, 0x10);
-pub(super) const MODAL_BG: Rgb = (0x19, 0x0C, 0x25);
-pub(super) const MODAL_FOOT: Rgb = (0x10, 0x07, 0x19);
+pub(super) const MODAL_BG: Rgb = (24, 12, 32);
+pub(super) const MODAL_FOOT: Rgb = (14, 7, 20);
 
-pub(super) const ROW_SEL_L: Rgb = (0x36, 0x1B, 0x4D);
-pub(super) const ROW_SEL_R: Rgb = (0x22, 0x10, 0x34);
-pub(super) const ROW_OPT_ACTIVE: Rgb = (0x26, 0x13, 0x38);
-pub(super) const ROW_OPT_CHOOSE: Rgb = (0x3B, 0x1E, 0x52);
+pub(super) const ROW_SEL_L: Rgb = (58, 28, 80);
+pub(super) const ROW_SEL_R: Rgb = (36, 17, 52);
+pub(super) const ROW_OPT_ACTIVE: Rgb = (36, 18, 52);
+pub(super) const ROW_OPT_CHOOSE: Rgb = (58, 28, 80);
 
-pub(super) const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+pub(super) const WHITE: Rgb = (252, 252, 255);
 pub(super) const BODY_TEXT: Rgb = (0xEF, 0xE6, 0xF5);
-pub(super) const LILAC: Rgb = (0xC6, 0xAC, 0xD4);
-pub(super) const DIM: Rgb = (0x8D, 0x77, 0x9C);
-pub(super) const PINK: Rgb = (0xFD, 0x74, 0xAF);
-pub(super) const PINK_LIGHT: Rgb = (0xFF, 0xA8, 0xD0);
-pub(super) const LIVE_MINT: Rgb = (0x8A, 0xEC, 0xB8);
+pub(super) const LILAC: Rgb = (212, 184, 222);
+pub(super) const DIM: Rgb = (148, 126, 160);
+pub(super) const PINK: Rgb = (253, 116, 175);
+pub(super) const PEACH: Rgb = (255, 178, 212);
+pub(super) const PINK_LIGHT: Rgb = PEACH;
+pub(super) const LIVE_MINT: Rgb = (138, 236, 184);
 pub(super) const LIVE_BG: Rgb = (0x14, 0x30, 0x26);
-pub(super) const AMBER: Rgb = (0xFF, 0xC8, 0x6B);
+pub(super) const AMBER: Rgb = (255, 198, 108);
+pub(super) const AMBER_HI: Rgb = (255, 224, 160);
 pub(super) const AMBER_BG: Rgb = (0x35, 0x22, 0x13);
 pub(super) const LOCK_BG: Rgb = (0x38, 0x15, 0x2C);
 pub(super) const EXP_BG: Rgb = (0x28, 0x19, 0x3C);
-pub(super) const CALLOUT_BG: Rgb = (0x1A, 0x0E, 0x26);
-pub(super) const TRACK_BG: Rgb = (0x0B, 0x05, 0x12);
-pub(super) const SWITCH_OFF: Rgb = (0x2F, 0x1B, 0x40);
-pub(super) const KEYCAP_BG: Rgb = (0x26, 0x14, 0x38);
+pub(super) const CALLOUT_BG: Rgb = (20, 10, 28);
+pub(super) const TRACK_BG: Rgb = (38, 22, 50);
+pub(super) const SWITCH_OFF: Rgb = TRACK_BG;
+pub(super) const KEYCAP_BG: Rgb = (40, 20, 56);
 
 pub(super) const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 pub(super) const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -2646,13 +2648,6 @@ impl Canvas {
         }
     }
 
-    pub(super) fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
-        self.rect(x0, y0, x1, y0 + t, rgb, a, true);
-        self.rect(x0, y1 - t, x1, y1, rgb, a, true);
-        self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
-        self.rect(x1 - t, y0 + t, x1, y1 - t, rgb, a, true);
-    }
-
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
     pub(super) fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
@@ -2667,11 +2662,6 @@ impl Canvas {
         }
     }
 
-    fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
-        self.capsule_alpha(x, y, w, h, rgb, 1.0, true);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn capsule_alpha(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb, a: f32, solid: bool) {
         let r = h / 2.0;
         let ax = x + r;
@@ -2685,40 +2675,318 @@ impl Canvas {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, rgb: Rgb, a: f32, solid: bool) {
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
         let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
-        let (ix0, iy0, ix1, iy1) = (x0 + r, y0 + r, x1 - r, y1 - r);
-        self.shape((x0, y0, x1, y1), rgb, a, solid, |px, py| {
-            let qx = px.clamp(ix0, ix1);
-            let qy = py.clamp(iy0, iy1);
-            let dx = (px - qx).abs();
-            let dy = (py - qy).abs();
-            let outside = (dx * dx + dy * dy).sqrt();
-            if dx > 0.0 || dy > 0.0 {
-                outside - r
+        let (xl, xr) = ((x0.floor() as i32 - 1).max(0), (x1.ceil() as i32 + 1).min(w));
+        let (yt, yb) = ((y0.floor() as i32 - 1).max(0), (y1.ceil() as i32 + 1).min(h));
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let flat_x0 = ((x0 + r + 1.0).ceil() as i32).clamp(xl, xr);
+        let flat_x1 = ((x1 - r - 1.0).floor() as i32).clamp(xl, xr);
+        let px = self.px();
+        for y in yt..yb {
+            let py = y as f32 + 0.5;
+            if py >= y0 + 1.0 && py <= y1 - 1.0 && flat_x0 < flat_x1 {
+                for x in xl..flat_x0 {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, rgb, a * cover, solid);
+                    }
+                }
+                let at = (y * w) as usize * 4;
+                Self::blend_span(&mut px[at + flat_x0 as usize * 4..at + flat_x1 as usize * 4], rgb, a, solid);
+                for x in flat_x1..xr {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, rgb, a * cover, solid);
+                    }
+                }
             } else {
-                let inside = (px - x0).min(x1 - px).min(py - y0).min(y1 - py);
-                -inside
+                for x in xl..xr {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, rgb, a * cover, solid);
+                    }
+                }
             }
-        });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rounded_rect_grad_y(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, top: Rgb, bot: Rgb, a: f32, solid: bool) {
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+        let span = (y1 - y0).max(1.0);
+        let (xl, xr) = ((x0.floor() as i32 - 1).max(0), (x1.ceil() as i32 + 1).min(w));
+        let (yt, yb) = ((y0.floor() as i32 - 1).max(0), (y1.ceil() as i32 + 1).min(h));
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let flat_x0 = ((x0 + r + 1.0).ceil() as i32).clamp(xl, xr);
+        let flat_x1 = ((x1 - r - 1.0).floor() as i32).clamp(xl, xr);
+        let px = self.px();
+        for y in yt..yb {
+            let py = y as f32 + 0.5;
+            let t = ((py - y0) / span).clamp(0.0, 1.0);
+            let col = mix_rgb(top, bot, t);
+            if py >= y0 + 1.0 && py <= y1 - 1.0 && flat_x0 < flat_x1 {
+                for x in xl..flat_x0 {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, col, a * cover, solid);
+                    }
+                }
+                let at = (y * w) as usize * 4;
+                Self::blend_span(&mut px[at + flat_x0 as usize * 4..at + flat_x1 as usize * 4], col, a, solid);
+                for x in flat_x1..xr {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, col, a * cover, solid);
+                    }
+                }
+            } else {
+                for x in xl..xr {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, col, a * cover, solid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rounded_rect_grad_x(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, left: Rgb, right: Rgb, a: f32, solid: bool) {
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+        let span = (x1 - x0).max(1.0);
+        let (xl, xr) = ((x0.floor() as i32 - 1).max(0), (x1.ceil() as i32 + 1).min(w));
+        let (yt, yb) = ((y0.floor() as i32 - 1).max(0), (y1.ceil() as i32 + 1).min(h));
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let cols: Vec<Rgb> = (xl..xr)
+            .map(|x| mix_rgb(left, right, ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0)))
+            .collect();
+        let flat_x0 = ((x0 + r + 1.0).ceil() as i32).clamp(xl, xr);
+        let flat_x1 = ((x1 - r - 1.0).floor() as i32).clamp(xl, xr);
+        let px = self.px();
+        for y in yt..yb {
+            let py = y as f32 + 0.5;
+            let in_y_flat = py >= y0 + 1.0 && py <= y1 - 1.0 && flat_x0 < flat_x1;
+            if in_y_flat {
+                for x in xl..flat_x0 {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, cols[(x - xl) as usize], a * cover, solid);
+                    }
+                }
+                for x in flat_x0..flat_x1 {
+                    Self::put(px, w, h, x, y, cols[(x - xl) as usize], a, solid);
+                }
+                for x in flat_x1..xr {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, cols[(x - xl) as usize], a * cover, solid);
+                    }
+                }
+            } else {
+                for x in xl..xr {
+                    let cover = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, cols[(x - xl) as usize], a * cover, solid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_grad_x_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        clip: (f32, f32, f32, f32, f32),
+        left: Rgb,
+        right: Rgb,
+        a: f32,
+        solid: bool,
+    ) {
+        let (cx0, cy0, cx1, cy1, cr) = clip;
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let span = (x1 - x0).max(1.0);
+        let xl = (x0.max(cx0).floor() as i32 - 1).max(0);
+        let yt = (y0.max(cy0).floor() as i32 - 1).max(0);
+        let xr = (x1.min(cx1).ceil() as i32 + 1).min(w);
+        let yb = (y1.min(cy1).ceil() as i32 + 1).min(h);
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let cols: Vec<(Rgb, f32)> = (xl..xr)
+            .map(|x| {
+                let fx0 = x as f32;
+                let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                let col = mix_rgb(left, right, ((fx0 + 0.5 - x0) / span).clamp(0.0, 1.0));
+                (col, a * cov_x)
+            })
+            .collect();
+        let px = self.px();
+        for y in yt..yb {
+            let fy0 = y as f32;
+            let cov_y = (y1.min(fy0 + 1.0) - y0.max(fy0)).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let py = fy0 + 0.5;
+            for x in xl..xr {
+                let (col, base_a) = cols[(x - xl) as usize];
+                if base_a <= 0.0 {
+                    continue;
+                }
+                let mask = (0.5 - rounded_rect_sdf(x as f32 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                let eff = base_a * cov_y * mask;
+                if eff > 0.0 {
+                    Self::put(px, w, h, x, y, col, eff, solid);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_grad_y_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        clip: (f32, f32, f32, f32, f32),
+        top: Rgb,
+        bot: Rgb,
+        a: f32,
+        solid: bool,
+    ) {
+        let (cx0, cy0, cx1, cy1, cr) = clip;
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let span = (y1 - y0).max(1.0);
+        let xl = (x0.max(cx0).floor() as i32 - 1).max(0);
+        let yt = (y0.max(cy0).floor() as i32 - 1).max(0);
+        let xr = (x1.min(cx1).ceil() as i32 + 1).min(w);
+        let yb = (y1.min(cy1).ceil() as i32 + 1).min(h);
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let flat_x0 = ((x0 + 1.0).max(cx0 + cr + 1.0).ceil() as i32).clamp(xl, xr);
+        let flat_x1 = ((x1 - 1.0).min(cx1 - cr - 1.0).floor() as i32).clamp(xl, xr);
+        let px = self.px();
+        for y in yt..yb {
+            let fy0 = y as f32;
+            let cov_y = (y1.min(fy0 + 1.0) - y0.max(fy0)).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let py = fy0 + 0.5;
+            let col = mix_rgb(top, bot, ((py - y0) / span).clamp(0.0, 1.0));
+            let row_a = a * cov_y;
+            if py >= cy0 + 1.0 && py <= cy1 - 1.0 && flat_x0 < flat_x1 {
+                for x in xl..flat_x0 {
+                    let fx0 = x as f32;
+                    let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                    let mask = (0.5 - rounded_rect_sdf(fx0 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                    let eff = row_a * cov_x * mask;
+                    if eff > 0.0 {
+                        Self::put(px, w, h, x, y, col, eff, solid);
+                    }
+                }
+                let at = (y * w) as usize * 4;
+                Self::blend_span(&mut px[at + flat_x0 as usize * 4..at + flat_x1 as usize * 4], col, row_a, solid);
+                for x in flat_x1..xr {
+                    let fx0 = x as f32;
+                    let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                    let mask = (0.5 - rounded_rect_sdf(fx0 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                    let eff = row_a * cov_x * mask;
+                    if eff > 0.0 {
+                        Self::put(px, w, h, x, y, col, eff, solid);
+                    }
+                }
+            } else {
+                for x in xl..xr {
+                    let fx0 = x as f32;
+                    let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                    if cov_x <= 0.0 {
+                        continue;
+                    }
+                    let mask = (0.5 - rounded_rect_sdf(fx0 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                    let eff = row_a * cov_x * mask;
+                    if eff > 0.0 {
+                        Self::put(px, w, h, x, y, col, eff, solid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_top_accent_clipped(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, bar_h: f32, left: Rgb, right: Rgb, a: f32) {
+        self.fill_grad_x_clipped(x0, y0, x1, (y0 + bar_h).min(y1), (x0, y0, x1, y1, radius), left, right, a, true);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rounded_outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, t: f32, rgb: Rgb, a: f32) {
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
         let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
-        let (ix0, iy0, ix1, iy1) = (x0 + r, y0 + r, x1 - r, y1 - r);
         let half = (t * 0.5).max(0.5);
-        self.shape((x0 - half, y0 - half, x1 + half, y1 + half), rgb, a, true, |px, py| {
-            let qx = px.clamp(ix0, ix1);
-            let qy = py.clamp(iy0, iy1);
-            let dx = (px - qx).abs();
-            let dy = (py - qy).abs();
-            let sd = if dx > 0.0 || dy > 0.0 {
-                (dx * dx + dy * dy).sqrt() - r
+        let xl = ((x0 - half).floor() as i32 - 1).max(0);
+        let yt = ((y0 - half).floor() as i32 - 1).max(0);
+        let xr = ((x1 + half).ceil() as i32 + 1).min(w);
+        let yb = ((y1 + half).ceil() as i32 + 1).min(h);
+        if xl >= xr || yt >= yb {
+            return;
+        }
+        let skip_x0 = ((x0 + r + t + 1.5).ceil() as i32).clamp(xl, xr);
+        let skip_x1 = ((x1 - r - t - 1.5).floor() as i32).clamp(xl, xr);
+        let px = self.px();
+        for y in yt..yb {
+            let py = y as f32 + 0.5;
+            let in_y_interior = py >= y0 + t + 1.5 && py <= y1 - t - 1.5 && skip_x0 < skip_x1;
+            if in_y_interior {
+                for x in (xl..skip_x0).chain(skip_x1..xr) {
+                    let sd = rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r);
+                    let cover = (0.5 - ((sd + half).abs() - half)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, rgb, a * cover, true);
+                    }
+                }
             } else {
-                -(px - x0).min(x1 - px).min(py - y0).min(y1 - py)
-            };
-            (sd + half).abs() - half
-        });
+                for x in xl..xr {
+                    let sd = rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r);
+                    let cover = (0.5 - ((sd + half).abs() - half)).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        Self::put(px, w, h, x, y, rgb, a * cover, true);
+                    }
+                }
+            }
+        }
     }
 
     /// Fast integer fixed-point horizontal alpha blend for a uniform `(rgb, a)` span.
@@ -2790,7 +3058,11 @@ impl Canvas {
     }
 
     pub(super) fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
-        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
+        self.disc_alpha(cx, cy, r, rgb, 1.0);
+    }
+
+    pub(super) fn disc_alpha(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb, a: f32) {
+        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, a, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
     }
 
     pub(super) fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
@@ -2914,6 +3186,68 @@ impl Drop for Canvas {
             DeleteObject(self.bitmap);
             DeleteDC(self.dc);
         }
+    }
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - r).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn draw_swirl_icon(c: &mut Canvas, cx: f32, cy: f32, r: f32) {
+    c.disc_alpha(cx, cy, r * 1.05, PILL_BG, 0.92);
+    for petal in 0..5 {
+        let base_a = petal as f32 * std::f32::consts::TAU / 5.0 - 0.35;
+        for step in 0..7 {
+            let t = step as f32 / 6.0;
+            let ang = base_a + t * 1.12;
+            let rad = r * (0.22 + 0.72 * t);
+            let px = cx + ang.cos() * rad;
+            let py = cy + ang.sin() * rad;
+            let dot_r = r * (0.25 - 0.14 * t).max(0.09);
+            let col = mix_rgb(PEACH, PINK, t);
+            c.disc_alpha(px, py, dot_r, col, 0.96);
+        }
+    }
+    c.disc_alpha(cx, cy, r * 0.21, WHITE, 0.98);
+}
+
+fn parse_header_meta(brand: &str, build_tag: &str) -> (Option<String>, Option<String>) {
+    let trimmed = build_tag.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("dev") {
+        return (None, None);
+    }
+    let extract_ver = |s: &str| -> Option<String> {
+        let (_, ver) = s.trim().split_once('-')?;
+        let ver = ver.trim();
+        if ver.is_empty() || ver.eq_ignore_ascii_case("dev") {
+            return None;
+        }
+        Some(if ver.starts_with('v') || ver.starts_with('V') {
+            ver.to_ascii_lowercase()
+        } else {
+            ver.to_owned()
+        })
+    };
+    if let Some((left, right)) = trimmed.split_once('·') {
+        let ver = extract_ver(left);
+        let right = right.trim();
+        let right_pill = (!right.is_empty()).then(|| right.to_owned());
+        (ver, right_pill)
+    } else if !brand.is_empty()
+        && trimmed.len() > brand.len() + 1
+        && trimmed[..brand.len()].eq_ignore_ascii_case(brand)
+        && trimmed.as_bytes()[brand.len()] == b'-'
+    {
+        (extract_ver(trimmed), None)
+    } else {
+        (None, Some(trimmed.to_owned()))
     }
 }
 
@@ -3223,7 +3557,7 @@ fn paint_keys(c: &mut Canvas, geo: Geo, k: &Keys, head: Font, label: Font, line_
     let cx = geo.x(1222.0);
     let tw = c.width(&k.title, head);
     c.text(cx - tw / 2.0, geo.y(198.0), &k.title, head, WHITE);
-    c.fade_rect_x(geo.x(600.0), geo.y(226.0), geo.x(1844.0), geo.y(226.0) + geo.s(1.6).max(1.0), PINK, PINK, 0.70, 0.0, false);
+    c.fade_rect_x(geo.x(600.0), geo.y(226.0), geo.x(1844.0), geo.y(226.0) + geo.s(1.6).max(1.0), PINK, PEACH, 0.78, 0.0, false);
     draw_pad(c, geo, k);
     let small = (HEAD_FACE, geo.px(16.5), 700);
     let cap = |c: &mut Canvas, x: f32, y: f32, text: &str, active: bool| {
@@ -3233,8 +3567,8 @@ fn paint_keys(c: &mut Canvas, geo: Geo, k: &Keys, head: Font, label: Font, line_
         let (bw, bh) = ((kw + geo.s(14.0)).max(geo.s(30.0)), geo.s(26.0));
         let x0 = x - bw / 2.0;
         let y0 = y - bh / 2.0;
-        c.rounded_rect(x0, y0, x0 + bw, y0 + bh, geo.s(4.5), if active { ROW_SEL_L } else { KEYCAP_BG }, 0.96, true);
-        c.rounded_outline(x0, y0, x0 + bw, y0 + bh, geo.s(4.5), geo.s(1.5).max(1.0), PINK, if active { 1.0 } else { 0.65 });
+        c.rounded_rect(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), if active { ROW_SEL_L } else { KEYCAP_BG }, 0.96, true);
+        c.rounded_outline(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), geo.s(1.5).max(1.0), PINK, if active { 1.0 } else { 0.65 });
         c.text(x0 + (bw - kw) / 2.0, y, text, kf, WHITE);
     };
     for col in 0..2 {
@@ -3316,9 +3650,19 @@ fn draw_control(
             let sx = geo.x(right_edge) - wd;
             let sy = mid - ht / 2.0;
             if on {
-                c.capsule(sx, sy, wd, ht, if dim { DIM } else { PINK });
+                c.rounded_rect_grad_x(
+                    sx,
+                    sy,
+                    sx + wd,
+                    sy + ht,
+                    ht * 0.5,
+                    if dim { DIM } else { PINK },
+                    if dim { LILAC } else { PEACH },
+                    1.0,
+                    true,
+                );
             } else {
-                c.capsule(sx, sy, wd, ht, SWITCH_OFF);
+                c.rounded_rect(sx, sy, sx + wd, sy + ht, ht * 0.5, SWITCH_OFF, 0.96, true);
                 c.rounded_outline(sx, sy, sx + wd, sy + ht, ht / 2.0, one, WHITE, if picked { 0.34 } else { 0.18 });
             }
             let r = ht / 2.0 - geo.s(2.6);
@@ -3337,7 +3681,7 @@ fn draw_control(
             c.text_right(sx - geo.s(14.0), mid, &word, font, word_ink);
         }
         Control::Slider(frac) => {
-            // Precision studio slider: pill track, coral-pink gradient fill, circular white thumb,
+            // Precision studio slider: pill track, SDF-clipped coral->peach gradient fill, circular white thumb,
             // and crisp right-aligned tabular readout box.
             let val_right = geo.x(right_edge);
             let shown = c.fitted(value, font, geo.s(175.0));
@@ -3350,7 +3694,7 @@ fn draw_control(
                 mid - box_h / 2.0,
                 val_right,
                 mid + box_h / 2.0,
-                geo.s(4.5),
+                geo.s(5.5),
                 if picked { PILL_BG } else { RECESS_BG },
                 0.92,
                 true,
@@ -3360,7 +3704,7 @@ fn draw_control(
                 mid - box_h / 2.0,
                 val_right,
                 mid + box_h / 2.0,
-                geo.s(4.5),
+                geo.s(5.5),
                 one,
                 if picked { PINK } else { WHITE },
                 if picked { 0.45 } else { 0.14 },
@@ -3368,7 +3712,7 @@ fn draw_control(
             c.text(bx_val0 + (box_w - val_w) * 0.5, mid, &shown, font, ink);
 
             let bar_w = geo.s(186.0);
-            let bar_h = geo.s(7.0).max(5.0);
+            let bar_h = geo.s(8.0).max(5.0);
             let bx1 = bx_val0 - geo.s(16.0);
             let bx0 = (bx1 - bar_w).max(label_end + geo.s(24.0));
             let by0 = mid - bar_h / 2.0;
@@ -3380,14 +3724,14 @@ fn draw_control(
                 let inner_span = (bx1 - bx0 - 2.0 * one).max(0.0);
                 let fill_w = inner_span * f;
                 if fill_w > 1.0 {
-                    c.fade_rect_x(
+                    c.fill_grad_x_clipped(
                         bx0 + one,
                         by0 + one,
                         bx0 + one + fill_w,
                         by1 - one,
+                        (bx0 + one, by0 + one, bx1 - one, by1 - one, (bar_h * 0.5 - one).max(0.0)),
                         if dim { DIM } else { PINK },
-                        if dim { LILAC } else { PINK_LIGHT },
-                        1.0,
+                        if dim { LILAC } else { PEACH },
                         1.0,
                         true,
                     );
@@ -3419,7 +3763,7 @@ fn draw_control(
                         mid - badge_h / 2.0,
                         end,
                         mid + badge_h / 2.0,
-                        geo.s(4.0),
+                        geo.s(5.0),
                         if picked { PILL_BG } else { RECESS_BG },
                         0.88,
                         true,
@@ -3429,7 +3773,7 @@ fn draw_control(
                         mid - badge_h / 2.0,
                         end,
                         mid + badge_h / 2.0,
-                        geo.s(4.0),
+                        geo.s(5.0),
                         one,
                         if picked { PINK } else { WHITE },
                         if picked { 0.38 } else { 0.12 },
@@ -3611,31 +3955,51 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
     // --------------------------------------------------- 2. Top Studio Header & Tab Bar
     let header_bot = geo.y(136.0);
     c.fill_rect_grad_y(0.0, 0.0, w as f32, header_bot, BAR_TOP, BAR_BOT, 0.96, true);
-    // Signature 3px Hurricane coral-pink top edge bar.
-    c.rect(0.0, 0.0, w as f32, geo.s(3.2).max(2.0), PINK, 1.0, true);
+    // Signature 3px Hurricane coral->peach top edge bar.
+    c.fade_rect_x(0.0, 0.0, w as f32, geo.s(3.2).max(2.0), PINK, PEACH, 1.0, 1.0, true);
     c.rect(0.0, header_bot - line_t, w as f32, header_bot, WHITE, 0.14, true);
 
+    let (ver_pill, right_pill) = parse_header_meta(&v.brand, &v.build_tag);
     let header_mid = geo.y(40.0);
     let bx = geo.x(content_l + 4.0);
-    c.text(bx, header_mid, &v.brand, brand_font, WHITE);
-    let bw = c.width(&v.brand, brand_font);
-    let sep_x = bx + bw + geo.s(14.0);
-    c.rect(sep_x, header_mid - geo.s(11.0), sep_x + geo.s(2.8).max(2.0), header_mid + geo.s(11.0), PINK, 0.96, true);
-    c.text(sep_x + geo.s(14.0), header_mid + geo.s(1.0), &v.title, subtitle_font, LILAC);
+    let icon_r = geo.s(13.0);
+    draw_swirl_icon(&mut c, bx + icon_r, header_mid, icon_r);
+    let b_x = bx + icon_r * 2.0 + geo.s(12.0);
+    let b_font = (brand_font.0, geo.px(32.0), brand_font.2);
+    c.text(b_x, header_mid, &v.brand, b_font, WHITE);
+    let mut cur_x = b_x + c.width(&v.brand, b_font);
+    if let Some(ref ver) = ver_pill {
+        cur_x += geo.s(12.0);
+        let vf = (HEAD_FACE, geo.px(16.0), 700);
+        let vw = c.width(ver, vf);
+        let pill_h = geo.s(26.0 * ts.min(1.18));
+        let pad_x = geo.s(10.0);
+        let pw = vw + pad_x * 2.0;
+        let py0 = header_mid - pill_h * 0.5;
+        c.rounded_rect(cur_x, py0, cur_x + pw, py0 + pill_h, geo.s(5.5), PILL_BG, 0.96, true);
+        c.rounded_outline(cur_x, py0, cur_x + pw, py0 + pill_h, geo.s(5.5), line_t, PINK, 0.48);
+        c.text(cur_x + (pw - vw) * 0.5, header_mid, ver, vf, PEACH);
+        cur_x += pw;
+    }
+    let sep_x = cur_x + geo.s(14.0);
+    let sep_w = geo.s(1.6).max(1.0);
+    c.rect(sep_x, header_mid - geo.s(9.0), sep_x + sep_w, header_mid + geo.s(9.0), WHITE, 0.24, true);
+    let s_font = (subtitle_font.0, geo.px(24.0), subtitle_font.2);
+    c.text(sep_x + sep_w + geo.s(13.0), header_mid + geo.s(1.0), &v.title, s_font, LILAC);
 
-    // Crisp right-aligned version & hardware mode badge pill.
-    if !v.build_tag.is_empty() {
-        let mw = c.width(&v.build_tag, meta_font);
+    // Crisp right-aligned console mode badge pill.
+    if let Some(ref tag) = right_pill {
+        let mw = c.width(tag, meta_font);
         let dot_room = geo.s(16.0);
         let pill_pad = geo.s(13.0 * ts.min(1.18));
         let pill_h = geo.s(28.0 * ts.min(1.2));
         let px1 = geo.x(content_r);
         let px0 = px1 - mw - dot_room - pill_pad * 2.0;
         let py0 = header_mid - pill_h / 2.0;
-        c.rounded_rect(px0, py0, px1, py0 + pill_h, geo.s(5.0), PILL_BG, 0.96, true);
-        c.rounded_outline(px0, py0, px1, py0 + pill_h, geo.s(5.0), line_t, PINK, 0.36);
+        c.rounded_rect(px0, py0, px1, py0 + pill_h, geo.s(5.5), PILL_BG, 0.96, true);
+        c.rounded_outline(px0, py0, px1, py0 + pill_h, geo.s(5.5), line_t, WHITE, 0.22);
         c.disc(px0 + pill_pad + geo.s(3.5), header_mid, geo.s(3.6), PINK);
-        c.text(px0 + pill_pad + dot_room, header_mid, &v.build_tag, meta_font, BODY_TEXT);
+        c.text(px0 + pill_pad + dot_room, header_mid, tag, meta_font, BODY_TEXT);
     }
 
     // Subtle divider between top title row and tab navigation strip.
@@ -3681,15 +4045,26 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         }
         let active = i == v.tab;
         let hovered_tab = !active && v.hover == Some(super::keybinds::HitTarget::Tab(i));
+        let tab_r = geo.s(6.5);
         if active {
-            c.rounded_rect(x0, ty0, x1, ty1, geo.s(4.5), TAB_ACTIVE, 0.98, true);
-            c.rounded_outline(x0, ty0, x1, ty1, geo.s(4.5), line_t, PINK, 0.36);
-            // Signature coral-pink bottom indicator line on the active tab.
-            c.rect(x0 + geo.s(3.0), ty1 - geo.s(3.2).max(2.0), x1 - geo.s(3.0), ty1, PINK, 1.0, true);
+            c.rounded_rect(x0, ty0, x1, ty1, tab_r, TAB_ACTIVE, 0.98, true);
+            c.rounded_outline(x0, ty0, x1, ty1, tab_r, line_t, PINK, 0.46);
+            // Signature coral->peach bottom indicator line clipped inside the active tab's rounded corners.
+            c.fill_grad_x_clipped(
+                x0,
+                ty1 - geo.s(3.2).max(2.0),
+                x1,
+                ty1,
+                (x0, ty0, x1, ty1, tab_r),
+                PINK,
+                PEACH,
+                1.0,
+                true,
+            );
         } else {
             if hovered_tab {
-                c.rounded_rect(x0, ty0, x1, ty1, geo.s(4.5), ROW_OPT_ACTIVE, 0.88, true);
-                c.rounded_outline(x0, ty0, x1, ty1, geo.s(4.5), line_t, PINK, 0.42);
+                c.rounded_rect(x0, ty0, x1, ty1, tab_r, ROW_OPT_ACTIVE, 0.88, true);
+                c.rounded_outline(x0, ty0, x1, ty1, tab_r, line_t, PINK, 0.42);
             }
             if i + 1 < v.tabs.len() && i + 1 != v.tab {
                 // Delicate hairline separator between inactive tabs.
@@ -3753,8 +4128,8 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         let x0 = kx - bw / 2.0;
         let y0 = tmid - bh / 2.0;
         let hov = v.hover == Some(target);
-        c.rounded_rect(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), if hov { ROW_SEL_L } else { KEYCAP_BG }, 0.98, true);
-        c.rounded_outline(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), line_t, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.40 });
+        c.rounded_rect(x0, y0, x0 + bw, y0 + bh, geo.s(6.0), if hov { ROW_SEL_L } else { KEYCAP_BG }, 0.98, true);
+        c.rounded_outline(x0, y0, x0 + bw, y0 + bh, geo.s(6.0), line_t, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.40 });
         c.text(kx - kw / 2.0, tmid, kname, kf, WHITE);
         if geo.k > 0.0 {
             hits.push((
@@ -3773,9 +4148,11 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
     let narrow = v.keys.is_some() || v.keybinds.is_some();
     let (card_y0, card_y1) = (156.0f32, 974.0f32);
     let (lcard_x0, lcard_x1) = (content_l, if narrow { 540.0f32 } else { 1070.0f32 });
-    c.fill_rect_grad_y(geo.x(lcard_x0), geo.y(card_y0), geo.x(lcard_x1), geo.y(card_y1), CARD_TOP, CARD_BOT, 0.93, true);
-    c.outline(geo.x(lcard_x0), geo.y(card_y0), geo.x(lcard_x1), geo.y(card_y1), line_t, WHITE, 0.13);
-    c.rect(geo.x(lcard_x0 + 1.0), geo.y(card_y0 + 1.0), geo.x(lcard_x1 - 1.0), geo.y(card_y0 + 2.5), WHITE, 0.05, false);
+    let card_r = geo.s(10.5);
+    let accent_h = geo.s(3.2).max(2.0);
+    c.rounded_rect_grad_y(geo.x(lcard_x0), geo.y(card_y0), geo.x(lcard_x1), geo.y(card_y1), card_r, CARD_TOP, CARD_BOT, 0.94, true);
+    c.rounded_outline(geo.x(lcard_x0), geo.y(card_y0), geo.x(lcard_x1), geo.y(card_y1), card_r, line_t, WHITE, 0.16);
+    c.fill_top_accent_clipped(geo.x(lcard_x0), geo.y(card_y0), geo.x(lcard_x1), geo.y(card_y1), card_r, accent_h, PINK, PEACH, 0.98);
 
     let (top, bottom): (f32, f32) = (card_y0 + 16.0, card_y1 - 56.0);
     let row_h = if narrow { (44.0 * ts.min(1.16)).round() } else { (54.0 * ts.min(1.22)).round() };
@@ -3846,23 +4223,27 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
                 let picked = i == v.picked;
                 let hovered_row = v.hover == Some(super::keybinds::HitTarget::LeftRow(row_idx_before));
                 let ink = if *dim { DIM } else if picked || hovered_row { WHITE } else { BODY_TEXT };
+                let row_r = geo.s(7.0);
+                let ry0 = geo.y(y0 + 2.0);
+                let ry1 = geo.y(y1 - 2.0);
                 if picked {
-                    // Elevated dark-violet highlight row with coral-pink accent bar & rose rim.
-                    c.fade_rect_x(
+                    // Elevated dark-violet highlight row with coral->peach accent bar & rose rim.
+                    c.rounded_rect_grad_x(geo.x(lx0), ry0, geo.x(lx1), ry1, row_r, ROW_SEL_L, ROW_SEL_R, 0.96, true);
+                    c.rounded_outline(geo.x(lx0), ry0, geo.x(lx1), ry1, row_r, line_t, PINK, 0.56);
+                    c.fill_grad_y_clipped(
                         geo.x(lx0),
-                        geo.y(y0 + 2.0),
-                        geo.x(lx1),
-                        geo.y(y1 - 2.0),
-                        ROW_SEL_L,
-                        ROW_SEL_R,
-                        0.98,
-                        0.94,
+                        ry0,
+                        geo.x(lx0 + 4.0),
+                        ry1,
+                        (geo.x(lx0), ry0, geo.x(lx1), ry1, row_r),
+                        PINK,
+                        PEACH,
+                        1.0,
                         true,
                     );
-                    c.outline(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), line_t, PINK, 0.52);
-                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 4.0), geo.y(y1 - 2.0), PINK, 1.0, true);
                 } else if hovered_row {
-                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), ROW_OPT_ACTIVE, 0.72, true);
+                    c.rounded_rect(geo.x(lx0), ry0, geo.x(lx1), ry1, row_r, ROW_OPT_ACTIVE, 0.78, true);
+                    c.rounded_outline(geo.x(lx0), ry0, geo.x(lx1), ry1, row_r, line_t, WHITE, 0.14);
                 } else {
                     c.rect(geo.x(lx0 + 4.0), geo.y(y1) - line_t, geo.x(lx1 - 6.0), geo.y(y1), WHITE, 0.07, false);
                 }
@@ -3898,16 +4279,17 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         }
     }
 
-    // Slim inset scrollbar along the right edge of the Left Card.
+    // Slim inset capsule scrollbar along the right edge of the Left Card.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
         let (bx0, bx1) = (geo.x(lcard_x1 - 14.0), geo.x(lcard_x1 - 9.0));
-        c.rect(bx0, geo.y(top + 6.0), bx1, geo.y(bottom - 6.0), WHITE, 0.08, false);
+        let sb_r = (bx1 - bx0) * 0.5;
+        c.rounded_rect(bx0, geo.y(top + 6.0), bx1, geo.y(bottom - 6.0), sb_r, TRACK_BG, 0.90, true);
         let track_h = bottom - top - 12.0;
         let shown = ((bottom - top) / total).clamp(0.08, 1.0);
         let t0 = top + 6.0 + track_h * (scroll / total);
         let t1 = (t0 + track_h * shown).min(bottom - 6.0);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), PINK, 0.65, true);
+        c.rounded_rect(bx0, geo.y(t0), bx1, geo.y(t1), sb_r, PINK, 0.78, true);
     }
 
     // Left Card bottom summary strip (counter + quiet navigation hint).
@@ -3940,10 +4322,10 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
 
     // --------------------------------------------------- 4. Right Inspector Glass Card (or Visual Keys Diagram)
     let (rcard_x0, rcard_x1) = (if narrow { 560.0f32 } else { 1094.0f32 }, content_r);
-    c.fill_rect_grad_y(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y1), CARD_TOP, CARD_BOT, 0.93, true);
-    c.outline(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y1), line_t, WHITE, 0.13);
-    // Matching 3px Hurricane coral-pink top accent cap on the inspector card.
-    c.rect(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y0) + geo.s(3.2).max(2.0), PINK, 0.98, true);
+    c.rounded_rect_grad_y(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y1), card_r, CARD_TOP, CARD_BOT, 0.94, true);
+    c.rounded_outline(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y1), card_r, line_t, WHITE, 0.16);
+    // Matching 3px Hurricane coral->peach top accent cap on the inspector card.
+    c.fill_top_accent_clipped(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y1), card_r, accent_h, PINK, PEACH, 0.98);
 
     if let Some(ref kb_view) = v.keybinds {
         super::keybinds::paint_keys_panel(&mut c, geo, kb_view, &mut hits);
@@ -3964,16 +4346,16 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         let bx1 = geo.x(hx1);
         let bx0 = bx1 - pill_w;
         let by0 = geo.y(hy) - pill_h / 2.0;
-        c.rounded_rect(bx0, by0, bx1, by0 + pill_h, geo.s(4.5), badge_bg, 0.96, true);
-        c.rounded_outline(bx0, by0, bx1, by0 + pill_h, geo.s(4.5), line_t, badge_ink, 0.55);
+        c.rounded_rect(bx0, by0, bx1, by0 + pill_h, geo.s(5.5), badge_bg, 0.96, true);
+        c.rounded_outline(bx0, by0, bx1, by0 + pill_h, geo.s(5.5), line_t, badge_ink, 0.55);
         c.text(bx0 + pad_b, geo.y(hy), badge_txt, bf, badge_ink);
         title_room = (bx0 - geo.x(hx0) - geo.s(16.0)).max(geo.s(140.0));
     }
     let fitted_title = c.fitted(&v.help_title, help_title_font, title_room);
     c.text(geo.x(hx0), geo.y(hy), &fitted_title, help_title_font, WHITE);
     hy += 26.0;
-    // Fading coral-pink accent underline.
-    c.fade_rect_x(geo.x(hx0), geo.y(hy), geo.x(hx1), geo.y(hy) + geo.s(1.6).max(1.0), PINK, PINK, 0.80, 0.0, false);
+    // Fading coral->peach accent underline.
+    c.fade_rect_x(geo.x(hx0), geo.y(hy), geo.x(hx1), geo.y(hy) + geo.s(1.6).max(1.0), PINK, PEACH, 0.84, 0.0, false);
     hy += 28.0;
 
     // Description paragraph.
@@ -4034,8 +4416,8 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         let end = (start + max_vis).min(v.options.len());
         let opt_box_y1 = (opt_box_y0 + 40.0 + (end - start) as f32 * opt_row_h + 10.0).min(notes_area_top - 14.0);
 
-        c.rounded_rect(geo.x(hx0), geo.y(opt_box_y0), geo.x(hx1), geo.y(opt_box_y1), geo.s(6.0), RECESS_BG, 0.90, true);
-        c.rounded_outline(geo.x(hx0), geo.y(opt_box_y0), geo.x(hx1), geo.y(opt_box_y1), geo.s(6.0), line_t, WHITE, 0.10);
+        c.rounded_rect(geo.x(hx0), geo.y(opt_box_y0), geo.x(hx1), geo.y(opt_box_y1), geo.s(8.0), RECESS_BG, 0.90, true);
+        c.rounded_outline(geo.x(hx0), geo.y(opt_box_y0), geo.x(hx1), geo.y(opt_box_y1), geo.s(8.0), line_t, WHITE, 0.11);
 
         let oh_y = geo.y(opt_box_y0 + 20.0);
         let opt_header = upper(&v.words.options, v.chinese);
@@ -4047,6 +4429,7 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         c.rect(geo.x(hx0 + 14.0), geo.y(opt_box_y0 + 34.0), geo.x(hx1 - 14.0), geo.y(opt_box_y0 + 34.0) + line_t, WHITE, 0.08, false);
 
         let mut oy = opt_box_y0 + 40.0;
+        let opt_r = geo.s(5.5);
         let active_tag_font = (HEAD_FACE, geo.px(13.0), 700);
         for (n, (o, current)) in v.options.iter().enumerate().take(end).skip(start) {
             let r0 = oy + 2.0;
@@ -4054,15 +4437,16 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
             let omid = geo.y((r0 + r1) * 0.5);
             let is_chosen = v.choosing == Some(n);
             let is_hovered = !is_chosen && v.hover == Some(super::keybinds::HitTarget::OptionPick(n));
+            let (ox0, oy0, ox1, oy1) = (geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1));
             if is_chosen {
-                c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), ROW_OPT_CHOOSE, 0.98, true);
-                c.outline(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), line_t, PINK, 0.72);
-                c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx0 + 13.5), geo.y(r1), PINK, 1.0, true);
+                c.rounded_rect(ox0, oy0, ox1, oy1, opt_r, ROW_OPT_CHOOSE, 0.98, true);
+                c.rounded_outline(ox0, oy0, ox1, oy1, opt_r, line_t, PINK, 0.72);
+                c.fill_grad_y_clipped(ox0, oy0, geo.x(hx0 + 13.5), oy1, (ox0, oy0, ox1, oy1, opt_r), PINK, PEACH, 1.0, true);
             } else if is_hovered {
-                c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), ROW_SEL_L, 0.78, true);
-                c.outline(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), line_t, PINK, 0.45);
+                c.rounded_rect(ox0, oy0, ox1, oy1, opt_r, ROW_SEL_L, 0.78, true);
+                c.rounded_outline(ox0, oy0, ox1, oy1, opt_r, line_t, PINK, 0.45);
             } else if *current {
-                c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), ROW_OPT_ACTIVE, 0.92, true);
+                c.rounded_rect(ox0, oy0, ox1, oy1, opt_r, ROW_OPT_ACTIVE, 0.92, true);
             }
             if *current {
                 c.disc(geo.x(hx0 + 26.0), omid, geo.s(4.0), PINK);
@@ -4071,11 +4455,20 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
             }
             let ofont = if *current || is_chosen { help_strong } else { help_font };
             let oink = if is_chosen || *current { WHITE } else { LILAC };
-            let tag_room = if *current { geo.s(76.0) } else { geo.s(18.0) };
+            let tag_room = if *current { geo.s(86.0) } else { geo.s(18.0) };
             let fitted = c.fitted(o, ofont, geo.s(hx1 - hx0 - 52.0) - tag_room);
             c.text(geo.x(hx0 + 42.0), omid, &fitted, ofont, oink);
             if *current {
-                c.text_right(geo.x(hx1 - 22.0), omid, "ACTIVE", active_tag_font, PINK);
+                let aw = c.width("ACTIVE", active_tag_font);
+                let apad = geo.s(8.0);
+                let apw = aw + apad * 2.0;
+                let aph = geo.s(20.0 * ts.min(1.18)).min(geo.s(opt_row_h - 8.0));
+                let ax1 = geo.x(hx1 - 20.0);
+                let ax0 = ax1 - apw;
+                let ay0 = omid - aph * 0.5;
+                c.rounded_rect(ax0, ay0, ax1, ay0 + aph, geo.s(4.5), PILL_BG, 0.96, true);
+                c.rounded_outline(ax0, ay0, ax1, ay0 + aph, geo.s(4.5), line_t, PINK, 0.50);
+                c.text(ax0 + (apw - aw) * 0.5, omid, "ACTIVE", active_tag_font, PEACH);
             }
             hits.push(([hx0 + 10.0, r0, hx1 - 10.0, r1], super::keybinds::HitTarget::OptionPick(n)));
             oy += opt_row_h;
@@ -4084,6 +4477,7 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
 
     // Bottom framed Advisory / Status Callouts inside the Right Card.
     let mut ny = notes_area_top;
+    let cal_r = geo.s(7.0);
     for (kind, lines, h_box) in &laid_notes {
         if ny + h_box > card_y1 - 10.0 {
             break;
@@ -4093,9 +4487,10 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
             NoteKind::Warn => (AMBER, AMBER),
             NoteKind::Info => (LILAC, BODY_TEXT),
         };
-        c.rect(geo.x(hx0), geo.y(ny), geo.x(hx1), geo.y(ny + h_box), CALLOUT_BG, 0.92, true);
-        c.outline(geo.x(hx0), geo.y(ny), geo.x(hx1), geo.y(ny + h_box), line_t, WHITE, 0.08);
-        c.rect(geo.x(hx0), geo.y(ny), geo.x(hx0 + 3.5), geo.y(ny + h_box), bar_col, 0.96, true);
+        let (cx0, cy0, cx1, cy1) = (geo.x(hx0), geo.y(ny), geo.x(hx1), geo.y(ny + h_box));
+        c.rounded_rect(cx0, cy0, cx1, cy1, cal_r, CALLOUT_BG, 0.94, true);
+        c.rounded_outline(cx0, cy0, cx1, cy1, cal_r, line_t, WHITE, 0.11);
+        c.fill_grad_y_clipped(cx0, cy0, geo.x(hx0 + 3.5), cy1, (cx0, cy0, cx1, cy1, cal_r), bar_col, bar_col, 0.96, true);
         let mut ly = ny + 9.0 + note_step * 0.5;
         for l in lines {
             c.text(geo.x(hx0 + note_pad_x), geo.y(ly), l, note_font, text_col);
@@ -4132,13 +4527,14 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
     }
 
     // --------------------------------------------------- 6. Reset Confirmation Modal
+    let mr = geo.s(11.0);
     if v.ask_reset {
         c.rect(0.0, 0.0, w as f32, h as f32, (0x0A, 0x04, 0x10), 0.82, true);
         hits.push(([-1e6, -1e6, 1e6, 1e6], super::keybinds::HitTarget::ModalBackdrop));
         let (mx0, my0, mx1, my1) = (560.0f32, 368.0f32, 1360.0f32, 692.0f32);
-        c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), MODAL_BG, 0.98, true);
-        c.outline(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), line_t, WHITE, 0.20);
-        c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my0 + 4.0), PINK, 1.0, true);
+        let (gx0, gy0, gx1, gy1) = (geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1));
+        c.rounded_rect(gx0 + geo.s(8.0), gy0 + geo.s(10.0), gx1 + geo.s(8.0), gy1 + geo.s(10.0), geo.s(12.0), (5, 1, 10), 0.62, true);
+        c.rounded_rect_grad_y(gx0, gy0, gx1, gy1, mr, MODAL_BG, CARD_BOT, 0.98, true);
 
         let big = (HEAD_FACE, geo.px(36.0), 700);
         let mut yy = my0 + 54.0;
@@ -4147,7 +4543,7 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
             yy += 42.0;
         }
         let div_y = yy + 6.0;
-        c.fade_rect_x(geo.x(mx0 + 36.0), geo.y(div_y), geo.x(mx1 - 36.0), geo.y(div_y) + geo.s(1.6).max(1.0), PINK, PINK, 0.85, 0.0, false);
+        c.fade_rect_x(geo.x(mx0 + 36.0), geo.y(div_y), geo.x(mx1 - 36.0), geo.y(div_y) + geo.s(1.6).max(1.0), PINK, PEACH, 0.85, 0.0, false);
 
         let mut ty = div_y + 34.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(mx1 - mx0 - 72.0)) {
@@ -4156,8 +4552,10 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         }
 
         let mf_top = my1 - 68.0;
-        c.rect(geo.x(mx0 + 1.0), geo.y(mf_top), geo.x(mx1 - 1.0), geo.y(my1 - 1.0), MODAL_FOOT, 0.98, true);
+        c.fill_grad_y_clipped(gx0, geo.y(mf_top), gx1, gy1, (gx0, gy0, gx1, gy1, mr), MODAL_FOOT, MODAL_FOOT, 0.98, true);
         c.rect(geo.x(mx0 + 1.0), geo.y(mf_top), geo.x(mx1 - 1.0), geo.y(mf_top) + line_t, WHITE, 0.14, true);
+        c.rounded_outline(gx0, gy0, gx1, gy1, mr, line_t, WHITE, 0.20);
+        c.fill_top_accent_clipped(gx0, gy0, gx1, gy1, mr, geo.s(3.5).max(2.0), PINK, PEACH, 1.0);
         let mf_mid = geo.y((mf_top + my1) / 2.0);
         let mut mright = geo.x(mx1 - 32.0);
         let no_end = (mright - geo.ox) / geo.k.max(1e-4);
@@ -4176,21 +4574,23 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
         c.rect(0.0, 0.0, w as f32, h as f32, (0x0A, 0x04, 0x10), 0.78, true);
         hits.push(([-1e6, -1e6, 1e6, 1e6], super::keybinds::HitTarget::ModalBackdrop));
         let (mx0, my0, mx1, my1) = (560.0f32, 360.0f32, 1360.0f32, 700.0f32);
-        c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), MODAL_BG, 0.98, true);
-        c.outline(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), line_t, WHITE, 0.22);
-        c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my0 + 4.0), PINK, 1.0, true);
+        let (gx0, gy0, gx1, gy1) = (geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1));
+        c.rounded_rect(gx0 + geo.s(8.0), gy0 + geo.s(10.0), gx1 + geo.s(8.0), gy1 + geo.s(10.0), geo.s(12.0), (5, 1, 10), 0.62, true);
+        c.rounded_rect_grad_y(gx0, gy0, gx1, gy1, mr, MODAL_BG, CARD_BOT, 0.98, true);
+        c.rounded_outline(gx0, gy0, gx1, gy1, mr, line_t, WHITE, 0.22);
+        c.fill_top_accent_clipped(gx0, gy0, gx1, gy1, mr, geo.s(3.5).max(2.0), PINK, PEACH, 1.0);
         c.text(geo.x(600.0), geo.y(420.0), title, (HEAD_FACE, geo.px(34.0), 700), WHITE);
         let button = (HEAD_FACE, geo.px(22.0), 700);
         let wide = c.width(cancel, button);
         let width = (wide + geo.s(36.0)).max(geo.s(190.0));
         let left = geo.x(1320.0) - width;
-        c.rounded_rect(left, geo.y(396.0), geo.x(1320.0), geo.y(444.0), geo.s(5.0), KEYCAP_BG, 0.98, true);
-        c.rounded_outline(left, geo.y(396.0), geo.x(1320.0), geo.y(444.0), geo.s(5.0), line_t, PINK, 0.65);
+        c.rounded_rect(left, geo.y(396.0), geo.x(1320.0), geo.y(444.0), geo.s(6.0), KEYCAP_BG, 0.98, true);
+        c.rounded_outline(left, geo.y(396.0), geo.x(1320.0), geo.y(444.0), geo.s(6.0), line_t, PINK, 0.65);
         c.text(left + (width - wide) / 2.0, geo.y(420.0), cancel, button, WHITE);
         if geo.k > 0.0 {
             hits.push(([((left - geo.ox) / geo.k), 396.0, 1320.0, 444.0], super::keybinds::HitTarget::RebindCancel));
         }
-        c.fade_rect_x(geo.x(600.0), geo.y(460.0), geo.x(1320.0), geo.y(460.0) + geo.s(1.6).max(1.0), PINK, PINK, 0.75, 0.0, false);
+        c.fade_rect_x(geo.x(600.0), geo.y(460.0), geo.x(1320.0), geo.y(460.0) + geo.s(1.6).max(1.0), PINK, PEACH, 0.78, 0.0, false);
 
         let (arrow, count) = what.split_once("   ").unwrap_or(("", what));
         let (huge, big) = ((BODY_FACE, geo.px(110.0), 700), (BODY_FACE, geo.px(54.0), 600));
@@ -4764,5 +5164,26 @@ pub(super) mod tests {
         assert!(st.menu.look.row[0] > 0);
         let (_, _) = handle_pointer_wheel(&mut st, 120, 400, 400, 1920, 1080);
         assert_eq!(st.menu.look.row[0], 0);
+    }
+
+    #[test]
+    fn parse_header_meta_splits_version_and_console() {
+        assert_eq!(
+            parse_header_meta("HURRICANE", "HURRICANE-V72  ·  XBOX SERIES X"),
+            (Some("v72".to_owned()), Some("XBOX SERIES X".to_owned()))
+        );
+        assert_eq!(
+            parse_header_meta("HURRICANE", "HURRICANE-V91-TEST1  ·  XBOX SERIES S"),
+            (Some("v91-test1".to_owned()), Some("XBOX SERIES S".to_owned()))
+        );
+        assert_eq!(
+            parse_header_meta("HURRICANE", "HURRICANE-V91"),
+            (Some("v91".to_owned()), None)
+        );
+        assert_eq!(
+            parse_header_meta("HURRICANE", "XBOX SERIES X"),
+            (None, Some("XBOX SERIES X".to_owned()))
+        );
+        assert_eq!(parse_header_meta("HURRICANE", "dev"), (None, None));
     }
 }

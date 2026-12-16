@@ -384,6 +384,12 @@ extern "system" fn window_proc(
     }
 }
 
+/// Returns the address of the title window wrapper procedure so overlay
+/// guards only wrap subclasses layered above it.
+pub(crate) fn window_proc_addr() -> isize {
+    window_proc as *const () as isize
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {

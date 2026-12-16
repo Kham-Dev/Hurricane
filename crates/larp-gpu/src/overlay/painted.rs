@@ -481,8 +481,7 @@ fn paint_loop(from: Receiver<Job>) {
         }
         match job {
             Job::Small(s) => {
-                let mut canvas = small::paint(&s, s.height);
-                shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+                let canvas = small::paint(&s, s.height);
                 let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_some() && super::perf::size() == super::perf::Size::Small {
@@ -534,32 +533,6 @@ fn paint_loop(from: Receiver<Job>) {
                     super::show_painted_top_right(shows(strip));
                 }
             }
-        }
-    }
-}
-
-/// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
-/// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
-    let colour = super::panels::background();
-    let rows = px.len() / (w as usize * 4).max(1);
-    for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
-        let s = strength(y).clamp(0.0, 1.0);
-        if s <= 0.0 {
-            continue;
-        }
-        let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
-            let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
-            let a = f32::from(p[3]) / 255.0;
-            let under = s * (1.0 - a);
-            for i in 0..3 {
-                let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
-                let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                let at = top + (bottom - top) * fy;
-                p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
-            }
-            p[3] = ((a + under) * 255.0).round() as u8;
         }
     }
 }
@@ -639,10 +612,7 @@ mod tests {
                 gpu_busy: Some(85.0),
                 height: h,
             };
-            let mut canvas = small::paint(&s, h);
-            shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
-            });
+            let canvas = small::paint(&s, h);
             let shown = straight(&canvas.px);
             let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
             let (x0, y0) =

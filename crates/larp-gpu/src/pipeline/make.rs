@@ -2208,19 +2208,73 @@ fn worker_count() -> (usize, usize) {
         && h.is_amd()
     {
         let rdna4 = h.is_amd_rdna4();
-        let cap = if rdna4 { 4 } else { 8 };
-        workers = workers.min(cap);
-        while_held = while_held.min(cap);
+        let strix_halo = h.is_amd_strix_halo();
+        let vram_gib = h.adapter_memory() >> 30;
+        let (next_workers, next_held, cap) =
+            amd_worker_bounds(logical, ram_gib, vram_gib, rdna4, strix_halo, workers, while_held);
+        workers = next_workers;
+        while_held = next_held;
         tracing::info!(
             workers,
             while_held,
             logical,
             rdna4,
-            "host pipeline workers: AMD default capped at {cap} (amdxc64 parallel compiler safety; LARP_PRELOAD_THREADS wins)"
+            strix_halo,
+            uma = h.is_uma(),
+            ram_gib = ?ram_gib,
+            vram_gib,
+            cap,
+            "host pipeline workers: AMD default capped at {cap} (LARP_PRELOAD_THREADS wins)"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Effective `(steady, while_held, cap)` preload worker counts for a native
+/// Windows AMD host when `LARP_PRELOAD_THREADS` is unset.
+///
+/// - RDNA 4 (RX 9000): capped at 4 (`amdxc64` parallel compiler safety).
+/// - Strix Halo (`0x1002:0x1586`, RDNA 3.5 UMA): Windows `amdxc64.dll`
+///   allocates shader-compile working sets in OS-visible RAM + pagefile
+///   (`ram_gib`), not the BIOS-carved VRAM slice (`vram_gib`). Only lift
+///   above `memory_cap(ram_gib)` when OS RAM is at least ~32 GiB (`>= 28`
+///   GiB after hardware reservation) and combined unified memory is 96+ GiB
+///   (cap 24) or 60+ GiB (cap 16). Low-OS-RAM splits (e.g. 16 GiB) stay
+///   bounded by `memory_cap(ram_gib)`.
+/// - Other AMD (RDNA 2/3): capped at 8.
+fn amd_worker_bounds(
+    logical: usize,
+    ram_gib: Option<u64>,
+    vram_gib: u64,
+    rdna4: bool,
+    strix_halo: bool,
+    steady: usize,
+    while_held: usize,
+) -> (usize, usize, usize) {
+    if rdna4 {
+        return (steady.min(4), while_held.min(4), 4);
+    }
+    if !strix_halo {
+        return (steady.min(8), while_held.min(8), 8);
+    }
+    let os_gib = ram_gib.unwrap_or(0);
+    let total_gib = os_gib.saturating_add(vram_gib);
+    let logical_max = logical.max(1);
+    if os_gib >= 28 && total_gib >= 96 {
+        let cap = 24;
+        let halo_held = (logical * 3 / 4).clamp(2, cap).min(logical_max);
+        let halo_steady = (logical / 2).clamp(2, 16).min(logical_max);
+        (steady.max(halo_steady).min(cap), while_held.max(halo_held).min(cap), cap)
+    } else if os_gib >= 28 && total_gib >= 60 {
+        let cap = 16;
+        let halo_held = (logical * 3 / 4).clamp(2, cap).min(logical_max);
+        let halo_steady = (logical / 2).clamp(2, 12).min(logical_max);
+        (steady.max(halo_steady).min(cap), while_held.max(halo_held).min(cap), cap)
+    } else {
+        let cap = memory_cap(ram_gib).min(24);
+        (steady.min(cap), while_held.min(cap), cap)
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -3405,6 +3459,35 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+    }
+
+    #[test]
+    fn amd_worker_bounds_handles_rdna4_rdna3_and_strix_halo_splits() {
+        let eval = |logical: usize, ram_gib: Option<u64>, vram_gib: u64, rdna4: bool, strix_halo: bool| {
+            let steady = default_workers_for(logical, ram_gib);
+            let held = hold_workers_for(logical, ram_gib);
+            amd_worker_bounds(logical, ram_gib, vram_gib, rdna4, strix_halo, steady, held)
+        };
+        // RDNA 4 stays capped at 4 even if strix_halo flag were somehow true.
+        assert_eq!(eval(32, Some(63), 16, true, false), (4, 4, 4));
+        assert_eq!(eval(32, Some(31), 96, true, true), (4, 4, 4));
+        // Discrete RDNA 2/3 stays capped at 8.
+        assert_eq!(eval(32, Some(63), 24, false, false), (8, 8, 8));
+        // Strix Halo 128 GB unified with 96 GB VRAM / 32 GB OS RAM (reported as 31 GiB).
+        assert_eq!(eval(32, Some(31), 96, false, true), (16, 24, 24));
+        // Strix Halo 128 GB unified on BIOS "Auto" VRAM (all ~127 GiB visible to OS).
+        assert_eq!(eval(32, Some(127), 0, false, true), (24, 24, 24));
+        // Strix Halo 64 GB unified with 32 GB VRAM / 32 GB OS RAM on 12C/24T.
+        assert_eq!(eval(24, Some(31), 32, false, true), (12, 16, 16));
+        // Strix Halo 32 GB unified with 16 GB VRAM / 16 GB OS RAM stays OOM-safe at 4.
+        assert_eq!(eval(16, Some(15), 16, false, true), (4, 4, 4));
+        // Strix Halo 128 GB unified with extreme 112 GB VRAM / 16 GB OS RAM stays OOM-safe at 4.
+        assert_eq!(eval(32, Some(15), 112, false, true), (4, 4, 4));
+        // Unknown OS RAM stays conservatively at 8.
+        assert_eq!(eval(32, None, 96, false, true), (8, 8, 8));
+        // Low thread count never exceeds logical CPU count.
+        let (low_steady, low_held, low_cap) = eval(8, Some(31), 96, false, true);
+        assert!(low_steady <= 8 && low_held <= 8 && low_cap == 24);
     }
 
     #[test]

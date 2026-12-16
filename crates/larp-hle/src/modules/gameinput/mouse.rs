@@ -184,6 +184,52 @@ static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static REBIND_MOUSE_HELD: AtomicU32 = AtomicU32::new(0);
+
+/// Suspends external WndProc cursor locks (`truekeys.dll`) when Hurricane needs
+/// a free cursor (F10 menu, rebind capture, controller play, or `F6` manual unlock).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum TkSuspend {
+    Active = 0,
+    MenuLoop = 1,
+    Full = 2,
+}
+
+impl TkSuspend {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::MenuLoop,
+            2 => Self::Full,
+            _ => Self::Active,
+        }
+    }
+}
+
+fn desired_tk_suspend(
+    native: bool,
+    menu_open: bool,
+    rebind_capturing: bool,
+    pad_unlock: bool,
+    manual_unlock: bool,
+) -> TkSuspend {
+    if !native {
+        TkSuspend::Active
+    } else if menu_open || rebind_capturing {
+        TkSuspend::Full
+    } else if pad_unlock || manual_unlock {
+        TkSuspend::MenuLoop
+    } else {
+        TkSuspend::Active
+    }
+}
+
+static TK_SUSPEND_STATE: AtomicU8 = AtomicU8::new(0);
+static OVERLAY_GUARD_INSTALLED: AtomicBool = AtomicBool::new(false);
+static NATIVE_PAD_UNLOCK: AtomicBool = AtomicBool::new(false);
+static NATIVE_MANUAL_UNLOCK: AtomicBool = AtomicBool::new(false);
+static OVERLAY_GUARD_POLL_TICK: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static OVERLAY_GUARD_STACKS: OnceLock<Mutex<HashMap<usize, Vec<isize>>>> = OnceLock::new();
 static LAST_TOGGLE_SEAT: AtomicU8 = AtomicU8::new(0);
 static TOGGLE_PREV: AtomicU64 = AtomicU64::new(0);
 static TOGGLE_LATCHED: AtomicU64 = AtomicU64::new(0);
@@ -3121,15 +3167,22 @@ pub(super) fn release_capture() {
     FOCUS_RELEASED.store(false, Ordering::Relaxed);
     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
     let was_captured = CAPTURED.load(Ordering::Relaxed);
-    if was_captured {
-        PAD_RELEASED.store(true, Ordering::Relaxed);
+    let native_unlocked = if native_controls() && controls_mode() != ControlsMode::Native {
+        !NATIVE_PAD_UNLOCK.swap(true, Ordering::Relaxed)
+    } else {
+        false
+    };
+    if was_captured || native_unlocked {
+        if was_captured {
+            PAD_RELEASED.store(true, Ordering::Relaxed);
+        }
         PAD_RELEASE_POS.store(0, Ordering::Relaxed);
     }
     let newly_hidden = !PAD_HIDES_CURSOR.swap(true, Ordering::Relaxed);
     #[cfg(windows)]
     if was_captured {
         set_capture(std::ptr::null_mut(), false);
-    } else if newly_hidden {
+    } else if newly_hidden || native_unlocked {
         let hwnd = raw_input_hwnd();
         if hwnd != 0 {
             os_post_cursor_sync(hwnd);
@@ -3487,7 +3540,7 @@ fn os_ensure_visible_cursor(hand: bool) {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
         THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(0));
         unsafe {
-            for _ in 0..32 {
+            for _ in 0..64 {
                 let count = wm::ShowCursor(1);
                 if count >= 0 {
                     if count > 0 {
@@ -3565,6 +3618,365 @@ fn os_post_cursor_sync(hwnd: usize) {
     unsafe {
         let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_NULL, 0, 0);
     }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static IN_SYNTHETIC_TK_MSG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OVERLAY_IN_FLIGHT: std::cell::RefCell<Vec<(usize, u32, usize, isize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(windows, not(test)))]
+struct SynthGuard(bool);
+
+#[cfg(all(windows, not(test)))]
+impl SynthGuard {
+    fn enter() -> Self {
+        let prev = IN_SYNTHETIC_TK_MSG.with(|cell| {
+            let p = cell.get();
+            cell.set(true);
+            p
+        });
+        Self(prev)
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+impl Drop for SynthGuard {
+    fn drop(&mut self) {
+        IN_SYNTHETIC_TK_MSG.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+struct InFlightGuard;
+
+#[cfg(all(windows, not(test)))]
+impl InFlightGuard {
+    fn push(entry: (usize, u32, usize, isize, usize)) -> Self {
+        OVERLAY_IN_FLIGHT.with(|cell| cell.borrow_mut().push(entry));
+        Self
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        OVERLAY_IN_FLIGHT.with(|cell| {
+            let _ = cell.borrow_mut().pop();
+        });
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn overlay_stacks() -> &'static Mutex<HashMap<usize, Vec<isize>>> {
+    OVERLAY_GUARD_STACKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(windows)]
+fn ensure_overlay_guard(hwnd: windows_sys::Win32::Foundation::HWND) {
+    #[cfg(test)]
+    {
+        let _ = hwnd;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        if hwnd.is_null() || !native_controls() {
+            return;
+        }
+        let ours = overlay_guard_proc as *const () as isize;
+        let presenter_base = larp_gpu::presenter_window_proc_addr();
+        let hle_base = crate::modules::lifecycle::window_proc_addr();
+        // SAFETY: `hwnd` is a live window handle on this UI thread; we only read its
+        // current `GWLP_WNDPROC` slot and layer `overlay_guard_proc` above external hooks.
+        let current = unsafe { wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC) };
+        if current == 0 || current == ours || current == presenter_base || current == hle_base {
+            return;
+        }
+
+        let key = hwnd as usize;
+        let depth = {
+            let mut stacks = overlay_stacks().lock().unwrap_or_else(|e| e.into_inner());
+            let stack = stacks.entry(key).or_default();
+            if stack.contains(&current) {
+                return;
+            }
+            stack.push(current);
+            // SAFETY: setting `GWLP_WNDPROC` to our valid `extern "system"` callback `ours`.
+            let replaced = unsafe {
+                SetLastError(0);
+                wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours)
+            };
+            if replaced == 0 && unsafe { GetLastError() } != 0 {
+                let err = std::io::Error::last_os_error();
+                stack.pop();
+                tracing::warn!(
+                    hwnd = format_args!("{key:#x}"),
+                    error = %err,
+                    "mouse: failed to install overlay WndProc guard above external subclass"
+                );
+                return;
+            }
+            if replaced != 0 && replaced != current && replaced != ours {
+                if let Some(last) = stack.last_mut() {
+                    *last = replaced;
+                }
+            }
+            stack.len()
+        };
+        OVERLAY_GUARD_INSTALLED.store(true, Ordering::Release);
+        static GUARD_HB: AtomicBool = AtomicBool::new(false);
+        if !GUARD_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                hwnd = format_args!("{key:#x}"),
+                depth,
+                "mouse: installed overlay WndProc guard above external subclass (first)"
+            );
+        }
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn forward_overlay_chain(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    start_idx: Option<usize>,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let key = hwnd as usize;
+    let in_synth = IN_SYNTHETIC_TK_MSG.with(std::cell::Cell::get);
+    let stack = {
+        let stacks = overlay_stacks().lock().unwrap_or_else(|e| e.into_inner());
+        stacks.get(&key).cloned().unwrap_or_default()
+    };
+    if stack.is_empty() {
+        // SAFETY: valid WndProc arguments passed through by OS.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let idx = match start_idx {
+        Some(i) if i < stack.len() => i,
+        Some(_) => stack.len() - 1,
+        None => {
+            let reentered = OVERLAY_IN_FLIGHT.with(|cell| {
+                cell.borrow()
+                    .last()
+                    .copied()
+                    .filter(|&(h, m, w, l, _)| h == key && m == message && w == wparam && l == lparam)
+                    .map(|(_, _, _, _, prev_idx)| prev_idx)
+            });
+            match reentered {
+                Some(0) => {
+                    // SAFETY: bottom of stack reached without a non-self target.
+                    return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+                }
+                Some(prev_idx) => prev_idx - 1,
+                None => stack.len() - 1,
+            }
+        }
+    };
+    let target = stack[idx];
+    let is_top = idx == stack.len() - 1;
+    let res = {
+        let _guard = InFlightGuard::push((key, message, wparam, lparam, idx));
+        // SAFETY: `target` is a previous `GWLP_WNDPROC` token captured by `ensure_overlay_guard`.
+        unsafe {
+            let proc = std::mem::transmute::<isize, wm::WNDPROC>(target);
+            wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+        }
+    };
+    if message == wm::WM_NCDESTROY && is_top && !in_synth {
+        overlay_stacks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        TK_SUSPEND_STATE.store(TkSuspend::Active as u8, Ordering::Release);
+    }
+    res
+}
+
+#[cfg(windows)]
+fn sync_truekeys_suspend(hwnd: windows_sys::Win32::Foundation::HWND, desired: TkSuspend) {
+    #[cfg(test)]
+    {
+        let _ = hwnd;
+        let prev = TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire));
+        if prev == desired {
+            return;
+        }
+        TK_SUSPEND_STATE.store(desired as u8, Ordering::Release);
+        if desired != TkSuspend::Active {
+            os_unclip();
+        }
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        if hwnd.is_null() || !OVERLAY_GUARD_INSTALLED.load(Ordering::Acquire) {
+            return;
+        }
+        let prev = TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire));
+        if prev == desired {
+            return;
+        }
+        let top = {
+            let stacks = overlay_stacks().lock().unwrap_or_else(|e| e.into_inner());
+            stacks.get(&(hwnd as usize)).and_then(|s| s.len().checked_sub(1))
+        };
+        let Some(top) = top else { return };
+        TK_SUSPEND_STATE.store(desired as u8, Ordering::Release);
+        {
+            let _synth = SynthGuard::enter();
+            match (prev, desired) {
+                (TkSuspend::Active, TkSuspend::MenuLoop) => {
+                    let _ = forward_overlay_chain(hwnd, wm::WM_ENTERMENULOOP, 0, 0, Some(top));
+                }
+                (TkSuspend::Active, TkSuspend::Full) => {
+                    let _ = forward_overlay_chain(hwnd, wm::WM_ENTERMENULOOP, 0, 0, Some(top));
+                    let _ = forward_overlay_chain(hwnd, wm::WM_KILLFOCUS, 0, 0, Some(top));
+                }
+                (TkSuspend::MenuLoop, TkSuspend::Full) => {
+                    let _ = forward_overlay_chain(hwnd, wm::WM_KILLFOCUS, 0, 0, Some(top));
+                }
+                (TkSuspend::Full, TkSuspend::MenuLoop) => {
+                    if os_is_foreground(hwnd as usize) {
+                        let _ = forward_overlay_chain(hwnd, wm::WM_SETFOCUS, 0, 0, Some(top));
+                    }
+                }
+                (TkSuspend::Full, TkSuspend::Active) => {
+                    if os_is_foreground(hwnd as usize) {
+                        let _ = forward_overlay_chain(hwnd, wm::WM_SETFOCUS, 0, 0, Some(top));
+                    }
+                    let _ = forward_overlay_chain(hwnd, wm::WM_EXITMENULOOP, 0, 0, Some(top));
+                }
+                (TkSuspend::MenuLoop, TkSuspend::Active) => {
+                    let _ = forward_overlay_chain(hwnd, wm::WM_EXITMENULOOP, 0, 0, Some(top));
+                }
+                _ => {}
+            }
+        }
+        if desired != TkSuspend::Active {
+            os_unclip();
+            static SUSPEND_HB: AtomicBool = AtomicBool::new(false);
+            if !SUSPEND_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    state = ?desired,
+                    "mouse: suspended external WndProc cursor lock (first)"
+                );
+            }
+        } else {
+            static RESUME_HB: AtomicBool = AtomicBool::new(false);
+            if !RESUME_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!("mouse: resumed external WndProc cursor lock (first)");
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+extern "system" fn overlay_guard_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    if IN_SYNTHETIC_TK_MSG.with(std::cell::Cell::get) {
+        return forward_overlay_chain(hwnd, message, wparam, lparam, None);
+    }
+    let key = hwnd as usize;
+    let is_fresh_entry = OVERLAY_IN_FLIGHT.with(|cell| {
+        cell.borrow()
+            .last()
+            .copied()
+            .is_none_or(|(h, m, w, l, _)| !(h == key && m == message && w == wparam && l == lparam))
+    });
+    if !is_fresh_entry {
+        return forward_overlay_chain(hwnd, message, wparam, lparam, None);
+    }
+
+    let menu_open = crate::settings::is_open();
+    let rebind = REBIND_CAPTURING.load(Ordering::Relaxed);
+    let desired = desired_tk_suspend(
+        native_controls(),
+        menu_open,
+        rebind,
+        NATIVE_PAD_UNLOCK.load(Ordering::Relaxed),
+        NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed),
+    );
+    if !(message == wm::WM_INPUT && TK_SUSPEND_STATE.load(Ordering::Acquire) == desired as u8) {
+        sync_truekeys_suspend(hwnd, desired);
+    }
+
+    let cur_state = TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire));
+    if menu_open {
+        match message {
+            wm::WM_SETCURSOR => {
+                if handle_window_message(hwnd, message, wparam, lparam)
+                    || (lparam as u16) == wm::HTCLIENT as u16
+                {
+                    return 1;
+                }
+                // SAFETY: non-client cursor message with valid window handle.
+                return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            wm::WM_MOUSEACTIVATE => {
+                return wm::MA_ACTIVATE as isize;
+            }
+            wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONDBLCLK
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_XBUTTONUP
+            | wm::WM_MOUSEWHEEL => {
+                let _ = handle_window_message(hwnd, message, wparam, lparam);
+                return 0;
+            }
+            wm::WM_INPUT => {
+                // SAFETY: default raw input cleanup without forwarding to external camera hooks.
+                return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            wm::WM_SETFOCUS | wm::WM_KILLFOCUS => {
+                let _ = handle_window_message(hwnd, message, wparam, lparam);
+                return 0;
+            }
+            _ => {}
+        }
+    } else if cur_state != TkSuspend::Active {
+        match message {
+            wm::WM_MOUSEACTIVATE => {
+                return wm::MA_ACTIVATE as isize;
+            }
+            wm::WM_SETCURSOR if (lparam as u16) == wm::HTCLIENT as u16 => {
+                if !handle_window_message(hwnd, message, wparam, lparam) {
+                    os_ensure_visible_cursor(false);
+                }
+                return 1;
+            }
+            wm::WM_SETFOCUS | wm::WM_KILLFOCUS if cur_state == TkSuspend::Full => {
+                let _ = handle_window_message(hwnd, message, wparam, lparam);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+
+    forward_overlay_chain(hwnd, message, wparam, lparam, None)
 }
 
 #[cfg(windows)]
@@ -3980,8 +4392,14 @@ pub(super) fn retake_after_release() {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+        let tk_needs_suspend = native_controls()
+            && (cfg!(test) || OVERLAY_GUARD_INSTALLED.load(Ordering::Acquire))
+            && TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Relaxed)) != TkSuspend::Full;
         if (is_captured()
-            || ((PAD_HIDES_CURSOR.load(Ordering::Relaxed) || MAP_RELEASED.load(Ordering::Relaxed))
+            || tk_needs_suspend
+            || ((PAD_HIDES_CURSOR.load(Ordering::Relaxed)
+                || MAP_RELEASED.load(Ordering::Relaxed)
+                || native_controls())
                 && !MENU_CURSOR_SYNCED.load(Ordering::Relaxed)
                 && menu_wants_visible_cursor()))
             && os_is_foreground(hwnd)
@@ -3992,9 +4410,21 @@ pub(super) fn retake_after_release() {
     } else if was_open {
         MENU_MOUSE_MOVED.store(false, Ordering::Relaxed);
         let had_synced = MENU_CURSOR_SYNCED.swap(false, Ordering::Relaxed);
-        if had_synced && PAD_HIDES_CURSOR.load(Ordering::Relaxed) && os_is_foreground(hwnd) {
+        let tk_full = native_controls()
+            && TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Relaxed)) == TkSuspend::Full;
+        if ((had_synced && PAD_HIDES_CURSOR.load(Ordering::Relaxed)) || tk_full)
+            && os_is_foreground(hwnd)
+        {
             os_post_cursor_sync(hwnd);
         }
+    }
+    #[cfg(not(test))]
+    if native_controls()
+        && !OVERLAY_GUARD_INSTALLED.load(Ordering::Acquire)
+        && (OVERLAY_GUARD_POLL_TICK.fetch_add(1, Ordering::Relaxed) & 31) == 0
+        && os_is_foreground(hwnd)
+    {
+        os_post_cursor_sync(hwnd);
     }
     if !mnk_enabled() || PAD_HIDES_CURSOR.load(Ordering::Relaxed) {
         return;
@@ -4201,6 +4631,24 @@ pub fn handle_window_message(
 
     reconcile_thread_cursor();
 
+    if IN_SYNTHETIC_TK_MSG.with(std::cell::Cell::get) {
+        return true;
+    }
+    if native_controls()
+        && !hwnd.is_null()
+        && !(message == wm::WM_INPUT && OVERLAY_GUARD_INSTALLED.load(Ordering::Acquire))
+    {
+        ensure_overlay_guard(hwnd);
+        let desired = desired_tk_suspend(
+            true,
+            crate::settings::is_open(),
+            REBIND_CAPTURING.load(Ordering::Relaxed),
+            NATIVE_PAD_UNLOCK.load(Ordering::Relaxed),
+            NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed),
+        );
+        sync_truekeys_suspend(hwnd, desired);
+    }
+
     let target = hwnd as usize;
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
         clear_raw_input_hwnd(target)
@@ -4330,6 +4778,9 @@ pub fn handle_window_message(
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
         && !PAD_HIDES_CURSOR.load(Ordering::Relaxed)
+        && !(native_controls()
+            && (NATIVE_PAD_UNLOCK.load(Ordering::Relaxed)
+                || NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed)))
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
@@ -4339,6 +4790,23 @@ pub fn handle_window_message(
         PAD_RELEASED.store(false, Ordering::Relaxed);
         PAD_RELEASE_POS.store(0, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+    } else if native_controls()
+        && NATIVE_PAD_UNLOCK.load(Ordering::Relaxed)
+        && message == wm::WM_MOUSEMOVE
+        && !menu_open
+        && !owns_capture(target)
+        && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+    {
+        let mx = (lparam as u32 & 0xFFFF) as i16 as i32;
+        let my = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+        let prev = PAD_RELEASE_POS.load(Ordering::Relaxed);
+        let (moved, next) = pad_recapture_moved(prev, mx, my);
+        if next != prev {
+            PAD_RELEASE_POS.store(next, Ordering::Relaxed);
+        }
+        if moved && PAD_HIDES_CURSOR.swap(false, Ordering::Relaxed) {
+            os_ensure_visible_cursor(false);
+        }
     } else if PAD_RELEASED.load(Ordering::Relaxed)
         && message == wm::WM_MOUSEMOVE
         && !menu_open
@@ -4509,6 +4977,12 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
+                if native_controls()
+                    && (NATIVE_PAD_UNLOCK.load(Ordering::Relaxed)
+                        || NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed))
+                {
+                    return false;
+                }
                 super::yield_pad_to_mnk();
                 if super::maps_keys() && set_capture(hwnd, true) {
                     PAD_RELEASED.store(false, Ordering::Relaxed);
@@ -4532,6 +5006,12 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) && PAD_HIDES_CURSOR.load(Ordering::Relaxed) {
+                if native_controls()
+                    && (NATIVE_PAD_UNLOCK.load(Ordering::Relaxed)
+                        || NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed))
+                {
+                    return false;
+                }
                 super::yield_pad_to_mnk();
                 if super::maps_keys() && set_capture(hwnd, true) {
                     PAD_RELEASED.store(false, Ordering::Relaxed);
@@ -4655,6 +5135,42 @@ pub fn handle_window_message(
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (Ctrl+F5)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
+                    if native_controls() {
+                        if NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed)
+                            || NATIVE_PAD_UNLOCK.load(Ordering::Relaxed)
+                        {
+                            NATIVE_MANUAL_UNLOCK.store(false, Ordering::Relaxed);
+                            NATIVE_PAD_UNLOCK.store(false, Ordering::Relaxed);
+                            PAD_RELEASED.store(false, Ordering::Relaxed);
+                            PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
+                            PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+                            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+                            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                            sync_truekeys_suspend(hwnd, TkSuspend::Active);
+                            static F6_RELOCK_HB: AtomicBool = AtomicBool::new(false);
+                            if !F6_RELOCK_HB.swap(true, Ordering::Relaxed) {
+                                tracing::info!("mouse: native controls cursor lock resumed (F6)");
+                            }
+                        } else {
+                            NATIVE_MANUAL_UNLOCK.store(true, Ordering::Relaxed);
+                            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+                            PAD_RELEASED.store(false, Ordering::Relaxed);
+                            PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+                            PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
+                            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                            if owns_capture(target) {
+                                set_capture(hwnd, false);
+                            }
+                            sync_truekeys_suspend(hwnd, TkSuspend::MenuLoop);
+                            os_unclip();
+                            os_ensure_visible_cursor(false);
+                            static F6_UNLOCK_HB: AtomicBool = AtomicBool::new(false);
+                            if !F6_UNLOCK_HB.swap(true, Ordering::Relaxed) {
+                                tracing::info!("mouse: native controls cursor unlocked for overlays/trainers (F6)");
+                            }
+                        }
+                        return true;
+                    }
                     if is_captured() {
                         if owns_capture(target) {
                             FOCUS_RELEASED.store(false, Ordering::Relaxed);
@@ -4671,6 +5187,21 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                } else if native_controls()
+                    && NATIVE_PAD_UNLOCK.load(Ordering::Relaxed)
+                    && !NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed)
+                    && matches!(wparam, 0x57 | 0x41 | 0x53 | 0x44)
+                {
+                    super::yield_pad_to_mnk();
+                    if super::maps_keys() {
+                        NATIVE_PAD_UNLOCK.store(false, Ordering::Relaxed);
+                        PAD_RELEASED.store(false, Ordering::Relaxed);
+                        PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
+                        PAD_RELEASE_POS.store(0, Ordering::Relaxed);
+                        sync_truekeys_suspend(hwnd, TkSuspend::Active);
+                        super::note_input(super::LastInput::KeyboardMouse);
+                    }
+                    return false;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
@@ -7408,6 +7939,11 @@ mod tests {
         toggle_prev: u64,
         toggle_latched: u64,
         last_toggle_seat: u8,
+        native_runtime_active: bool,
+        overlay_guard_installed: bool,
+        native_pad_unlock: bool,
+        native_manual_unlock: bool,
+        tk_suspend_state: u8,
     }
 
     #[cfg(windows)]
@@ -7451,7 +7987,17 @@ mod tests {
                 toggle_prev: TOGGLE_PREV.load(Ordering::Relaxed),
                 toggle_latched: TOGGLE_LATCHED.load(Ordering::Relaxed),
                 last_toggle_seat: LAST_TOGGLE_SEAT.load(Ordering::Relaxed),
+                native_runtime_active: NATIVE_RUNTIME_ACTIVE.load(Ordering::Acquire),
+                overlay_guard_installed: OVERLAY_GUARD_INSTALLED.load(Ordering::Acquire),
+                native_pad_unlock: NATIVE_PAD_UNLOCK.load(Ordering::Relaxed),
+                native_manual_unlock: NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed),
+                tk_suspend_state: TK_SUSPEND_STATE.load(Ordering::Acquire),
             };
+            NATIVE_RUNTIME_ACTIVE.store(false, Ordering::Release);
+            OVERLAY_GUARD_INSTALLED.store(false, Ordering::Release);
+            NATIVE_PAD_UNLOCK.store(false, Ordering::Relaxed);
+            NATIVE_MANUAL_UNLOCK.store(false, Ordering::Relaxed);
+            TK_SUSPEND_STATE.store(TkSuspend::Active as u8, Ordering::Release);
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             REBIND_MOUSE_HELD.store(0, Ordering::Relaxed);
@@ -7530,6 +8076,11 @@ mod tests {
             TOGGLE_PREV.store(self.toggle_prev, Ordering::Relaxed);
             TOGGLE_LATCHED.store(self.toggle_latched, Ordering::Relaxed);
             LAST_TOGGLE_SEAT.store(self.last_toggle_seat, Ordering::Relaxed);
+            NATIVE_RUNTIME_ACTIVE.store(self.native_runtime_active, Ordering::Release);
+            OVERLAY_GUARD_INSTALLED.store(self.overlay_guard_installed, Ordering::Release);
+            NATIVE_PAD_UNLOCK.store(self.native_pad_unlock, Ordering::Relaxed);
+            NATIVE_MANUAL_UNLOCK.store(self.native_manual_unlock, Ordering::Relaxed);
+            TK_SUSPEND_STATE.store(self.tk_suspend_state, Ordering::Release);
         }
     }
 
@@ -9183,5 +9734,127 @@ mod tests {
         assert!(!vk_overridden_while_driving(&classic, Seat::Driver, false, 0x11));
         assert!(vk_overridden_while_driving(&classic, Seat::Driver, false, 0x20));
         assert!(vk_overridden_while_driving(&classic, Seat::BikeDriver, false, 0x11));
+    }
+
+    #[test]
+    fn desired_tk_suspend_prioritizes_overlay_over_trainer_unlock() {
+        assert_eq!(desired_tk_suspend(false, true, true, true, true), TkSuspend::Active);
+        assert_eq!(desired_tk_suspend(true, false, false, false, false), TkSuspend::Active);
+        assert_eq!(desired_tk_suspend(true, false, false, true, false), TkSuspend::MenuLoop);
+        assert_eq!(desired_tk_suspend(true, false, false, false, true), TkSuspend::MenuLoop);
+        assert_eq!(desired_tk_suspend(true, true, false, false, false), TkSuspend::Full);
+        assert_eq!(desired_tk_suspend(true, false, true, false, false), TkSuspend::Full);
+        assert_eq!(desired_tk_suspend(true, true, false, true, true), TkSuspend::Full);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_controls_f10_f6_and_controller_unlock_suspend_external_lock() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x7301;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = TEST_RAW;
+        MockOsGuard::set_foreground(TEST_RAW);
+        set_native_controls_active(true);
+
+        // 1. Controller input releases native lock even when `CAPTURED == false`.
+        release_capture();
+        assert!(NATIVE_PAD_UNLOCK.load(Ordering::Relaxed));
+        assert!(PAD_HIDES_CURSOR.load(Ordering::Relaxed));
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert_eq!(
+            TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire)),
+            TkSuspend::MenuLoop
+        );
+
+        // Moving the mouse while playing on controller reveals the cursor for trainers
+        // without stealing capture back or clearing NATIVE_PAD_UNLOCK.
+        let _ = MockOsGuard::take_ensure_visible_cursor_calls();
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0x0010_0010));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0x0040_0040));
+        assert!(!PAD_HIDES_CURSOR.load(Ordering::Relaxed));
+        assert!(NATIVE_PAD_UNLOCK.load(Ordering::Relaxed));
+        assert!(!CAPTURED.load(Ordering::Relaxed));
+        assert_eq!(MockOsGuard::take_ensure_visible_cursor_calls(), 1);
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!CAPTURED.load(Ordering::Relaxed));
+
+        // 2. Pressing F6 clears the unlock back to Active, then pressing F6 again sets manual unlock.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!NATIVE_PAD_UNLOCK.load(Ordering::Relaxed));
+        assert!(!NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed));
+        assert_eq!(
+            TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire)),
+            TkSuspend::Active
+        );
+
+        let _ = MockOsGuard::take_ops();
+        let _ = MockOsGuard::take_ensure_visible_cursor_calls();
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(NATIVE_MANUAL_UNLOCK.load(Ordering::Relaxed));
+        assert_eq!(
+            TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire)),
+            TkSuspend::MenuLoop
+        );
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::Unclip));
+        assert_eq!(MockOsGuard::take_ensure_visible_cursor_calls(), 1);
+
+        // Toggle F6 off before checking F10 open/close sync.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert_eq!(
+            TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire)),
+            TkSuspend::Active
+        );
+
+        // 3. Opening and closing F10 with CAPTURED == false nudges WM_NULL and transitions Full <-> Active.
+        crate::settings::set_menu_open_for_test(true);
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert_eq!(
+            TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire)),
+            TkSuspend::Full
+        );
+        assert!(MENU_CURSOR_SYNCED.load(Ordering::Relaxed));
+
+        // Second poll while F10 stays open does not spam redundant WM_NULL nudges.
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert!(!MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+
+        crate::settings::set_menu_open_for_test(false);
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert_eq!(
+            TkSuspend::from_u8(TK_SUSPEND_STATE.load(Ordering::Acquire)),
+            TkSuspend::Active
+        );
+
+        // 4. Synthetic WM_KILLFOCUS while IN_SYNTHETIC_TK_MSG is set is swallowed cleanly without clearing capture.
+        CAPTURED.store(true, Ordering::Relaxed);
+        CAPTURE_HWND.store(TEST_RAW, Ordering::Relaxed);
+        PAD_RELEASED.store(true, Ordering::Relaxed);
+        let swallowed = IN_SYNTHETIC_TK_MSG.with(|cell| {
+            let prev = cell.get();
+            cell.set(true);
+            let handled = handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0);
+            cell.set(prev);
+            handled
+        });
+        assert!(swallowed);
+        assert!(CAPTURED.load(Ordering::Relaxed));
+        assert!(PAD_RELEASED.load(Ordering::Relaxed));
     }
 }

@@ -30,7 +30,9 @@ impl GpuVendor {
 pub struct HardwareInfo {
     pub gpu_name: String,
     pub vendor: GpuVendor,
+    pub device_id: u32,
     pub vram_mb: u64,
+    pub shared_vram_mb: u64,
     pub cpu_threads: u32,
     pub ram_gb: u32,
     pub commit_gb: u32,
@@ -51,10 +53,28 @@ impl HardwareInfo {
         self.commit_gb >= 48
     }
 
+    /// Whether the GPU is an AMD Strix Halo APU iGPU (PCI `0x1002:0x1586`, RDNA 3.5:
+    /// Radeon 8065S / 8060S / 8050S / 8040S Graphics).
+    pub fn is_amd_strix_halo(&self) -> bool {
+        if self.vendor != GpuVendor::Amd {
+            return false;
+        }
+        if self.device_id == 0x1586 {
+            return true;
+        }
+        let n = self.gpu_name.to_ascii_lowercase();
+        n.contains("8065s") || n.contains("8060s") || n.contains("8050s") || n.contains("8040s")
+    }
+
     pub fn recommended_profile(&self) -> RigTier {
-        if self.vram_mb >= 18_000 {
+        let effective_vram_mb = if self.is_amd_strix_halo() {
+            self.vram_mb.max(self.shared_vram_mb)
+        } else {
+            self.vram_mb
+        };
+        if effective_vram_mb >= 18_000 {
             RigTier::Enthusiast
-        } else if self.vram_mb >= 11_000 {
+        } else if effective_vram_mb >= 11_000 {
             RigTier::Balanced
         } else {
             RigTier::LowVram
@@ -63,6 +83,29 @@ impl HardwareInfo {
 
     pub fn summary_chip(&self) -> String {
         let short_gpu = shorten_gpu(&self.gpu_name);
+        if self.is_amd_strix_halo() {
+            let vram_gb = self.vram_gb().round() as u32;
+            if self.vram_mb < 2_048 {
+                return format!(
+                    "{}  ·  UMA  ·  {}x{}  ·  {}T  ·  {} GB Unified",
+                    short_gpu,
+                    self.monitor_w,
+                    self.monitor_h,
+                    self.cpu_threads,
+                    self.ram_gb.saturating_add(vram_gb)
+                );
+            }
+            return format!(
+                "{}  ·  {} GB VRAM  ·  {}x{}  ·  {}T  ·  {} GB RAM ({} GB UMA)",
+                short_gpu,
+                vram_gb,
+                self.monitor_w,
+                self.monitor_h,
+                self.cpu_threads,
+                self.ram_gb,
+                vram_gb.saturating_add(self.ram_gb)
+            );
+        }
         format!(
             "{}  ·  {:.0} GB  ·  {}x{}  ·  {}T  ·  {} GB RAM",
             short_gpu,
@@ -77,10 +120,10 @@ impl HardwareInfo {
 
 fn shorten_gpu(name: &str) -> String {
     let s = name
+        .replace("(TM)", "")
         .replace("NVIDIA GeForce ", "")
         .replace("AMD Radeon ", "")
         .replace("Intel(R) ", "")
-        .replace("(TM)", "")
         .trim()
         .to_owned();
     if s.chars().count() > 26 {
@@ -103,7 +146,7 @@ pub enum RigTier {
 impl RigTier {
     pub fn name(self) -> &'static str {
         match self {
-            RigTier::Enthusiast => "Enthusiast (20–24 GB)",
+            RigTier::Enthusiast => "Enthusiast (20+ GB)",
             RigTier::Balanced => "Balanced (12–16 GB)",
             RigTier::LowVram => "Low-VRAM (8–10 GB)",
         }
@@ -184,7 +227,7 @@ pub fn compute_tuning(tier: RigTier, hw: &HardwareInfo) -> TuningPlan {
     let w32_barrier_opt = matches!(hw.vendor, GpuVendor::Nvidia | GpuVendor::Amd);
     match tier {
         RigTier::Enthusiast => TuningPlan {
-            kept_mips_mb: 1536,
+            kept_mips_mb: if hw.vram_mb >= 48_000 { 4096 } else { 1536 },
             defer_threads,
             dstorage_staging_mb: 128,
             descriptor_stripes: 2,
@@ -238,9 +281,20 @@ impl HeapStatus {
 pub fn detect_hardware() -> HardwareInfo {
     let cpu_threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(8);
     let (ram_gb, commit_gb) = query_memory_gb();
-    let (gpu_name, vendor, vram_mb) = query_dxgi_gpu();
+    let (gpu_name, vendor, device_id, vram_mb, shared_vram_mb) = query_dxgi_gpu();
     let (monitor_w, monitor_h) = query_monitor_size();
-    HardwareInfo { gpu_name, vendor, vram_mb, cpu_threads, ram_gb, commit_gb, monitor_w, monitor_h }
+    HardwareInfo {
+        gpu_name,
+        vendor,
+        device_id,
+        vram_mb,
+        shared_vram_mb,
+        cpu_threads,
+        ram_gb,
+        commit_gb,
+        monitor_w,
+        monitor_h,
+    }
 }
 
 fn query_monitor_size() -> (u32, u32) {
@@ -279,14 +333,14 @@ fn query_memory_gb() -> (u32, u32) {
     }
 }
 
-fn query_dxgi_gpu() -> (String, GpuVendor, u64) {
+fn query_dxgi_gpu() -> (String, GpuVendor, u32, u64, u64) {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
     // SAFETY: standard read-only DXGI adapter enumeration.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return ("Unknown GPU".to_owned(), GpuVendor::Other, 8192);
+            return ("Unknown GPU".to_owned(), GpuVendor::Other, 0, 8192, 0);
         };
-        let mut best: Option<(String, GpuVendor, u64)> = None;
+        let mut best: Option<(String, GpuVendor, u32, u64, u64)> = None;
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             idx += 1;
@@ -305,15 +359,16 @@ fn query_dxgi_gpu() -> (String, GpuVendor, u64) {
                 _ => GpuVendor::Other,
             };
             let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+            let shared_vram_mb = (desc.SharedSystemMemory as u64) / (1024 * 1024);
             let replace = match &best {
                 None => true,
-                Some((_, _, prev_mb)) => vram_mb > *prev_mb,
+                Some((_, _, _, prev_mb, _)) => vram_mb > *prev_mb,
             };
             if replace {
-                best = Some((name, vendor, vram_mb));
+                best = Some((name, vendor, desc.DeviceId, vram_mb, shared_vram_mb));
             }
         }
-        best.unwrap_or_else(|| ("Unknown GPU".to_owned(), GpuVendor::Other, 8192))
+        best.unwrap_or_else(|| ("Unknown GPU".to_owned(), GpuVendor::Other, 0, 8192, 0))
     }
 }
 
@@ -375,7 +430,9 @@ mod tests {
         let hw24 = HardwareInfo {
             gpu_name: "NVIDIA GeForce RTX 4090".into(),
             vendor: GpuVendor::Nvidia,
+            device_id: 0,
             vram_mb: 24_564,
+            shared_vram_mb: 0,
             cpu_threads: 20,
             ram_gb: 64,
             commit_gb: 96,
@@ -390,7 +447,9 @@ mod tests {
         let hw16 = HardwareInfo {
             gpu_name: "AMD Radeon RX 9060 XT".into(),
             vendor: GpuVendor::Amd,
+            device_id: 0,
             vram_mb: 16_191,
+            shared_vram_mb: 0,
             cpu_threads: 16,
             ram_gb: 32,
             commit_gb: 64,
@@ -404,7 +463,9 @@ mod tests {
         let hw8 = HardwareInfo {
             gpu_name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
             vendor: GpuVendor::Nvidia,
+            device_id: 0,
             vram_mb: 8_188,
+            shared_vram_mb: 0,
             cpu_threads: 12,
             ram_gb: 16,
             commit_gb: 32,
@@ -417,6 +478,55 @@ mod tests {
         let plan8 = compute_tuning(RigTier::LowVram, &hw8);
         assert_eq!(plan8.kept_mips_mb, 256);
         assert_eq!(plan8.stream_budget_hint_mb, Some(3000));
+    }
+
+    #[test]
+    fn strix_halo_detection_summary_and_tuning() {
+        let hw = HardwareInfo {
+            gpu_name: "AMD Radeon(TM) 8060S Graphics".into(),
+            vendor: GpuVendor::Amd,
+            device_id: 0x1586,
+            vram_mb: 98_304,
+            shared_vram_mb: 16_384,
+            cpu_threads: 32,
+            ram_gb: 32,
+            commit_gb: 48,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        assert!(hw.is_amd_strix_halo());
+        assert!(hw.commit_ok());
+        assert_eq!(hw.recommended_profile(), RigTier::Enthusiast);
+        let plan = compute_tuning(RigTier::Enthusiast, &hw);
+        assert_eq!(plan.kept_mips_mb, 4096);
+        assert_eq!(plan.defer_threads, 8);
+        assert!(plan.w32_barrier_opt);
+        let chip = hw.summary_chip();
+        assert!(chip.contains("8060S Graphics"), "chip={chip}");
+        assert!(chip.contains("96 GB VRAM"), "chip={chip}");
+        assert!(chip.contains("32 GB RAM (128 GB UMA)"), "chip={chip}");
+
+        let by_id = HardwareInfo { gpu_name: "AMD Radeon Graphics".into(), ..hw.clone() };
+        assert!(by_id.is_amd_strix_halo());
+
+        for name in ["AMD Radeon(TM) 8065S Graphics", "AMD Radeon(TM) 8050S Graphics", "AMD Radeon 8040S"] {
+            let by_name = HardwareInfo { gpu_name: name.into(), device_id: 0, ..hw.clone() };
+            assert!(by_name.is_amd_strix_halo(), "{name}");
+        }
+
+        let non_amd = HardwareInfo { vendor: GpuVendor::Nvidia, gpu_name: "Test GPU".into(), ..hw.clone() };
+        assert!(!non_amd.is_amd_strix_halo());
+
+        let auto_bios = HardwareInfo {
+            vram_mb: 512,
+            shared_vram_mb: 65_536,
+            ram_gb: 127,
+            ..hw
+        };
+        assert_eq!(auto_bios.recommended_profile(), RigTier::Enthusiast);
+        let auto_chip = auto_bios.summary_chip();
+        assert!(auto_chip.contains("UMA"), "auto_chip={auto_chip}");
+        assert!(auto_chip.contains("Unified"), "auto_chip={auto_chip}");
     }
 
     #[test]

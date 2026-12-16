@@ -91,18 +91,65 @@ impl Fields {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SecondaryBias {
+    Title,
+    Override(f32),
+}
+
+fn parse_secondary_bias(raw: Option<&str>) -> Result<SecondaryBias, &str> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(SecondaryBias::Title);
+    };
+    let low = raw.to_ascii_lowercase();
+    match low.as_str() {
+        "1" | "on" | "true" | "yes" | "default" => Ok(SecondaryBias::Title),
+        "0" | "off" | "false" | "no" => Ok(SecondaryBias::Override(0.0)),
+        _ => match raw.parse::<f32>() {
+            Ok(v) if v.is_finite() => Ok(SecondaryBias::Override(v)),
+            _ => Err(raw),
+        },
+    }
+}
+
 /// `LARP_SECONDARY_BIAS=0` (or `off`) leaves out the title's secondary bias
-/// (word 12), as before; on unless so set.
-fn secondary_bias_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let off = std::env::var("LARP_SECONDARY_BIAS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if off {
-            tracing::info!("samplers: the title's secondary level bias is left out (LARP_SECONDARY_BIAS=0)");
+/// (word 12), or overrides non-zero secondary biases to a given float (e.g. `-0.58`).
+fn secondary_bias() -> SecondaryBias {
+    static MODE: OnceLock<SecondaryBias> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_SECONDARY_BIAS").ok();
+        match parse_secondary_bias(raw.as_deref()) {
+            Ok(SecondaryBias::Title) => SecondaryBias::Title,
+            Ok(SecondaryBias::Override(bias)) => {
+                tracing::info!(
+                    bias,
+                    "samplers: overriding the title's non-zero secondary level bias (LARP_SECONDARY_BIAS)"
+                );
+                SecondaryBias::Override(bias)
+            }
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "samplers: ignoring invalid LARP_SECONDARY_BIAS (expected off/0/default or finite float)"
+                );
+                SecondaryBias::Title
+            }
         }
-        !off
     })
+}
+
+fn apply_secondary_bias(first: f32, title_second: f32, mode: SecondaryBias) -> f32 {
+    let second = match mode {
+        SecondaryBias::Title => title_second,
+        SecondaryBias::Override(bias) => {
+            if title_second != 0.0 {
+                bias
+            } else {
+                0.0
+            }
+        }
+    };
+    level_bias(first, second)
 }
 
 /// Logs each distinct pair of the title's two biases with what the host takes
@@ -119,10 +166,9 @@ fn note_bias(first: f32, second: f32, bias: f32) {
 }
 
 /// The title's level bias as the host takes it: words 11 and 12 (see
-/// [`level_bias`]), the second left out under `LARP_SECONDARY_BIAS=0`.
+/// [`level_bias`]), with any `LARP_SECONDARY_BIAS` override applied.
 pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
-    let second = if secondary_bias_on() { f32::from_bits(words[12]) } else { 0.0 };
-    level_bias(f32::from_bits(words[11]), second)
+    apply_secondary_bias(f32::from_bits(words[11]), f32::from_bits(words[12]), secondary_bias())
 }
 
 /// The host's level bias for the console description's two, its LOD bias
@@ -632,5 +678,27 @@ mod tests {
         assert_eq!(raised(16, true, Some(8)), 16);
         assert_eq!(raised(1, true, Some(16)), 1);
         assert_eq!(raised(4, false, Some(16)), 4);
+    }
+
+    #[test]
+    fn secondary_bias_override_handles_tokens_floats_and_zero_samplers() {
+        assert_eq!(parse_secondary_bias(None), Ok(SecondaryBias::Title));
+        assert_eq!(parse_secondary_bias(Some("")), Ok(SecondaryBias::Title));
+        assert_eq!(parse_secondary_bias(Some("1")), Ok(SecondaryBias::Title));
+        assert_eq!(parse_secondary_bias(Some(" default ")), Ok(SecondaryBias::Title));
+        assert_eq!(parse_secondary_bias(Some("0")), Ok(SecondaryBias::Override(0.0)));
+        assert_eq!(parse_secondary_bias(Some("OFF")), Ok(SecondaryBias::Override(0.0)));
+        assert_eq!(parse_secondary_bias(Some(" -0.58 ")), Ok(SecondaryBias::Override(-0.58)));
+        assert_eq!(parse_secondary_bias(Some("nan")), Err("nan"));
+        assert_eq!(parse_secondary_bias(Some("bogus")), Err("bogus"));
+
+        assert_eq!(apply_secondary_bias(0.25, -1.585, SecondaryBias::Title), -1.335);
+        assert_eq!(apply_secondary_bias(0.0, -1.585, SecondaryBias::Override(-0.58)), -0.58);
+        assert!(
+            (apply_secondary_bias(0.25, -1.585, SecondaryBias::Override(-0.58)) - (-0.33)).abs() < 1e-6
+        );
+        // Zero-bias UI/LUT samplers must stay unbiased when overriding non-zero mip biases.
+        assert_eq!(apply_secondary_bias(0.0, 0.0, SecondaryBias::Override(-0.58)), 0.0);
+        assert_eq!(apply_secondary_bias(0.0, -1.585, SecondaryBias::Override(0.0)), 0.0);
     }
 }

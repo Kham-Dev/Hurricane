@@ -481,9 +481,6 @@ impl PadActivity {
     }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, mnk_on: bool, ever_used: bool, now: u64) -> bool {
-        if mouse::native_controls() {
-            return true;
-        }
         match mode {
             mouse::ControlsMode::Auto => {
                 mnk_on && !self.until.iter().any(|until| now < until.load(Ordering::Relaxed))
@@ -570,7 +567,19 @@ fn idle_pad_yields_immediately_to_mnk_while_held_pad_keeps_priority() {
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    use mouse::ControlsMode::{Auto, Mnk, Native, Pad};
+    let _guard = mouse::MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    struct RestoreNative;
+    impl Drop for RestoreNative {
+        fn drop(&mut self) {
+            mouse::set_native_controls_active(false);
+        }
+    }
+    let _restore = RestoreNative;
+    mouse::set_native_controls_active(false);
+
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
@@ -580,6 +589,13 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.observe(0, &pressed, 100);
     assert!(!activity.maps_keys(Auto, true, true, 101));
     assert!(activity.maps_keys(Mnk, true, true, 101));
+    assert!(activity.maps_keys(Native, true, true, 101));
+    // With native controls runtime active (e.g. truekeys.dll), Auto still yields to an active pad.
+    mouse::set_native_controls_active(true);
+    assert!(mouse::native_controls());
+    assert!(!activity.maps_keys(Auto, true, true, 101));
+    assert!(activity.maps_keys(Native, true, true, 101));
+    mouse::set_native_controls_active(false);
     // Polling a held, unchanged packet renews its priority.
     activity.observe(0, &pressed, 290_100);
     activity.observe(1, &pressed, 300_000);

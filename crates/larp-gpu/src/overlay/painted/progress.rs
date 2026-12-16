@@ -8,16 +8,16 @@ use std::time::Instant;
 
 use super::canvas::{Canvas, Face};
 
-const CARD_TOP: [u8; 3] = [26, 13, 34];
-const CARD_BOT: [u8; 3] = [14, 8, 20];
-const PILL_BG: [u8; 3] = [44, 22, 58];
-const BORDER: [u8; 3] = [255, 255, 255];
-const PINK: [u8; 3] = [253, 116, 175];
-const PEACH: [u8; 3] = [255, 178, 212];
-const WHITE: [u8; 3] = [252, 252, 255];
-const LILAC: [u8; 3] = [212, 184, 222];
-const DIM: [u8; 3] = [148, 126, 160];
-const TRACK_BG: [u8; 3] = [38, 22, 50];
+pub(super) const CARD_TOP: [u8; 3] = [26, 13, 34];
+pub(super) const CARD_BOT: [u8; 3] = [14, 8, 20];
+pub(super) const PILL_BG: [u8; 3] = [44, 22, 58];
+pub(super) const BORDER: [u8; 3] = [255, 255, 255];
+pub(super) const PINK: [u8; 3] = [253, 116, 175];
+pub(super) const PEACH: [u8; 3] = [255, 178, 212];
+pub(super) const WHITE: [u8; 3] = [252, 252, 255];
+pub(super) const LILAC: [u8; 3] = [212, 184, 222];
+pub(super) const DIM: [u8; 3] = [148, 126, 160];
+pub(super) const TRACK_BG: [u8; 3] = [38, 22, 50];
 
 static LOGGED_FIRST_PAINT: AtomicBool = AtomicBool::new(false);
 
@@ -102,7 +102,7 @@ impl RateTracker {
 }
 
 /// Formats a count with ASCII comma grouping (e.g. `64208` -> `"64,208"`).
-fn format_grouped(mut n: u64) -> String {
+pub(super) fn format_grouped(mut n: u64) -> String {
     if n < 1000 {
         return n.to_string();
     }
@@ -129,7 +129,7 @@ fn format_duration(secs: u64) -> String {
 }
 
 /// Splits a build tag like `"Hurricane-v89"` into `("HURRICANE", Some("v89"))`.
-fn parse_brand_version(raw: &str) -> (String, Option<String>) {
+pub(super) fn parse_brand_version(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("dev") {
         return ("HURRICANE".to_owned(), None);
@@ -149,12 +149,12 @@ fn parse_brand_version(raw: &str) -> (String, Option<String>) {
     }
 }
 
-fn brand_and_version() -> (String, Option<String>) {
+pub(super) fn brand_and_version() -> (String, Option<String>) {
     parse_brand_version(crate::host::build_name())
 }
 
 /// Draws a procedural 5-petal Hurricane swirl emblem centered at `(cx, cy)`.
-fn draw_swirl_icon(c: &mut Canvas, cx: f32, cy: f32, r: f32) {
+pub(super) fn draw_swirl_icon(c: &mut Canvas, cx: f32, cy: f32, r: f32) {
     c.disc(cx, cy, r * 1.05, PILL_BG, 0.92);
     for petal in 0..5 {
         let base_a = petal as f32 * std::f32::consts::TAU / 5.0 - 0.35;

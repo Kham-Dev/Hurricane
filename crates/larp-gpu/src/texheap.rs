@@ -41,8 +41,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
-    ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
@@ -86,23 +85,10 @@ const LARGE_VRAM_BLOCK: u64 = 64 << 20;
 /// use the smaller block sizes for finer heap reclamation.
 const SMALL_VRAM_THRESHOLD: u64 = 10 << 30;
 
-/// Whether D3D12 reports the host adapter as unified-memory architecture (UMA), cached once.
+/// Whether D3D12 reports the host adapter as unified-memory architecture (UMA),
+/// cached once at [`crate::host::Host`] creation.
 pub(crate) fn adapter_is_uma(host: &crate::host::Host) -> bool {
-    static UMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *UMA.get_or_init(|| {
-        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-        // SAFETY: CheckFeatureSupport fills the correctly sized architecture
-        // structure for node zero on this live device.
-        unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_ARCHITECTURE,
-                (&raw mut architecture).cast(),
-                size_of_val(&architecture) as u32,
-            )
-        }
-        .is_ok()
-            && architecture.UMA.0 != 0
-    })
+    host.is_uma()
 }
 
 /// Selects `(perm_block, transient_block)` from the adapter's memory model,

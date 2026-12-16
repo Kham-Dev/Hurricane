@@ -287,6 +287,8 @@ pub(crate) struct Host {
     /// Static adapter facts cached once at device creation so hot admission
     /// paths never repeat `IDXGIAdapter1::GetDesc1` COM calls (Legend `4f382150`).
     adapter_info: AdapterInfo,
+    /// Whether D3D12 reports a unified-memory architecture (UMA) adapter, cached once at creation.
+    uma: bool,
 }
 
 #[derive(Default)]
@@ -294,6 +296,7 @@ struct AdapterInfo {
     dedicated: u64,
     amd: bool,
     amd_rdna4: bool,
+    amd_strix_halo: bool,
     nvidia: bool,
     blackwell: bool,
     software: bool,
@@ -309,6 +312,7 @@ impl AdapterInfo {
             dedicated: desc.DedicatedVideoMemory as u64,
             amd,
             amd_rdna4: amd && (desc.DeviceId & 0xFF00) == 0x7500,
+            amd_strix_halo: amd && desc.DeviceId == 0x1586,
             nvidia,
             blackwell: !on_wine() && nvidia && is_nvidia_blackwell_description(&name),
             software: desc.VendorId == 0x1414 || (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0,
@@ -327,14 +331,26 @@ fn adapter_info_caches_vendor_memory_and_software_flags() {
     assert!(!AdapterInfo::new(&desc).discrete_nvidia());
     desc.DedicatedVideoMemory = 16 << 30;
     let nv = AdapterInfo::new(&desc);
-    assert!(nv.nvidia && nv.discrete_nvidia() && !nv.amd && !nv.software);
+    assert!(nv.nvidia && nv.discrete_nvidia() && !nv.amd && !nv.amd_strix_halo && !nv.software);
+    desc.DeviceId = 0x1586;
+    assert!(!AdapterInfo::new(&desc).amd_strix_halo);
     desc.VendorId = 0x1002;
     desc.DeviceId = 0x744c;
     let amd = AdapterInfo::new(&desc);
-    assert!(amd.amd && !amd.amd_rdna4 && !amd.discrete_nvidia() && amd.dedicated == (16 << 30));
+    assert!(amd.amd && !amd.amd_rdna4 && !amd.amd_strix_halo && !amd.discrete_nvidia() && amd.dedicated == (16 << 30));
     desc.DeviceId = 0x7550;
     let rdna4 = AdapterInfo::new(&desc);
-    assert!(rdna4.amd && rdna4.amd_rdna4);
+    assert!(rdna4.amd && rdna4.amd_rdna4 && !rdna4.amd_strix_halo);
+    desc.DeviceId = 0x1586;
+    desc.DedicatedVideoMemory = 96 << 30;
+    let strix_halo = AdapterInfo::new(&desc);
+    assert!(
+        strix_halo.amd
+            && !strix_halo.amd_rdna4
+            && strix_halo.amd_strix_halo
+            && !strix_halo.discrete_nvidia()
+            && strix_halo.dedicated == (96 << 30)
+    );
     assert_eq!(AdapterInfo::default().dedicated, 0);
 }
 
@@ -3702,6 +3718,17 @@ fn create() -> windows::core::Result<Host> {
         // bit-exact NVIDIA float forms.
         let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let adapter_info = desc.as_ref().map(AdapterInfo::new).unwrap_or_default();
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        // `CheckFeatureSupport` populates the correctly sized architecture struct for node 0.
+        let (uma, cache_coherent_uma) = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+            .is_ok()
+            .then_some((arch.UMA.0 != 0, arch.CacheCoherentUMA.0 != 0))
+            .unwrap_or((false, false));
         let nvidia = adapter_info.nvidia;
         let is_amd = adapter_info.amd;
         larp_shader::emit::set_host_nvidia(nvidia);
@@ -3720,6 +3747,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 rdna2,
                 rdna4,
+                strix_halo = adapter_info.amd_strix_halo,
+                uma,
+                cache_coherent_uma,
                 device_id = format_args!("{:#06x}", desc.as_ref().map_or(0, |d| d.DeviceId)),
                 amd_fast_fp = larp_shader::emit::amd_fast_fp_mode().as_str(),
                 fast_legacy_mul = larp_shader::emit::fast_legacy_mul_mode(),
@@ -3731,6 +3761,8 @@ fn create() -> windows::core::Result<Host> {
                 join_edges = larp_shader::emit::join_edges(),
                 "host device (v87): AMD GPU detected (AMD stability & FAST_FP workarounds active; NVIDIA unaffected)"
             );
+        } else if uma {
+            tracing::info!(uma, cache_coherent_uma, "host device: unified-memory architecture (UMA) adapter detected");
         }
         if !larp_shader::emit::no_live_quads_unread().is_empty() {
             tracing::warn!(
@@ -3820,6 +3852,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             copy_enhanced_barrier,
             adapter_info,
+            uma,
         })
     }
 }
@@ -20582,6 +20615,16 @@ impl Host {
         self.adapter_info.amd_rdna4
     }
 
+    /// Whether the host GPU adapter is an AMD Strix Halo APU (`0x1002:0x1586`, RDNA 3.5).
+    pub(crate) fn is_amd_strix_halo(&self) -> bool {
+        self.adapter_info.amd_strix_halo
+    }
+
+    /// Whether D3D12 reports the host GPU adapter as a unified-memory architecture (UMA).
+    pub(crate) fn is_uma(&self) -> bool {
+        self.uma
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter_info.discrete_nvidia()
@@ -21377,6 +21420,12 @@ extern "system" fn window_proc(
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Returns the address of the presenter window procedure so overlay guards
+/// only wrap subclasses layered on top of it (e.g. external input hooks).
+pub fn presenter_window_proc_addr() -> isize {
+    window_proc as *const () as isize
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or

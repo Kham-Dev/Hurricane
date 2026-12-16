@@ -6,17 +6,12 @@
 
 use std::cell::RefCell;
 
-/// How much larger the figures (Bahnschrift) are drawn than the size asked.
-pub(crate) const FIGURES: f32 = 1.18;
-
 /// A premultiplied RGBA picture (bytes R, G, B, A).
 pub(crate) struct Canvas {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
-    /// The face of the texts from here on.
-    pub face: Face,
-    /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
+    /// The layout's scale factor for this painted card.
     pub k: f32,
 }
 
@@ -43,19 +38,12 @@ impl Face {
     }
 }
 
-/// Horizontal placement of a text.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Align {
-    Left,
-}
-
 impl Canvas {
     pub fn new(w: u32, h: u32) -> Canvas {
         Canvas {
             w,
             h,
             px: vec![0; (w * h * 4) as usize],
-            face: Face::Plain,
             k: 1.0,
         }
     }
@@ -73,83 +61,6 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
-    }
-
-    /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
-    /// its cell's top at `y`; returns its width.
-    #[allow(clippy::too_many_arguments)]
-    pub fn text(
-        &mut self,
-        x: f32,
-        y: f32,
-        size: f32,
-        weight: i32,
-        color: [u8; 3],
-        alpha: f32,
-        align: Align,
-        text: &str,
-    ) -> f32 {
-        // (Bahnschrift's condensed figures look smaller than Verdana's labels at one size.)
-        let size = if weight >= 600 && size <= 18.0 * self.k {
-            size * FIGURES
-        } else {
-            size
-        };
-        let Some(found) = GDI.with(|g| {
-            let mut g = g.borrow_mut();
-            let g = g.get_or_insert_with(Gdi::new);
-            // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
-            g.choose(if weight >= 600 {
-                Face::Names
-            } else {
-                self.face
-            });
-            g.cached(size, weight, text)
-        }) else {
-            return 0.0;
-        };
-        let (w, h, mask) = (found.0, found.1, &found.2);
-        let x0 = match align {
-            Align::Left => x,
-        }
-        .round() as i32;
-        // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
-        let lower = if narrow_here(if weight >= 600 {
-            Face::Names
-        } else {
-            self.face
-        }) {
-            size * 0.08
-        } else {
-            0.0
-        };
-        let y0 = (y + lower).round() as i32;
-        // A dark halo first (below and to the right, and a lighter one on the other sides), so that
-        // small text reads over a bright picture and over a grey one (no backdrop).
-        let off = (size / 14.0).round().max(1.0) as i32;
-        for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
-            (0, 0, color, alpha),
-        ] {
-            for yy in 0..h {
-                for xx in 0..w {
-                    let m = mask[(yy * w + xx) as usize];
-                    if m > 0 {
-                        self.put(
-                            x0 + xx as i32 + dx,
-                            y0 + yy as i32 + dy,
-                            c,
-                            a * f32::from(m) / 255.0,
-                        );
-                    }
-                }
-            }
-        }
-        w as f32
     }
 
     /// Filled rectangle with subpixel edge anti-aliasing, premultiplied over the canvas.
@@ -477,6 +388,110 @@ impl Canvas {
         }
     }
 
+    /// Horizontal gradient rectangle masked inside `[cx0..cx1, cy0..cy1, cr]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rect_grad_x_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cx0: f32,
+        cy0: f32,
+        cx1: f32,
+        cy1: f32,
+        cr: f32,
+        left: [u8; 3],
+        right: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let span = (x1 - x0).max(1.0);
+        let ix0 = (x0.max(cx0).floor() as i32).max(0);
+        let iy0 = (y0.max(cy0).floor() as i32).max(0);
+        let ix1 = (x1.min(cx1).ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.min(cy1).ceil() as i32).min(self.h as i32);
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5;
+            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+            if cx <= 0.0 {
+                continue;
+            }
+            let t = ((px - x0) / span).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(left[0]) + (f32::from(right[0]) - f32::from(left[0])) * t).round() as u8,
+                (f32::from(left[1]) + (f32::from(right[1]) - f32::from(left[1])) * t).round() as u8,
+                (f32::from(left[2]) + (f32::from(right[2]) - f32::from(left[2])) * t).round() as u8,
+            ];
+            for y in iy0..iy1 {
+                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                if cy <= 0.0 {
+                    continue;
+                }
+                let sd = rounded_rect_sdf(px, y as f32 + 0.5, cx0, cy0, cx1, cy1, cr);
+                let mask = (0.5 - sd).clamp(0.0, 1.0);
+                let cov = cx * cy * mask;
+                if cov > 0.0 {
+                    self.put(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Vertical gradient rectangle masked inside `[cx0..cx1, cy0..cy1, cr]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rect_grad_y_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cx0: f32,
+        cy0: f32,
+        cx1: f32,
+        cy1: f32,
+        cr: f32,
+        top: [u8; 3],
+        bottom: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let span = (y1 - y0).max(1.0);
+        let ix0 = (x0.max(cx0).floor() as i32).max(0);
+        let iy0 = (y0.max(cy0).floor() as i32).max(0);
+        let ix1 = (x1.min(cx1).ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.min(cy1).ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            if cy <= 0.0 {
+                continue;
+            }
+            let t = ((py - y0) / span).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(top[0]) + (f32::from(bottom[0]) - f32::from(top[0])) * t).round() as u8,
+                (f32::from(top[1]) + (f32::from(bottom[1]) - f32::from(top[1])) * t).round() as u8,
+                (f32::from(top[2]) + (f32::from(bottom[2]) - f32::from(top[2])) * t).round() as u8,
+            ];
+            for x in ix0..ix1 {
+                let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                if cx <= 0.0 {
+                    continue;
+                }
+                let sd = rounded_rect_sdf(x as f32 + 0.5, py, cx0, cy0, cx1, cy1, cr);
+                let mask = (0.5 - sd).clamp(0.0, 1.0);
+                let cov = cx * cy * mask;
+                if cov > 0.0 {
+                    self.put(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
     /// Measures `text` rasterized with `face`, `size`, `weight`.
     pub fn measure(face: Face, size: f32, weight: i32, text: &str) -> (f32, f32) {
         GDI.with(|g| {
@@ -485,6 +500,40 @@ impl Canvas {
             g.choose(face);
             g.cached(size, weight, text)
                 .map_or((0.0, 0.0), |f| (f.0 as f32, f.1 as f32))
+        })
+    }
+
+    /// Measures `(min_x, ink_w, total_w)` from the non-zero alpha bounds of rasterized glyphs.
+    pub fn measure_ink(face: Face, size: f32, weight: i32, text: &str) -> (f32, f32, f32) {
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(face);
+            let Some(found) = g.cached(size, weight, text) else {
+                return (0.0, 0.0, 0.0);
+            };
+            let (w, h, ref mask) = *found;
+            if w == 0 || h == 0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let mut min_x = w;
+            let mut max_x = 0u32;
+            let mut any = false;
+            for yy in 0..h {
+                let row = (yy * w) as usize;
+                for xx in 0..w {
+                    if mask[row + xx as usize] > 0 {
+                        min_x = min_x.min(xx);
+                        max_x = max_x.max(xx);
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                (0.0, 0.0, w as f32)
+            } else {
+                (min_x as f32, (max_x - min_x + 1) as f32, w as f32)
+            }
         })
     }
 

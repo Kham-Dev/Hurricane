@@ -716,7 +716,9 @@ mod tests {
         let hw = HardwareInfo {
             gpu_name: "NVIDIA GeForce RTX 4080".into(),
             vendor: GpuVendor::Nvidia,
+            device_id: 0,
             vram_mb: 16_384,
+            shared_vram_mb: 0,
             cpu_threads: 16,
             ram_gb: 32,
             commit_gb: 64,
@@ -791,7 +793,9 @@ mod tests {
         let mut hw = HardwareInfo {
             gpu_name: "NVIDIA GeForce RTX 4080".into(),
             vendor: GpuVendor::Nvidia,
+            device_id: 0,
             vram_mb: 16_384,
+            shared_vram_mb: 0,
             cpu_threads: 16,
             ram_gb: 32,
             commit_gb: 34,

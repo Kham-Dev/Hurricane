@@ -2407,6 +2407,104 @@ extern "system" fn reset_sizes() {
     original()
 }
 
+/// Reads an opt-in diagnostic boolean switch (`1|on|true|yes`).
+fn ab_env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct FfxAbFlags {
+    masks: bool,
+    halton: bool,
+    mv_jittered: bool,
+    exposure: bool,
+    mip_bias_filter: bool,
+}
+
+fn ffx_ab_flags() -> FfxAbFlags {
+    static FLAGS: std::sync::OnceLock<FfxAbFlags> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| FfxAbFlags {
+        masks: ab_env_flag("LARP_FFX_MASKS"),
+        halton: ab_env_flag("LARP_FFX_HALTON"),
+        mv_jittered: ab_env_flag("LARP_FFX_MV_JITTERED"),
+        exposure: ab_env_flag("LARP_FFX_EXPOSURE"),
+        mip_bias_filter: ab_env_flag("LARP_MIP_BIAS_FILTER"),
+    })
+}
+
+/// Applies opt-in diagnostic overrides to the title's mode-7 `g_fsr` singleton
+/// before targets are built or dispatches run, logging initial and active states once.
+fn apply_ffx_ab_flags(fsr: usize) {
+    use std::sync::atomic::AtomicBool;
+    if fsr == 0 {
+        return;
+    }
+    // SAFETY: `fsr` is the valid `g_fsr` object passed to `frame_upscaler_fsr_render_size`.
+    let tag = unsafe { (fsr.wrapping_add(0x8) as *const u32).read() };
+    if tag != 7 {
+        return;
+    }
+    let flags = ffx_ab_flags();
+    // SAFETY: documented offsets on `g_fsr` (tag 7) verified in the retail image.
+    unsafe {
+        let out_ptr = (fsr.wrapping_add(0x58) as *const usize).read();
+        let masks_ptr = fsr.wrapping_add(0x98) as *mut u8;
+        let filter_ptr = fsr.wrapping_add(0x140) as *mut u8;
+        let exp_ptr = fsr.wrapping_add(0x146) as *mut u8;
+        let mvj_ptr = fsr.wrapping_add(0x148) as *mut u8;
+        let r2j_ptr = fsr.wrapping_add(0x149) as *mut u8;
+
+        let cur_masks = masks_ptr.read();
+        if flags.masks {
+            if out_ptr == 0 {
+                if cur_masks != 1 {
+                    masks_ptr.write(1);
+                }
+            } else if cur_masks == 0 {
+                static SKIP_WARNED: AtomicBool = AtomicBool::new(false);
+                if !SKIP_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "upscaler: LARP_FFX_MASKS=1 skipped because FFX targets are already allocated (out_ptr != 0)"
+                    );
+                }
+            }
+        }
+        if flags.mip_bias_filter && filter_ptr.read() != 1 {
+            filter_ptr.write(1);
+        }
+        if flags.exposure && exp_ptr.read() != 0 {
+            exp_ptr.write(0);
+        }
+        if flags.mv_jittered && mvj_ptr.read() != 1 {
+            mvj_ptr.write(1);
+        }
+        if flags.halton && r2j_ptr.read() != 0 {
+            r2j_ptr.write(0);
+        }
+
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                tag,
+                targets_ready = out_ptr != 0,
+                masks = masks_ptr.read(),
+                mip_bias_filter = filter_ptr.read(),
+                auto_exposure = exp_ptr.read(),
+                mv_jittered = mvj_ptr.read(),
+                r2_jitter = r2j_ptr.read(),
+                req_masks = flags.masks,
+                req_halton = flags.halton,
+                req_mv_jittered = flags.mv_jittered,
+                req_exposure = flags.exposure,
+                req_mip_bias_filter = flags.mip_bias_filter,
+                "upscaler: g_fsr flags snapshot (first)"
+            );
+        }
+    }
+}
+
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
 /// Series S the function gives the output size, which no state of the
@@ -2422,6 +2520,7 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
     original(fsr, width, height, out_width, out_height);
+    apply_ffx_ab_flags(fsr);
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {

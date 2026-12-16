@@ -144,7 +144,8 @@ mod writers;
 
 pub use host::{
     HostVendor, WindowMessageHandler, alt_enter, build_name, dispatch_presenter_message, host_vendor, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, presenter_window_proc_addr,
+    set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

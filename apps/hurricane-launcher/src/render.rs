@@ -23,39 +23,42 @@ const BG_BL: Rgb = (0x10, 0x07, 0x17);
 const BG_TR: Rgb = (0x2D, 0x14, 0x3C);
 const BG_BR: Rgb = (0x1C, 0x0C, 0x28);
 
-const BAR_TOP: Rgb = (0x12, 0x08, 0x1C);
-const BAR_BOT: Rgb = (0x1A, 0x0C, 0x26);
-const FOOT_BG: Rgb = (0x0D, 0x06, 0x15);
+const BAR_TOP: Rgb = (22, 11, 30);
+const BAR_BOT: Rgb = (28, 14, 38);
+const FOOT_BG: Rgb = (15, 8, 22);
 
-const CARD_TOP: Rgb = (0x15, 0x0B, 0x20);
-const CARD_BOT: Rgb = (0x0F, 0x07, 0x18);
-const RECESS_BG: Rgb = (0x0B, 0x05, 0x12);
-const PILL_BG: Rgb = (0x24, 0x12, 0x35);
-const TAB_ACTIVE: Rgb = (0x2F, 0x17, 0x45);
-const TAB_HOVER: Rgb = (0x23, 0x11, 0x35);
+const CARD_TOP: Rgb = (26, 13, 34);
+const CARD_BOT: Rgb = (14, 8, 20);
+const RECESS_BG: Rgb = (12, 7, 18);
+const TRACK_BG: Rgb = (38, 22, 50);
+const PILL_BG: Rgb = (44, 22, 58);
+const TAB_ACTIVE: Rgb = (48, 24, 68);
+const TAB_HOVER: Rgb = (36, 18, 52);
 
 const PALM_DARK: Rgb = (0x0A, 0x04, 0x10);
-const MODAL_BG: Rgb = (0x19, 0x0C, 0x25);
-const MODAL_FOOT: Rgb = (0x10, 0x07, 0x19);
-const CALLOUT_BG: Rgb = (0x1A, 0x0E, 0x26);
+const MODAL_BG: Rgb = (24, 12, 32);
+const MODAL_FOOT: Rgb = (14, 7, 20);
+const CALLOUT_BG: Rgb = (20, 10, 28);
 
-const ROW_SEL_L: Rgb = (0x36, 0x1B, 0x4D);
-const ROW_SEL_R: Rgb = (0x22, 0x10, 0x34);
-const ROW_HOV: Rgb = (0x24, 0x12, 0x36);
-const SWITCH_OFF: Rgb = (0x2F, 0x1B, 0x40);
+const ROW_SEL_L: Rgb = (58, 28, 80);
+const ROW_SEL_R: Rgb = (36, 17, 52);
+const ROW_HOV: Rgb = (36, 18, 52);
+const SWITCH_OFF: Rgb = TRACK_BG;
 const SELECT_INK: Rgb = (0x12, 0x05, 0x1B);
 
-const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+const WHITE: Rgb = (252, 252, 255);
 const BODY_TEXT: Rgb = (0xEF, 0xE6, 0xF5);
-const LILAC: Rgb = (0xC6, 0xAC, 0xD4);
-const DIM: Rgb = (0x8D, 0x77, 0x9C);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const PINK_HOVER: Rgb = (0xFF, 0x96, 0xC6);
-const PINK_LIGHT: Rgb = (0xFF, 0xBC, 0xDC);
-const PINK_DEEP: Rgb = (0xE0, 0x4C, 0x8E);
-const MINT: Rgb = (0x8A, 0xEC, 0xB8);
+const LILAC: Rgb = (212, 184, 222);
+const DIM: Rgb = (148, 126, 160);
+const PINK: Rgb = (253, 116, 175);
+const PINK_HOVER: Rgb = (255, 148, 196);
+const PEACH: Rgb = (255, 178, 212);
+const PEACH_HI: Rgb = (255, 206, 228);
+const PINK_LIGHT: Rgb = PEACH;
+const MINT: Rgb = (138, 236, 184);
+const MINT_HI: Rgb = (182, 248, 214);
 const MINT_BG: Rgb = (0x14, 0x30, 0x26);
-const AMBER: Rgb = (0xFF, 0xC8, 0x6B);
+const AMBER: Rgb = (255, 198, 108);
 const AMBER_BG: Rgb = (0x35, 0x22, 0x13);
 const WARN_RED: Rgb = (0xFF, 0x7A, 0x8A);
 const WARN_BG: Rgb = (0x38, 0x15, 0x2C);
@@ -736,7 +739,7 @@ pub fn rows_for_tab_full(
                     label: "Shader Compile CPU Load".into(),
                     desc_title: "STARTUP SHADER COMPILE THREADS".into(),
                     desc_body: format!(
-                        "Auto scales to {preload_n} threads based on your CPU, RAM, and GPU (AMD RDNA4 capped at 4, RDNA2/3 at 8) for fast first-boot shader compilation without OOM."
+                        "Auto scales to {preload_n} threads based on your CPU, RAM, and GPU (AMD RDNA4 capped at 4, RDNA2/3 at 8, Strix Halo UMA up to 24 with ≥32 GB OS RAM) for fast first-boot shader compilation without OOM."
                     ),
                     impact: Some(preload_impact),
                     kind: RowKind::Picker {
@@ -2614,13 +2617,6 @@ impl Canvas {
         }
     }
 
-    fn stroke_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
-        self.fill(x0, y0, x1, y0 + t, rgb, a);
-        self.fill(x0, y1 - t, x1, y1, rgb, a);
-        self.fill(x0, y0 + t, x0 + t, y1 - t, rgb, a);
-        self.fill(x1 - t, y0 + t, x1, y1 - t, rgb, a);
-    }
-
     fn fill_grad_h(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: (Rgb, f32), right: (Rgb, f32)) {
         let (w, h) = (self.w, self.h);
         let ix0 = (x0.round() as i32).max(0);
@@ -2725,6 +2721,201 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn rounded_rect_grad_y(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, top: Rgb, bot: Rgb, a: f32) {
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hx = ((x1 - x0) * 0.5 - r).max(0.0);
+        let hy = ((y1 - y0) * 0.5 - r).max(0.0);
+        let span = (y1 - y0).max(1.0);
+        let ix0 = (x0.floor() as i32 - 1).max(0);
+        let iy0 = (y0.floor() as i32 - 1).max(0);
+        let ix1 = (x1.ceil() as i32 + 1).min(w);
+        let iy1 = (y1.ceil() as i32 + 1).min(h);
+        let flat_x0 = ((x0 + r + 1.0).ceil() as i32).clamp(ix0, ix1);
+        let flat_x1 = ((x1 - r - 1.0).floor() as i32).clamp(ix0, ix1);
+        let px = self.px();
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let ty = ((py - y0) / span).clamp(0.0, 1.0);
+            let rgb = lerp_rgb(top, bot, ty);
+            let qy = (py - cy).abs() - hy;
+            let row = (y * w) as usize;
+            let in_y_flat = py >= y0 + 1.0 && py <= y1 - 1.0 && flat_x0 < flat_x1;
+            if in_y_flat {
+                for x in ix0..flat_x0 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
+                }
+                for x in flat_x0..flat_x1 {
+                    blend_px(&mut px[(row + x as usize) * 4..], rgb, a);
+                }
+                for x in flat_x1..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
+                }
+            } else {
+                for x in ix0..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_grad_x_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        clip: (f32, f32, f32, f32, f32),
+        left: Rgb,
+        right: Rgb,
+        a0: f32,
+        a1: f32,
+    ) {
+        let (cx0, cy0, cx1, cy1, cr) = clip;
+        if x1 <= x0 || y1 <= y0 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let span = (x1 - x0).max(1.0);
+        let ix0 = (x0.max(cx0).floor() as i32 - 1).max(0);
+        let iy0 = (y0.max(cy0).floor() as i32 - 1).max(0);
+        let ix1 = (x1.min(cx1).ceil() as i32 + 1).min(w);
+        let iy1 = (y1.min(cy1).ceil() as i32 + 1).min(h);
+        let px = self.px();
+        for x in ix0..ix1 {
+            let fx0 = x as f32;
+            let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+            if cov_x <= 0.0 {
+                continue;
+            }
+            let pxc = fx0 + 0.5;
+            let t = ((pxc - x0) / span).clamp(0.0, 1.0);
+            let rgb = lerp_rgb(left, right, t);
+            let a = (a0 + (a1 - a0) * t) * cov_x;
+            if a <= 0.001 {
+                continue;
+            }
+            for y in iy0..iy1 {
+                let fy0 = y as f32;
+                let cov_y = (y1.min(fy0 + 1.0) - y0.max(fy0)).clamp(0.0, 1.0);
+                if cov_y <= 0.0 {
+                    continue;
+                }
+                let mask = (0.5 - rounded_rect_sdf(pxc, fy0 + 0.5, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                let eff = a * cov_y * mask;
+                if eff > 0.001 {
+                    blend_px(&mut px[(y as usize * w as usize + x as usize) * 4..], rgb, eff);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_grad_y_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        clip: (f32, f32, f32, f32, f32),
+        top: Rgb,
+        bot: Rgb,
+        a: f32,
+    ) {
+        let (cx0, cy0, cx1, cy1, cr) = clip;
+        if a <= 0.0 || x1 <= x0 || y1 <= y0 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let span = (y1 - y0).max(1.0);
+        let ix0 = (x0.max(cx0).floor() as i32 - 1).max(0);
+        let iy0 = (y0.max(cy0).floor() as i32 - 1).max(0);
+        let ix1 = (x1.min(cx1).ceil() as i32 + 1).min(w);
+        let iy1 = (y1.min(cy1).ceil() as i32 + 1).min(h);
+        let flat_x0 = (x0.max(cx0 + cr + 1.0).ceil() as i32).clamp(ix0, ix1);
+        let flat_x1 = (x1.min(cx1 - cr - 1.0).floor() as i32).clamp(ix0, ix1);
+        let px = self.px();
+        for y in iy0..iy1 {
+            let fy0 = y as f32;
+            let cov_y = (y1.min(fy0 + 1.0) - y0.max(fy0)).clamp(0.0, 1.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let py = fy0 + 0.5;
+            let t = ((py - y0) / span).clamp(0.0, 1.0);
+            let rgb = lerp_rgb(top, bot, t);
+            let row_a = a * cov_y;
+            let row = (y * w) as usize;
+            let in_y_flat = py >= cy0 + 1.0 && py <= cy1 - 1.0 && flat_x0 < flat_x1;
+            if in_y_flat {
+                for x in ix0..flat_x0 {
+                    let fx0 = x as f32;
+                    let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                    let mask = (0.5 - rounded_rect_sdf(fx0 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                    let eff = row_a * cov_x * mask;
+                    if eff > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, eff);
+                    }
+                }
+                for x in flat_x0..flat_x1 {
+                    blend_px(&mut px[(row + x as usize) * 4..], rgb, row_a);
+                }
+                for x in flat_x1..ix1 {
+                    let fx0 = x as f32;
+                    let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                    let mask = (0.5 - rounded_rect_sdf(fx0 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                    let eff = row_a * cov_x * mask;
+                    if eff > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, eff);
+                    }
+                }
+            } else {
+                for x in ix0..ix1 {
+                    let fx0 = x as f32;
+                    let cov_x = (x1.min(fx0 + 1.0) - x0.max(fx0)).clamp(0.0, 1.0);
+                    if cov_x <= 0.0 {
+                        continue;
+                    }
+                    let mask = (0.5 - rounded_rect_sdf(fx0 + 0.5, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                    let eff = row_a * cov_x * mask;
+                    if eff > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, eff);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_top_accent_clipped(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, bar_h: f32, left: Rgb, right: Rgb, a: f32) {
+        self.fill_grad_x_clipped(x0, y0, x1, (y0 + bar_h).min(y1), (x0, y0, x1, y1, r), left, right, a, a);
+    }
+
     fn rounded_outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, t: f32, rgb: Rgb, a: f32) {
         let (w, h) = (self.w, self.h);
         let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
@@ -2736,18 +2927,33 @@ impl Canvas {
         let iy0 = (y0.floor() as i32 - 1).max(0);
         let ix1 = (x1.ceil() as i32 + 1).min(w);
         let iy1 = (y1.ceil() as i32 + 1).min(h);
+        let skip_x0 = ((x0 + r + t + 1.5).ceil() as i32).clamp(ix0, ix1);
+        let skip_x1 = ((x1 - r - t - 1.5).floor() as i32).clamp(ix0, ix1);
         let px = self.px();
         for y in iy0..iy1 {
             let py = y as f32 + 0.5;
             let qy = (py - cy).abs() - hy;
             let row = (y * w) as usize;
-            for x in ix0..ix1 {
-                let pxc = x as f32 + 0.5;
-                let qx = (pxc - cx).abs() - hx;
-                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-                let cov = (0.5 - d).clamp(0.0, 1.0).min((d + t + 0.5).clamp(0.0, 1.0));
-                if cov > 0.001 {
-                    blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+            let in_y_interior = py >= y0 + t + 1.5 && py <= y1 - t - 1.5 && skip_x0 < skip_x1;
+            if in_y_interior {
+                for x in (ix0..skip_x0).chain(skip_x1..ix1) {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0).min((d + t + 0.5).clamp(0.0, 1.0));
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
+                }
+            } else {
+                for x in ix0..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0).min((d + t + 0.5).clamp(0.0, 1.0));
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
                 }
             }
         }
@@ -2781,6 +2987,24 @@ impl Canvas {
 
     fn circle(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb, a: f32) {
         self.round_pill(cx - r, cy - r, cx + r, cy + r, rgb, a);
+    }
+
+    fn draw_swirl_icon(&mut self, cx: f32, cy: f32, r: f32) {
+        self.circle(cx, cy, r * 1.05, PILL_BG, 0.92);
+        for petal in 0..5 {
+            let base_a = petal as f32 * std::f32::consts::TAU / 5.0 - 0.35;
+            for step in 0..7 {
+                let t = step as f32 / 6.0;
+                let ang = base_a + t * 1.12;
+                let rad = r * (0.22 + 0.72 * t);
+                let px = cx + ang.cos() * rad;
+                let py = cy + ang.sin() * rad;
+                let dot_r = r * (0.25 - 0.14 * t).max(0.09);
+                let col = lerp_rgb(PEACH, PINK, t);
+                self.circle(px, py, dot_r, col, 0.96);
+            }
+        }
+        self.circle(cx, cy, r * 0.21, WHITE, 0.98);
     }
 
     fn chevron(&mut self, cx: f32, cy: f32, size: f32, dir: f32, rgb: Rgb, a: f32) {
@@ -2910,39 +3134,43 @@ impl Canvas {
         let tab_strip_h = s(42.0);
         let chrome_bot = top_bar_h + tab_strip_h;
         self.fill_grad_y(0.0, 0.0, fw, chrome_bot, BAR_TOP, BAR_BOT, 0.97);
-        // Signature 3px Hurricane coral-pink neon top accent stripe (exact match with F10 Studio).
-        self.fill(0.0, 0.0, fw, s(3.0).max(2.0), PINK, 1.0);
+        // Signature 3px Hurricane coral-to-peach neon top accent stripe (matched with F9 & F10).
+        self.fill_grad_h(0.0, 0.0, fw, s(3.0).max(2.0), (PINK, 1.0), (PEACH, 1.0));
         self.fill(0.0, chrome_bot - one, fw, chrome_bot, WHITE, 0.14);
 
         let head_mid = s(3.0) + (top_bar_h - s(3.0)) * 0.5;
-        let title_font = (HEAD_FACE, px(28.0), 700);
-        let sub_title_font = (HEAD_FACE, px(20.5), 400);
-        self.text(margin, head_mid, "HURRICANE", title_font, WHITE);
+        let icon_r = s(10.5);
+        self.draw_swirl_icon(margin + icon_r, head_mid, icon_r);
+
+        let title_x = margin + icon_r * 2.0 + s(9.0);
+        let title_font = (HEAD_FACE, px(26.0), 700);
+        self.text(title_x, head_mid, "HURRICANE", title_font, WHITE);
         let title_w = self.width("HURRICANE", title_font);
 
-        // Coral-pink vertical separator + LAUNCHER subtitle (identical to HURRICANE | SETTINGS).
-        let sep_x = margin + title_w + s(11.0);
-        self.fill(sep_x, head_mid - s(9.5), sep_x + s(2.4).max(2.0), head_mid + s(9.5), PINK, 0.96);
-        let sub_x = sep_x + s(11.0);
+        // Rounded obsidian version pill ([v91]) + subtle vertical divider + LAUNCHER subtitle.
+        let pill_h = s(22.0);
+        let pill_r = s(5.0);
+        let by0 = head_mid - pill_h * 0.5;
+        let ver_txt = short_version_tag(BUILD_TAG);
+        let ver_font = (HEAD_FACE, px(13.0), 700);
+        let ver_tw = self.width(&ver_txt, ver_font);
+        let vx0 = title_x + title_w + s(10.0);
+        let vx1 = vx0 + ver_tw + s(16.0);
+        self.rounded_rect(vx0, by0, vx1, by0 + pill_h, pill_r, PILL_BG, 0.96);
+        self.rounded_outline(vx0, by0, vx1, by0 + pill_h, pill_r, one, PINK, 0.48);
+        self.text_center((vx0 + vx1) * 0.5, head_mid, &ver_txt, ver_font, PEACH);
+
+        let sep_x = vx1 + s(12.0);
+        let sep_w = s(1.4).max(1.0);
+        self.fill(sep_x, head_mid - s(7.5), sep_x + sep_w, head_mid + s(7.5), WHITE, 0.24);
+        let sub_x = sep_x + sep_w + s(11.5);
+        let sub_title_font = (HEAD_FACE, px(19.5), 400);
         self.text(sub_x, head_mid + s(0.5), "LAUNCHER", sub_title_font, LILAC);
         let sub_w = self.width("LAUNCHER", sub_title_font);
 
-        // Sleek dark-glass version pill badge with coral glowing dot.
-        let badge_txt = BUILD_TAG.to_ascii_uppercase();
+        // Always-visible clickable UPDATES pill right beside the header lockup.
         let badge_font = (HEAD_FACE, px(12.5), 700);
-        let badge_tw = self.width(&badge_txt, badge_font);
-        let pill_h = s(23.0);
-        let pill_r = s(4.5);
-        let bx0 = sub_x + sub_w + s(14.0);
-        let bx1 = bx0 + badge_tw + s(28.0);
-        let by0 = head_mid - pill_h * 0.5;
-        self.rounded_rect(bx0, by0, bx1, by0 + pill_h, pill_r, PILL_BG, 0.96);
-        self.rounded_outline(bx0, by0, bx1, by0 + pill_h, pill_r, one, PINK, 0.42);
-        self.circle(bx0 + s(10.5), head_mid, s(3.0), PINK, 0.98);
-        self.text(bx0 + s(18.5), head_mid, &badge_txt, badge_font, BODY_TEXT);
-
-        // Always-visible clickable UPDATES pill right beside the version badge so anyone can
-        // immediately spot and open 1-click updates from any tab.
+        let bx1 = sub_x + sub_w + s(6.0);
         let (upd_txt, upd_bg, upd_rim, upd_dot, upd_fg, upd_rim_a) = match ui.update_state {
             crate::updater::UpdateState::Available(ref rel) => (
                 format!("UPDATE READY: {}", rel.tag.to_ascii_uppercase()),
@@ -3029,7 +3257,7 @@ impl Canvas {
         let heap_rim_a = match ui.heap_status {
             HeapStatus::Ok(_) => 0.55,
             HeapStatus::Low(_) => if heap_hov { 0.95 } else { 0.65 },
-            _ => 0.22,
+            _ => 0.20,
         };
         self.rounded_rect(heap_x0, by0, heap_x1, by0 + pill_h, pill_r, heap_bg, 0.96);
         self.rounded_outline(heap_x0, by0, heap_x1, by0 + pill_h, pill_r, one, heap_rim, heap_rim_a);
@@ -3064,6 +3292,7 @@ impl Canvas {
         let content_w = (fw - 2.0 * margin).max(s(640.0));
         let tab_gap = s(6.0);
         let tab_w = (content_w - tab_gap * (visible_tabs.len() as f32 - 1.0)) / visible_tabs.len() as f32;
+        let tab_r = s(6.0);
 
         for (idx, tab) in visible_tabs.iter().copied().enumerate() {
             let tx0 = margin + idx as f32 * (tab_w + tab_gap);
@@ -3071,13 +3300,23 @@ impl Canvas {
             let active = ui.tab == tab;
             let hovered = !modal_open && ui.hover_action == Some(Action::SelectTab(tab));
             if active {
-                self.rounded_rect(tx0, tab_y0, tx1, tab_y1, s(4.5), TAB_ACTIVE, 0.98);
-                self.rounded_outline(tx0, tab_y0, tx1, tab_y1, s(4.5), one, PINK, 0.40);
-                // Signature coral-pink bottom indicator line matching F10 Studio tabs.
-                self.fill(tx0 + s(3.0), tab_y1 - s(2.8).max(2.0), tx1 - s(3.0), tab_y1, PINK, 1.0);
+                self.rounded_rect(tx0, tab_y0, tx1, tab_y1, tab_r, TAB_ACTIVE, 0.98);
+                self.rounded_outline(tx0, tab_y0, tx1, tab_y1, tab_r, one, PINK, 0.46);
+                // Signature coral-to-peach bottom indicator clipped smoothly inside tab corners.
+                self.fill_grad_x_clipped(
+                    tx0,
+                    tab_y1 - s(2.8).max(2.0),
+                    tx1,
+                    tab_y1,
+                    (tx0, tab_y0, tx1, tab_y1, tab_r),
+                    PINK,
+                    PEACH,
+                    1.0,
+                    1.0,
+                );
             } else if hovered {
-                self.rounded_rect(tx0, tab_y0, tx1, tab_y1, s(4.5), TAB_HOVER, 0.90);
-                self.rounded_outline(tx0, tab_y0, tx1, tab_y1, s(4.5), one, WHITE, 0.18);
+                self.rounded_rect(tx0, tab_y0, tx1, tab_y1, tab_r, TAB_HOVER, 0.90);
+                self.rounded_outline(tx0, tab_y0, tx1, tab_y1, tab_r, one, WHITE, 0.18);
             } else if idx + 1 < visible_tabs.len() && visible_tabs[idx + 1] != ui.tab {
                 let sep = tx1 + tab_gap * 0.5;
                 self.fill(sep, tab_mid - s(7.0), sep + one, tab_mid + s(7.0), WHITE, 0.09);
@@ -3117,6 +3356,8 @@ impl Canvas {
         let foot_y0 = fh - foot_h;
         let body_y1 = foot_y0 - s(12.0);
         let gutter = s(14.0);
+        let card_r = s(10.0);
+        let accent_h = s(3.0).max(2.0);
 
         let left_x0 = margin;
         let left_w = ((content_w - gutter) * 0.575).max(s(420.0));
@@ -3125,11 +3366,11 @@ impl Canvas {
         let right_x1 = fw - margin;
         let right_w = (right_x1 - right_x0).max(s(240.0));
 
-        // Left Obsidian Glass Card (`CARD_TOP -> CARD_BOT`, crisp 1px white@13% rim + subtle top specular).
+        // Left Obsidian Glass Card (`CARD_TOP -> CARD_BOT`, 10px SDF radius, 3px coral->peach top cap).
         let list_hdr_h = s(34.0);
-        self.fill_grad_y(left_x0, body_y0, left_x1, body_y1, CARD_TOP, CARD_BOT, 0.95);
-        self.stroke_rect(left_x0, body_y0, left_x1, body_y1, one, WHITE, 0.13);
-        self.fill(left_x0 + one, body_y0 + one, left_x1 - one, body_y0 + s(2.5), WHITE, 0.05);
+        self.rounded_rect_grad_y(left_x0, body_y0, left_x1, body_y1, card_r, CARD_TOP, CARD_BOT, 0.95);
+        self.rounded_outline(left_x0, body_y0, left_x1, body_y1, card_r, one, WHITE, 0.16);
+        self.fill_top_accent_clipped(left_x0, body_y0, left_x1, body_y1, card_r, accent_h, PINK, PEACH, 0.98);
 
         let sec_font = (HEAD_FACE, px(15.0), 700);
         let sec_title = match ui.tab {
@@ -3144,7 +3385,7 @@ impl Canvas {
         let rows = rows_for_tab_full(ui.tab, cfg, hw, &ui.update_state, ui.heap_status, &ui.setup_report);
         let selected_idx = ui.selected.min(rows.len().saturating_sub(1));
 
-        let hdr_mid = body_y0 + list_hdr_h * 0.52;
+        let hdr_mid = body_y0 + accent_h + (list_hdr_h - accent_h) * 0.52;
         let cur_num = if rows.is_empty() { "00".to_owned() } else { format!("{:02}", selected_idx + 1) };
         let tot_num = format!(" / {:02}", rows.len());
         let counter_font = (HEAD_FACE, px(14.0), 700);
@@ -3182,6 +3423,7 @@ impl Canvas {
 
         let rx_in0 = left_x0 + s(12.0);
         let rx_in1 = left_x1 - s(12.0);
+        let row_r = s(6.5);
         let mut ry = list_y0;
         for (i, row) in rows.iter().enumerate() {
             if ry + row_h > body_y1 - card_foot_h + 1.0 {
@@ -3194,13 +3436,22 @@ impl Canvas {
             let inset_y1 = ry + row_h - s(1.5);
 
             if active {
-                // Elevated dark-violet studio highlight row with 4px coral-pink left bar & rose rim.
-                self.fill_grad_h(rx_in0, inset_y0, rx_in1, inset_y1, (ROW_SEL_L, 0.98), (ROW_SEL_R, 0.95));
-                self.stroke_rect(rx_in0, inset_y0, rx_in1, inset_y1, one, PINK, 0.52);
-                self.fill(rx_in0, inset_y0, rx_in0 + s(3.8).max(2.5), inset_y1, PINK, 1.0);
+                // Elevated dark-violet studio highlight row with 4px coral->peach left bar & rose rim.
+                self.rounded_rect_grad_h(rx_in0, inset_y0, rx_in1, inset_y1, row_r, ROW_SEL_L, ROW_SEL_R, 0.97);
+                self.rounded_outline(rx_in0, inset_y0, rx_in1, inset_y1, row_r, one, PINK, 0.56);
+                self.fill_grad_y_clipped(
+                    rx_in0,
+                    inset_y0,
+                    rx_in0 + s(3.8).max(2.5),
+                    inset_y1,
+                    (rx_in0, inset_y0, rx_in1, inset_y1, row_r),
+                    PINK,
+                    PEACH,
+                    1.0,
+                );
             } else if hovered {
-                self.fill(rx_in0, inset_y0, rx_in1, inset_y1, ROW_HOV, 0.88);
-                self.stroke_rect(rx_in0, inset_y0, rx_in1, inset_y1, one, WHITE, 0.14);
+                self.rounded_rect(rx_in0, inset_y0, rx_in1, inset_y1, row_r, ROW_HOV, 0.88);
+                self.rounded_outline(rx_in0, inset_y0, rx_in1, inset_y1, row_r, one, WHITE, 0.14);
             } else {
                 self.fill(rx_in0 + s(4.0), ry + row_h - one, rx_in1 - s(4.0), ry + row_h, WHITE, 0.07);
             }
@@ -3219,7 +3470,7 @@ impl Canvas {
                     let px0 = px1 - pill_w;
                     let py0 = rmid - pill_h * 0.5;
                     if *on {
-                        self.round_pill(px0, py0, px1, py0 + pill_h, PINK, 1.0);
+                        self.rounded_rect_grad_h(px0, py0, px1, py0 + pill_h, pill_h * 0.5, PINK, PEACH, 1.0);
                     } else {
                         self.round_pill(px0, py0, px1, py0 + pill_h, SWITCH_OFF, 0.96);
                         self.rounded_outline(px0, py0, px1, py0 + pill_h, pill_h * 0.5, one, WHITE, if active { 0.36 } else { 0.18 });
@@ -3267,16 +3518,19 @@ impl Canvas {
                         let by0 = rmid - bh * 0.5;
                         let by1 = by0 + bh;
                         let open_hov = !modal_open && ui.hover_action == Some(Action::OpenPicker(row.id, i));
-                        let (obg, orim, orim_a, ofg) = if open_hov {
-                            (PINK, PINK, 1.0, SELECT_INK)
-                        } else if active {
-                            (PILL_BG, PINK, 0.62, PINK)
+                        if open_hov {
+                            self.rounded_rect_grad_h(open_x0, by0, open_x1, by1, s(5.0), PINK, PEACH, 0.98);
+                            self.chevron_v((open_x0 + open_x1) * 0.5, rmid, s(7.5), 1.0, SELECT_INK, 0.96);
                         } else {
-                            (RECESS_BG, WHITE, 0.16, LILAC)
-                        };
-                        self.rounded_rect(open_x0, by0, open_x1, by1, s(4.0), obg, 0.96);
-                        self.rounded_outline(open_x0, by0, open_x1, by1, s(4.0), one, orim, orim_a);
-                        self.chevron_v((open_x0 + open_x1) * 0.5, rmid, s(7.5), 1.0, ofg, 0.96);
+                            let (obg, orim, orim_a, ofg) = if active {
+                                (PILL_BG, PINK, 0.62, PINK)
+                            } else {
+                                (RECESS_BG, WHITE, 0.16, LILAC)
+                            };
+                            self.rounded_rect(open_x0, by0, open_x1, by1, s(5.0), obg, 0.96);
+                            self.rounded_outline(open_x0, by0, open_x1, by1, s(5.0), one, orim, orim_a);
+                            self.chevron_v((open_x0 + open_x1) * 0.5, rmid, s(7.5), 1.0, ofg, 0.96);
+                        }
                     }
 
                     self.chevron(l_chev, rmid, s(8.0), -1.0, arrow_ink, 0.92);
@@ -3339,11 +3593,11 @@ impl Canvas {
                     let by1 = by0 + btn_h;
                     let bhov = !modal_open && ui.hover_action == Some(Action::BrowseGameDir);
                     if bhov {
-                        self.rounded_rect(bx0, by0, bx1, by1, s(4.5), PINK, 0.98);
+                        self.rounded_rect_grad_h(bx0, by0, bx1, by1, s(5.5), PINK, PEACH, 0.98);
                         self.text_center((bx0 + bx1) * 0.5, rmid, "BROWSE", small_font, SELECT_INK);
                     } else {
-                        self.rounded_rect(bx0, by0, bx1, by1, s(4.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
-                        self.rounded_outline(bx0, by0, bx1, by1, s(4.5), one, PINK, if active { 0.80 } else { 0.52 });
+                        self.rounded_rect(bx0, by0, bx1, by1, s(5.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
+                        self.rounded_outline(bx0, by0, bx1, by1, s(5.5), one, PINK, if active { 0.80 } else { 0.52 });
                         self.text_center((bx0 + bx1) * 0.5, rmid, "BROWSE", small_font, if active { WHITE } else { PINK_LIGHT });
                     }
 
@@ -3385,11 +3639,11 @@ impl Canvas {
                     let by1 = by0 + btn_h;
                     let bhov = !modal_open && ui.hover_action == Some(*action);
                     if bhov {
-                        self.rounded_rect(bx0, by0, bx1, by1, s(4.5), PINK, 0.98);
+                        self.rounded_rect_grad_h(bx0, by0, bx1, by1, s(5.5), PINK, PEACH, 0.98);
                         self.text_center((bx0 + bx1) * 0.5, rmid, button, small_font, SELECT_INK);
                     } else {
-                        self.rounded_rect(bx0, by0, bx1, by1, s(4.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
-                        self.rounded_outline(bx0, by0, bx1, by1, s(4.5), one, PINK, if active { 0.80 } else { 0.52 });
+                        self.rounded_rect(bx0, by0, bx1, by1, s(5.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
+                        self.rounded_outline(bx0, by0, bx1, by1, s(5.5), one, PINK, if active { 0.80 } else { 0.52 });
                         self.text_center((bx0 + bx1) * 0.5, rmid, button, small_font, if active { WHITE } else { PINK_LIGHT });
                     }
 
@@ -3437,11 +3691,11 @@ impl Canvas {
                         let by1 = by0 + btn_h;
                         let bhov = !modal_open && ui.hover_action == Some(*act);
                         if bhov {
-                            self.rounded_rect(bx0, by0, bx1, by1, s(4.5), PINK, 0.98);
+                            self.rounded_rect_grad_h(bx0, by0, bx1, by1, s(5.5), PINK, PEACH, 0.98);
                             self.text_center((bx0 + bx1) * 0.5, rmid, btn_lbl, small_font, SELECT_INK);
                         } else {
-                            self.rounded_rect(bx0, by0, bx1, by1, s(4.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
-                            self.rounded_outline(bx0, by0, bx1, by1, s(4.5), one, dot_col, if active { 0.85 } else { 0.60 });
+                            self.rounded_rect(bx0, by0, bx1, by1, s(5.5), if active { PILL_BG } else { RECESS_BG }, 0.96);
+                            self.rounded_outline(bx0, by0, bx1, by1, s(5.5), one, dot_col, if active { 0.85 } else { 0.60 });
                             self.text_center((bx0 + bx1) * 0.5, rmid, btn_lbl, small_font, if active { WHITE } else { dot_col });
                         }
                         if !modal_open {
@@ -3476,8 +3730,8 @@ impl Canvas {
                     let bx0 = text_x + lbl_draw_w + s(8.0);
                     let bx1 = bx0 + bdg_w;
                     let by0 = rmid - bdg_h * 0.5;
-                    self.rounded_rect(bx0, by0, bx1, by0 + bdg_h, s(3.8), bdg_bg, 0.98);
-                    self.rounded_outline(bx0, by0, bx1, by0 + bdg_h, s(3.8), one, bdg_fg, 0.58);
+                    self.rounded_rect(bx0, by0, bx1, by0 + bdg_h, s(4.5), bdg_bg, 0.98);
+                    self.rounded_outline(bx0, by0, bx1, by0 + bdg_h, s(4.5), one, bdg_fg, 0.58);
                     self.text_center((bx0 + bx1) * 0.5, rmid, badge, bdg_font, bdg_fg);
 
                     let val_fit = self.fitted(value, val_sub_font, val_budget);
@@ -3530,8 +3784,8 @@ impl Canvas {
             let rx1 = rx0 + s(112.0);
             let ry1 = body_y1 - s(7.0);
             let hov = !modal_open && ui.hover_action == Some(Action::RefreshMods);
-            self.rounded_rect(rx0, ry0, rx1, ry1, s(4.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
-            self.rounded_outline(rx0, ry0, rx1, ry1, s(4.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.22 });
+            self.rounded_rect(rx0, ry0, rx1, ry1, s(5.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+            self.rounded_outline(rx0, ry0, rx1, ry1, s(5.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.22 });
             self.text_center((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5, "REFRESH MODS", small_font, if hov { PINK } else { WHITE });
             if !modal_open {
                 hits.push(HitRect {
@@ -3546,8 +3800,8 @@ impl Canvas {
             let ox0 = rx1 + s(8.0);
             let ox1 = ox0 + s(96.0);
             let ohov = !modal_open && ui.hover_action == Some(Action::OpenMods);
-            self.rounded_rect(ox0, ry0, ox1, ry1, s(4.5), if ohov { TAB_ACTIVE } else { PILL_BG }, 0.96);
-            self.rounded_outline(ox0, ry0, ox1, ry1, s(4.5), one, if ohov { PINK } else { WHITE }, if ohov { 0.85 } else { 0.22 });
+            self.rounded_rect(ox0, ry0, ox1, ry1, s(5.5), if ohov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+            self.rounded_outline(ox0, ry0, ox1, ry1, s(5.5), one, if ohov { PINK } else { WHITE }, if ohov { 0.85 } else { 0.22 });
             self.text_center((ox0 + ox1) * 0.5, (ry0 + ry1) * 0.5, "OPEN MODS", small_font, if ohov { PINK } else { WHITE });
             if !modal_open {
                 hits.push(HitRect {
@@ -3568,8 +3822,8 @@ impl Canvas {
             let rx1 = rx0 + s(112.0);
             let ry1 = body_y1 - s(7.0);
             let hov = !modal_open && ui.hover_action == Some(Action::RescanPcSetup);
-            self.rounded_rect(rx0, ry0, rx1, ry1, s(4.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
-            self.rounded_outline(rx0, ry0, rx1, ry1, s(4.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.22 });
+            self.rounded_rect(rx0, ry0, rx1, ry1, s(5.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+            self.rounded_outline(rx0, ry0, rx1, ry1, s(5.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.22 });
             self.text_center((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5, "RE-SCAN PC", small_font, if hov { PINK } else { WHITE });
             if !modal_open {
                 hits.push(HitRect {
@@ -3602,7 +3856,7 @@ impl Canvas {
         let q_y1 = body_y1;
         let q_y0 = q_y1 - q_h;
 
-        // Card 1: Setting Inspector (Framed Obsidian Glass + 3px Coral-Pink Top Cap + Top-Right Impact Pill)
+        // Card 1: Setting Inspector (SDF Obsidian Glass + Clipped Hint Bar + 3px Coral->Peach Top Cap)
         let is_credits_tab = ui.tab == Tab::Credits;
         let ins_y0 = body_y0;
         let ins_h = if is_credits_tab {
@@ -3611,9 +3865,7 @@ impl Canvas {
             s(216.0).min((q_y0 - body_y0) * 0.47)
         };
         let ins_y1 = ins_y0 + ins_h;
-        self.fill_grad_y(right_x0, ins_y0, right_x1, ins_y1, CARD_TOP, CARD_BOT, 0.95);
-        self.stroke_rect(right_x0, ins_y0, right_x1, ins_y1, one, WHITE, 0.13);
-        self.fill(right_x0, ins_y0, right_x1, ins_y0 + s(3.0).max(2.0), PINK, 0.98);
+        self.rounded_rect_grad_y(right_x0, ins_y0, right_x1, ins_y1, card_r, CARD_TOP, CARD_BOT, 0.95);
 
         if let Some(cur) = rows.get(selected_idx) {
             let title_mid = ins_y0 + s(24.0);
@@ -3632,21 +3884,21 @@ impl Canvas {
                 let bx1 = right_x1 - cpad;
                 let bx0 = bx1 - bw;
                 let by0 = title_mid - bh * 0.5;
-                self.rounded_rect(bx0, by0, bx1, by0 + bh, s(4.0), b_bg, 0.96);
-                self.rounded_outline(bx0, by0, bx1, by0 + bh, s(4.0), one, b_ink, 0.58);
+                self.rounded_rect(bx0, by0, bx1, by0 + bh, s(5.0), b_bg, 0.96);
+                self.rounded_outline(bx0, by0, bx1, by0 + bh, s(5.0), one, b_ink, 0.58);
                 self.text_center((bx0 + bx1) * 0.5, title_mid, b_txt, bf, b_ink);
                 title_room = (bx0 - (right_x0 + cpad) - s(12.0)).max(s(100.0));
             }
             let t_fit = self.fitted(&cur.desc_title, (HEAD_FACE, px(17.5), 700), title_room);
             self.text(right_x0 + cpad, title_mid, &t_fit, (HEAD_FACE, px(17.5), 700), WHITE);
-            // Fading coral-pink signature rule under inspector title.
+            // Fading coral->peach signature rule under inspector title.
             self.fill_grad_h(
                 right_x0 + cpad,
                 ins_y0 + s(39.0),
                 right_x1 - cpad,
                 ins_y0 + s(39.0) + s(1.4).max(1.0),
-                (PINK, 0.80),
-                (PINK, 0.0),
+                (PINK, 0.85),
+                (PEACH, 0.0),
             );
 
             let hint_y0 = ins_y1 - s(26.0);
@@ -3667,7 +3919,7 @@ impl Canvas {
                 dy += s(18.5);
             }
 
-            // Framed dark-glass Thermal & Hardware Impact Callout Box (matching F10 Studio callout card).
+            // Rounded dark-glass Thermal & Hardware Impact Callout Box with clipped accent strip.
             if let Some((imp_txt, lvl)) = &cur.impact {
                 let accent = match lvl {
                     ImpactLevel::Cool => MINT,
@@ -3679,16 +3931,35 @@ impl Canvas {
                 let bx1 = right_x1 - cpad;
                 let by0 = impact_y0;
                 let by1 = impact_y0 + impact_h;
-                self.fill(bx0, by0, bx1, by1, CALLOUT_BG, 0.96);
-                self.stroke_rect(bx0, by0, bx1, by1, one, WHITE, 0.10);
-                self.fill(bx0, by0, bx0 + s(3.2).max(2.0), by1, accent, 0.98);
+                let cal_r = s(6.0);
+                self.rounded_rect(bx0, by0, bx1, by1, cal_r, CALLOUT_BG, 0.96);
+                self.rounded_outline(bx0, by0, bx1, by1, cal_r, one, WHITE, 0.11);
+                self.fill_grad_y_clipped(
+                    bx0,
+                    by0,
+                    bx0 + s(3.4).max(2.0),
+                    by1,
+                    (bx0, by0, bx1, by1, cal_r),
+                    accent,
+                    accent,
+                    0.98,
+                );
                 let imp_font = (HEAD_FACE, px(12.5), 700);
                 let imp_fit = self.fitted(imp_txt, imp_font, (bx1 - bx0 - s(16.0)).max(s(40.0)));
                 self.text(bx0 + s(10.0), (by0 + by1) * 0.5 + s(0.5), &imp_fit, imp_font, accent);
             }
 
-            // Recessed bottom contextual hint bar inside Inspector Card.
-            self.fill(right_x0 + one, hint_y0, right_x1 - one, ins_y1 - one, RECESS_BG, 0.90);
+            // Recessed bottom contextual hint bar clipped cleanly inside bottom card corners.
+            self.fill_grad_y_clipped(
+                right_x0,
+                hint_y0,
+                right_x1,
+                ins_y1,
+                (right_x0, ins_y0, right_x1, ins_y1, card_r),
+                RECESS_BG,
+                RECESS_BG,
+                0.92,
+            );
             self.fill(right_x0 + one, hint_y0, right_x1 - one, hint_y0 + one, WHITE, 0.09);
             let hint_txt = match &cur.kind {
                 RowKind::Picker { count, .. } if *count > 0 => {
@@ -3708,13 +3979,15 @@ impl Canvas {
             let hint_fit = self.fitted(&hint_txt, (BODY_FACE, px(11.5), 400), right_w - cpad * 2.0);
             self.text(right_x0 + cpad, (hint_y0 + ins_y1) * 0.5, &hint_fit, (BODY_FACE, px(11.5), 400), PINK_LIGHT);
         }
+        self.rounded_outline(right_x0, ins_y0, right_x1, ins_y1, card_r, one, WHITE, 0.16);
+        self.fill_top_accent_clipped(right_x0, ins_y0, right_x1, ins_y1, card_r, accent_h, PINK, PEACH, 0.98);
 
         // Card 2: System & Graphics Summary (Framed Obsidian Glass + Recessed Spec Panel)
         let card_y0 = ins_y1 + s(12.0);
         let card_y1 = q_y0 - s(10.0);
-        self.fill_grad_y(right_x0, card_y0, right_x1, card_y1, CARD_TOP, CARD_BOT, 0.95);
-        self.stroke_rect(right_x0, card_y0, right_x1, card_y1, one, WHITE, 0.13);
-        self.fill(right_x0, card_y0, right_x1, card_y0 + s(2.5).max(2.0), PINK, 0.85);
+        self.rounded_rect_grad_y(right_x0, card_y0, right_x1, card_y1, card_r, CARD_TOP, CARD_BOT, 0.95);
+        self.rounded_outline(right_x0, card_y0, right_x1, card_y1, card_r, one, WHITE, 0.16);
+        self.fill_top_accent_clipped(right_x0, card_y0, right_x1, card_y1, card_r, s(2.6).max(2.0), PINK, PEACH, 0.88);
 
         let tier = cfg.profile.resolved(hw);
         let plan = compute_tuning(tier, hw);
@@ -3733,8 +4006,8 @@ impl Canvas {
         let tier_x1 = right_x1 - cpad;
         let tier_x0 = tier_x1 - tier_bw;
         let tier_y0 = card_hdr_mid - tier_bh * 0.5;
-        self.rounded_rect(tier_x0, tier_y0, tier_x1, tier_y0 + tier_bh, s(4.0), MINT_BG, 0.96);
-        self.rounded_outline(tier_x0, tier_y0, tier_x1, tier_y0 + tier_bh, s(4.0), one, MINT, 0.52);
+        self.rounded_rect(tier_x0, tier_y0, tier_x1, tier_y0 + tier_bh, s(5.0), MINT_BG, 0.96);
+        self.rounded_outline(tier_x0, tier_y0, tier_x1, tier_y0 + tier_bh, s(5.0), one, MINT, 0.52);
         self.text_center((tier_x0 + tier_x1) * 0.5, card_hdr_mid, &tier_txt, tier_font, MINT);
 
         let c2_title_room = (tier_x0 - (right_x0 + cpad) - s(10.0)).max(s(80.0));
@@ -3745,8 +4018,8 @@ impl Canvas {
             card_y0 + s(36.0),
             right_x1 - cpad,
             card_y0 + s(36.0) + one,
-            (PINK, 0.65),
-            (PINK, 0.0),
+            (PINK, 0.72),
+            (PEACH, 0.0),
         );
 
         let enabled_mods = cfg.mods.iter().filter(|m| m.enabled).count();
@@ -3882,8 +4155,8 @@ impl Canvas {
         let rec_x1 = right_x1 - cpad;
         let rec_y0 = card_y0 + s(44.0);
         let rec_y1 = (card_y1 - s(12.0)).max(rec_y0 + s(40.0));
-        self.rounded_rect(rec_x0, rec_y0, rec_x1, rec_y1, s(5.0), RECESS_BG, 0.94);
-        self.rounded_outline(rec_x0, rec_y0, rec_x1, rec_y1, s(5.0), one, WHITE, 0.09);
+        self.rounded_rect(rec_x0, rec_y0, rec_x1, rec_y1, s(8.0), RECESS_BG, 0.94);
+        self.rounded_outline(rec_x0, rec_y0, rec_x1, rec_y1, s(8.0), one, WHITE, 0.11);
 
         let inner_pad = s(12.0);
         let spec_count = specs.len().max(1);
@@ -3903,7 +4176,7 @@ impl Canvas {
             }
             let hov = !modal_open && act.is_some() && ui.hover_action == *act;
             if hov {
-                self.fill(rec_x0 + s(4.0), row_y0, rec_x1 - s(4.0), row_y1, PINK, 0.14);
+                self.rounded_rect(rec_x0 + s(4.0), row_y0, rec_x1 - s(4.0), row_y1, s(4.5), PINK, 0.14);
             }
             let kw = self.width(k_lbl, k_font);
             self.text(rec_x0 + inner_pad, sy, k_lbl, k_font, if hov { PINK_LIGHT } else { DIM });
@@ -3938,8 +4211,8 @@ impl Canvas {
             let qx0 = right_x0 + idx as f32 * (qw + qgap);
             let qx1 = qx0 + qw;
             let hov = !modal_open && ui.hover_action == Some(act);
-            self.rounded_rect(qx0, q_y0, qx1, q_y1, s(4.5), if active_btn || hov { TAB_ACTIVE } else { CARD_TOP }, 0.95);
-            self.rounded_outline(qx0, q_y0, qx1, q_y1, s(4.5), one, if active_btn || hov { PINK } else { WHITE }, if active_btn || hov { 0.85 } else { 0.14 });
+            self.rounded_rect(qx0, q_y0, qx1, q_y1, s(6.5), if active_btn || hov { TAB_ACTIVE } else { CARD_TOP }, 0.95);
+            self.rounded_outline(qx0, q_y0, qx1, q_y1, s(6.5), one, if active_btn || hov { PINK } else { WHITE }, if active_btn || hov { 0.85 } else { 0.16 });
             self.text_center((qx0 + qx1) * 0.5, (q_y0 + q_y1) * 0.5, lbl, small_font, if active_btn || hov { PINK } else { BODY_TEXT });
             if !modal_open {
                 hits.push(HitRect {
@@ -3980,8 +4253,8 @@ impl Canvas {
         self.text(margin + s(17.0), fmid, &status_fit, (BODY_FACE, px(13.0), 400), BODY_TEXT);
 
         let log_hov = !modal_open && ui.hover_action == Some(Action::ViewPlayLog);
-        self.rounded_rect(log_x0, btn_y0, log_x1, btn_y1, s(5.0), if log_hov { TAB_ACTIVE } else { CARD_TOP }, 0.96);
-        self.rounded_outline(log_x0, btn_y0, log_x1, btn_y1, s(5.0), one, if log_hov { PINK } else { WHITE }, if log_hov { 0.85 } else { 0.18 });
+        self.rounded_rect(log_x0, btn_y0, log_x1, btn_y1, s(6.5), if log_hov { TAB_ACTIVE } else { PILL_BG }, if log_hov { 0.98 } else { 0.78 });
+        self.rounded_outline(log_x0, btn_y0, log_x1, btn_y1, s(6.5), one, if log_hov { PINK } else { WHITE }, if log_hov { 0.85 } else { 0.20 });
         self.text_center((log_x0 + log_x1) * 0.5, fmid, "PLAY.LOG", small_font, if log_hov { PINK } else { BODY_TEXT });
         if !modal_open {
             hits.push(HitRect {
@@ -4001,7 +4274,7 @@ impl Canvas {
         let can_launch = ui.running_pid.is_none() && cfg.larp_exe_valid() && cfg.game_dir_valid();
         let launch_hov = !modal_open && can_launch && ui.hover_action == Some(Action::Launch);
         let cta_font = (HEAD_FACE, px(17.5), 700);
-        let cta_r = s(6.0);
+        let cta_r = s(7.0);
         if ui.running_pid.is_some() {
             self.rounded_rect(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, TAB_ACTIVE, 0.96);
             self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, PINK, 0.65);
@@ -4011,9 +4284,9 @@ impl Canvas {
             self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, AMBER, 0.52);
             self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "SET GAME FOLDER", cta_font, AMBER);
         } else {
-            let (gl, gr) = if launch_hov { (PINK_HOVER, PINK) } else { (PINK, PINK_DEEP) };
+            let (gl, gr) = if launch_hov { (PINK_HOVER, PEACH_HI) } else { (PINK, PEACH) };
             self.rounded_rect_grad_h(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, gl, gr, 1.0);
-            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, PINK_LIGHT, if launch_hov { 0.80 } else { 0.45 });
+            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, WHITE, if launch_hov { 0.80 } else { 0.48 });
             self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "LAUNCH HURRICANE", cta_font, SELECT_INK);
         }
         if can_launch && !modal_open {
@@ -4067,14 +4340,14 @@ impl Canvas {
         let mx1 = mx0 + mw;
         let my1 = my0 + mh;
 
-        // Soft drop shadow + Obsidian Studio modal body with coral-pink top stripe
-        self.fill(mx0 + s(7.0), my0 + s(9.0), mx1 + s(7.0), my1 + s(9.0), (0x05, 0x01, 0x0A), 0.65);
-        self.fill(mx0, my0, mx1, my1, MODAL_BG, 0.98);
-        self.stroke_rect(mx0, my0, mx1, my1, one, PINK, 0.40);
-        self.fill(mx0, my0, mx1, my0 + s(3.2).max(2.0), PINK, 1.0);
+        // Soft rounded drop shadow + Obsidian Studio modal shell
+        let mr = s(10.0);
+        let mclip = (mx0, my0, mx1, my1, mr);
+        self.rounded_rect(mx0 + s(7.0), my0 + s(9.0), mx1 + s(7.0), my1 + s(9.0), s(11.0), (0x05, 0x01, 0x0A), 0.65);
+        self.rounded_rect_grad_y(mx0, my0, mx1, my1, mr, MODAL_BG, CARD_BOT, 0.98);
 
-        // Modal Header
-        self.fill_grad_y(mx0 + one, my0 + s(3.2).max(2.0), mx1 - one, my0 + mhdr_h, BAR_TOP, BAR_BOT, 0.98);
+        // Modal Header (clipped cleanly inside top rounded corners)
+        self.fill_grad_y_clipped(mx0, my0, mx1, my0 + mhdr_h, mclip, BAR_TOP, BAR_BOT, 0.98);
         self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, WHITE, 0.12);
 
         let close_w = s(66.0);
@@ -4084,8 +4357,8 @@ impl Canvas {
         let close_y0 = my0 + s(16.0);
         let close_y1 = close_y0 + close_h;
         let close_hov = ui.hover_action == Some(Action::ClosePicker);
-        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(4.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
-        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(4.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
+        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(5.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
+        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(5.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
         self.text_center((close_x0 + close_x1) * 0.5, (close_y0 + close_y1) * 0.5, "ESC · ×", (HEAD_FACE, px(12.0), 700), if close_hov { PINK } else { WHITE });
         hits.push(HitRect {
             x0: close_x0,
@@ -4124,6 +4397,7 @@ impl Canvas {
         let bdg_font = (HEAD_FACE, px(11.5), 700);
 
         let end_idx = (picker.scroll + vis_count).min(total);
+        let row_r = s(5.5);
         for (slot, idx) in (picker.scroll..end_idx).enumerate() {
             let opt = &meta.options[idx];
             let iy0 = vp_y0 + slot as f32 * eff_item_h;
@@ -4131,19 +4405,34 @@ impl Canvas {
             let imid = (iy0 + iy1) * 0.5;
             let focused = idx == picker.focused;
             let hovered = ui.hover_action == Some(Action::PickerPick(idx));
+            let rx0 = list_x0 + s(6.0);
+            let rx1 = list_x1 - s(6.0);
+            let ry0 = iy0 + s(1.5);
+            let ry1 = iy1 - s(2.0);
 
             if focused {
-                self.fill_grad_h(list_x0, iy0, list_x1, iy1 - one, (ROW_SEL_L, 0.98), (ROW_SEL_R, 0.95));
-                self.stroke_rect(list_x0, iy0, list_x1, iy1 - one, one, PINK, 0.52);
-                self.fill(list_x0, iy0, list_x0 + s(4.0).max(2.5), iy1 - one, PINK, 1.0);
+                self.rounded_rect_grad_h(rx0, ry0, rx1, ry1, row_r, ROW_SEL_L, ROW_SEL_R, 0.97);
+                self.rounded_outline(rx0, ry0, rx1, ry1, row_r, one, PINK, 0.56);
+                self.fill_grad_y_clipped(
+                    rx0,
+                    ry0,
+                    rx0 + s(4.0).max(2.5),
+                    ry1,
+                    (rx0, ry0, rx1, ry1, row_r),
+                    PINK,
+                    PEACH,
+                    1.0,
+                );
             } else if hovered {
-                self.fill(list_x0, iy0, list_x1, iy1 - one, ROW_HOV, 0.90);
+                self.rounded_rect(rx0, ry0, rx1, ry1, row_r, ROW_HOV, 0.90);
+                self.rounded_outline(rx0, ry0, rx1, ry1, row_r, one, WHITE, 0.14);
             } else if opt.is_current {
-                self.fill(list_x0, iy0, list_x1, iy1 - one, PILL_BG, 0.55);
+                self.rounded_rect(rx0, ry0, rx1, ry1, row_r, PILL_BG, 0.52);
+            } else {
+                self.fill(rx0 + s(4.0), iy1 - one, rx1 - s(4.0), iy1, WHITE, 0.06);
             }
-            self.fill(list_x0, iy1 - one, list_x1, iy1, WHITE, 0.07);
 
-            let dot_x = list_x0 + s(16.0);
+            let dot_x = list_x0 + s(18.0);
             if opt.is_current {
                 self.circle(dot_x, imid, s(3.8), PINK, 0.98);
             } else {
@@ -4157,13 +4446,13 @@ impl Canvas {
                 let bx0 = right_edge - bw;
                 let by0 = imid - bh * 0.5;
                 let (bbg, bfg) = if opt.badge_mint { (MINT_BG, MINT) } else { (WARN_BG, PINK) };
-                self.rounded_rect(bx0, by0, right_edge, by0 + bh, s(4.0), bbg, 0.96);
-                self.rounded_outline(bx0, by0, right_edge, by0 + bh, s(4.0), one, bfg, 0.58);
+                self.rounded_rect(bx0, by0, right_edge, by0 + bh, s(5.0), bbg, 0.96);
+                self.rounded_outline(bx0, by0, right_edge, by0 + bh, s(5.0), one, bfg, 0.58);
                 self.text_center((bx0 + right_edge) * 0.5, imid, badge, bdg_font, bfg);
                 right_edge = bx0 - s(10.0);
             }
 
-            let lx = list_x0 + s(29.0);
+            let lx = list_x0 + s(31.0);
             let rfont = if focused || opt.is_current { lbl_bold } else { lbl_font };
             let r_ink = if focused || opt.is_current { WHITE } else { BODY_TEXT };
             if let Some(sub) = &opt.sub {
@@ -4229,6 +4518,7 @@ impl Canvas {
             let max_scroll = total.saturating_sub(vis_count).max(1) as f32;
             let frac = (picker.scroll as f32 / max_scroll).clamp(0.0, 1.0);
             let thumb_y0 = track_y0 + (track_h - thumb_h) * frac;
+            self.rounded_rect(sx0 + s(6.0), track_y0, sx1 - s(5.0), track_y1, s(4.0), TRACK_BG, 0.90);
             self.rounded_rect(sx0 + s(6.0), thumb_y0, sx1 - s(5.0), thumb_y0 + thumb_h, s(4.0), PINK, 0.88);
 
             let page = (PICKER_VISIBLE_ROWS as i32 - 1).max(1);
@@ -4240,10 +4530,10 @@ impl Canvas {
             }
         }
 
-        // Modal Footer
+        // Modal Footer (clipped cleanly inside bottom rounded corners)
         let fy0 = vp_y1;
         let fmid = (fy0 + my1) * 0.5;
-        self.fill(mx0 + one, fy0, mx1 - one, my1 - one, MODAL_FOOT, 0.98);
+        self.fill_grad_y_clipped(mx0, fy0, mx1, my1, mclip, MODAL_FOOT, MODAL_FOOT, 0.98);
         self.fill(mx0 + one, fy0, mx1 - one, fy0 + one, WHITE, 0.12);
 
         let mut right_btn_x = mx1 - s(14.0);
@@ -4253,8 +4543,9 @@ impl Canvas {
             let cx0 = right_btn_x - cw;
             let cy0 = fmid - ch * 0.5;
             let chov = ui.hover_action == Some(Action::PickerConfirm);
-            self.rounded_rect_grad_h(cx0, cy0, right_btn_x, cy0 + ch, s(5.0), if chov { PINK_HOVER } else { PINK }, if chov { PINK } else { PINK_DEEP }, 1.0);
-            self.rounded_outline(cx0, cy0, right_btn_x, cy0 + ch, s(5.0), one, PINK_LIGHT, 0.50);
+            let (cl, cr) = if chov { (PINK_HOVER, PEACH_HI) } else { (PINK, PEACH) };
+            self.rounded_rect_grad_h(cx0, cy0, right_btn_x, cy0 + ch, s(6.0), cl, cr, 1.0);
+            self.rounded_outline(cx0, cy0, right_btn_x, cy0 + ch, s(6.0), one, WHITE, if chov { 0.80 } else { 0.45 });
             self.text_center((cx0 + right_btn_x) * 0.5, fmid, confirm_lbl, (HEAD_FACE, px(13.5), 700), SELECT_INK);
             hits.push(HitRect {
                 x0: cx0,
@@ -4274,6 +4565,10 @@ impl Canvas {
         };
         let hint_fit = self.fitted(hint, (BODY_FACE, px(12.0), 400), (right_btn_x - mx0 - s(24.0)).max(s(80.0)));
         self.text(mx0 + s(16.0), fmid, &hint_fit, (BODY_FACE, px(12.0), 400), DIM);
+
+        // Unbroken outer SDF rim + clipped coral->peach top cap over header/footer seams.
+        self.rounded_outline(mx0, my0, mx1, my1, mr, one, PINK, 0.44);
+        self.fill_top_accent_clipped(mx0, my0, mx1, my1, mr, s(3.2).max(2.0), PINK, PEACH, 1.0);
 
         hits.push(HitRect { x0: mx0, y0: my0, x1: mx1, y1: my1, action: Action::PickerScroll(0), row_idx: None });
         hits.push(HitRect { x0: 0.0, y0: 0.0, x1: fw, y1: fh, action: Action::ClosePicker, row_idx: None });
@@ -4313,14 +4608,14 @@ impl Canvas {
         let mhdr_h = s(64.0);
         let mfoot_h = s(56.0);
 
-        // Modal shadow + Obsidian-Plum body with bright MINT top accent stripe
-        self.fill(mx0 + s(8.0), my0 + s(10.0), mx1 + s(8.0), my1 + s(10.0), (0x05, 0x01, 0x0A), 0.68);
-        self.fill(mx0, my0, mx1, my1, MODAL_BG, 0.99);
-        self.stroke_rect(mx0, my0, mx1, my1, one, MINT, 0.55);
-        self.fill(mx0, my0, mx1, my0 + s(3.4).max(2.0), MINT, 1.0);
+        // Soft rounded shadow + Obsidian-Plum modal body
+        let mr = s(10.0);
+        let mclip = (mx0, my0, mx1, my1, mr);
+        self.rounded_rect(mx0 + s(8.0), my0 + s(10.0), mx1 + s(8.0), my1 + s(10.0), s(11.0), (0x05, 0x01, 0x0A), 0.68);
+        self.rounded_rect_grad_y(mx0, my0, mx1, my1, mr, MODAL_BG, CARD_BOT, 0.99);
 
-        // Header
-        self.fill_grad_y(mx0 + one, my0 + s(3.4).max(2.0), mx1 - one, my0 + mhdr_h, BAR_TOP, BAR_BOT, 0.98);
+        // Header (clipped cleanly inside top rounded corners)
+        self.fill_grad_y_clipped(mx0, my0, mx1, my0 + mhdr_h, mclip, BAR_TOP, BAR_BOT, 0.98);
         self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, WHITE, 0.14);
 
         let close_w = s(66.0);
@@ -4330,8 +4625,8 @@ impl Canvas {
         let close_y0 = my0 + s(16.0);
         let close_y1 = close_y0 + close_h;
         let close_hov = ui.hover_action == Some(Action::CloseUpdatePopup);
-        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(4.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
-        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(4.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
+        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(5.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
+        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(5.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
         self.text_center((close_x0 + close_x1) * 0.5, (close_y0 + close_y1) * 0.5, "ESC · ×", (HEAD_FACE, px(12.0), 700), if close_hov { PINK } else { WHITE });
         hits.push(HitRect {
             x0: close_x0,
@@ -4360,8 +4655,8 @@ impl Canvas {
         let ver_x1 = (ver_x0 + ver_tw + s(18.0)).min(close_x0 - s(10.0));
         let ver_h = s(21.0);
         let ver_y0 = title_y - ver_h * 0.5;
-        self.rounded_rect(ver_x0, ver_y0, ver_x1, ver_y0 + ver_h, s(4.5), MINT_BG, 0.98);
-        self.rounded_outline(ver_x0, ver_y0, ver_x1, ver_y0 + ver_h, s(4.5), one, MINT, 0.65);
+        self.rounded_rect(ver_x0, ver_y0, ver_x1, ver_y0 + ver_h, s(5.0), MINT_BG, 0.98);
+        self.rounded_outline(ver_x0, ver_y0, ver_x1, ver_y0 + ver_h, s(5.0), one, MINT, 0.65);
         self.text_center((ver_x0 + ver_x1) * 0.5, title_y, &ver_fit, ver_font, MINT);
 
         let size_txt = if rel.size_bytes > 0 {
@@ -4381,8 +4676,8 @@ impl Canvas {
         let box_y0 = my0 + mhdr_h + pad_y;
         let box_x1 = mx1 - pad_x;
         let box_y1 = my1 - mfoot_h - pad_y;
-        self.rounded_rect(box_x0, box_y0, box_x1, box_y1, s(6.0), RECESS_BG, 0.95);
-        self.rounded_outline(box_x0, box_y0, box_x1, box_y1, s(6.0), one, WHITE, 0.12);
+        self.rounded_rect(box_x0, box_y0, box_x1, box_y1, s(8.0), RECESS_BG, 0.95);
+        self.rounded_outline(box_x0, box_y0, box_x1, box_y1, s(8.0), one, WHITE, 0.12);
 
         // Pre-wrap patch notes into renderable visual lines
         let head_f = (HEAD_FACE, px(15.0), 700);
@@ -4446,7 +4741,7 @@ impl Canvas {
                 NoteKind::Blank => {}
                 NoteKind::Heading => {
                     if first_wrap {
-                        self.fill(text_x, ly - s(6.5), text_x + s(3.0).max(2.0), ly + s(6.5), PINK, 0.95);
+                        self.rounded_rect(text_x, ly - s(6.5), text_x + s(3.0).max(2.0), ly + s(6.5), s(1.5), PINK, 0.95);
                     }
                     self.text(text_x + s(9.0), ly, line, head_f, PINK_LIGHT);
                 }
@@ -4507,6 +4802,7 @@ impl Canvas {
             let thumb_h = (track_h * (vis_lines as f32 / total_lines as f32)).clamp(s(24.0), track_h);
             let frac = (scroll as f32 / max_scroll.max(1) as f32).clamp(0.0, 1.0);
             let thumb_y0 = track_y0 + (track_h - thumb_h) * frac;
+            self.rounded_rect(sx0 + s(6.0), track_y0, sx1 - s(5.0), track_y1, s(4.0), TRACK_BG, 0.90);
             self.rounded_rect(sx0 + s(6.0), thumb_y0, sx1 - s(5.0), thumb_y0 + thumb_h, s(4.0), MINT, 0.86);
 
             let page = (vis_lines as i32 - 2).max(1);
@@ -4518,10 +4814,10 @@ impl Canvas {
             }
         }
 
-        // Modal Footer
+        // Modal Footer (clipped cleanly inside bottom rounded corners)
         let fy0 = my1 - mfoot_h;
         let fmid = (fy0 + my1) * 0.5;
-        self.fill(mx0 + one, fy0, mx1 - one, my1 - one, MODAL_FOOT, 0.98);
+        self.fill_grad_y_clipped(mx0, fy0, mx1, my1, mclip, MODAL_FOOT, MODAL_FOOT, 0.98);
         self.fill(mx0 + one, fy0, mx1 - one, fy0 + one, WHITE, 0.12);
 
         let btn_h = s(32.0);
@@ -4530,23 +4826,13 @@ impl Canvas {
         let btn_font = (HEAD_FACE, px(13.5), 700);
         let mut rx = mx1 - s(16.0);
 
-        // Primary CTA: UPDATE NOW (bright mint gradient)
+        // Primary CTA: UPDATE NOW (bright mint-to-highlight gradient)
         let upd_w = s(142.0);
         let upd_x0 = rx - upd_w;
         let upd_hov = ui.hover_action == Some(Action::InstallUpdate);
-        let mint_hi: Rgb = (0xA8, 0xF7, 0xCC);
-        let mint_deep: Rgb = (0x56, 0xC9, 0x90);
-        self.rounded_rect_grad_h(
-            upd_x0,
-            btn_y0,
-            rx,
-            btn_y1,
-            s(5.5),
-            if upd_hov { mint_hi } else { MINT },
-            if upd_hov { MINT } else { mint_deep },
-            1.0,
-        );
-        self.rounded_outline(upd_x0, btn_y0, rx, btn_y1, s(5.5), one, WHITE, 0.42);
+        let (ml, mr_col) = if upd_hov { (MINT_HI, WHITE) } else { (MINT, MINT_HI) };
+        self.rounded_rect_grad_h(upd_x0, btn_y0, rx, btn_y1, s(6.0), ml, mr_col, 1.0);
+        self.rounded_outline(upd_x0, btn_y0, rx, btn_y1, s(6.0), one, WHITE, if upd_hov { 0.72 } else { 0.42 });
         self.text_center((upd_x0 + rx) * 0.5, fmid, "UPDATE NOW", btn_font, SELECT_INK);
         hits.push(HitRect {
             x0: upd_x0,
@@ -4562,8 +4848,8 @@ impl Canvas {
         let gh_w = s(92.0);
         let gh_x0 = rx - gh_w;
         let gh_hov = ui.hover_action == Some(Action::OpenReleasePage);
-        self.rounded_rect(gh_x0, btn_y0, rx, btn_y1, s(5.5), if gh_hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
-        self.rounded_outline(gh_x0, btn_y0, rx, btn_y1, s(5.5), one, if gh_hov { PINK } else { WHITE }, if gh_hov { 0.80 } else { 0.28 });
+        self.rounded_rect(gh_x0, btn_y0, rx, btn_y1, s(6.0), if gh_hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+        self.rounded_outline(gh_x0, btn_y0, rx, btn_y1, s(6.0), one, if gh_hov { PINK } else { WHITE }, if gh_hov { 0.80 } else { 0.28 });
         self.text_center((gh_x0 + rx) * 0.5, fmid, "GITHUB", btn_font, if gh_hov { WHITE } else { BODY_TEXT });
         hits.push(HitRect {
             x0: gh_x0,
@@ -4579,8 +4865,8 @@ impl Canvas {
         let lat_w = s(84.0);
         let lat_x0 = rx - lat_w;
         let lat_hov = ui.hover_action == Some(Action::CloseUpdatePopup);
-        self.rounded_rect(lat_x0, btn_y0, rx, btn_y1, s(5.5), if lat_hov { TAB_ACTIVE } else { PILL_BG }, 0.94);
-        self.rounded_outline(lat_x0, btn_y0, rx, btn_y1, s(5.5), one, if lat_hov { PINK } else { WHITE }, if lat_hov { 0.75 } else { 0.24 });
+        self.rounded_rect(lat_x0, btn_y0, rx, btn_y1, s(6.0), if lat_hov { TAB_ACTIVE } else { PILL_BG }, 0.94);
+        self.rounded_outline(lat_x0, btn_y0, rx, btn_y1, s(6.0), one, if lat_hov { PINK } else { WHITE }, if lat_hov { 0.75 } else { 0.24 });
         self.text_center((lat_x0 + rx) * 0.5, fmid, "LATER", btn_font, if lat_hov { WHITE } else { LILAC });
         hits.push(HitRect {
             x0: lat_x0,
@@ -4598,6 +4884,10 @@ impl Canvas {
         };
         let hint_fit = self.fitted(hint, (BODY_FACE, px(12.0), 400), (lat_x0 - mx0 - s(24.0)).max(s(80.0)));
         self.text(mx0 + s(16.0), fmid, &hint_fit, (BODY_FACE, px(12.0), 400), DIM);
+
+        // Unbroken outer SDF rim + clipped mint->mint_hi top accent cap.
+        self.rounded_outline(mx0, my0, mx1, my1, mr, one, MINT, 0.55);
+        self.fill_top_accent_clipped(mx0, my0, mx1, my1, mr, s(3.4).max(2.0), MINT, MINT_HI, 1.0);
 
         hits.push(HitRect { x0: mx0, y0: my0, x1: mx1, y1: my1, action: Action::UpdatePopupScroll(0), row_idx: None });
         hits.push(HitRect { x0: 0.0, y0: 0.0, x1: fw, y1: fh, action: Action::CloseUpdatePopup, row_idx: None });
@@ -4630,6 +4920,32 @@ impl Drop for Canvas {
             DeleteDC(self.dc);
         }
     }
+}
+
+fn short_version_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, ver)) = trimmed.split_once('-') {
+        let ver = ver.trim();
+        if !ver.is_empty() {
+            return if ver.starts_with('V') {
+                format!("v{}", &ver[1..])
+            } else {
+                ver.to_owned()
+            };
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - r).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
 fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
@@ -4768,7 +5084,9 @@ mod tests {
         let hw = HardwareInfo {
             gpu_name: "NVIDIA GeForce RTX 4090".into(),
             vendor: GpuVendor::Nvidia,
+            device_id: 0,
             vram_mb: 24_564,
+            shared_vram_mb: 0,
             cpu_threads: 20,
             ram_gb: 32,
             commit_gb: 80,
@@ -4830,7 +5148,9 @@ mod tests {
         let amd_hw = HardwareInfo {
             gpu_name: "AMD Radeon RX 9060 XT".into(),
             vendor: crate::hw::GpuVendor::Amd,
+            device_id: 0,
             vram_mb: 16_191,
+            shared_vram_mb: 0,
             cpu_threads: 16,
             ram_gb: 32,
             commit_gb: 64,
@@ -4948,6 +5268,19 @@ mod tests {
             canvas.paint(&cfg, &hw, &ui);
             canvas.write_ppm(&dir.join("launcher_res_picker_v71.ppm"));
             ui.picker = None;
+
+            ui.tab = Tab::Setup;
+            ui.selected = 0;
+            ui.setup_report = crate::setup::PcSetupReport::mock_clean();
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_setup_v71.ppm"));
+
+            ui.tab = Tab::Builds;
+            ui.selected = 0;
+            ui.update_popup_open = true;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_update_modal_v71.ppm"));
+            ui.update_popup_open = false;
         }
 
         // Verify resizing across DPI scales and aspect ratios stays in bounds.
@@ -4999,7 +5332,9 @@ mod tests {
         let amd_hw = HardwareInfo {
             gpu_name: "AMD Radeon RX 9060 XT".into(),
             vendor: crate::hw::GpuVendor::Amd,
+            device_id: 0,
             vram_mb: 16_191,
+            shared_vram_mb: 0,
             cpu_threads: 16,
             ram_gb: 32,
             commit_gb: 64,
@@ -5047,7 +5382,9 @@ mod tests {
         let hw34 = HardwareInfo {
             gpu_name: "NVIDIA GeForce RTX 4090".into(),
             vendor: GpuVendor::Nvidia,
+            device_id: 0,
             vram_mb: 24_564,
+            shared_vram_mb: 0,
             cpu_threads: 20,
             ram_gb: 32,
             commit_gb: 34,
@@ -5090,5 +5427,13 @@ mod tests {
                 ..
             } if btn == "AUTO-FIX"
         ));
+    }
+
+    #[test]
+    fn short_version_tag_strips_brand_prefix() {
+        assert_eq!(short_version_tag("Hurricane-v91"), "v91");
+        assert_eq!(short_version_tag("Hurricane-v91-test1"), "v91-test1");
+        assert_eq!(short_version_tag("HURRICANE-V91"), "v91");
+        assert_eq!(short_version_tag("dev"), "dev");
     }
 }

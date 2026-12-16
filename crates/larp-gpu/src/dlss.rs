@@ -1447,6 +1447,33 @@ fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
     unsafe { desc.add(offset).cast::<T>().read_unaligned() }
 }
 
+fn parse_reactive_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn reactive_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_reactive_enabled(std::env::var("LARP_DLSS_REACTIVE").ok().as_deref());
+        if !on {
+            tracing::info!("DLSS: binding null reactive mask (LARP_DLSS_REACTIVE=off)");
+        }
+        on
+    })
+}
+
+fn fmt_slot(desc: *const u8, offset: usize) -> String {
+    let r = read::<crate::ffx::Resource>(desc, offset);
+    if r.resource.is_null() {
+        "null".to_owned()
+    } else {
+        format!(
+            "{}x{} fmt={} st={:#x}",
+            r.description.width, r.description.height, r.description.format, r.state
+        )
+    }
+}
+
 /// `ffxCreateContext(context, description, allocator)`: a context for the
 /// upscaler taken ([`upscaler_of`]), fixed for its life; with the title's
 /// own taken (the title took the FidelityFX path itself), for the default.
@@ -1912,6 +1939,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
+    let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
+    let fov: f32 = read(desc, 0x1A4);
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1922,27 +1951,42 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
-    {
+    let jitter_snapshot = {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
-    }
-    {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::debug!(
-                render = format_args!("{}x{}", render[0], render[1]),
-                upscale = format_args!("{}x{}", upscale[0], upscale[1]),
-                jitter = format_args!("{} {}", jitter[0], jitter[1]),
-                motion_scale = format_args!("{} {}", scale[0], scale[1]),
-                frame_ms,
-                pre_exposure,
-                reset,
-                exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
-                "upscaler: the title's first upscaler dispatch"
-            );
-        }
+        *j
+    };
+    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    if dispatch <= 5 || dispatch == 30 {
+        let jitter_range = if dispatch == 30 {
+            format!(" x={:.4}..{:.4} y={:.4}..{:.4}", jitter_snapshot[0], jitter_snapshot[1], jitter_snapshot[2], jitter_snapshot[3])
+        } else {
+            String::new()
+        };
+        tracing::info!(
+            dispatch,
+            upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+            ctx_flags = format_args!("{:#x}", ctx.flags),
+            render = format_args!("{}x{}", render[0], render[1]),
+            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+            jitter = format_args!("{:.5},{:.5}{jitter_range}", jitter[0], jitter[1]),
+            motion_scale = format_args!("{} {}", scale[0], scale[1]),
+            frame_ms,
+            pre_exposure,
+            reset,
+            dispatch_flags = format_args!("{dispatch_flags:#x}"),
+            planes = format_args!("{}..{}", planes[0], planes[1]),
+            fov,
+            color = %fmt_slot(desc, 0x18),
+            depth = %fmt_slot(desc, 0x48),
+            mv = %fmt_slot(desc, 0x78),
+            exp = %fmt_slot(desc, 0xA8),
+            react = %fmt_slot(desc, 0xD8),
+            trans = %fmt_slot(desc, 0x108),
+            out = %fmt_slot(desc, 0x138),
+            "upscaler: dispatch telemetry"
+        );
     }
     #[cfg(feature = "diagnostics")]
     asked(
@@ -1959,13 +2003,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
-    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
     let title_reactive = resource(0xD8);
-    let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
-    let fov: f32 = read(desc, 0x1A4);
+    let reactive_state = read::<crate::ffx::Resource>(desc, 0xD8).state;
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -1987,7 +2029,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
-        let reactive = input(list, title_reactive);
+        let reactive = if reactive_enabled() { input(list, title_reactive) } else { None };
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2138,6 +2180,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, CARD_UPSCALING);
             let sr_reset = reset || crate::rr::switching(false);
+            let reactive_transition = (!title_reactive.is_null()
+                && reactive.is_some()
+                && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0)
+                .then(|| {
+                    (
+                        title_reactive as usize,
+                        crate::fsr::legacy_state(reactive_state),
+                        crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ),
+                    )
+                });
+            if let Some((res, from, to)) = reactive_transition {
+                static REACT_BARRIER_HB: AtomicBool = AtomicBool::new(false);
+                if !REACT_BARRIER_HB.swap(true, Relaxed) {
+                    tracing::info!(
+                        ffx_state = format_args!("{reactive_state:#x}"),
+                        from = format_args!("{from:#x}"),
+                        to = format_args!("{to:#x}"),
+                        "DLSS: transitioning title reactive mask (0xD8) to COMPUTE_READ around evaluate (first)"
+                    );
+                }
+                crate::barriers::title_transition(list, res, u32::MAX, from, to);
+            }
             let (result, sr_reset) = {
                 let _held = lock();
                 if feature.history.skipped(dispatch) && !sr_reset {
@@ -2151,12 +2215,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
                 set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                if reactive.is_some() {
+                    static REACT_BIND_HB: AtomicBool = AtomicBool::new(false);
+                    if !REACT_BIND_HB.swap(true, Relaxed) {
+                        tracing::info!("DLSS: binding non-null title reactive mask to Bias.Current.Color.Mask (first)");
+                    }
+                }
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
                 // SAFETY: an open host list, a live feature and its map.
                 let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
                 feature.history.evaluated(dispatch, result);
                 (result, sr_reset)
             };
+            if let Some((res, from, to)) = reactive_transition {
+                crate::barriers::title_transition(list, res, u32::MAX, to, from);
+            }
             state.after_foreign(list);
             list.hold(Box::new(feature));
             if succeeded(result) {
@@ -2344,6 +2417,18 @@ mod tests {
         assert_eq!(super::feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
         assert_eq!(super::feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
         assert_eq!(super::feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+    }
+
+    #[test]
+    fn reactive_mask_switch_defaults_on_and_honors_off_tokens() {
+        assert!(super::parse_reactive_enabled(None));
+        assert!(super::parse_reactive_enabled(Some("")));
+        assert!(super::parse_reactive_enabled(Some("on")));
+        assert!(super::parse_reactive_enabled(Some("1")));
+        assert!(!super::parse_reactive_enabled(Some("0")));
+        assert!(!super::parse_reactive_enabled(Some("off")));
+        assert!(!super::parse_reactive_enabled(Some(" FALSE \r")));
+        assert!(!super::parse_reactive_enabled(Some("no")));
     }
 }
 
