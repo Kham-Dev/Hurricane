@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/hurricane-logo.png" alt="Hurricane — Obsidian-Plum Swirl" width="148" height="148" />
+<img src="docs/hurricane-logo-studio.png" alt="Hurricane — Obsidian-Plum Swirl" width="148" height="148" />
 
 # Hurricane
 
