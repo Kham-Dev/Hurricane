@@ -72,6 +72,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Graphics pipeline containing at least one shadow-caster stage (`"Shadow"` in entry name);
+    /// waited for alongside compute/bake work when `LARP_SHADOW_WAIT` is active (#2061).
+    shadow_caster: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -79,6 +82,30 @@ pub(crate) struct Pending {
 unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
+
+fn parse_shadow_wait(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v)
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Whether draws with shadow-caster graphics pipelines wait until their PSO is
+/// ready rather than being budget-dropped (`LARP_SHADOW_WAIT`, default ON, vodka #2061).
+fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let active = parse_shadow_wait(std::env::var("LARP_SHADOW_WAIT").ok().as_deref());
+        if active {
+            tracing::info!("pipelines: shadow-caster PSO waits enabled (LARP_SHADOW_WAIT=1)");
+        }
+        active
+    })
+}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
@@ -92,6 +119,11 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
+        let shadow_caster = !is_compute
+            && shaders
+                .iter()
+                .any(|s| super::entry_name(&s.container).is_some_and(|n| n.contains("Shadow")));
         Pending {
             shaders,
             graphics,
@@ -106,6 +138,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            shadow_caster,
         }
     }
 
@@ -127,6 +160,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            shadow_caster: base.shadow_caster,
         }
     }
 
@@ -335,6 +369,7 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
         self.computes()
+            || (self.shadow_caster && shadow_wait())
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
@@ -4316,5 +4351,51 @@ mod leave_out_tests {
         assert!(!glass_safe_device(0x743F)); // RX 6500 XT (Navi 24)
         assert!(!glass_safe_device(0x7550)); // RX 9070 XT (RDNA 4)
         assert!(!glass_safe_device(0x7590)); // RX 9060 XT (RDNA 4)
+    }
+
+    #[test]
+    fn shadow_wait_defaults_on_and_marks_shadow_caster_pipelines_lasting() {
+        use super::{Pending, parse_shadow_wait};
+        use std::sync::{Arc, OnceLock};
+        assert!(parse_shadow_wait(None));
+        assert!(parse_shadow_wait(Some("1")));
+        assert!(!parse_shadow_wait(Some("0")));
+        assert!(!parse_shadow_wait(Some("off")));
+        assert!(!parse_shadow_wait(Some("False")));
+
+        let dummy_shader = |stage: &'static str, container: &[u8]| {
+            Arc::new(crate::pipeline::Shader {
+                stage,
+                hash: "deadbeef00000001".to_owned(),
+                cull: false,
+                container: container.to_vec(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
+            })
+        };
+
+        let ordinary = Arc::new(Pending::new(
+            vec![dummy_shader("vertex", b"\0VS_StandardBase_Wrapped\0")],
+            None,
+        ));
+        assert!(!ordinary.shadow_caster);
+        assert!(!ordinary.lasting());
+
+        let shadow = Arc::new(Pending::new(
+            vec![dummy_shader("vertex", b"\0MS_VS_CascadeShadows_Wrapped\0")],
+            None,
+        ));
+        assert!(shadow.shadow_caster);
+        assert!(shadow.lasting());
+        assert!(Pending::quad_of(&shadow).shadow_caster);
+
+        let compute_shadow = Pending::new(
+            vec![dummy_shader("compute", b"\0CS_ShadowRenderTiled_Wrapped\0")],
+            None,
+        );
+        assert!(!compute_shadow.shadow_caster);
+        assert!(compute_shadow.lasting());
     }
 }

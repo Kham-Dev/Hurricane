@@ -47,6 +47,8 @@ pub struct PcSetupReport {
     pub os_disk_free_gb: u64,
     pub runtime_missing: Vec<String>,
     pub amd_antilag2_dll: bool,
+    pub truekeys_bundled_ok: bool,
+    pub truekeys_external_ok: bool,
 }
 
 impl PcSetupReport {
@@ -65,6 +67,7 @@ impl PcSetupReport {
         } else {
             false
         };
+        let (truekeys_bundled_ok, truekeys_external_ok) = cfg.truekeys_files_ok();
 
         Self {
             driver_version,
@@ -81,6 +84,8 @@ impl PcSetupReport {
             os_disk_free_gb,
             runtime_missing,
             amd_antilag2_dll,
+            truekeys_bundled_ok,
+            truekeys_external_ok,
         }
     }
 
@@ -102,6 +107,8 @@ impl PcSetupReport {
             os_disk_free_gb: 240,
             runtime_missing: Vec::new(),
             amd_antilag2_dll: true,
+            truekeys_bundled_ok: true,
+            truekeys_external_ok: false,
         }
     }
 
@@ -208,6 +215,14 @@ impl PcSetupReport {
         }
     }
 
+    pub fn controls_level(&self, cfg: &LauncherConfig) -> CheckLevel {
+        if !cfg.truekeys_enabled || self.truekeys_bundled_ok || self.truekeys_external_ok {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Warn
+        }
+    }
+
     /// Overall worst check level for the `PC SETUP` tab indicator dot and summary footer.
     pub fn overall_summary(&self, cfg: &LauncherConfig, hw: &HardwareInfo, heap: HeapStatus) -> (CheckLevel, usize, usize) {
         let levels = [
@@ -220,6 +235,7 @@ impl PcSetupReport {
             self.remappers_level(),
             self.memory_disk_level(hw),
             self.graphics_health_level(cfg),
+            self.controls_level(cfg),
         ];
         let total = levels.len();
         let ok_count = levels.iter().filter(|&&l| l == CheckLevel::Ok).count();
@@ -710,7 +726,15 @@ mod tests {
         let mut cfg = LauncherConfig::load(std::env::temp_dir().join("hurricane-setup-test"), &hw);
         let mut rep = PcSetupReport::mock_clean();
         let (lvl, _, total) = rep.overall_summary(&cfg, &hw, HeapStatus::Ok(2048));
-        assert_eq!(total, 9);
+        assert_eq!(total, 10);
+        assert_eq!(rep.controls_level(&cfg), CheckLevel::Ok);
+        rep.truekeys_bundled_ok = false;
+        rep.truekeys_external_ok = false;
+        assert_eq!(rep.controls_level(&cfg), CheckLevel::Warn);
+        cfg.truekeys_enabled = false;
+        assert_eq!(rep.controls_level(&cfg), CheckLevel::Ok);
+        cfg.truekeys_enabled = true;
+        rep.truekeys_bundled_ok = true;
         assert_eq!(rep.graphics_health_level(&cfg), CheckLevel::Ok);
         cfg.risky_shadow_overrides.push("taa=0 with FSR/DLSS".into());
         assert_eq!(rep.graphics_health_level(&cfg), CheckLevel::Warn);

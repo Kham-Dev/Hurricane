@@ -107,23 +107,70 @@ pub fn run(
     });
     println!("console        {}", larp_hle::console::current().name());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
-    let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    let mut dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+    }
+
+    let external_truekeys = title_dir.join("amd_fidelityfx_loader_xbox_original.dll").is_file();
+    let mut loaded_truekeys: Option<(usize, std::path::PathBuf)> = None;
+    if !external_truekeys
+        && truekeys_wanted()
+        && let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        let tk_path = exe_dir.join("truekeys").join("truekeys.dll");
+        if tk_path.is_file() {
+            match std::fs::read(&tk_path)
+                .with_context(|| format!("reading {}", tk_path.display()))
+                .and_then(|bytes| larp_loader::prepare(&bytes).map_err(anyhow::Error::msg))
+                .and_then(|prep| larp_loader::load(&prep, &images))
+            {
+                Ok(tk_img) => {
+                    println!("title dll      truekeys.dll at {:#x}", tk_img.base());
+                    larp_hle::runtime::set_image_path(tk_img.base(), &tk_path);
+                    loaded_truekeys = Some((dlls.len(), tk_path));
+                    dlls.push(("truekeys.dll".to_owned(), tk_img));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "truekeys: failed to load bin\\truekeys\\truekeys.dll; using built-in KB+M controls");
+                }
+            }
+        }
+    }
+
+    struct WithFfxOriginalAlias<'a> {
+        inner: &'a dyn larp_loader::ImportResolver,
+        dlls: &'a [(String, larp_loader::LoadedImage)],
+    }
+
+    impl larp_loader::ImportResolver for WithFfxOriginalAlias<'_> {
+        fn resolve(
+            &self,
+            dll: &str,
+            symbol: &larp_loader::ImportSymbol,
+        ) -> larp_loader::Resolution {
+            if dll.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox_original.dll")
+                && let Some((_, image)) = self
+                    .dlls
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll"))
+                && let Some(address) = image.export_symbol(symbol)
+            {
+                return larp_loader::Resolution::Found {
+                    address,
+                    provenance: larp_loader::Provenance::Title,
+                };
+            }
+            self.inner.resolve(dll, symbol)
+        }
     }
 
     let policy = match unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
-    let with_dlls = WithTitleDlls {
-        inner: &resolver,
-        dlls: &dlls,
-    };
-    // The title's Bink exports go through the movie skipper when
-    // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
-    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -136,11 +183,51 @@ pub fn run(
             println!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
-    for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+    let mut tk_bound_ok = false;
+    {
+        let base_with_dlls = WithTitleDlls {
+            inner: &resolver,
+            dlls: &dlls,
+        };
+        let alias_with_dlls = WithFfxOriginalAlias {
+            inner: &base_with_dlls,
+            dlls: &dlls,
+        };
+        // The title's Bink exports go through the movie skipper when
+        // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
+        let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &alias_with_dlls };
+        for (name, dll) in &dlls {
+            let report = dll.bind_imports(&with_dlls, policy)?;
+            if name == "truekeys.dll" {
+                tk_bound_ok = report.missing.is_empty();
+            }
+            show(name, report);
+        }
+        let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+        show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     }
-    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+
+    if external_truekeys {
+        larp_hle::modules::gameinput::mouse::set_native_controls_active(true);
+        println!("truekeys       external install active in game folder");
+        tracing::info!(
+            "truekeys: detected external install in game folder; switching to native controls mode"
+        );
+    } else if let Some((tk_idx, tk_path)) = loaded_truekeys {
+        if tk_bound_ok {
+            larp_hle::modules::gameinput::mouse::set_native_controls_active(true);
+            println!("truekeys       native PC controls active (bin\\truekeys)");
+            tracing::info!(
+                path = %larp_core::logging::redact_path(&tk_path),
+                "truekeys: loaded native PC controls from bin\\truekeys\\truekeys.dll (zero edits to game\\)"
+            );
+        } else {
+            dlls.remove(tk_idx);
+            tracing::warn!(
+                "truekeys: unresolved imports on bin\\truekeys\\truekeys.dll; falling back to Hurricane built-in KB+M controls"
+            );
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -164,77 +251,79 @@ pub fn run(
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::{self, LivePromptOverride};
-        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
-        let at_start = match asked {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        gameinput::set_live_prompt_override(match asked {
-            PromptsAsked::Auto => "auto",
-            PromptsAsked::Xbox => "xbox",
-            PromptsAsked::Forced(Style::KeyCaps) => "keys",
-            PromptsAsked::Forced(Style::PlayStation) => "playstation",
-        });
-        // Live controller <-> keyboard/mouse prompt switching is ON by default so
-        // picking up a gamepad (even if connected after launch) or pressing a key
-        // immediately updates on-screen prompts without restart or Alt+Tab.
-        // Opt out with `LARP_LIVE_PROMPTS=0`.
-        let live_opt_out = std::env::var("LARP_LIVE_PROMPTS").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-        });
-        let auto_controls = gameinput::mouse::controls_mode()
-            == gameinput::mouse::ControlsMode::Auto;
-        let live = !live_opt_out;
-        let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
-            Some((
-                vec![Style::KeyCaps, Style::PlayStation],
-                Box::new(move || match gameinput::live_prompt_override() {
-                    LivePromptOverride::Xbox => None,
-                    LivePromptOverride::KeyCaps => Some(Style::KeyCaps),
-                    LivePromptOverride::PlayStation => Some(Style::PlayStation),
-                    LivePromptOverride::Auto => {
-                        if auto_controls {
-                            follow_last_input(gameinput::last_input(), at_start)
-                        } else {
-                            at_start
+        if !gameinput::mouse::native_controls() {
+            let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+            let at_start = match asked {
+                PromptsAsked::Auto => auto_prompt_style(),
+                PromptsAsked::Xbox => None,
+                PromptsAsked::Forced(style) => Some(style),
+            };
+            gameinput::set_live_prompt_override(match asked {
+                PromptsAsked::Auto => "auto",
+                PromptsAsked::Xbox => "xbox",
+                PromptsAsked::Forced(Style::KeyCaps) => "keys",
+                PromptsAsked::Forced(Style::PlayStation) => "playstation",
+            });
+            // Live controller <-> keyboard/mouse prompt switching is ON by default so
+            // picking up a gamepad (even if connected after launch) or pressing a key
+            // immediately updates on-screen prompts without restart or Alt+Tab.
+            // Opt out with `LARP_LIVE_PROMPTS=0`.
+            let live_opt_out = std::env::var("LARP_LIVE_PROMPTS").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+            });
+            let auto_controls = gameinput::mouse::controls_mode()
+                == gameinput::mouse::ControlsMode::Auto;
+            let live = !live_opt_out;
+            let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
+                Some((
+                    vec![Style::KeyCaps, Style::PlayStation],
+                    Box::new(move || match gameinput::live_prompt_override() {
+                        LivePromptOverride::Xbox => None,
+                        LivePromptOverride::KeyCaps => Some(Style::KeyCaps),
+                        LivePromptOverride::PlayStation => Some(Style::PlayStation),
+                        LivePromptOverride::Auto => {
+                            if auto_controls {
+                                follow_last_input(gameinput::last_input(), at_start)
+                            } else {
+                                at_start
+                            }
                         }
-                    }
-                }),
-                "Following the last device used",
-            ))
-        } else {
-            at_start.map(|style| {
-                let label = match style {
-                    Style::PlayStation => "PlayStation symbols",
-                    Style::KeyCaps => "Keyboard key caps",
-                };
-                let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
-                (vec![style], pick, label)
-            })
-        };
-        if let Some((styles, pick, label)) = plan {
-            if styles.contains(&Style::KeyCaps)
-                && gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    gameinput::mouse::bound_keys(),
-                );
-            }
+                    }),
+                    "Following the last device used",
+                ))
+            } else {
+                at_start.map(|style| {
+                    let label = match style {
+                        Style::PlayStation => "PlayStation symbols",
+                        Style::KeyCaps => "Keyboard key caps",
+                    };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                    (vec![style], pick, label)
+                })
+            };
+            if let Some((styles, pick, label)) = plan {
+                if styles.contains(&Style::KeyCaps)
+                    && gameinput::mouse::mnk_enabled()
+                {
+                    larp_game::prompts::use_bound_keys(
+                        gameinput::mouse::bound_keys(),
+                    );
+                }
 
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
-                    Ok(()) => {
-                        println!("prompts        {label}: hook placed");
-                        if live {
-                            gameinput::set_live_prompts_active(true);
-                            tracing::info!(
-                                auto_controls,
-                                "prompts: live controller/M&K prompt switching active (LARP_LIVE_PROMPTS=1)"
-                            );
+                if let Some(b) = build {
+                    match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                        Ok(()) => {
+                            println!("prompts        {label}: hook placed");
+                            if live {
+                                gameinput::set_live_prompts_active(true);
+                                tracing::info!(
+                                    auto_controls,
+                                    "prompts: live controller/M&K prompt switching active (LARP_LIVE_PROMPTS=1)"
+                                );
+                            }
                         }
+                        Err(refused) => println!("prompts        {label}: {refused}"),
                     }
-                    Err(refused) => println!("prompts        {label}: {refused}"),
                 }
             }
         }
@@ -334,9 +423,16 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
-    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mapmouse::install(image.base()) };
+    let native_controls = larp_hle::modules::gameinput::mouse::native_controls();
+    if native_controls {
+        tracing::info!(
+            "truekeys: native controls active — skipping mapmouse, mousehook, vehicle, and Scaleform prompt hooks"
+        );
+    } else {
+        // The mouse on the world map (build 1.0.2.1 only), before the title runs.
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::mapmouse::install(image.base()) };
+    }
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -344,12 +440,14 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mousehook::install(image.base()) };
-    // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    if !native_controls {
+        // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::mousehook::install(image.base()) };
+        // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -870,6 +968,28 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
+fn parse_truekeys_wanted(mode: larp_hle::modules::gameinput::mouse::ControlsMode, val: Option<&str>) -> bool {
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+    if mode == ControlsMode::Pad {
+        return false;
+    }
+    match val.map(str::trim) {
+        Some(v)
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn truekeys_wanted() -> bool {
+    parse_truekeys_wanted(
+        larp_hle::modules::gameinput::mouse::controls_mode(),
+        std::env::var("LARP_TRUEKEYS").ok().as_deref(),
+    )
+}
+
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
 /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
@@ -886,6 +1006,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         controls = match mode {
             ControlsMode::Mnk => "mnk",
             ControlsMode::Pad => "pad",
+            ControlsMode::Native => "native",
             ControlsMode::Auto => "auto",
         },
         style = match style {
@@ -929,6 +1050,8 @@ fn pick_prompt_style(
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     if mode == ControlsMode::Mnk {
         Some(Style::KeyCaps)
+    } else if mode == ControlsMode::Native {
+        None
     } else if playstation_pad() {
         Some(Style::PlayStation)
     } else if mode == ControlsMode::Pad || xinput_pad() {
@@ -940,11 +1063,25 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use super::{
+        PromptsAsked, follow_last_input, parse_truekeys_wanted, pick_prompt_style, prompts_asked,
+    };
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::LastInput;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
+
+    #[test]
+    fn truekeys_wanted_respects_pad_mode_and_env_switch() {
+        assert!(parse_truekeys_wanted(ControlsMode::Auto, None));
+        assert!(parse_truekeys_wanted(ControlsMode::Auto, Some("1")));
+        assert!(!parse_truekeys_wanted(ControlsMode::Native, Some("0")));
+        assert!(!parse_truekeys_wanted(ControlsMode::Auto, Some("0")));
+        assert!(!parse_truekeys_wanted(ControlsMode::Auto, Some("off")));
+        assert!(!parse_truekeys_wanted(ControlsMode::Pad, None));
+        assert!(!parse_truekeys_wanted(ControlsMode::Pad, Some("1")));
+        assert_eq!(pick_prompt_style(ControlsMode::Native, || true, || true), None);
+    }
 
     #[test]
     fn prompts_variable_maps_each_word_to_its_style() {
@@ -1041,6 +1178,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
+            "native" | "actions" | "truekeys" => Some("native"),
             _ => None,
         }),
         ("prompts", "LARP_PROMPTS", |v| match v {

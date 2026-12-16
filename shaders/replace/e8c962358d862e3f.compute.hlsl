@@ -45,6 +45,8 @@
 // was before site 2 (_3838). Sites 3, 4 and 5's stack registers (v28, v24, v27) are read after
 // their sites only where another term decides the result (0x35B4-0x35DC, 0x598C-0x59B8) or after
 // they are rewritten (v24 = 0 at 0x48D8).
+// DXR nearest-hit fix (vodka #574): resolve the nearest accepted back-face-culled hit because
+// downstream shading consumes the hit distance or material.
 
 #include "view_heap_layout.hlsli"
 
@@ -789,9 +791,9 @@ void comp_main()
                         if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                             RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, rq2_tmax };
-                            rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
+                            rq2.TraceRayInline(scene_p, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                             while (rq2.Proceed())
                             {
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -807,9 +809,7 @@ void comp_main()
                                             rq2.CandidateInstanceID(), rq2.CandidateTriangleRayT(), _3971, _3968, _3965, _716, _625, _628,
                                             _3844, _3848, _3853) == 4294967295u))
                                 {
-                                    // The body's commit ends the lane's walk (action 0, as accept-first does).
                                     rq2.CommitNonOpaqueTriangleHit();
-                                    rq2.Abort();
                                 }
                             }
                             if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -936,9 +936,9 @@ void comp_main()
                                 if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
+                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
                                     RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, rq3_tmax };
-                                    rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
+                                    rq3.TraceRayInline(scene_q, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
                                     while (rq3.Proceed())
                                     {
                                         // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -954,9 +954,7 @@ void comp_main()
                                                     rq3.CandidateInstanceID(), rq3.CandidateTriangleRayT(), _3971, _3968, _3965, _716, _625, _628,
                                                     _3844, _3848, _3853) == 4294967295u))
                                         {
-                                            // The body's commit ends the lane's walk (action 0, as accept-first does).
                                             rq3.CommitNonOpaqueTriangleHit();
-                                            rq3.Abort();
                                         }
                                     }
                                     if (rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -1398,9 +1396,9 @@ void comp_main()
                                         if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
-                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
+                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
                                             RayDesc rq4_ray = { rq4_origin, rq4_tmin, rq4_direction, rq4_tmax };
-                                            rq4.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq4_ray);
+                                            rq4.TraceRayInline(scene_p, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq4_ray);
                                             while (rq4.Proceed())
                                             {
                                                 // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
@@ -1416,9 +1414,7 @@ void comp_main()
                                                             rq4.CandidateInstanceID(), rq4.CandidateTriangleRayT(), _11148, _11146, _11144, _716, _625, _628,
                                                             _3844, _3848, _3853) == 4294967295u))
                                                 {
-                                                    // The body's commit ends the lane's walk (action 0, as accept-first does).
                                                     rq4.CommitNonOpaqueTriangleHit();
-                                                    rq4.Abort();
                                                 }
                                             }
                                             if (rq4.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -1545,9 +1541,9 @@ void comp_main()
                                                 if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
+                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
                                                     RayDesc rq5_ray = { rq5_origin, rq5_tmin, rq5_direction, rq5_tmax };
-                                                    rq5.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq5_ray);
+                                                    rq5.TraceRayInline(scene_q, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq5_ray);
                                                     while (rq5.Proceed())
                                                     {
                                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
@@ -1563,9 +1559,7 @@ void comp_main()
                                                                     rq5.CandidateInstanceID(), rq5.CandidateTriangleRayT(), _11148, _11146, _11144, _716, _625, _628,
                                                                     _3844, _3848, _3853) == 4294967295u))
                                                         {
-                                                            // The body's commit ends the lane's walk (action 0, as accept-first does).
                                                             rq5.CommitNonOpaqueTriangleHit();
-                                                            rq5.Abort();
                                                         }
                                                     }
                                                     if (rq5.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

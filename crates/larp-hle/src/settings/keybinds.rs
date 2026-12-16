@@ -960,7 +960,11 @@ pub(super) fn paint_keys_panel(
 
     if let Some(ref tk_file) = p.truekeys_file {
         let badge_f = (HEAD_FACE, cap_geo.px(13.5), 700);
-        let msg = format!("TRUEKEYS ({tk_file})");
+        let msg = if tk_file.ends_with(".ini") {
+            "TRUEKEYS LIVE (truekeys.ini)".to_owned()
+        } else {
+            format!("TRUEKEYS ({tk_file})")
+        };
         let bw = c.width(&msg, badge_f) + geo.s(18.0);
         let bx1 = right - 8.0;
         let bx0 = bx1 - bw / geo.k;
@@ -1283,8 +1287,12 @@ fn paint_list_view(
         let fit_it = c.fitted(&meta_title, it_f, geo.s(1240.0));
         c.text(geo.x(px0 + 18.0), geo.y(866.0), &fit_it, it_f, WHITE);
 
-        let desc = if p.truekeys_file.is_some() {
-            "Warning: external truekeys mod detected — native hooks may override matching keys at runtime."
+        let desc = if let Some(ref tk) = p.truekeys_file {
+            if tk.ends_with(".ini") {
+                "Native PC Controls (TrueKeys) active — edit bin\\truekeys\\truekeys.ini to rebind live (reloads in ~1s); switch to Pad Emulation in Launcher for F10 binds."
+            } else {
+                "Warning: external truekeys mod detected — native hooks may override matching keys at runtime."
+            }
         } else if let Some(ref inh) = sel.inherited_hint {
             inh.as_str()
         } else {

@@ -481,11 +481,15 @@ impl PadActivity {
     }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, mnk_on: bool, ever_used: bool, now: u64) -> bool {
+        if mouse::native_controls() {
+            return true;
+        }
         match mode {
             mouse::ControlsMode::Auto => {
                 mnk_on && !self.until.iter().any(|until| now < until.load(Ordering::Relaxed))
             }
             mouse::ControlsMode::Mnk => mnk_on,
+            mouse::ControlsMode::Native => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -732,6 +736,9 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    if mouse::native_controls() {
+        return mouse::native_pad(keys);
+    }
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
@@ -2358,12 +2365,47 @@ mod host {
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
+
+        #[test]
+        fn extended_scan_adds_e0_prefix_when_missing() {
+            assert_eq!(extended_scan(0x25, 0x4B), 0xE04B);
+            assert_eq!(extended_scan(0x2E, 0x53), 0xE053);
+            assert_eq!(extended_scan(0xA3, 0x1D), 0xE01D);
+            // Existing extended prefix or non-extended keys are preserved untouched.
+            assert_eq!(extended_scan(0x25, 0xE04B), 0xE04B);
+            assert_eq!(extended_scan(b'W', 0x11), 0x11);
+        }
+    }
+
+    /// Ensures extended virtual keys keep their `0xE0` prefix so the title
+    /// does not confuse arrows/PageUp/Delete with numpad keys.
+    fn extended_scan(vk: u8, mapped: u32) -> u32 {
+        let code = match vk {
+            0x21 => 0xE049, // Page Up
+            0x22 => 0xE051, // Page Down
+            0x23 => 0xE04F, // End
+            0x24 => 0xE047, // Home
+            0x25 => 0xE04B, // Left
+            0x26 => 0xE048, // Up
+            0x27 => 0xE04D, // Right
+            0x28 => 0xE050, // Down
+            0x2D => 0xE052, // Insert
+            0x2E => 0xE053, // Delete
+            0x5B => 0xE05B, // Left Windows
+            0x5C => 0xE05C, // Right Windows
+            0x5D => 0xE05D, // Apps / Menu
+            0x6F => 0xE035, // Numpad /
+            0xA3 => 0xE01D, // Right Ctrl
+            0xA5 => 0xE038, // Right Alt
+            _ => return mapped,
+        };
+        if mapped & 0xFF00 == 0 { code } else { mapped }
     }
 
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
         held.map(|vk| KeyState {
             // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.

@@ -5901,6 +5901,16 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, zeros, signed, r)
     }
 
+    /// Splits fused `a * b + c` into non-fast `ExactMul` + `ExactAdd` for scoped
+    /// tiled shadow compute shaders (`LARP_FMA_SPLIT`, vodka #1225).
+    fn fused(&mut self, a: V, b: V, c: V) -> V {
+        if !super::by_hash::current_lowering().fma_split {
+            return self.fmad(a, b, c);
+        }
+        let m = self.s.m.bin(self.cur, Bin::ExactMul, a, b);
+        self.s.m.bin(self.cur, Bin::ExactAdd, m, c)
+    }
+
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -11908,9 +11918,8 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let r = self.fused(a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -12070,10 +12079,14 @@ impl<'a> Lower<'a> {
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
                 let acc = self.float_of(acc)?;
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fused(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        if super::by_hash::current_lowering().fma_split {
+                            self.fused(a, bb, acc)
+                        } else {
+                            let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                            self.s.m.bin(c, Bin::Add, m, acc)
+                        }
                     }
                     _ => self.legacy_mad(inst, a, bb, acc),
                 };
@@ -12081,6 +12094,10 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                if super::by_hash::current_lowering().fma_split {
+                    let r = self.fused(a, bb, cc);
+                    return float(self, r);
+                }
                 let m = self.s.m.bin(c, Bin::Mul, a, bb);
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)

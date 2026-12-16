@@ -2076,7 +2076,9 @@ fn view(s: &State) -> View {
                 &mouse::control_binds,
                 &mouse::toggle_enabled,
                 &mouse::analog_pct,
-                mouse::truekeys_detected().map(ToOwned::to_owned),
+                mouse::truekeys_detected()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| mouse::native_controls().then(|| "bin\\truekeys\\truekeys.ini".to_owned())),
                 driving,
                 flying,
             )

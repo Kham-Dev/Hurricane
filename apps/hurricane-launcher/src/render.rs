@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use crate::config::{BUILD_TAG, LauncherConfig};
+use crate::config::{BUILD_TAG, GraphicsPreset, LauncherConfig};
 use crate::hw::{HardwareInfo, HeapStatus, ProfileChoice, compute_tuning};
 
 pub const BASE_W: u32 = 1160;
@@ -173,6 +173,7 @@ pub enum RowKind {
 pub enum RowId {
     GameDir,
     Console,
+    ControlsMode,
     PerfOverlay,
     CaptureMode,
     AdvancedInfo,
@@ -231,6 +232,7 @@ pub enum RowId {
     SetupRemappers,
     SetupMemoryDisk,
     SetupGraphicsHealth,
+    SetupControls,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -392,6 +394,8 @@ pub fn rows_for_tab(tab: Tab, cfg: &LauncherConfig, hw: &HardwareInfo) -> Vec<Ui
         os_disk_free_gb: 240,
         runtime_missing: Vec::new(),
         amd_antilag2_dll: false,
+        truekeys_bundled_ok: false,
+        truekeys_external_ok: false,
     };
     rows_for_tab_full(tab, cfg, hw, &crate::updater::UpdateState::Idle, HeapStatus::Checking, &dummy_setup)
 }
@@ -429,18 +433,43 @@ pub fn rows_for_tab_full(
                 id: RowId::Console,
                 label: "Graphics Quality".into(),
                 desc_title: "GRAPHICS QUALITY PRESET".into(),
-                desc_body: if adv {
-                    "Xbox Series X runs full quality assets (6236 MB stream pool, full RTGI & shadows). Xbox Series S lowers VRAM and shader load for 8 GB cards and cooler temps.".into()
-                } else {
-                    "Xbox Series X delivers full lighting, shadows, and textures. Xbox Series S uses lighter visuals for smoother FPS, cooler temperatures, and 8 GB graphics cards.".into()
+                desc_body: match cfg.graphics_preset {
+                    GraphicsPreset::Potato => "Potato — maximum FPS for light GPUs & 8 GB cards: Series S base pool, low shadows/volumetrics, reduced draw distance, 50% traffic & crowds, and 1-level-down textures.".into(),
+                    GraphicsPreset::Low => "Low (Xbox Series S) — authentic console standard with lighter VRAM & shader load for 8 GB cards and cooler temps. Safe RT & TAA defaults preserved.".into(),
+                    GraphicsPreset::Medium => "Medium (Xbox Series X) — authentic Series X console standard with full 6236 MB stream pool and clean default lighting/shadows. Recommended balanced baseline.".into(),
+                    GraphicsPreset::High => "High — enhanced PC quality over Series X: High shadows, GI, reflections, volumetrics, water reflections (1024×512), 1.5× draw & grass distance, 125% density. Safe RT & TAA kept.".into(),
+                    GraphicsPreset::Ultra => "Ultra — maximum PC visual quality: Ultra world, lighting, shadows, water (2048×1024), 2× draw & grass distance, 150% density. Safe RT & TAA kept to prevent shadow block glitches.".into(),
+                    GraphicsPreset::Custom => "Custom (F10) — individual engine overrides from F10 are active in data\\7952987A\\settings.ini and preserved on launch. Pick a preset or Reset in PC Setup to switch back cleanly.".into(),
                 },
-                impact: Some(if cfg.console == "series-s" {
-                    ("LIGHTER · LOWER VRAM & COOLER TEMPS".into(), ImpactLevel::Cool)
-                } else {
-                    ("FULL VISUALS · HIGHER GPU LOAD".into(), ImpactLevel::Warm)
+                impact: Some(match cfg.graphics_preset {
+                    GraphicsPreset::Potato => ("POTATO · MAX FPS & MINIMUM VRAM".into(), ImpactLevel::Cool),
+                    GraphicsPreset::Low => ("SERIES S STANDARD · LOWER VRAM & COOLER".into(), ImpactLevel::Cool),
+                    GraphicsPreset::Medium => ("SERIES X CONSOLE STANDARD · BALANCED".into(), ImpactLevel::Neutral),
+                    GraphicsPreset::High => ("PC HIGH · RICHER SHADOWS & DISTANCE".into(), ImpactLevel::Warm),
+                    GraphicsPreset::Ultra => ("PC ULTRA · MAX VISUALS & HIGH GPU LOAD".into(), ImpactLevel::Hot),
+                    GraphicsPreset::Custom => ("CUSTOM F10 OVERRIDES PRESERVED".into(), ImpactLevel::Neutral),
                 }),
                 kind: RowKind::Picker {
-                    value: if cfg.console == "series-s" { "Xbox Series S".into() } else { "Xbox Series X".into() },
+                    value: cfg.graphics_preset.label().into(),
+                    count: GraphicsPreset::SELECTABLE.len(),
+                },
+            },
+            UiRow {
+                id: RowId::ControlsMode,
+                label: "PC Controls".into(),
+                desc_title: "PC KEYBOARD & MOUSE CONTROLS".into(),
+                desc_body: "Native PC (TrueKeys) binds the title's keyboard & mouse actions natively with PC key icons while leaving game\\ completely untouched and keeping live controller hot-swap active. Built-in Pad Emulation uses Hurricane's fallback F10 -> Keys mapper.".into(),
+                impact: Some(if cfg.truekeys_enabled {
+                    ("NATIVE PC KB+M + PC ICONS · PAD HOT-SWAP".into(), ImpactLevel::Cool)
+                } else {
+                    ("BUILT-IN PAD EMULATION · EDIT IN F10 -> KEYS".into(), ImpactLevel::Neutral)
+                }),
+                kind: RowKind::Picker {
+                    value: if cfg.truekeys_enabled {
+                        "Native PC (TrueKeys)".into()
+                    } else {
+                        "Built-in Pad Emulation".into()
+                    },
                     count: 2,
                 },
             },
@@ -1334,6 +1363,17 @@ fn build_setup_rows(
         format!("{} risky override(s)", cfg.risky_shadow_overrides.len())
     };
 
+    let ctrl_lvl = setup.controls_level(cfg);
+    let ctrl_val = if !cfg.truekeys_enabled {
+        "Pad Emulation (Built-in)".into()
+    } else if setup.truekeys_bundled_ok {
+        "TrueKeys v0.5.2 Ready".into()
+    } else if setup.truekeys_external_ok {
+        "External TrueKeys Ready".into()
+    } else {
+        "Missing Files -> Fallback".into()
+    };
+
     let impact_for = |lvl: CheckLevel, ok_msg: &str, warn_msg: &str, fix_msg: &str| match lvl {
         CheckLevel::Ok => Some((ok_msg.to_owned(), ImpactLevel::Cool)),
         CheckLevel::Warn => Some((warn_msg.to_owned(), ImpactLevel::Warm)),
@@ -1546,6 +1586,27 @@ fn build_setup_rows(
                 action: (gh_lvl != CheckLevel::Ok).then(|| ("RESET".into(), Action::ResetConsoleDefaults)),
             },
         },
+        UiRow {
+            id: RowId::SetupControls,
+            label: "PC Controls (TrueKeys)".into(),
+            desc_title: "NATIVE PC CONTROLS & ICON ASSETS".into(),
+            desc_body: if !cfg.truekeys_enabled {
+                "Built-in Pad Emulation mode is selected. Native TrueKeys DLL injection is paused; keyboard & mouse use Hurricane's F10 -> Keys bindings.".into()
+            } else if setup.truekeys_bundled_ok {
+                "Staged bin\\truekeys\\truekeys.dll, input_icons_truekeys.gfx, and truekeys.ini are verified cleanly on disk (zero-touch: game\\ untouched, controller hot-swap active).".into()
+            } else if setup.truekeys_external_ok {
+                "External TrueKeys installation detected in the game folder and active at launch.".into()
+            } else {
+                "Native TrueKeys mode is selected, but bin\\truekeys\\ files are incomplete. Re-extract the Hurricane archive or Hurricane falls back cleanly to built-in KB+M emulation.".into()
+            },
+            impact: impact_for(ctrl_lvl, "PC CONTROLS READY", "TRUEKEYS FILES MISSING — FALLBACK", "RESTORE TRUEKEYS"),
+            kind: RowKind::HealthCheck {
+                status: ctrl_lvl,
+                badge: ctrl_lvl.badge().into(),
+                value: ctrl_val,
+                action: None,
+            },
+        },
     ]
 }
 
@@ -1615,14 +1676,75 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
             })
         }
         RowId::Console => {
-            let cur = usize::from(cfg.console == "series-s");
+            let cur = GraphicsPreset::SELECTABLE
+                .iter()
+                .position(|&p| p == cfg.graphics_preset)
+                .unwrap_or(2);
+            let options = GraphicsPreset::SELECTABLE
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    let (sub, badge) = match p {
+                        GraphicsPreset::Potato => (
+                            "Series S pool · Low shadows/effects · 0.5× distance · 1-level-down textures · 50% traffic",
+                            None,
+                        ),
+                        GraphicsPreset::Low => (
+                            "Authentic Xbox Series S console standard · lighter VRAM & shader load (8 GB GPUs)",
+                            Some("SERIES S".to_owned()),
+                        ),
+                        GraphicsPreset::Medium => (
+                            "Authentic Xbox Series X console standard · full 6236 MB stream pool (default)",
+                            Some("SERIES X".to_owned()),
+                        ),
+                        GraphicsPreset::High => (
+                            "Series X + High world/shadows · 1024×512 water · 1.5× draw & grass · 125% traffic",
+                            None,
+                        ),
+                        GraphicsPreset::Ultra => (
+                            "Series X + Ultra world/shadows · 2048×1024 water · 2× draw & grass · 150% traffic",
+                            None,
+                        ),
+                        GraphicsPreset::Custom => unreachable!(),
+                    };
+                    opt(
+                        p.label().into(),
+                        Some(sub.into()),
+                        badge,
+                        p == GraphicsPreset::Medium,
+                        i == cur,
+                    )
+                })
+                .collect();
             Some(PickerMeta {
-                title: "CONSOLE PROFILE".into(),
-                subtitle: "Choose target Xbox console asset & memory profile".into(),
+                title: "GRAPHICS QUALITY PRESET".into(),
+                subtitle: "Choose a 5-tier PC quality preset (safe RT & TAA defaults kept; F10 edits show as Custom)".into(),
+                confirm_label: None,
+                options,
+                current: cur,
+            })
+        }
+        RowId::ControlsMode => {
+            let cur = usize::from(!cfg.truekeys_enabled);
+            Some(PickerMeta {
+                title: "PC CONTROLS MODE".into(),
+                subtitle: "Choose native PC keyboard/mouse bindings or built-in pad emulation".into(),
                 confirm_label: None,
                 options: vec![
-                    opt("Xbox Series X".into(), Some("Full quality · 6236 MB stream pool".into()), Some("FULL".into()), true, cur == 0),
-                    opt("Xbox Series S".into(), Some("Lower VRAM & shader load (8 GB GPUs)".into()), None, false, cur == 1),
+                    opt(
+                        "Native PC (TrueKeys)".into(),
+                        Some("Direct native KB+M action bindings + PC button icons (zero-touch, controller hot-swap intact)".into()),
+                        Some("NATIVE".into()),
+                        true,
+                        cur == 0,
+                    ),
+                    opt(
+                        "Built-in Pad Emulation".into(),
+                        Some("Hurricane fallback gamepad-to-KB+M mapper (customizable in F10 -> Keys)".into()),
+                        None,
+                        false,
+                        cur == 1,
+                    ),
                 ],
                 current: cur,
             })
@@ -1970,7 +2092,13 @@ pub fn apply_picker_index(
             return Ok((false, None));
         }
         RowId::Console => {
-            cfg.console = if idx == 1 { "series-s" } else { "series-x" }.to_owned();
+            if let Some(&p) = GraphicsPreset::SELECTABLE.get(idx) {
+                cfg.apply_graphics_preset(p)?;
+                return Ok((true, Some(format!("Applied {} preset", p.label()))));
+            }
+        }
+        RowId::ControlsMode => {
+            cfg.truekeys_enabled = idx == 0;
         }
         RowId::HardwareProfile => {
             if let Some(&p) = ProfileChoice::ALL.get(idx) {
@@ -2067,6 +2195,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         | RowId::SetupRemappers
         | RowId::SetupMemoryDisk
         | RowId::SetupGraphicsHealth
+        | RowId::SetupControls
         | RowId::ResetConsoleDefaults => return Ok(None),
         RowId::SelectArchivedBuild => {
             if !cfg.archived_builds.is_empty() {
@@ -2083,8 +2212,16 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
             return Ok(None);
         }
         RowId::Console => {
-            cfg.console = cycle_str(&cfg.console, &["series-x", "series-s"], dir);
+            let cur = GraphicsPreset::SELECTABLE
+                .iter()
+                .position(|&p| p == cfg.graphics_preset)
+                .unwrap_or(2);
+            let next_idx = (cur as isize + dir).rem_euclid(GraphicsPreset::SELECTABLE.len() as isize) as usize;
+            let next = GraphicsPreset::SELECTABLE[next_idx];
+            cfg.apply_graphics_preset(next)?;
+            return Ok(Some(format!("Applied {} preset", next.label())));
         }
+        RowId::ControlsMode => cfg.truekeys_enabled = !cfg.truekeys_enabled,
         RowId::HardwareProfile => {
             let idx = ProfileChoice::ALL.iter().position(|&p| p == cfg.profile).unwrap_or(0);
             let next = (idx as isize + dir).rem_euclid(ProfileChoice::ALL.len() as isize) as usize;
@@ -3719,11 +3856,22 @@ impl Canvas {
             } else {
                 format!("{} FPS", cfg.frame_rate)
             };
+            let (ctrl_txt, ctrl_col, ctrl_act) = if !cfg.truekeys_enabled {
+                ("Built-in Pad Emulation".into(), BODY_TEXT, None)
+            } else if ui.setup_report.truekeys_bundled_ok || ui.setup_report.truekeys_external_ok {
+                ("Native PC (TrueKeys)".into(), MINT, None)
+            } else {
+                (
+                    "TrueKeys (Missing Files -> Fallback)".into(),
+                    AMBER,
+                    Some(Action::JumpToSetupRow(RowId::SetupControls)),
+                )
+            };
             vec![
                 ("Resolution & Cap", format!("{} · {}", cfg.resolution_display_label(hw), cap_lbl), res_col, res_act),
                 ("Upscaling & FG", upsc_str, BODY_TEXT, None),
-                ("Quality Preset", if cfg.console == "series-s" { "Xbox Series S (Cooler)".into() } else { "Xbox Series X (Full)".into() }, WHITE, None),
-                ("Controls", "Native PC KB+M & Controller (Auto)".into(), MINT, None),
+                ("Quality Preset", cfg.graphics_preset.summary_label().into(), WHITE, None),
+                ("Controls", ctrl_txt, ctrl_col, ctrl_act),
                 ("Shaders & Memory", simple_mem_txt, simple_mem_col, simple_mem_act),
                 ("Saves & Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }, None),
             ]
@@ -4666,10 +4814,10 @@ mod tests {
         ui.status_is_error = false;
 
         // Verify simplified default UI: 5 tabs by default (6 with Advanced), clean low row counts
-        // on Play (5) & Graphics (8), zero PC-control toggles, and strict vendor isolation on AMD.
+        // on Play (6, including 5-tier Graphics Quality & PC Controls) & Graphics (8), and strict vendor isolation on AMD.
         assert_eq!(Tab::visible_tabs(false).len(), 5);
         assert_eq!(Tab::visible_tabs(true).len(), 6);
-        assert_eq!(rows_for_tab(Tab::Play, &cfg, &hw).len(), 5);
+        assert_eq!(rows_for_tab(Tab::Play, &cfg, &hw).len(), 6);
         assert_eq!(rows_for_tab(Tab::Graphics, &cfg, &hw).len(), 8);
         assert_eq!(rows_for_tab(Tab::Builds, &cfg, &hw).len(), 7);
 
@@ -4866,7 +5014,7 @@ mod tests {
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Ultra Quality") && o.label.contains("1472×832")));
         assert!(uq_meta.options.iter().any(|o| o.label.contains("Quality") && o.label.contains("1280×720")));
 
-        // Verify PC Setup tab is strictly vendor-adaptive (zero NVIDIA strings on AMD) and renders 9 health checks.
+        // Verify PC Setup tab is strictly vendor-adaptive (zero NVIDIA strings on AMD) and renders 10 health checks.
         let amd_setup = rows_for_tab_full(
             Tab::Setup,
             &amd_cfg,
@@ -4875,11 +5023,23 @@ mod tests {
             HeapStatus::NotNvidia,
             &crate::setup::PcSetupReport::mock_clean(),
         );
-        assert_eq!(amd_setup.len(), 9);
+        assert_eq!(amd_setup.len(), 10);
         for row in &amd_setup {
             assert!(!row.label.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA label: {}", row.label);
             assert!(!row.desc_body.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA desc: {}", row.desc_body);
         }
+
+        let preset_meta = picker_meta(RowId::Console, &amd_cfg, &amd_hw).expect("preset picker");
+        assert_eq!(preset_meta.options.len(), 5);
+        assert_eq!(preset_meta.options[0].label, "Potato");
+        assert_eq!(preset_meta.options[1].label, "Low (Series S)");
+        assert_eq!(preset_meta.options[2].label, "Medium (Series X)");
+        assert_eq!(preset_meta.options[3].label, "High");
+        assert_eq!(preset_meta.options[4].label, "Ultra");
+
+        let ctrl_meta = picker_meta(RowId::ControlsMode, &amd_cfg, &amd_hw).expect("controls picker");
+        assert_eq!(ctrl_meta.options.len(), 2);
+        assert!(ctrl_meta.options[0].label.contains("TrueKeys"));
     }
 
     #[test]

@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v89-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v89)
+[![Build](https://img.shields.io/badge/release-Hurricane--v90-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v90)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -21,9 +21,9 @@
 
 ## About Hurricane
 
-None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
+None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **FiveNine (`truekeys`)**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 90 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 91 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
@@ -31,11 +31,11 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v89`
+## What's Inside `Hurricane-v90`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
-Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
-- **Clean 5-Tab Everyday UI (`PLAY`, `GRAPHICS`, `PC SETUP`, `UPDATES & SAVES`, `MODS`):** Stripped down to the essentials so anyone can launch in seconds without walls of technical switches (`PLAY` has just 5 clean rows; `GRAPHICS` has 8 core visual rows). Flip **`Advanced Settings`** on inside `PLAY` whenever you want the opt-in **`ADVANCED`** tab (CPU compile threads, audio anti-crackle, low-latency tuning, experimental graphics, offline build rollback, and console-defaults reset).
+Built from scratch in pure Rust + Win32 GDI/DWM (~`1.5 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
+- **Clean 5-Tab Everyday UI (`PLAY`, `GRAPHICS`, `PC SETUP`, `UPDATES & SAVES`, `MODS`):** Stripped down to the essentials so anyone can launch in seconds without walls of technical switches (`PLAY` has 6 clean rows including 5-tier PC Graphics Quality presets & PC Controls selector; `GRAPHICS` has 8 core visual rows). Flip **`Advanced Settings`** on inside `PLAY` whenever you want the opt-in **`ADVANCED`** tab (CPU compile threads, audio anti-crackle, low-latency tuning, experimental graphics, offline build rollback, and console-defaults reset).
 - **Automatic Hardware Detection & Thermal Safety (NVIDIA & AMD):** Automatically hides irrelevant vendor options, configures optimal hardware paths underneath, defaults fresh installs to your exact native monitor resolution (no silent 4K supersampling on 1080p/1440p screens), caps startup shader compilation (`Cool & Balanced`) to avoid 95 °C+ CPU spikes, and automatically throttles minimized windows to ~`20 FPS` (`LARP_BG_THROTTLE=0` to disable).
 - **1-Click Streaming / Recording Mode (`PLAY` Tab):** Tunes swap-chain composition, thread priorities, and Reflex GPU preemption cleanly for **Discord Clips**, **OBS Studio**, and capture overlays without starving game frames or encoders.
 - **Built-In `CREDITS` View & `PC SETUP` Health Check:** One-click **`CREDITS`** button honors every upstream pioneer, contributor, fork author, moderator, and playtester; **`PC SETUP`** checks GPU drivers, pagefile, shader heap/runtimes, HAGS, shaders, and controller remappers with 1-click fixes.
@@ -47,7 +47,12 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **Pro `F9` Telemetry Card:** Live GPU & CPU model names, Game & System CPU %, frame-time sparkline, `1%` / `0.1%` / Longest lows (`fps` + `ms`), 2×2 VRAM pool breakdown, RAM, Shared memory, and compiled pipeline count.
 - **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, OS mouse cursor/wheel, and controller navigation across 720p–4K and 21:9/32:9 ultrawide (`MiddleLayout`), plus **`F10 → Key Bindings`** (categorized action list, interactive Keyboard & Pad views, conflict prompt, and full Primary/Secondary rebinding across contexts) while leaving the native `ESC` pause menu untouched.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v89`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v90`)
+- **Shadow Stability Suite (S1–S5), Zero-Touch Native PC Controls (`TrueKeys v0.5.2`), 5-Tier PC Graphics Presets & Fresh PGO (`v90`):**
+  - **Shadow Stability & Quality Suite (S1–S5):** Switches the 4 sun/local shadow compute replacements (`17829ac7`, `a1b20bc4`, `afeea48b`, `e8c96235`) to nearest-hit traversal (`rq1` contact ray kept first-hit), replaces half-res rotating-stencil shadow reconstruction (`191ecaed`) with deterministic 9:3:3:1 bilinear filtering, adds per-list local shadow texture hazard isolation (`LARP_LOCAL_SHADOW_ISOLATION=1` in `host.rs`/`draw.rs`/`list.rs`), adds priority shadow-caster pipeline waits (`LARP_SHADOW_WAIT=1` in `make.rs`), and splits fused arithmetic across the 18 tiled shadow shaders (`LARP_FMA_SPLIT` in `larp-shader`) to eliminate sun shadow flicker and low-res shadow pop-in.
+  - **Zero-Touch Native PC Controls (`FiveNine/truekeys v0.5.2`) & Built-In Fallback Fix:** Bundles `bin\truekeys\` (`truekeys.dll`, `input_icons_truekeys.gfx`, `truekeys.ini` with `ALT` trigger-pressure popup disabled by default, GPL-3.0 licenses) loaded directly by Hurricane (`apps/larp/src/run.rs`) with zero edits to `game\`, automatic live controller hot-swap, live ~1 s `truekeys.ini` hot-reload, `F10 -> Key Bindings` TrueKeys live banner (`look.rs`, `keybinds.rs`), plus vehicle radio-wheel latch (`Q`) fix in built-in pad-emulation mode (`mouse.rs`).
+  - **5-Tier PC Graphics Quality Presets (`Hurricane.exe`):** Replaces the 2-option console toggle with `Potato`, `Low (Series S)`, `Medium (Series X)`, `High`, and `Ultra` (plus auto-detected `Custom (F10)` ignoring non-quality layer flags like `first_person`), keeping safe stock RT/TAA defaults enforced across every preset, plus `PC Controls` selector, 10-check `PC SETUP`, and non-destructive `bin\truekeys\` updater sync (`config.rs`, `setup.rs`, `render.rs`, `updater.rs`).
+  - **Fresh 0-Mismatch PGO Build (`x86-64-v3`, `94.21B` Profile Counts):** Rebuilt on `Hurricane-v90` final code across `39,887` functions (`327,946` blocks) with `0` LLVM hash mismatches.
 - **AMD RDNA Stability, Uncapped Default & Map FPS, `F10 → Key Bindings` + Pointer Scaling, Studio Progress Banner & Fast-Turn FG Fix (`v89`):**
   - **AMD RDNA 2/3/4 Stability & Upstream GPU/Shader Hardening (`#2593`, `#6862`, `#6894`, `#6911`, `shader_replace.rs`, `host.rs`, `larp-shader`, `indirect.rs`, `draw.rs`, `dlss.rs`, `list.rs`, `byteviews.rs`, `cardmem.rs`, `heaps.rs`, `copyback.rs`, `sparse.rs`, `texheap.rs`, `apps/larp/src/pieces.rs`, `config.rs`):** Skips the 8 AMD-unstable RT walk compute replacements (`AMD_SKIP_RT_WALK_COMPUTE`), disables copy enhanced barriers and enables empty-edge joins on Windows AMD (`LARP_COPY_ENHANCED_BARRIER`, `LARP_JOIN_EDGES`), adds AMD indirect mesh-draw guards (`LARP_GUARD_MESH_INDIRECT`), guards `bvh_index_count`, hardens DLSS pre-exposure/feature-render (`#6894`), `resolve_dispatch` (`#6862`), 4 GiB byte-view limits, non-local VRAM spill caps (`#6911`), 1 s OOM heap cooldown, copyback source retention, and `dred_mode`/`feed_direct` ini persistence.
   - **Uncapped Default Frame Rate & Smooth Uncapped World Map (`frame.rs`, `mapmouse.rs`, `config.rs`):** Defaults frame-rate limit to **Unlimited** (one-time migration `fps_cap_migrated_v89` while keeping the manual FPS cap selector available), keeps the 30 FPS start/pause menu power-saver cap, and removes frame-rate/FG caps on the World Map (`gameplay_cap_for_state`).

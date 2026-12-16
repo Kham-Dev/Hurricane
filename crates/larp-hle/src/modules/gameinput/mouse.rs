@@ -35,6 +35,46 @@ pub enum ControlsMode {
     Auto,
     Mnk,
     Pad,
+    /// Native title action bindings (`FiveNine/truekeys` or `LARP_CONTROLS=native`):
+    /// keeps `WM_INPUT` raw mouse capture active for the mod's camera while sending
+    /// only the minimal [`native_pad`] boot-screen keys instead of pad emulation.
+    Native,
+}
+
+static NATIVE_RUNTIME_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables runtime native controls handoff (`truekeys.dll` active).
+pub fn set_native_controls_active(on: bool) {
+    NATIVE_RUNTIME_ACTIVE.store(on, Ordering::Release);
+}
+
+/// Whether native action-table controls (`LARP_CONTROLS=native` or active `truekeys.dll`)
+/// are driving gameplay input instead of Hurricane's gamepad emulation.
+pub fn native_controls() -> bool {
+    let mode = controls_mode();
+    mode == ControlsMode::Native
+        || (mode != ControlsMode::Pad && NATIVE_RUNTIME_ACTIVE.load(Ordering::Acquire))
+}
+
+/// Minimal boot-screen stand-in pad in native mode (`Enter = A`, `Backspace = B`,
+/// `Y = Y`, arrows = D-pad; no sticks, triggers, or face-button gameplay remaps).
+pub(super) fn native_pad(keys: &[KeyState]) -> PadState {
+    const KEYS: [(u8, u32); 7] = [
+        (0x0D, A),
+        (0x08, B),
+        (b'Y', Y),
+        (0x26, UP),
+        (0x28, DOWN),
+        (0x25, LEFT),
+        (0x27, RIGHT),
+    ];
+    PadState {
+        buttons: KEYS
+            .iter()
+            .filter(|(vk, _)| key_held(keys, *vk))
+            .fold(0, |all, (_, bit)| all | bit),
+        ..PadState::default()
+    }
 }
 
 pub fn controls_mode() -> ControlsMode {
@@ -48,6 +88,7 @@ pub fn controls_mode() -> ControlsMode {
         match v.as_str() {
             "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
             "pad" | "controller" | "gamepad" => ControlsMode::Pad,
+            "native" | "actions" | "truekeys" => ControlsMode::Native,
             _ => ControlsMode::Auto,
         }
     })
@@ -56,6 +97,9 @@ pub fn controls_mode() -> ControlsMode {
 pub fn mnk_enabled() -> bool {
     if controls_mode() == ControlsMode::Pad {
         return false;
+    }
+    if native_controls() {
+        return true;
     }
     if !STORE_INIT.load(Ordering::Acquire) {
         let _ = store();
@@ -4784,6 +4828,10 @@ fn vk_overridden_while_driving(cfg: &Bindings, seat: Seat, cinematic: bool, vk: 
         || brake_default
 }
 
+/// Latches `radio_vks` (`Q`) in a vehicle across `wheel_open = true` so holding `Q` keeps
+/// sending `LEFT` and suppresses on-foot cover (`RB`) until the key is released.
+static RADIO_WHEEL_LATCH: AtomicBool = AtomicBool::new(false);
+
 #[allow(clippy::too_many_arguments)]
 fn eval_buttons(
     cfg: &Bindings,
@@ -4796,6 +4844,33 @@ fn eval_buttons(
     phone_open: bool,
     stick_puzzle_active: bool,
 ) -> u32 {
+    eval_buttons_with_latch(
+        cfg,
+        keys,
+        mb,
+        seat,
+        cinematic,
+        direct_active,
+        wheel_open,
+        phone_open,
+        stick_puzzle_active,
+        &RADIO_WHEEL_LATCH,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_buttons_with_latch(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    seat: Seat,
+    cinematic: bool,
+    direct_active: bool,
+    wheel_open: bool,
+    phone_open: bool,
+    stick_puzzle_active: bool,
+    radio_latch: &AtomicBool,
+) -> u32 {
     // Cars (`Seat::Driver`), motorcycles/bicycles (`Seat::BikeDriver`), and boats
     // (`Seat::BoatDriver`) drive with the keyboard. Only bikes and boats use Shift/Ctrl
     // for pitch lean by default; cars leave Shift/Ctrl free so phone `EXIT [Ctrl]` works.
@@ -4804,6 +4879,18 @@ fn eval_buttons(
         .buttons
         .iter()
         .any(|&(vk, bit)| (bit & LEFT_SHOULDER) != 0 && bound_vk_held(keys, mb, vk));
+    let radio_key_held = any_bound_vk_held(keys, mb, &cfg.radio_vks);
+    let can_start_radio = driving && !lb_key_held && !wheel_open && !stick_puzzle_active;
+    if !driving || lb_key_held || stick_puzzle_active || !radio_key_held {
+        radio_latch.store(false, Ordering::Relaxed);
+    } else if can_start_radio {
+        radio_latch.store(true, Ordering::Relaxed);
+    }
+    let radio_latched = driving
+        && !lb_key_held
+        && !stick_puzzle_active
+        && radio_key_held
+        && radio_latch.load(Ordering::Relaxed);
     // Horn / radio / headlights keys yield when holding LB (`Tab + Q` switches wheel panels),
     // when the radial wheel is open, or during right-stick minigame puzzles.
     let in_vehicle = driving && !lb_key_held && !wheel_open && !stick_puzzle_active;
@@ -4836,6 +4923,7 @@ fn eval_buttons(
         .filter(|&&(vk, _)| {
             !(lean_active && (lean_fwd_key(vk) || lean_back_key(vk)))
                 && !(handbrake_active && cfg.handbrake_vks.contains(&vk))
+                && !(radio_latched && cfg.radio_vks.contains(&vk))
                 // Driving-only keys act at the wheel, not their on-foot action.
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
@@ -4858,6 +4946,9 @@ fn eval_buttons(
             buttons |= cfg.pad_layout.headlights_button();
         }
     }
+    if radio_latched {
+        buttons |= LEFT;
+    }
     if handbrake_active && any_bound_vk_held(keys, mb, &cfg.handbrake_vks) {
         buttons |= A;
     }
@@ -4870,6 +4961,7 @@ fn eval_buttons(
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vks.contains(&vk))
+            || (radio_latched && cfg.radio_vks.contains(&vk))
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vks.contains(&vk)
             || cfg.right_trigger_vks.contains(&vk)
@@ -6411,6 +6503,41 @@ mod tests {
     fn ads_sensitivity_scales_only_while_aiming_armed() {
         assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radio_wheel_latch_keeps_left_held_across_wheel_open_until_release() {
+        let mut b = default_bindings();
+        b.radio_vks = vec![b'Q'];
+        let latch = AtomicBool::new(false);
+
+        // Press Q while driving before the radial wheel opens -> latches + emits LEFT (not RB).
+        assert_eq!(
+            eval_buttons_with_latch(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, false, false, false, &latch),
+            LEFT
+        );
+        // Once the game opens the radial wheel while Q is still held -> stay latched on LEFT.
+        assert_eq!(
+            eval_buttons_with_latch(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, true, false, false, &latch),
+            LEFT
+        );
+        // Releasing Q clears the latch.
+        assert_eq!(
+            eval_buttons_with_latch(&b, &[], 0, Seat::Driver, false, false, true, false, false, &latch),
+            0
+        );
+        // Opening Weapon Wheel first (Tab + Q) while wheel_open = true must NOT start the radio latch.
+        assert_eq!(
+            eval_buttons_with_latch(&b, &[ks(0x09), ks(b'Q')], 0, Seat::Driver, false, false, true, false, false, &latch),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+    }
+
+    #[test]
+    fn native_pad_maps_only_minimal_boot_keys() {
+        assert_eq!(native_pad(&[]).buttons, 0);
+        assert_eq!(native_pad(&[ks(0x0D), ks(0x25)]).buttons, A | LEFT);
+        assert_eq!(native_pad(&[ks(b'W'), ks(b'Q'), ks(0x20)]).buttons, 0);
     }
 
     #[test]

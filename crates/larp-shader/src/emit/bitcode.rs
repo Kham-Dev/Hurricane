@@ -144,6 +144,20 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    /// Never fused into hardware FMA or given `fast` math flags (`LARP_FMA_SPLIT`).
+    ExactAdd = 16,
+    ExactMul = 18,
+}
+
+impl Bin {
+    /// LLVM 3.7 binary opcode emitted in bitcode records.
+    pub(crate) fn code(self) -> u64 {
+        match self {
+            Bin::ExactAdd => Bin::Add as u64,
+            Bin::ExactMul => Bin::Mul as u64,
+            op => op as u64,
+        }
+    }
 }
 
 /// `atomicrmw` operations.
@@ -1551,9 +1565,9 @@ impl Module {
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                         {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_fp_flags]);
+                            w.record(2, &[rel(*a), rel(*b), op.code(), self.fast_fp_flags]);
                         } else {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                            w.record(2, &[rel(*a), rel(*b), op.code()]);
                         }
                     }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
@@ -1939,6 +1953,41 @@ mod tests {
         assert_ne!(with, without, "flags are written");
         m.set_fast_fp(false);
         assert_eq!(m.write(), without, "off writes the module as before");
+    }
+
+    #[test]
+    fn exact_add_mul_never_receive_fast_fp_flags() {
+        assert_eq!((Bin::ExactAdd.code(), Bin::ExactMul.code()), (0, 2));
+
+        let build = |mul: Bin, add: Bin| {
+            let mut m = Module::default();
+            let f = m.float();
+            let i32t = m.int(32);
+            let void = m.void();
+            let fty = m.func_ty(void, vec![]);
+            m.ptr(fty);
+            let _main = m.function("main", fty, None, true);
+            let b = m.new_block();
+            let k3 = m.i32(3);
+            let k5 = m.i32(5);
+            let x = m.cast(b, Cast::UiToFp, k3, f);
+            let y = m.cast(b, Cast::UiToFp, k5, f);
+            let _ = i32t;
+            let p = m.bin(b, mul, x, y);
+            let _s = m.bin(b, add, p, x);
+            m.terminate(b, Term::Ret);
+            let no_fast = m.write();
+            m.set_fast_fp(true);
+            let with_fast = m.write();
+            (no_fast, with_fast)
+        };
+
+        let (plain_no, plain_fast) = build(Bin::Mul, Bin::Add);
+        assert_ne!(plain_no, plain_fast, "plain f32 Mul/Add receive fast flags");
+
+        let (exact_no, exact_fast) = build(Bin::ExactMul, Bin::ExactAdd);
+        assert_eq!(exact_no, plain_no, "ExactMul/ExactAdd encode identical base opcodes");
+        assert_eq!(exact_no, exact_fast, "ExactMul/ExactAdd never receive fast flags");
     }
 
     #[test]

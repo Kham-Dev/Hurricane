@@ -2225,137 +2225,52 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_02a74 = j_02a74 || (!scc); live = !(!scc); // 026f8
     }
     if (live) {
-        { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); s2 = view_dword(w, 0u); s3 = view_dword(w, 1u); } // 02708
-        if (ex) v27 = s2 + v22; // 02714
-        if (ex) v28 = s3 + v21; // 02718
-        m2 = ex; // 0271c
-        if (ex) v27 = asuint(float(v27)); // 02720
-        if (ex) v28 = asuint(float(v28)); // 02724
-        if (ex) v27 = asuint(mul_legacy(0.333333343f, asfloat(v27))); // 02728
-        if (ex) v28 = asuint(mul_legacy(0.333333343f, asfloat(v28))); // 02730
-        if (ex) v29 = asuint(fract_(asfloat(v27))); // 02738
-        vcc = ex && (asfloat(v27) >= fneg(asfloat(v27))); // 0273c
-        if (ex) v27 = vcc ? asuint(asfloat(v29)) : asuint(fneg(asfloat(v29))); // 02744
-        if (ex) v29 = asuint(fract_(asfloat(v28))); // 0274c
-        vcc = ex && (asfloat(v28) >= fneg(asfloat(v28))); // 02750
-        if (ex) v27 = asuint(mul_legacy(3.0f, asfloat(v27))); // 02758
-        if (ex) v28 = vcc ? asuint(asfloat(v29)) : asuint(fneg(asfloat(v29))); // 02760
-        if (ex) v27 = asuint(fmad(9.0f, asfloat(v28), asfloat(v27))); // 02768
-        if (ex) v27 = uint(int(asfloat(v27))); // 02770
-        if (ex) v27 = s54 + v27; // 02774
-        if (ex) v28 = mul_hi_u32(0x38e38e39u, v27); // 02778
-        if (ex) v28 = v28 >> (0x1u & 31u); // 02784
-        if (ex) v28 = (v28 << (0x3u & 31u)) + v28; // 02788
-        if (ex) v28 = v27 - v28; // 02790
-        if (ex) v27 = 0x3f666666u; // 02794
-        ex = ex && (0x0u != v28); // 0279c
-        if (ex) v27 = (v28 << (0x2u & 31u)) + 0x1cu; // 027a0
-        if (ex) v27 = 0x1cu & v27; // 027a8
-        if (ex) v27 = bfe_u32(0x18476352u, v27, 0x4u); // 027ac
-        if (ex) v27 = asuint(float(v27 & 0xffu)); // 027b8
-        if (ex) v27 = asuint(mul_legacy(0.1f, asfloat(v27))); // 027bc
-        ex = m2; // 027c4
-        if (ex) v28 = asuint(mul_legacy(0.5f, asfloat(v27))); // 027c8
-        if (ex) v29 = asuint(float(v22)); // 027cc
-        if (ex) v22 = v22 >> (0x1u & 31u); // 027d8
-        if (ex) v28 = asuint(trunc_(asfloat(v28))); // 027dc
-        if (ex) v31 = v29; // 027e0
-        if (ex) v33 = v29; // 027e4
-        if (ex) v27 = asuint(fmad(asfloat(v27), 0.5f, fneg(asfloat(v28)))); // 027e8
-        if (ex) v28 = asuint(float(v21)); // 027f0
-        if (ex) v21 = v21 >> (0x1u & 31u); // 027f4
-        if (ex) v30 = asuint(sin_turns(asfloat(v27))); // 027f8
-        if (ex) v32 = v28; // 027fc
-        if (ex) v35 = v28; // 02800
-        if (ex) v27 = asuint(cos_turns(asfloat(v27))); // 02804
-        if (ex) v33 = asuint(fmad(1.05f, asfloat(v30), asfloat(v33))); // 02808
-        if (ex) v32 = asuint(fmad(1.05f, asfloat(v30), asfloat(v32))); // 02810
-        if (ex) v28 = asuint(fmad(-1.05f, asfloat(v30), asfloat(v28))); // 02818
-        if (ex) v35 = asuint(fmad(1.05f, asfloat(v27), asfloat(v35))); // 02820
-        if (ex) v31 = asuint(fmad(-1.05f, asfloat(v27), asfloat(v31))); // 02828
-        if (ex) v29 = asuint(fmad(1.05f, asfloat(v27), asfloat(v29))); // 02830
-        if (ex) v30 = uint(asfloat(v32)); // 02838
-        if (ex) v28 = uint(asfloat(v28)); // 0283c
-        if (ex) v32 = uint(asfloat(v35)); // 02840
-        if (ex) v27 = uint(asfloat(v31)); // 02844
-        if (ex) v31 = uint(asfloat(v33)); // 02848
-        if (ex) v29 = uint(asfloat(v29)); // 0284c
-        if (ex) v30 = v30 >> (0x1u & 31u); // 02850
-        if (ex) v32 = v32 >> (0x1u & 31u); // 02854
-        if (ex) v27 = v27 >> (0x1u & 31u); // 02858
-        if (ex) v31 = v31 >> (0x1u & 31u); // 0285c
-        if (ex) v28 = v28 >> (0x1u & 31u); // 02860
-        if (ex) v29 = v29 >> (0x1u & 31u); // 02864
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v27, v30), 0)); v33 = asuint(t.x); } // 0286c
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v31, v32), 0)); v35 = asuint(t.x); } // 02878
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v29, v28), 0)); v36 = asuint(t.x); } // 02884
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v27, v28), 0)); v37 = asuint(t.x); } // 02890
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v31, v32), 0)); v31 = asuint(t.x); } // 0289c
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v27, v30), 0)); v30 = asuint(t.x); } // 028a8
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v29, v28), 0)); v29 = asuint(t.x); } // 028b4
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v27, v28), 0)); v27 = asuint(t.x); } // 028c0
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v22, v21), 0)); v21 = asuint(t.x); } // 028cc
-        if (ex) v28 = asuint(rcp_(abs(asfloat(v33)))); // 028dc
-        if (ex) v22 = asuint(rcp_(abs(asfloat(v35)))); // 028e8
-        if (ex) v35 = asuint(float(v31 & 0xffu)); // 028f4
-        if (ex) v31 = bfe_u32(v31, 0xdu, 0x1u); // 028f8
-        if (ex) v38 = bfe_u32(v27, 0xdu, 0x1u); // 02904
-        if (ex) v27 = asuint(float(v27 & 0xffu)); // 0290c
-        if (ex) v32 = asuint(rcp_(abs(asfloat(v36)))); // 02910
-        if (ex) v28 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v28), 1.0f)); // 02918
-        if (ex) v36 = bfe_u32(v30, 0xdu, 0x1u); // 02920
-        if (ex) v31 = asuint(float(v31 & 0xffu)); // 02928
-        if (ex) v27 = asuint(mul_legacy(0.00392156886f, asfloat(v27))); // 0292c
-        if (ex) v33 = asuint(rcp_(abs(asfloat(v37)))); // 02934
-        if (ex) v22 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v22), 1.0f)); // 0293c
-        m8 = ex && (0.075f > abs(asfloat(v28))); // 02944
-        if (ex) v28 = asuint(mul_legacy(0.00392156886f, asfloat(v35))); // 02950
-        if (ex) v37 = bfe_u32(v29, 0xdu, 0x1u); // 02958
-        if (ex) v36 = asuint(float(v36 & 0xffu)); // 02960
-        m2 = ex && (0.075f > abs(asfloat(v22))); // 02964
-        if (ex) v22 = asuint(float(v30 & 0xffu)); // 02970
-        if (ex) v30 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v32), 1.0f)); // 02974
-        if (ex) v32 = m8 ? 0x3f800000u : 0x0u; // 0297c
-        if (ex) v29 = asuint(float(v29 & 0xffu)); // 02984
-        if (ex) v35 = m2 ? 0x3f800000u : 0x0u; // 02988
-        if (ex) v22 = asuint(mul_legacy(0.00392156886f, asfloat(v22))); // 02990
-        m2 = ex && (0.075f > abs(asfloat(v30))); // 02998
-        if (ex) v30 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v33), 1.0f)); // 029a4
-        if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v28))); // 029ac
-        if (ex) v33 = asuint(fadd(asfloat(v32), asfloat(v35))); // 029b0
-        if (ex) v31 = asuint(fadd(asfloat(v36), asfloat(v31))); // 029b4
-        if (ex) v34 = m2 ? 0x3f800000u : 0x0u; // 029b8
-        m2 = ex && (0.075f > abs(asfloat(v30))); // 029c0
-        if (ex) v36 = asuint(float(v37 & 0xffu)); // 029cc
-        if (ex) v29 = asuint(mul_legacy(0.00392156886f, asfloat(v29))); // 029d0
-        if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v35))); // 029d8
-        if (ex) v22 = asuint(mul_legacy(asfloat(v22), asfloat(v22))); // 029dc
-        if (ex) v30 = m2 ? 0x3f800000u : 0x0u; // 029e0
-        if (ex) v33 = asuint(fadd(asfloat(v33), asfloat(v34))); // 029e8
-        if (ex) v35 = v21 >> (0xdu & 31u); // 029f0
-        if (ex) v37 = asuint(float(v38 & 0xffu)); // 029f4
-        if (ex) v31 = asuint(fadd(asfloat(v31), asfloat(v36))); // 029f8
-        if (ex) v21 = asuint(float(v21 & 0xffu)); // 029fc
-        if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v32), asfloat(v28))); // 02a00
-        if (ex) v22 = asuint(fadd(asfloat(v33), asfloat(v30))); // 02a04
-        if (ex) v29 = asuint(mul_legacy(asfloat(v29), asfloat(v29))); // 02a08
-        if (ex) v32 = 0x1u & v35; // 02a0c
-        if (ex) v31 = asuint(fadd(asfloat(v31), asfloat(v37))); // 02a10
-        if (ex) v21 = asuint(mul_legacy(0.00392156886f, asfloat(v21))); // 02a14
-        if (ex) v27 = asuint(mul_legacy(asfloat(v27), asfloat(v27))); // 02a1c
-        if (ex) v28 = asuint(fmad(asfloat(v29), asfloat(v34), asfloat(v28))); // 02a20
-        if (ex) v33 = asuint(rcp_(asfloat(v22))); // 02a24
-        vcc = ex && (0x1u == v32); // 02a28
-        m2 = ex && (0.0f < asfloat(v31)); // 02a2c
-        if (ex) v21 = asuint(mul_legacy(asfloat(v21), asfloat(v21))); // 02a34
-        if (ex) v28 = asuint(fmad(asfloat(v27), asfloat(v30), asfloat(v28))); // 02a38
-        vcc = vcc || m2; scc = vcc; // 02a3c
-        m2 = ex && (0.0f == asfloat(v22)); // 02a40
-        if (ex) v21 = vcc ? 0x0u : v21; // 02a48
-        if (ex) v27 = asuint(mul_legacy(asfloat(v28), asfloat(v33))); // 02a50
-        if (ex) v21 = m2 ? v21 : v27; // 02a54
-        if (ex) v22 = asuint(saturate(fadd(asfloat(v21), asfloat(v26)))); // 02a5c
-        if (ex) v26 = vcc ? v21 : v22; // 02a64
+        if (ex)
+        {
+            // At half resolution a pixel centre maps to (p + .5)/2 - .5.
+            // Its nearest texel has weight 3/4 per axis. The other lies
+            // left/up for even pixels and right/down for odd pixels.
+            // The rotating stencil repeated taps and could switch bit 13
+            // even for static inputs. Reconstruct the four neighbours once;
+            // the upstream shadow rays and PCSS still vary every frame (vodka #2259).
+            int2 full = int2(v22, v21);
+            int2 c = full >> 1;
+            int2 limit = (int2(int(asfloat(s64)), int(asfloat(s65))) - 1) >> 1;
+            int2 n = clamp(c + (full & 1) * 2 - 1, int2(0, 0), limit);
+            int3 p0 = int3(c, 0);
+            int3 p1 = int3(n.x, c.y, 0);
+            int3 p2 = int3(c.x, n.y, 0);
+            int3 p3 = int3(n, 0);
+
+            float hd0 = tex(e_0_6a0).Load(p0).x;
+            float hd1 = tex(e_0_6a0).Load(p1).x;
+            float hd2 = tex(e_0_6a0).Load(p2).x;
+            float hd3 = tex(e_0_6a0).Load(p3).x;
+
+            uint hs0 = asuint(tex(e_0_6e0).Load(p0).x);
+            uint hs1 = asuint(tex(e_0_6e0).Load(p1).x);
+            uint hs2 = asuint(tex(e_0_6e0).Load(p2).x);
+            uint hs3 = asuint(tex(e_0_6e0).Load(p3).x);
+
+            float z_a = abs(asfloat(v34));
+            float w0 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd0)), 1.0f))) ? 9.0f : 0.0f;
+            float w1 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd1)), 1.0f))) ? 3.0f : 0.0f;
+            float w2 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd2)), 1.0f))) ? 3.0f : 0.0f;
+            float w3 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd3)), 1.0f))) ? 1.0f : 0.0f;
+
+            float s0_v = mul_legacy(0.00392156886f, float(hs0 & 0xffu)); s0_v = mul_legacy(s0_v, s0_v);
+            float s1_v = mul_legacy(0.00392156886f, float(hs1 & 0xffu)); s1_v = mul_legacy(s1_v, s1_v);
+            float s2_v = mul_legacy(0.00392156886f, float(hs2 & 0xffu)); s2_v = mul_legacy(s2_v, s2_v);
+            float s3_v = mul_legacy(0.00392156886f, float(hs3 & 0xffu)); s3_v = mul_legacy(s3_v, s3_v);
+
+            float w_sum = fadd(fadd(fadd(w0, w1), w2), w3);
+            float s_acc = fmad(s3_v, w3, fmad(s2_v, w2, fmad(s0_v, w0, mul_legacy(s1_v, w1))));
+            bool any_b13 = ((hs0 | hs1 | hs2 | hs3) & (1u << 13u)) != 0u;
+
+            float center_val = any_b13 ? 0.0f : s0_v;
+            float ao_val = (0.0f == w_sum) ? center_val : mul_legacy(s_acc, rcp_(w_sum));
+            v26 = asuint(any_b13 ? ao_val : saturate(fadd(ao_val, asfloat(v26))));
+        }
         j_02aa0 = j_02aa0 || (true); live = !(true); // 02a68
     }
     live = live || j_02a6c; // 02a6c
@@ -4853,137 +4768,52 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_060fc = j_060fc || (!scc); live = !(!scc); // 05d80
     }
     if (live) {
-        { uint2 w = raw_const(e_0_140, sh_0_140, 1532u); s2 = view_dword(w, 0u); s3 = view_dword(w, 1u); } // 05d90
-        if (ex) v27 = s2 + v22; // 05d9c
-        if (ex) v28 = s3 + v21; // 05da0
-        m2 = ex; // 05da4
-        if (ex) v27 = asuint(float(v27)); // 05da8
-        if (ex) v28 = asuint(float(v28)); // 05dac
-        if (ex) v27 = asuint(mul_legacy(0.333333343f, asfloat(v27))); // 05db0
-        if (ex) v28 = asuint(mul_legacy(0.333333343f, asfloat(v28))); // 05db8
-        if (ex) v29 = asuint(fract_(asfloat(v27))); // 05dc0
-        vcc = ex && (asfloat(v27) >= fneg(asfloat(v27))); // 05dc4
-        if (ex) v27 = vcc ? asuint(asfloat(v29)) : asuint(fneg(asfloat(v29))); // 05dcc
-        if (ex) v29 = asuint(fract_(asfloat(v28))); // 05dd4
-        vcc = ex && (asfloat(v28) >= fneg(asfloat(v28))); // 05dd8
-        if (ex) v27 = asuint(mul_legacy(3.0f, asfloat(v27))); // 05de0
-        if (ex) v28 = vcc ? asuint(asfloat(v29)) : asuint(fneg(asfloat(v29))); // 05de8
-        if (ex) v27 = asuint(fmad(9.0f, asfloat(v28), asfloat(v27))); // 05df0
-        if (ex) v27 = uint(int(asfloat(v27))); // 05df8
-        if (ex) v27 = s50 + v27; // 05dfc
-        if (ex) v28 = mul_hi_u32(0x38e38e39u, v27); // 05e00
-        if (ex) v28 = v28 >> (0x1u & 31u); // 05e0c
-        if (ex) v28 = (v28 << (0x3u & 31u)) + v28; // 05e10
-        if (ex) v28 = v27 - v28; // 05e18
-        if (ex) v27 = 0x3f666666u; // 05e1c
-        ex = ex && (0x0u != v28); // 05e24
-        if (ex) v27 = (v28 << (0x2u & 31u)) + 0x1cu; // 05e28
-        if (ex) v27 = 0x1cu & v27; // 05e30
-        if (ex) v27 = bfe_u32(0x18476352u, v27, 0x4u); // 05e34
-        if (ex) v27 = asuint(float(v27 & 0xffu)); // 05e40
-        if (ex) v27 = asuint(mul_legacy(0.1f, asfloat(v27))); // 05e44
-        ex = m2; // 05e4c
-        if (ex) v28 = asuint(mul_legacy(0.5f, asfloat(v27))); // 05e50
-        if (ex) v29 = asuint(float(v22)); // 05e54
-        if (ex) v22 = v22 >> (0x1u & 31u); // 05e60
-        if (ex) v28 = asuint(trunc_(asfloat(v28))); // 05e64
-        if (ex) v31 = v29; // 05e68
-        if (ex) v33 = v29; // 05e6c
-        if (ex) v27 = asuint(fmad(asfloat(v27), 0.5f, fneg(asfloat(v28)))); // 05e70
-        if (ex) v28 = asuint(float(v21)); // 05e78
-        if (ex) v21 = v21 >> (0x1u & 31u); // 05e7c
-        if (ex) v30 = asuint(sin_turns(asfloat(v27))); // 05e80
-        if (ex) v32 = v28; // 05e84
-        if (ex) v35 = v28; // 05e88
-        if (ex) v27 = asuint(cos_turns(asfloat(v27))); // 05e8c
-        if (ex) v33 = asuint(fmad(1.05f, asfloat(v30), asfloat(v33))); // 05e90
-        if (ex) v32 = asuint(fmad(1.05f, asfloat(v30), asfloat(v32))); // 05e98
-        if (ex) v28 = asuint(fmad(-1.05f, asfloat(v30), asfloat(v28))); // 05ea0
-        if (ex) v35 = asuint(fmad(1.05f, asfloat(v27), asfloat(v35))); // 05ea8
-        if (ex) v31 = asuint(fmad(-1.05f, asfloat(v27), asfloat(v31))); // 05eb0
-        if (ex) v29 = asuint(fmad(1.05f, asfloat(v27), asfloat(v29))); // 05eb8
-        if (ex) v30 = uint(asfloat(v32)); // 05ec0
-        if (ex) v28 = uint(asfloat(v28)); // 05ec4
-        if (ex) v32 = uint(asfloat(v35)); // 05ec8
-        if (ex) v27 = uint(asfloat(v31)); // 05ecc
-        if (ex) v31 = uint(asfloat(v33)); // 05ed0
-        if (ex) v29 = uint(asfloat(v29)); // 05ed4
-        if (ex) v30 = v30 >> (0x1u & 31u); // 05ed8
-        if (ex) v32 = v32 >> (0x1u & 31u); // 05edc
-        if (ex) v27 = v27 >> (0x1u & 31u); // 05ee0
-        if (ex) v31 = v31 >> (0x1u & 31u); // 05ee4
-        if (ex) v28 = v28 >> (0x1u & 31u); // 05ee8
-        if (ex) v29 = v29 >> (0x1u & 31u); // 05eec
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v27, v30), 0)); v33 = asuint(t.x); } // 05ef4
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v31, v32), 0)); v35 = asuint(t.x); } // 05f00
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v29, v28), 0)); v36 = asuint(t.x); } // 05f0c
-        if (ex) { float4 t = tex(e_0_6a0).Load(int3(uint2(v27, v28), 0)); v37 = asuint(t.x); } // 05f18
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v31, v32), 0)); v31 = asuint(t.x); } // 05f24
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v27, v30), 0)); v30 = asuint(t.x); } // 05f30
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v29, v28), 0)); v29 = asuint(t.x); } // 05f3c
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v27, v28), 0)); v27 = asuint(t.x); } // 05f48
-        if (ex) { float4 t = tex(e_0_6e0).Load(int3(uint2(v22, v21), 0)); v21 = asuint(t.x); } // 05f54
-        if (ex) v28 = asuint(rcp_(abs(asfloat(v33)))); // 05f64
-        if (ex) v22 = asuint(rcp_(abs(asfloat(v35)))); // 05f70
-        if (ex) v35 = asuint(float(v31 & 0xffu)); // 05f7c
-        if (ex) v31 = bfe_u32(v31, 0xdu, 0x1u); // 05f80
-        if (ex) v38 = bfe_u32(v27, 0xdu, 0x1u); // 05f8c
-        if (ex) v27 = asuint(float(v27 & 0xffu)); // 05f94
-        if (ex) v32 = asuint(rcp_(abs(asfloat(v36)))); // 05f98
-        if (ex) v28 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v28), 1.0f)); // 05fa0
-        if (ex) v36 = bfe_u32(v30, 0xdu, 0x1u); // 05fa8
-        if (ex) v31 = asuint(float(v31 & 0xffu)); // 05fb0
-        if (ex) v27 = asuint(mul_legacy(0.00392156886f, asfloat(v27))); // 05fb4
-        if (ex) v33 = asuint(rcp_(abs(asfloat(v37)))); // 05fbc
-        if (ex) v22 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v22), 1.0f)); // 05fc4
-        m8 = ex && (0.075f > abs(asfloat(v28))); // 05fcc
-        if (ex) v28 = asuint(mul_legacy(0.00392156886f, asfloat(v35))); // 05fd8
-        if (ex) v37 = bfe_u32(v29, 0xdu, 0x1u); // 05fe0
-        if (ex) v36 = asuint(float(v36 & 0xffu)); // 05fe8
-        m2 = ex && (0.075f > abs(asfloat(v22))); // 05fec
-        if (ex) v22 = asuint(float(v30 & 0xffu)); // 05ff8
-        if (ex) v30 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v32), 1.0f)); // 05ffc
-        if (ex) v32 = m8 ? 0x3f800000u : 0x0u; // 06004
-        if (ex) v29 = asuint(float(v29 & 0xffu)); // 0600c
-        if (ex) v35 = m2 ? 0x3f800000u : 0x0u; // 06010
-        if (ex) v22 = asuint(mul_legacy(0.00392156886f, asfloat(v22))); // 06018
-        m2 = ex && (0.075f > abs(asfloat(v30))); // 06020
-        if (ex) v30 = asuint(fmad(fneg(abs(asfloat(v34))), asfloat(v33), 1.0f)); // 0602c
-        if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v28))); // 06034
-        if (ex) v33 = asuint(fadd(asfloat(v32), asfloat(v35))); // 06038
-        if (ex) v31 = asuint(fadd(asfloat(v36), asfloat(v31))); // 0603c
-        if (ex) v34 = m2 ? 0x3f800000u : 0x0u; // 06040
-        m2 = ex && (0.075f > abs(asfloat(v30))); // 06048
-        if (ex) v36 = asuint(float(v37 & 0xffu)); // 06054
-        if (ex) v29 = asuint(mul_legacy(0.00392156886f, asfloat(v29))); // 06058
-        if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v35))); // 06060
-        if (ex) v22 = asuint(mul_legacy(asfloat(v22), asfloat(v22))); // 06064
-        if (ex) v30 = m2 ? 0x3f800000u : 0x0u; // 06068
-        if (ex) v33 = asuint(fadd(asfloat(v33), asfloat(v34))); // 06070
-        if (ex) v35 = v21 >> (0xdu & 31u); // 06078
-        if (ex) v37 = asuint(float(v38 & 0xffu)); // 0607c
-        if (ex) v31 = asuint(fadd(asfloat(v31), asfloat(v36))); // 06080
-        if (ex) v21 = asuint(float(v21 & 0xffu)); // 06084
-        if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v32), asfloat(v28))); // 06088
-        if (ex) v22 = asuint(fadd(asfloat(v33), asfloat(v30))); // 0608c
-        if (ex) v29 = asuint(mul_legacy(asfloat(v29), asfloat(v29))); // 06090
-        if (ex) v32 = 0x1u & v35; // 06094
-        if (ex) v31 = asuint(fadd(asfloat(v31), asfloat(v37))); // 06098
-        if (ex) v21 = asuint(mul_legacy(0.00392156886f, asfloat(v21))); // 0609c
-        if (ex) v27 = asuint(mul_legacy(asfloat(v27), asfloat(v27))); // 060a4
-        if (ex) v28 = asuint(fmad(asfloat(v29), asfloat(v34), asfloat(v28))); // 060a8
-        if (ex) v33 = asuint(rcp_(asfloat(v22))); // 060ac
-        vcc = ex && (0x1u == v32); // 060b0
-        m2 = ex && (0.0f < asfloat(v31)); // 060b4
-        if (ex) v21 = asuint(mul_legacy(asfloat(v21), asfloat(v21))); // 060bc
-        if (ex) v28 = asuint(fmad(asfloat(v27), asfloat(v30), asfloat(v28))); // 060c0
-        vcc = vcc || m2; scc = vcc; // 060c4
-        m2 = ex && (0.0f == asfloat(v22)); // 060c8
-        if (ex) v21 = vcc ? 0x0u : v21; // 060d0
-        if (ex) v27 = asuint(mul_legacy(asfloat(v28), asfloat(v33))); // 060d8
-        if (ex) v21 = m2 ? v21 : v27; // 060dc
-        if (ex) v22 = asuint(saturate(fadd(asfloat(v21), asfloat(v26)))); // 060e4
-        if (ex) v26 = vcc ? v21 : v22; // 060ec
+        if (ex)
+        {
+            // At half resolution a pixel centre maps to (p + .5)/2 - .5.
+            // Its nearest texel has weight 3/4 per axis. The other lies
+            // left/up for even pixels and right/down for odd pixels.
+            // The rotating stencil repeated taps and could switch bit 13
+            // even for static inputs. Reconstruct the four neighbours once;
+            // the upstream shadow rays and PCSS still vary every frame (vodka #2259).
+            int2 full = int2(v22, v21);
+            int2 c = full >> 1;
+            int2 limit = (int2(int(asfloat(s64)), int(asfloat(s65))) - 1) >> 1;
+            int2 n = clamp(c + (full & 1) * 2 - 1, int2(0, 0), limit);
+            int3 p0 = int3(c, 0);
+            int3 p1 = int3(n.x, c.y, 0);
+            int3 p2 = int3(c.x, n.y, 0);
+            int3 p3 = int3(n, 0);
+
+            float hd0 = tex(e_0_6a0).Load(p0).x;
+            float hd1 = tex(e_0_6a0).Load(p1).x;
+            float hd2 = tex(e_0_6a0).Load(p2).x;
+            float hd3 = tex(e_0_6a0).Load(p3).x;
+
+            uint hs0 = asuint(tex(e_0_6e0).Load(p0).x);
+            uint hs1 = asuint(tex(e_0_6e0).Load(p1).x);
+            uint hs2 = asuint(tex(e_0_6e0).Load(p2).x);
+            uint hs3 = asuint(tex(e_0_6e0).Load(p3).x);
+
+            float z_a = abs(asfloat(v34));
+            float w0 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd0)), 1.0f))) ? 9.0f : 0.0f;
+            float w1 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd1)), 1.0f))) ? 3.0f : 0.0f;
+            float w2 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd2)), 1.0f))) ? 3.0f : 0.0f;
+            float w3 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd3)), 1.0f))) ? 1.0f : 0.0f;
+
+            float s0_v = mul_legacy(0.00392156886f, float(hs0 & 0xffu)); s0_v = mul_legacy(s0_v, s0_v);
+            float s1_v = mul_legacy(0.00392156886f, float(hs1 & 0xffu)); s1_v = mul_legacy(s1_v, s1_v);
+            float s2_v = mul_legacy(0.00392156886f, float(hs2 & 0xffu)); s2_v = mul_legacy(s2_v, s2_v);
+            float s3_v = mul_legacy(0.00392156886f, float(hs3 & 0xffu)); s3_v = mul_legacy(s3_v, s3_v);
+
+            float w_sum = fadd(fadd(fadd(w0, w1), w2), w3);
+            float s_acc = fmad(s3_v, w3, fmad(s2_v, w2, fmad(s0_v, w0, mul_legacy(s1_v, w1))));
+            bool any_b13 = ((hs0 | hs1 | hs2 | hs3) & (1u << 13u)) != 0u;
+
+            float center_val = any_b13 ? 0.0f : s0_v;
+            float ao_val = (0.0f == w_sum) ? center_val : mul_legacy(s_acc, rcp_(w_sum));
+            v26 = asuint(any_b13 ? ao_val : saturate(fadd(ao_val, asfloat(v26))));
+        }
         j_06128 = j_06128 || (true); live = !(true); // 060f0
     }
     live = live || j_060f4; // 060f4

@@ -365,6 +365,9 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Split fused multiply-add ops (`v_fma*`, `v_fmac*`, `v_mad*`, `v_mac*`) into
+    /// separate `ExactMul` + `ExactAdd` on scoped tiled shadow compute shaders (`LARP_FMA_SPLIT`).
+    pub fma_split: bool,
 }
 
 /// Shared memory required by replacement code on every host, keyed by the same
@@ -403,6 +406,47 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
+/// Tiled cascade and local shadow compute programs (`CS_ShadowRenderTiled*`,
+/// listed in `by_hash/stripped_gone.rs`) whose `v_fma*`/`v_fmac*`/`v_mad*`/`v_mac*`
+/// ops stay unfused and non-fast when `LARP_FMA_SPLIT` is active (vodka #1225).
+/// Scoped here so non-shadow passes keep hardware FMA and existing cache digests.
+const TILED_SHADOW_HASHES: &[u64] = &[
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha
+    0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades
+    0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha
+    0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC
+    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
+    0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC
+    0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc
+];
+
+fn parse_fma_split(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v)
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn fma_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_fma_split(std::env::var("LARP_FMA_SPLIT").ok().as_deref()))
+}
+
 fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
@@ -419,6 +463,7 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: (classifier_uint()
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
+        fma_split: fma_split_enabled() && TILED_SHADOW_HASHES.contains(&h),
     }
 }
 
@@ -437,6 +482,7 @@ thread_local! {
             rounded_points: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            fma_split: false,
         }) };
 }
 
@@ -715,7 +761,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            rounded_points, bounded_scalar_reads, uint_buffer,
+            rounded_points, bounded_scalar_reads, uint_buffer, fma_split,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -741,6 +787,9 @@ fn rules_digest_with_scoped(
         }
         if rounded_points {
             f.u64(10);
+        }
+        if fma_split {
+            f.u64(11);
         }
         any = true;
     }
@@ -1296,6 +1345,7 @@ mod tests {
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(BOUNDED_SCALAR_READS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(TILED_SHADOW_HASHES.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1358,5 +1408,20 @@ mod tiled_shadow_tests {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
+    }
+
+    #[test]
+    fn fma_split_is_scoped_to_tiled_shadow_shaders() {
+        use super::{lowering_of, parse_fma_split};
+        assert!(parse_fma_split(None));
+        assert!(parse_fma_split(Some("1")));
+        assert!(!parse_fma_split(Some("0")));
+        assert!(!parse_fma_split(Some("off")));
+        assert!(!parse_fma_split(Some("FALSE")));
+
+        assert!(lowering_of(0xab5455fc6abb804f).fma_split);
+        assert!(lowering_of(0x191ecaed66eea3b1).fma_split);
+        assert!(!lowering_of(0x9991e29feaa26e3e).fma_split);
+        assert!(!lowering_of(0x0a5ecfee6b79e13b).fma_split);
     }
 }

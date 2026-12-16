@@ -821,6 +821,7 @@ pub fn apply_update_zip(root_dir: &Path, zip_path: &Path, tag: &str) -> Result<A
                         }
                     }
                 }
+                updated_parts += crate::config::sync_truekeys_dir(&src_bin.join("truekeys"), &bin_dir.join("truekeys"));
                 if let Ok(rd) = fs::read_dir(src_bin) {
                     for entry in rd.flatten() {
                         let p = entry.path();

@@ -14,8 +14,199 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v89",
+    _ => "Hurricane-v90",
 };
+
+/// Launcher-managed 5-tier PC graphics quality presets (+ auto-detected `Custom` when
+/// the user tweaks individual engine settings in `F10`).
+///
+/// Safety invariant: no preset ever sets `taa = 0`, raises
+/// `directional_screen_space_shadow_quality > 0`, or raises
+/// `rt_directional_shadows` / `rt_local_shadows` above stock defaults.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GraphicsPreset {
+    Potato,
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Custom,
+}
+
+impl GraphicsPreset {
+    pub const SELECTABLE: [GraphicsPreset; 5] = [
+        Self::Potato,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Ultra,
+    ];
+
+    /// Engine/F10 `[untested]` keys managed by PC quality presets.
+    /// Verified verbatim against `crates/larp-game/src/settings.rs`.
+    pub const MANAGED_UNTESTED_KEYS: &[&str] = &[
+        "directional_shadow_quality",
+        "local_shadow_quality",
+        "shadow_soft_shadows",
+        "shadow_alpha_shadow_quality",
+        "shadow_grass_shadows",
+        "shadow_long_shadows",
+        "shadow_particle_shadows",
+        "world_height_shadow_quality",
+        "global_illumination_quality",
+        "lighting_quality",
+        "reflection_quality",
+        "mirror_quality",
+        "volumetrics_quality",
+        "volumetrics_lighting_quality",
+        "water_quality",
+        "water_reflection_res_x",
+        "water_reflection_res_y",
+        "particle_quality",
+        "tree_quality",
+        "tree_tessellation_enabled",
+        "imposter_quality",
+        "tessellation",
+        "pom_quality",
+        "subsurface_scatter_quality",
+        "object_detail_distance",
+        "grass_lod",
+        "texture_streaming_quality",
+        "texture_upgrades_a_frame",
+    ];
+
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            Self::Potato => "potato",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "potato" => Some(Self::Potato),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "ultra" => Some(Self::Ultra),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Potato => "Potato",
+            Self::Low => "Low (Series S)",
+            Self::Medium => "Medium (Series X)",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+            Self::Custom => "Custom (F10)",
+        }
+    }
+
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::Potato => "Potato (Max FPS)",
+            Self::Low => "Low (Series S)",
+            Self::Medium => "Medium (Series X)",
+            Self::High => "High (PC Enhanced)",
+            Self::Ultra => "Ultra (Max Quality)",
+            Self::Custom => "Custom (F10 Tweaked)",
+        }
+    }
+
+    pub fn console_for(self) -> &'static str {
+        match self {
+            Self::Potato | Self::Low => "series-s",
+            Self::Medium | Self::High | Self::Ultra | Self::Custom => "series-x",
+        }
+    }
+
+    pub fn densities(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Potato => ("50%", "50%"),
+            Self::Low | Self::Medium | Self::Custom => ("100%", "100%"),
+            Self::High => ("125%", "125%"),
+            Self::Ultra => ("150%", "150%"),
+        }
+    }
+
+    pub fn texture_detail(self) -> &'static str {
+        match self {
+            Self::Potato => "1 level down",
+            _ => "full",
+        }
+    }
+
+    pub fn expected_override(self, key: &str) -> Option<&'static str> {
+        let tier = match self {
+            Self::Potato => "low",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+            Self::Low | Self::Medium | Self::Custom => return None,
+        };
+        match key {
+            "directional_shadow_quality"
+            | "local_shadow_quality"
+            | "shadow_soft_shadows"
+            | "shadow_alpha_shadow_quality"
+            | "shadow_grass_shadows"
+            | "global_illumination_quality"
+            | "lighting_quality"
+            | "reflection_quality"
+            | "mirror_quality"
+            | "volumetrics_quality"
+            | "volumetrics_lighting_quality"
+            | "water_quality"
+            | "particle_quality"
+            | "tree_quality"
+            | "imposter_quality"
+            | "tessellation"
+            | "pom_quality"
+            | "subsurface_scatter_quality"
+            | "texture_streaming_quality" => Some(tier),
+            "shadow_long_shadows" | "shadow_particle_shadows" | "tree_tessellation_enabled" => {
+                Some(if self == Self::Potato { "off" } else { "on" })
+            }
+            "world_height_shadow_quality" => Some(match self {
+                Self::Potato => "0",
+                Self::High => "2",
+                Self::Ultra => "3",
+                _ => unreachable!(),
+            }),
+            "water_reflection_res_x" => Some(match self {
+                Self::Potato => "256",
+                Self::High => "1024",
+                Self::Ultra => "2048",
+                _ => unreachable!(),
+            }),
+            "water_reflection_res_y" => Some(match self {
+                Self::Potato => "128",
+                Self::High => "512",
+                Self::Ultra => "1024",
+                _ => unreachable!(),
+            }),
+            "object_detail_distance" | "grass_lod" => Some(match self {
+                Self::Potato => "0.5",
+                Self::High => "1.5",
+                Self::Ultra => "2",
+                _ => unreachable!(),
+            }),
+            "texture_upgrades_a_frame" => Some(match self {
+                Self::Potato => "2",
+                Self::High => "20",
+                Self::Ultra => "40",
+                _ => unreachable!(),
+            }),
+            _ => None,
+        }
+    }
+}
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
     "default",
@@ -101,6 +292,8 @@ pub struct LauncherConfig {
     pub game_dir: String,
     // Play
     pub console: String,        // "series-x" | "series-s"
+    pub graphics_preset: GraphicsPreset,
+    pub truekeys_enabled: bool,
     pub profile: ProfileChoice, // Auto / Enthusiast / Balanced / LowVram
     pub skip_intro: bool,
     pub advanced_info: bool, // false = simple everyday UI (default), true = unlocks Advanced tab + technical details
@@ -355,6 +548,10 @@ impl LauncherConfig {
         let vehicle_density = pick_density(ini_get(&set_text, "vehicle_density"));
 
         let profile = ini_get(&kham_text, "profile").map(ProfileChoice::from_ini).unwrap_or(ProfileChoice::Auto);
+        let graphics_preset = ini_get(&kham_text, "graphics_preset")
+            .and_then(|s| GraphicsPreset::from_ini(&s))
+            .unwrap_or_else(|| if console == "series-s" { GraphicsPreset::Low } else { GraphicsPreset::Medium });
+        let truekeys_enabled = ini_bool(&kham_text, "truekeys", true);
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
         let capture_mode = ini_bool(&kham_text, "capture_mode", false);
@@ -383,6 +580,8 @@ impl LauncherConfig {
             root_dir,
             game_dir,
             console,
+            graphics_preset,
+            truekeys_enabled,
             profile,
             skip_intro,
             advanced_info,
@@ -468,11 +667,33 @@ impl LauncherConfig {
         "language",
     ];
 
+    /// Layer/camera preferences in `settings.ini` that are not engine quality overrides, so
+    /// setting e.g. `first_person = off` does not falsely mark `Medium`/`High` as `Custom (F10)`.
+    const NON_PRESET_LAYER_KEYS: &[&str] = &[
+        "first_person",
+        "weather_fix",
+        "hud_scale",
+        "upscaler_sharpening",
+        "exposure",
+        "hdr_paper_white",
+        "hdr_peak_nits",
+        "vignette",
+        "film_grain",
+        "lens_flares",
+        "fov_third_person",
+        "fov_first_person",
+        "fov_vehicle",
+        "fov_vehicle_first_person",
+        "fov_aiming",
+    ];
+
     pub fn scan_console_overrides(&mut self) {
         let set_path = self.data_title_dir().join("settings.ini");
         let text = read_text_no_bom(&set_path);
         let mut count = 0usize;
+        let mut quality_mismatches = 0usize;
         let mut risky = Vec::new();
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let upscaler_active = matches!(self.upscaler.as_str(), "fsr" | "dlss");
         for line in text.lines() {
             let trimmed = line.trim();
@@ -482,11 +703,21 @@ impl LauncherConfig {
             if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
                 let val = v.trim();
+                seen.insert(key.clone(), val.to_owned());
                 if Self::LAUNCHER_SETTINGS_KEYS.contains(&key.as_str()) {
                     continue;
                 }
                 if !val.is_empty() && !val.eq_ignore_ascii_case("default") {
-                    count += 1;
+                    let matches_preset = self
+                        .graphics_preset
+                        .expected_override(&key)
+                        .is_some_and(|exp| val.eq_ignore_ascii_case(exp));
+                    if !matches_preset {
+                        count += 1;
+                        if !Self::NON_PRESET_LAYER_KEYS.contains(&key.as_str()) {
+                            quality_mismatches += 1;
+                        }
+                    }
                     match key.as_str() {
                         "taa" if upscaler_active && val == "0" => {
                             risky.push("taa=0 with FSR/DLSS".to_owned());
@@ -506,8 +737,96 @@ impl LauncherConfig {
                 }
             }
         }
+        if self.graphics_preset == GraphicsPreset::Custom {
+            if quality_mismatches == 0 {
+                self.graphics_preset = if self.console == "series-s" {
+                    GraphicsPreset::Low
+                } else {
+                    GraphicsPreset::Medium
+                };
+            }
+        } else {
+            let console_mismatch = self.console != self.graphics_preset.console_for();
+            let missing_expected = GraphicsPreset::MANAGED_UNTESTED_KEYS.iter().any(|&key| {
+                self.graphics_preset.expected_override(key).is_some_and(|exp| {
+                    seen.get(key).is_none_or(|cur| !cur.eq_ignore_ascii_case(exp))
+                })
+            });
+            if quality_mismatches > 0 || console_mismatch || missing_expected {
+                self.graphics_preset = GraphicsPreset::Custom;
+            }
+        }
         self.custom_f10_overrides = count;
         self.risky_shadow_overrides = risky;
+    }
+
+    pub fn truekeys_files_ok(&self) -> (bool, bool) {
+        let tk_dir = self.root_dir.join("bin").join("truekeys");
+        let bundled = tk_dir.join("truekeys.dll").is_file()
+            && tk_dir.join("input_icons_truekeys.gfx").is_file()
+            && tk_dir.join("truekeys.ini").is_file();
+        let game = self.game_dir.trim();
+        let external = !game.is_empty()
+            && Path::new(game).join("amd_fidelityfx_loader_xbox_original.dll").is_file();
+        (bundled, external)
+    }
+
+    pub fn apply_graphics_preset(&mut self, preset: GraphicsPreset) -> Result<(), String> {
+        if preset == GraphicsPreset::Custom {
+            return Ok(());
+        }
+        self.graphics_preset = preset;
+        self.console = preset.console_for().to_owned();
+        let (ped, veh) = preset.densities();
+        self.ped_density = ped.to_owned();
+        self.vehicle_density = veh.to_owned();
+
+        let data_dir = self.data_title_dir();
+        let _ = fs::create_dir_all(&data_dir);
+        let set_path = data_dir.join("settings.ini");
+        let mut set_text = if set_path.is_file() {
+            read_text_no_bom(&set_path)
+        } else {
+            "[picture]\r\n".to_owned()
+        };
+
+        for &key in GraphicsPreset::MANAGED_UNTESTED_KEYS {
+            if let Some(val) = preset.expected_override(key) {
+                set_text = ini_upsert(&set_text, Some("untested"), key, val);
+            } else if ini_get(&set_text, key)
+                .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+            {
+                set_text = ini_upsert(&set_text, Some("untested"), key, "default");
+            }
+        }
+
+        if preset == GraphicsPreset::Potato {
+            set_text = ini_upsert(&set_text, Some("picture"), "texture_detail", preset.texture_detail());
+        } else if ini_get(&set_text, "texture_detail").is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("full") && !t.eq_ignore_ascii_case("default")
+        }) {
+            set_text = ini_upsert(&set_text, Some("picture"), "texture_detail", "full");
+        }
+
+        for risky_key in [
+            "taa",
+            "directional_screen_space_shadow_quality",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+        ] {
+            if ini_get(&set_text, risky_key)
+                .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+            {
+                let sec = if risky_key == "taa" { Some("picture") } else { Some("untested") };
+                set_text = ini_upsert(&set_text, sec, risky_key, "default");
+            }
+        }
+
+        fs::write(&set_path, set_text).map_err(|e| format!("Failed saving settings.ini: {e}"))?;
+        self.save_all()?;
+        self.scan_console_overrides();
+        Ok(())
     }
 
     /// Restores all engine/F10 graphics overrides (`taa`, `object_detail_distance`, shadows,
@@ -518,7 +837,7 @@ impl LauncherConfig {
         let set_path = self.data_title_dir().join("settings.ini");
         let mut reset_count = 0usize;
         if set_path.is_file() {
-            let text = read_text_no_bom(&set_path);
+            let mut text = read_text_no_bom(&set_path);
             let mut out_lines: Vec<String> = Vec::new();
             for line in text.lines() {
                 let trimmed = line.trim();
@@ -545,12 +864,24 @@ impl LauncherConfig {
                 }
                 out_lines.push(line.to_owned());
             }
-            fs::write(&set_path, out_lines.join("\r\n") + "\r\n")
+            text = out_lines.join("\r\n") + "\r\n";
+            if ini_get(&text, "texture_detail").is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("full") && !t.eq_ignore_ascii_case("default")
+            }) {
+                text = ini_upsert(&text, Some("picture"), "texture_detail", "full");
+            }
+            fs::write(&set_path, text)
                 .map_err(|e| format!("Failed updating settings.ini: {e}"))?;
         }
         let density_changed = self.ped_density != "100%" || self.vehicle_density != "100%";
         self.ped_density = "100%".to_owned();
         self.vehicle_density = "100%".to_owned();
+        self.graphics_preset = if self.console == "series-s" {
+            GraphicsPreset::Low
+        } else {
+            GraphicsPreset::Medium
+        };
         self.save_all()?;
         self.scan_console_overrides();
         if reset_count == 0 && !density_changed {
@@ -835,6 +1166,7 @@ impl LauncherConfig {
                             }
                         }
                     }
+                    updated_extras += sync_truekeys_dir(&src_bin.join("truekeys"), &bin_dir.join("truekeys"));
                     if let Ok(rd) = fs::read_dir(src_bin) {
                         for entry in rd.flatten() {
                             let p = entry.path();
@@ -1237,6 +1569,8 @@ impl LauncherConfig {
         let kham_text = format!(
             "; Hurricane Launcher settings (by -Kham-)\r\n\
              profile = {}\r\n\
+             graphics_preset = {}\r\n\
+             truekeys = {}\r\n\
              skip_intro = {}\r\n\
              advanced_info = {}\r\n\
              capture_mode = {}\r\n\
@@ -1254,6 +1588,8 @@ impl LauncherConfig {
              fps_cap_migrated_v88 = {}\r\n\
              fps_cap_migrated_v89 = {}\r\n",
             self.profile.as_ini(),
+            self.graphics_preset.as_ini(),
+            b01(self.truekeys_enabled),
             b01(self.skip_intro),
             b01(self.advanced_info),
             b01(self.capture_mode),
@@ -1442,6 +1778,7 @@ impl LauncherConfig {
             // (Windows 11 WGC captures exact borderless cleanly without a 1px-short composed window).
             .env("LARP_BORDERLESS_COMPOSED", "0")
             .env("LARP_CAPTURE_MODE", if self.capture_mode { "1" } else { "0" })
+            .env("LARP_TRUEKEYS", if self.truekeys_enabled { "1" } else { "0" })
             // Leave LARP_PROMPTS unset so larp defaults to `auto` with live controller <-> M&K
             // prompt switching AND keeps F10 -> Controls -> Button icons unlocked for live edits.
             // On AMD (amdxc64 blob loads take 6–10 ms), use a tighter 4 ms per-frame
@@ -2146,6 +2483,7 @@ fn is_skip_scan_dir(name_low: &str) -> bool {
             | "loading"
             | "pgo-data"
             | "shader-replace"
+            | "truekeys"
             | "dlss"
             | "fsr"
             | "streamline"
@@ -2925,4 +3263,127 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn graphics_presets_apply_persist_and_detect_custom_f10_drift() {
+        let base = std::env::temp_dir().join(format!("hurricane_v90_presets_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_176, 2560, 1440);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.graphics_preset, GraphicsPreset::Medium);
+        assert_eq!(cfg.console, "series-x");
+        assert!(cfg.truekeys_enabled);
+
+        // Apply every selectable preset and verify valid keys, densities, zero drift,
+        // and strict shadow/TAA safety invariant across save + fresh reload.
+        for &preset in &GraphicsPreset::SELECTABLE {
+            cfg.apply_graphics_preset(preset).expect("apply preset");
+            assert_eq!(cfg.graphics_preset, preset);
+            assert_eq!(cfg.console, preset.console_for());
+            assert_eq!(cfg.custom_f10_overrides, 0);
+            assert!(cfg.risky_shadow_overrides.is_empty());
+
+            let ini = fs::read_to_string(cfg.data_title_dir().join("settings.ini")).unwrap();
+            for risky in [
+                "taa",
+                "directional_screen_space_shadow_quality",
+                "rt_directional_shadows",
+                "rt_local_shadows",
+            ] {
+                assert!(
+                    ini_get(&ini, risky).is_none_or(|v| v.eq_ignore_ascii_case("default")),
+                    "Preset {preset:?} touched forbidden key {risky}"
+                );
+            }
+
+            let reloaded = LauncherConfig::load(base.clone(), &hw);
+            assert_eq!(reloaded.graphics_preset, preset, "Reloaded preset mismatch for {preset:?}");
+            assert_eq!(reloaded.custom_f10_overrides, 0);
+            assert!(reloaded.risky_shadow_overrides.is_empty());
+        }
+
+        // Modifying a managed F10 key in settings.ini flips reloaded preset to Custom and is preserved.
+        let set_path = cfg.data_title_dir().join("settings.ini");
+        let cur_ini = fs::read_to_string(&set_path).unwrap();
+        let mutated = ini_upsert(&cur_ini, Some("untested"), "grass_lod", "4");
+        fs::write(&set_path, mutated).unwrap();
+        let custom_cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Custom);
+        assert_eq!(custom_cfg.custom_f10_overrides, 1);
+        custom_cfg.truekeys_enabled.then_some(());
+        custom_cfg.save_all().expect("save_all preserves custom settings");
+        let after_save = fs::read_to_string(&set_path).unwrap();
+        assert_eq!(ini_get(&after_save, "grass_lod").as_deref(), Some("4"));
+
+        // Re-applying High cleans up the drift cleanly back to High + 0 custom overrides.
+        let mut custom_cfg = custom_cfg;
+        custom_cfg.apply_graphics_preset(GraphicsPreset::High).expect("apply High");
+        assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::High);
+        assert_eq!(custom_cfg.custom_f10_overrides, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn first_person_layer_key_does_not_cause_false_custom_preset() {
+        let base = std::env::temp_dir().join(format!("hurricane_v90_fp_drift_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            base.join("hurricane.ini"),
+            "graphics_preset = custom\r\n",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            "[picture]\r\nresolution = 2560x1440\r\nfirst_person = off\r\nvignette = on\r\n",
+        )
+        .unwrap();
+
+        let hw = test_hw(GpuVendor::Nvidia, 16_300, 2560, 1440);
+        let cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.graphics_preset, GraphicsPreset::Medium);
+
+        // Real engine quality override still resolves to Custom.
+        let cur_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            ini_upsert(&cur_ini, Some("untested"), "grass_lod", "4"),
+        )
+        .unwrap();
+        let mutated = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(mutated.graphics_preset, GraphicsPreset::Custom);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+/// Syncs `bin\truekeys\` runtime assets (`truekeys.dll`, `input_icons_truekeys.gfx`, licenses)
+/// without overwriting an existing user-customized `truekeys.ini`.
+pub(crate) fn sync_truekeys_dir(src: &Path, dst: &Path) -> usize {
+    if !src.is_dir() {
+        return 0;
+    }
+    let _ = fs::create_dir_all(dst);
+    let mut copied = 0usize;
+    for name in [
+        "truekeys.dll",
+        "input_icons_truekeys.gfx",
+        "LICENSE.txt",
+        "THIRD-PARTY.txt",
+    ] {
+        let s = src.join(name);
+        if s.is_file() && fs::copy(&s, dst.join(name)).is_ok() {
+            copied += 1;
+        }
+    }
+    let src_ini = src.join("truekeys.ini");
+    let dst_ini = dst.join("truekeys.ini");
+    if src_ini.is_file() && !dst_ini.is_file() && fs::copy(&src_ini, &dst_ini).is_ok() {
+        copied += 1;
+    }
+    copied
 }

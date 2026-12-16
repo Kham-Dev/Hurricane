@@ -25,6 +25,8 @@
 // - the title memory by address (t254, u253), which only these read, and the walks' group-shared
 //   stack are not declared.
 // The rest is the translation as it came: every name is a number of the decompile.
+// DXR nearest-hit fix (vodka #574): resolve the nearest accepted back-face-culled hit because
+// downstream shading consumes the hit distance or material.
 
 #include "view_heap_layout.hlsli"
 
@@ -631,9 +633,9 @@ void comp_main()
                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                     {
                         uint rq_count = 0u;
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+                        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                        rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
+                        rq.TraceRayInline(sceneP, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                         while (rq.Proceed())
                         {
                             // The walk's stop: it counts its passes (v26) and ends the lane with nothing committed when
@@ -644,13 +646,12 @@ void comp_main()
                                 rq.Abort();
                                 break;
                             }
-                            // A non-opaque candidate: the body (C..J) decides; its commit ends the walk.
+                            // A non-opaque candidate: the body (C..J) decides.
                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && candidate_commits(rq.CandidateTriangleRayT(),
                                 rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidateInstanceID(),
                                 rq_origin, rq_direction, _968, _973, _978))
                             {
                                 rq.CommitNonOpaqueTriangleHit();
-                                break;
                             }
                         }
                         rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -791,9 +792,9 @@ void comp_main()
                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 uint rq_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
+                                rq.TraceRayInline(sceneQ, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                 while (rq.Proceed())
                                 {
                                     // The walk's stop: it counts its passes (v26) and ends the lane with nothing committed when
@@ -804,13 +805,12 @@ void comp_main()
                                         rq.Abort();
                                         break;
                                     }
-                                    // A non-opaque candidate: the body (C..J) decides; its commit ends the walk.
+                                    // A non-opaque candidate: the body (C..J) decides.
                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && candidate_commits(rq.CandidateTriangleRayT(),
                                         rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidateInstanceID(),
                                         rq_origin, rq_direction, _968, _973, _978))
                                     {
                                         rq.CommitNonOpaqueTriangleHit();
-                                        break;
                                     }
                                 }
                                 rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -1216,9 +1216,9 @@ void comp_main()
                                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         uint rq_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+                                        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
+                                        rq.TraceRayInline(sceneP, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                         while (rq.Proceed())
                                         {
                                             // The walk's stop: it counts its passes (v27) and ends the lane with nothing committed when
@@ -1229,13 +1229,12 @@ void comp_main()
                                                 rq.Abort();
                                                 break;
                                             }
-                                            // A non-opaque candidate: the body (C..J) decides; its commit ends the walk.
+                                            // A non-opaque candidate: the body (C..J) decides.
                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && candidate_commits(rq.CandidateTriangleRayT(),
                                                 rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidateInstanceID(),
                                                 rq_origin, rq_direction, _968, _973, _978))
                                             {
                                                 rq.CommitNonOpaqueTriangleHit();
-                                                break;
                                             }
                                         }
                                         rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -1373,9 +1372,9 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint rq_count = 0u;
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
+                                                rq.TraceRayInline(sceneQ, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                                 while (rq.Proceed())
                                                 {
                                                     // The walk's stop: it counts its passes (v27) and ends the lane with nothing committed when
@@ -1386,13 +1385,12 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
-                                                    // A non-opaque candidate: the body (C..J) decides; its commit ends the walk.
+                                                    // A non-opaque candidate: the body (C..J) decides.
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && candidate_commits(rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidateInstanceID(),
                                                         rq_origin, rq_direction, _968, _973, _978))
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
-                                                        break;
                                                     }
                                                 }
                                                 rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
