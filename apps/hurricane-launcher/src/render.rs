@@ -126,8 +126,11 @@ pub enum Action {
     ViewPlayLog,
     FixNvidiaHeap,
     RescanPcSetup,
-    OpenHagsSettings,
     OpenPagefileSettings,
+    FixPagefileAuto,
+    FixHagsEnable,
+    CleanShaderDefines,
+    JumpToSetupRow(RowId),
     RefreshMods,
     CheckUpdates,
     InstallUpdate,
@@ -385,6 +388,7 @@ pub fn rows_for_tab(tab: Tab, cfg: &LauncherConfig, hw: &HardwareInfo) -> Vec<Ui
         remappers: Vec::new(),
         steam_running: false,
         disk_free_gb: 0,
+        os_disk_free_gb: 240,
         runtime_missing: Vec::new(),
         amd_antilag2_dll: false,
     };
@@ -1185,7 +1189,11 @@ fn build_setup_rows(
 
     let pf_lvl = setup.pagefile_level(hw);
     let pf_val = if setup.pagefile_system_managed {
-        format!("System managed · {} GB commit", hw.commit_gb)
+        if hw.commit_ok() {
+            format!("System managed · {} GB commit", hw.commit_gb)
+        } else {
+            format!("System managed · {} GB idle", hw.commit_gb)
+        }
     } else {
         format!("Fixed · {} GB commit", hw.commit_gb)
     };
@@ -1262,7 +1270,7 @@ fn build_setup_rows(
         None => "Optional (Windows default)".into(),
     };
     let hags_act = if hags_lvl != CheckLevel::Ok {
-        Some(("SETTINGS".into(), Action::OpenHagsSettings))
+        Some(("AUTO-FIX".into(), Action::FixHagsEnable))
     } else {
         None
     };
@@ -1341,17 +1349,43 @@ fn build_setup_rows(
             id: RowId::SetupPagefile,
             label: "Windows Pagefile".into(),
             desc_title: "WINDOWS VIRTUAL MEMORY / PAGEFILE".into(),
-            desc_body: if setup.pagefile_system_managed {
-                format!("System managed ({} GB total commit with {} GB physical RAM). Windows grows virtual memory automatically when the game loads dense areas.", hw.commit_gb, hw.ram_gb)
-            } else {
-                format!("Custom/fixed pagefile detected ({} GB total commit). If you ever see out-of-memory crashes during pipeline warmup or city streaming, click SETTINGS and switch Virtual Memory to System Managed.", hw.commit_gb)
+            desc_body: match pf_lvl {
+                CheckLevel::Ok if setup.pagefile_system_managed && hw.commit_ok() => format!(
+                    "System managed ({} GB total commit with {} GB physical RAM). Windows expands virtual memory automatically when the game loads dense areas.",
+                    hw.commit_gb, hw.ram_gb
+                ),
+                CheckLevel::Ok if setup.pagefile_system_managed => format!(
+                    "System managed ({} GB at idle, {} GB free on OS drive). Windows grows your pagefile automatically during gameplay & shader warmup — nothing you need to change.",
+                    hw.commit_gb, setup.os_disk_free_gb
+                ),
+                CheckLevel::Ok => format!(
+                    "Fixed pagefile with {} GB total commit headroom — plenty for gameplay and pipeline compilation.",
+                    hw.commit_gb
+                ),
+                CheckLevel::Warn => format!(
+                    "Windows is System Managed ({} GB at idle), but your OS drive only has {} GB free. Free up 20+ GB on C: (or click SETTINGS -> Advanced -> Virtual Memory to add a pagefile on another SSD) so Windows can expand virtual memory safely.",
+                    hw.commit_gb, setup.os_disk_free_gb
+                ),
+                CheckLevel::Fix | CheckLevel::Checking => format!(
+                    "Your Windows Pagefile is fixed/disabled and capped at {} GB total commit (recommended 48+ GB). Click AUTO-FIX to switch Virtual Memory to System Managed in 1 click (then reboot once), or click SETTINGS -> Advanced -> Virtual Memory -> Change and check 'Automatically manage'.",
+                    hw.commit_gb
+                ),
             },
-            impact: impact_for(pf_lvl, "VIRTUAL MEMORY HEADROOM OK", "LOW COMMIT — SET SYSTEM MANAGED", "INCREASE PAGEFILE"),
+            impact: impact_for(
+                pf_lvl,
+                "VIRTUAL MEMORY READY",
+                "FREE 20+ GB ON OS DRIVE (C:)",
+                "CLICK AUTO-FIX (SYSTEM MANAGED)",
+            ),
             kind: RowKind::HealthCheck {
                 status: pf_lvl,
                 badge: pf_lvl.badge().into(),
                 value: pf_val,
-                action: (pf_lvl != CheckLevel::Ok).then(|| ("SETTINGS".into(), Action::OpenPagefileSettings)),
+                action: match pf_lvl {
+                    CheckLevel::Fix => Some(("AUTO-FIX".into(), Action::FixPagefileAuto)),
+                    CheckLevel::Warn => Some(("SETTINGS".into(), Action::OpenPagefileSettings)),
+                    CheckLevel::Ok | CheckLevel::Checking => None,
+                },
             },
         },
         UiRow {
@@ -1378,11 +1412,11 @@ fn build_setup_rows(
                     "On — Windows Hardware-Accelerated GPU Scheduling is active for smooth DirectX 12 frame pacing.".into()
                 }
             } else if hw.vendor == GpuVendor::Nvidia {
-                "Off — Windows Hardware-Accelerated GPU Scheduling is required for DLSS Frame Generation. Click SETTINGS to open Windows Graphics Settings, enable it, and reboot.".into()
+                "Off — Windows Hardware-Accelerated GPU Scheduling is required for DLSS Frame Generation. Click AUTO-FIX to enable it in 1 click (then reboot your PC once), or open Windows Settings -> Display -> Graphics -> Default graphics settings.".into()
             } else {
                 "Off — AMD FSR Frame Generation works either way, though enabling HAGS in Windows Graphics Settings can improve frame pacing on Windows 11.".into()
             },
-            impact: impact_for(hags_lvl, "READY FOR FRAME GENERATION", "ENABLE IN WINDOWS FOR DLSS FG", "ENABLE HAGS"),
+            impact: impact_for(hags_lvl, "READY FOR FRAME GENERATION", "CLICK AUTO-FIX FOR DLSS FG", "CLICK AUTO-FIX"),
             kind: RowKind::HealthCheck {
                 status: hags_lvl,
                 badge: hags_lvl.badge().into(),
@@ -1421,7 +1455,7 @@ fn build_setup_rows(
                     if setup.shader_has_decal_interface { "present" } else { "optional" }
                 )
             } else if setup.shader_defines_nonempty {
-                "A non-empty bin\\shader-replace\\shader-replace.defines file was found (usually left over from a foreign shader pack) and can break Hurricane's shader replacements. Delete it or re-extract Hurricane.".into()
+                "A non-empty bin\\shader-replace\\shader-replace.defines file was found (usually left over from a foreign shader pack) and can break Hurricane's shader replacements. Click CLEAN to remove it right now.".into()
             } else if !setup.shader_foreign_dirs.is_empty() {
                 format!("Unexpected folder(s) inside bin\\shader-replace\\: {}. Foreign shader packs can cause visual glitches or crashes.", setup.shader_foreign_dirs.join(", "))
             } else {
@@ -1432,7 +1466,7 @@ fn build_setup_rows(
                 status: sh_lvl,
                 badge: sh_lvl.badge().into(),
                 value: sh_val,
-                action: None,
+                action: setup.shader_defines_nonempty.then(|| ("CLEAN".into(), Action::CleanShaderDefines)),
             },
         },
         UiRow {
@@ -1441,12 +1475,12 @@ fn build_setup_rows(
             desc_title: "CONTROLLER REMAPPER CONFLICT CHECK".into(),
             desc_body: if setup.remappers.is_empty() {
                 if setup.steam_running {
-                    "No third-party controller remappers running (DS4Windows, reWASD, etc.). Steam is running — if buttons ever feel double-mapped, disable Steam Input for Hurricane.".into()
+                    "No third-party controller remappers running (DS4Windows, reWASD, etc.). Steam is running — if buttons ever feel double-mapped, disable Steam Input in Steam -> Settings -> Controller.".into()
                 } else {
                     "None running. Native SDL3 controller support handles Xbox, PlayStation, and Nintendo controllers directly without extra remappers.".into()
                 }
             } else {
-                format!("Detected running remapper(s): {}. Third-party remappers can cause double inputs or swapped prompts because Hurricane already maps controllers natively via SDL3.", setup.remappers.join(", "))
+                format!("Detected running remapper(s): {}. Close them from the Windows system tray (bottom-right next to the clock) — Hurricane already maps Xbox, PlayStation, and Nintendo controllers natively via SDL3.", setup.remappers.join(", "))
             },
             impact: impact_for(rem_lvl, "ZERO INPUT CONFLICTS", "CLOSE REMAPPERS IF DOUBLE-INPUTS OCCUR", "CONFLICT DETECTED"),
             kind: RowKind::HealthCheck {
@@ -3572,13 +3606,58 @@ impl Canvas {
         } else {
             "First Boot".into()
         };
-        let specs: Vec<(&str, String, Rgb)> = if is_credits_tab {
+        let pf_lvl = ui.setup_report.pagefile_level(hw);
+        let (adv_commit_txt, adv_commit_col, adv_commit_act) = match pf_lvl {
+            crate::setup::CheckLevel::Ok if hw.commit_ok() => (
+                format!("{} GB OK · {cache_ready}", hw.commit_gb),
+                MINT,
+                None,
+            ),
+            crate::setup::CheckLevel::Ok => (
+                format!("Auto ({} GB idle) · {cache_ready}", hw.commit_gb),
+                MINT,
+                None,
+            ),
+            crate::setup::CheckLevel::Warn => (
+                format!("Low C: Space ({} GB) ▸", ui.setup_report.os_disk_free_gb),
+                WARN_RED,
+                Some(Action::JumpToSetupRow(RowId::SetupPagefile)),
+            ),
+            crate::setup::CheckLevel::Fix | crate::setup::CheckLevel::Checking => (
+                format!("{} GB Fixed — Fix ▸", hw.commit_gb),
+                WARN_RED,
+                Some(Action::JumpToSetupRow(RowId::SetupPagefile)),
+            ),
+        };
+        let (simple_mem_txt, simple_mem_col, simple_mem_act) = match pf_lvl {
+            crate::setup::CheckLevel::Ok if hw.commit_ok() => (
+                format!("{cache_ready} · {} GB RAM OK", hw.ram_gb),
+                MINT,
+                None,
+            ),
+            crate::setup::CheckLevel::Ok => (
+                format!("{cache_ready} · Auto Virtual Mem OK"),
+                MINT,
+                None,
+            ),
+            crate::setup::CheckLevel::Warn => (
+                format!("Low C: Space ({} GB) — Tip ▸", ui.setup_report.os_disk_free_gb),
+                WARN_RED,
+                Some(Action::JumpToSetupRow(RowId::SetupPagefile)),
+            ),
+            crate::setup::CheckLevel::Fix | crate::setup::CheckLevel::Checking => (
+                format!("Low Virtual Mem ({} GB) — Fix ▸", hw.commit_gb),
+                WARN_RED,
+                Some(Action::JumpToSetupRow(RowId::SetupPagefile)),
+            ),
+        };
+        let specs: Vec<(&str, String, Rgb, Option<Action>)> = if is_credits_tab {
             let short_ver = BUILD_TAG.strip_prefix("Hurricane-").unwrap_or(BUILD_TAG);
             vec![
-                ("Maintainer", "-Kham-".into(), WHITE),
-                ("Engineering", format!("Google Gemini (Community Build · v1 → {short_ver})"), BODY_TEXT),
-                ("Legal Safety", "Zero Game Files · Zero Copyrighted Art · No Donations".into(), MINT),
-                ("Open License", "GPL-3.0-or-later · Full Upstream Attribution".into(), LILAC),
+                ("Maintainer", "-Kham-".into(), WHITE, None),
+                ("Engineering", format!("Google Gemini (Community Build · v1 → {short_ver})"), BODY_TEXT, None),
+                ("Legal Safety", "Zero Game Files · Zero Copyrighted Art · No Donations".into(), MINT, None),
+                ("Open License", "GPL-3.0-or-later · Full Upstream Attribution".into(), LILAC, None),
             ]
         } else if cfg.advanced_info {
             let (fg_lbl, fg_val, fg_col) = if hw.vendor == crate::hw::GpuVendor::Nvidia {
@@ -3600,22 +3679,17 @@ impl Canvas {
                     MINT,
                 )
             };
-            let commit_txt = if hw.commit_ok() {
-                format!("{} GB OK · {cache_ready}", hw.commit_gb)
-            } else {
-                format!("{} GB LOW (<48 GB!)", hw.commit_gb)
-            };
             let mips_lbl = match cfg.launch_kept_mips_mb(hw) {
                 Some(mb) => format!("{mb} MB"),
                 None => "Auto (DXGI)".to_owned(),
             };
             vec![
-                ("GPU / Output", format!("{} ({:.0} GB) · {}", hw.vendor.label(), hw.vram_gb().round(), cfg.resolution_display_label(hw)), WHITE),
-                ("Active Build", cfg.archived_builds.iter().find(|b| b.is_active).map(|b| b.label.clone()).unwrap_or_else(|| BUILD_TAG.to_owned()), WHITE),
-                ("Mips / Workers", format!("{mips_lbl} · {} list / {} compile", plan.defer_threads, cfg.effective_preload_threads(hw)), BODY_TEXT),
-                (fg_lbl, fg_val, fg_col),
-                ("Commit / Cache", commit_txt, if hw.commit_ok() { MINT } else { WARN_RED }),
-                ("Saves / Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }),
+                ("GPU / Output", format!("{} ({:.0} GB) · {}", hw.vendor.label(), hw.vram_gb().round(), cfg.resolution_display_label(hw)), WHITE, None),
+                ("Active Build", cfg.archived_builds.iter().find(|b| b.is_active).map(|b| b.label.clone()).unwrap_or_else(|| BUILD_TAG.to_owned()), WHITE, None),
+                ("Mips / Workers", format!("{mips_lbl} · {} list / {} compile", plan.defer_threads, cfg.effective_preload_threads(hw)), BODY_TEXT, None),
+                (fg_lbl, fg_val, fg_col, None),
+                ("Commit / Cache", adv_commit_txt, adv_commit_col, adv_commit_act),
+                ("Saves / Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }, None),
             ]
         } else {
             let upsc_str = match cfg.upscaler.as_str() {
@@ -3623,19 +3697,21 @@ impl Canvas {
                 "fsr" | "dlss" => format!("FSR {} · FG {}", title_case(&cfg.upscaler_mode), cfg.frame_generation.to_ascii_uppercase()),
                 _ => "Console Scaler".to_owned(),
             };
-            let res_col = if cfg.resolution_exceeds_monitor(hw) { WARN_RED } else { WHITE };
+            let res_exceeds = cfg.resolution_exceeds_monitor(hw);
+            let res_col = if res_exceeds { WARN_RED } else { WHITE };
+            let res_act = res_exceeds.then_some(Action::SelectTab(Tab::Graphics));
             let cap_lbl = if cfg.frame_rate == "default" {
                 "Unlimited".to_owned()
             } else {
                 format!("{} FPS", cfg.frame_rate)
             };
             vec![
-                ("Resolution & Cap", format!("{} · {}", cfg.resolution_display_label(hw), cap_lbl), res_col),
-                ("Upscaling & FG", upsc_str, BODY_TEXT),
-                ("Quality Preset", if cfg.console == "series-s" { "Xbox Series S (Cooler)".into() } else { "Xbox Series X (Full)".into() }, WHITE),
-                ("Controls", "Native PC KB+M & Controller (Auto)".into(), MINT),
-                ("Shaders & Memory", if hw.commit_ok() { format!("{cache_ready} · {} GB RAM OK", hw.ram_gb) } else { format!("Low Virtual Memory ({} GB)", hw.commit_gb) }, if hw.commit_ok() { MINT } else { WARN_RED }),
-                ("Saves & Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }),
+                ("Resolution & Cap", format!("{} · {}", cfg.resolution_display_label(hw), cap_lbl), res_col, res_act),
+                ("Upscaling & FG", upsc_str, BODY_TEXT, None),
+                ("Quality Preset", if cfg.console == "series-s" { "Xbox Series S (Cooler)".into() } else { "Xbox Series X (Full)".into() }, WHITE, None),
+                ("Controls", "Native PC KB+M & Controller (Auto)".into(), MINT, None),
+                ("Shaders & Memory", simple_mem_txt, simple_mem_col, simple_mem_act),
+                ("Saves & Mods", format!("{} saves · {} mods", cfg.save_file_count, enabled_mods), if cfg.save_file_count > 0 { MINT } else { LILAC }, None),
             ]
         };
 
@@ -3653,19 +3729,37 @@ impl Canvas {
         let k_font = (BODY_FACE, px(12.0), 400);
         let v_font = (BODY_FACE, px(12.5), 600);
         let mut sy = rec_y0 + s(4.0) + spec_step * 0.5;
-        for (idx, (k_lbl, v_txt, v_col)) in specs.iter().enumerate() {
+        for (idx, (k_lbl, v_txt, v_col, act)) in specs.iter().enumerate() {
             if sy + s(7.0) > rec_y1 {
                 break;
             }
+            let row_y0 = (sy - spec_step * 0.5).max(rec_y0 + one);
+            let row_y1 = (sy + spec_step * 0.5).min(rec_y1 - one);
             if idx > 0 {
                 let div_y = sy - spec_step * 0.5;
                 self.fill(rec_x0 + inner_pad, div_y, rec_x1 - inner_pad, div_y + one, WHITE, 0.06);
             }
+            let hov = !modal_open && act.is_some() && ui.hover_action == *act;
+            if hov {
+                self.fill(rec_x0 + s(4.0), row_y0, rec_x1 - s(4.0), row_y1, PINK, 0.14);
+            }
             let kw = self.width(k_lbl, k_font);
-            self.text(rec_x0 + inner_pad, sy, k_lbl, k_font, DIM);
+            self.text(rec_x0 + inner_pad, sy, k_lbl, k_font, if hov { PINK_LIGHT } else { DIM });
             let v_room = ((rec_x1 - rec_x0) - inner_pad * 2.0 - kw - s(12.0)).max(s(70.0));
             let fit_v = self.fitted(v_txt, v_font, v_room);
             self.text_right(rec_x1 - inner_pad, sy, &fit_v, v_font, *v_col);
+            if !modal_open
+                && let Some(act) = *act
+            {
+                hits.push(HitRect {
+                    x0: rec_x0 + s(4.0),
+                    y0: row_y0,
+                    x1: rec_x1 - s(4.0),
+                    y1: row_y1,
+                    action: act,
+                    row_idx: None,
+                });
+            }
             sy += spec_step;
         }
 
@@ -4772,5 +4866,55 @@ mod tests {
             assert!(!row.label.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA label: {}", row.label);
             assert!(!row.desc_body.to_ascii_lowercase().contains("nvidia"), "AMD PC Setup leaked NVIDIA desc: {}", row.desc_body);
         }
+    }
+
+    #[test]
+    fn right_card_pagefile_warning_is_system_managed_aware_and_clickable() {
+        let hw34 = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4090".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_mb: 24_564,
+            cpu_threads: 20,
+            ram_gb: 32,
+            commit_gb: 34,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        let root = std::env::temp_dir().join(format!("hurricane_pf_ui_test_{}", std::process::id()));
+        let cfg = LauncherConfig::load(root, &hw34);
+        let mut ui = UiState::new(&cfg, &hw34);
+        let mut canvas = Canvas::new(1280, 720).expect("canvas");
+
+        // System-managed pagefile with >= 20 GB free OS disk: clean OK, no jump-to-fix hit rect.
+        ui.setup_report = crate::setup::PcSetupReport::mock_clean();
+        ui.setup_report.pagefile_system_managed = true;
+        ui.setup_report.os_disk_free_gb = 40;
+        let ok_hits = canvas.paint(&cfg, &hw34, &ui);
+        assert_eq!(ui.setup_report.pagefile_level(&hw34), crate::setup::CheckLevel::Ok);
+        assert!(!ok_hits.iter().any(|h| h.action == Action::JumpToSetupRow(RowId::SetupPagefile)));
+
+        // Fixed/capped pagefile below 48 GB: clickable right-card warning + AUTO-FIX button in PC Setup.
+        ui.setup_report.pagefile_system_managed = false;
+        let fix_hits = canvas.paint(&cfg, &hw34, &ui);
+        assert_eq!(ui.setup_report.pagefile_level(&hw34), crate::setup::CheckLevel::Fix);
+        assert!(fix_hits.iter().any(|h| h.action == Action::JumpToSetupRow(RowId::SetupPagefile)));
+
+        let setup_rows = rows_for_tab_full(
+            Tab::Setup,
+            &cfg,
+            &hw34,
+            &crate::updater::UpdateState::Idle,
+            HeapStatus::Ok(2048),
+            &ui.setup_report,
+        );
+        let pf_row = setup_rows.iter().find(|r| r.id == RowId::SetupPagefile).expect("SetupPagefile row");
+        assert!(matches!(
+            &pf_row.kind,
+            RowKind::HealthCheck {
+                status: crate::setup::CheckLevel::Fix,
+                action: Some((btn, Action::FixPagefileAuto)),
+                ..
+            } if btn == "AUTO-FIX"
+        ));
     }
 }

@@ -68,6 +68,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
@@ -78,6 +79,7 @@ fn recommended_nv_heap_mb(vram_mb: u64) -> u32 {
 #[derive(Default)]
 struct AsyncUpdates {
     heap_status: Option<HeapStatus>,
+    setup_fix_result: Option<(String, bool)>,
     child_exit: Option<i32>,
     update_check: Option<(CheckOutcome, bool)>,
     update_progress: Option<String>,
@@ -116,10 +118,11 @@ impl App {
 
     fn drain_updates(&mut self) {
         let mut changed = false;
-        let (heap, exit_code, upd_check, upd_prog, upd_done) = {
+        let (heap, setup_fix, exit_code, upd_check, upd_prog, upd_done) = {
             let mut u = self.updates.lock().unwrap_or_else(|e| e.into_inner());
             (
                 u.heap_status.take(),
+                u.setup_fix_result.take(),
                 u.child_exit.take(),
                 u.update_check.take(),
                 u.update_progress.take(),
@@ -128,6 +131,13 @@ impl App {
         };
         if let Some(h) = heap {
             self.ui.heap_status = h;
+            changed = true;
+        }
+        if let Some((msg, is_err)) = setup_fix {
+            self.hw = detect_hardware();
+            self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+            self.ui.status_text = msg;
+            self.ui.status_is_error = is_err;
             changed = true;
         }
         if let Some((outcome, manual)) = upd_check {
@@ -646,16 +656,66 @@ impl App {
                 self.ui.status_is_error = false;
                 self.repaint();
             }
-            Action::OpenHagsSettings => {
-                shell_open_url(self.hwnd, "ms-settings:display-advancedgraphics");
-                self.ui.status_text = "Opened Windows Graphics Settings — enable Hardware-Accelerated GPU Scheduling if desired".to_owned();
-                self.ui.status_is_error = false;
-                self.repaint();
-            }
             Action::OpenPagefileSettings => {
                 shell_open_url(self.hwnd, "SystemPropertiesPerformance.exe");
                 self.ui.status_text = "Opened Windows Performance Options -> Advanced -> Virtual Memory".to_owned();
                 self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::JumpToSetupRow(target_id) => {
+                self.ui.picker = None;
+                self.ui.tab = Tab::Setup;
+                self.ui.hover_row = None;
+                self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+                let rows = rows_for_tab_full(
+                    Tab::Setup,
+                    &self.cfg,
+                    &self.hw,
+                    &self.ui.update_state,
+                    self.ui.heap_status,
+                    &self.ui.setup_report,
+                );
+                self.ui.selected = rows.iter().position(|r| r.id == target_id).unwrap_or(0);
+                self.repaint();
+            }
+            Action::FixPagefileAuto => {
+                self.run_elevated_setup_fix(
+                    "Hurricane — Automatic Windows Pagefile Fix",
+                    "Windows Virtual Memory is currently capped below 48 GB.\n\n\
+                     Hurricane can switch your Windows Pagefile to System Managed automatically (one-time Windows Admin prompt), then reboot your PC once to apply.\n\n\
+                     Switch Virtual Memory to System Managed now?",
+                    "--fix-pagefile-auto",
+                    "Waiting for Windows Admin prompt to set Virtual Memory to System Managed…",
+                    "Windows Virtual Memory set to System Managed — reboot your PC once to apply.",
+                    "Admin prompt cancelled — or click SETTINGS -> Advanced -> Virtual Memory -> System Managed.",
+                    "Could not update Windows Pagefile automatically — click SETTINGS to adjust Virtual Memory manually",
+                );
+            }
+            Action::FixHagsEnable => {
+                self.run_elevated_setup_fix(
+                    "Hurricane — Enable GPU Scheduling (HAGS)",
+                    "Hardware-Accelerated GPU Scheduling is currently Off (required for NVIDIA DLSS Frame Generation).\n\n\
+                     Hurricane can enable it in Windows automatically (one-time Windows Admin prompt), then reboot your PC once to activate.\n\n\
+                     Enable Hardware-Accelerated GPU Scheduling now?",
+                    "--fix-hags-on",
+                    "Waiting for Windows Admin prompt to enable GPU Scheduling (HAGS)…",
+                    "Hardware-Accelerated GPU Scheduling enabled — reboot your PC once for DLSS Frame Generation.",
+                    "Admin prompt cancelled — or click SETTINGS to open Windows Graphics Settings manually.",
+                    "Could not enable HAGS automatically — click SETTINGS to open Windows Graphics Settings",
+                );
+            }
+            Action::CleanShaderDefines => {
+                match setup::clean_stale_shader_defines(&self.cfg.root_dir) {
+                    Ok(()) => {
+                        self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+                        self.ui.status_text = "Removed stale bin\\shader-replace\\shader-replace.defines".to_owned();
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
                 self.repaint();
             }
             Action::OpenUpdateTab => {
@@ -816,6 +876,60 @@ impl App {
         }
         self.repaint();
     }
+
+    fn run_elevated_setup_fix(
+        &mut self,
+        prompt_title: &str,
+        prompt_body: &str,
+        cli_flag: &'static str,
+        pending_status: &str,
+        ok_msg: &'static str,
+        cancel_msg: &'static str,
+        fail_msg: &'static str,
+    ) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.ui.status_text = "Could not locate Hurricane.exe path for elevated setup helper.".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        };
+        let title_w = wide(prompt_title);
+        let body_w = wide(prompt_body);
+        let answer = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                body_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            )
+        };
+        if answer != IDYES {
+            self.ui.status_text = cancel_msg.to_owned();
+            self.ui.status_is_error = false;
+            self.repaint();
+            return;
+        }
+        self.ui.status_text = pending_status.to_owned();
+        self.ui.status_is_error = false;
+        self.repaint();
+
+        let hwnd_raw = self.hwnd as usize;
+        let updates = Arc::clone(&self.updates);
+        std::thread::spawn(move || {
+            let outcome = match shell_runas_wait_code(hwnd_raw as HWND, &exe, cli_flag) {
+                Some(0) => (ok_msg.to_owned(), false),
+                Some(_) => (fail_msg.to_owned(), true),
+                None => (cancel_msg.to_owned(), false),
+            };
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.setup_fix_result = Some(outcome);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        });
+    }
 }
 
 fn spawn_update_check(hwnd: HWND, updates: Arc<Mutex<AsyncUpdates>>, manual: bool) {
@@ -894,7 +1008,7 @@ fn shell_open_url(hwnd: HWND, url: &str) {
 
 /// Launches `exe` with `args` elevated via UAC (`runas`), hidden console window,
 /// and waits up to 15 seconds for the helper to exit before returning `true`.
-fn shell_runas_wait(hwnd: HWND, exe: &Path, args: &str) -> bool {
+fn shell_runas_wait_code(hwnd: HWND, exe: &Path, args: &str) -> Option<u32> {
     use windows::Win32::Foundation::HWND as WinHwnd;
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::core::PCWSTR;
@@ -911,17 +1025,22 @@ fn shell_runas_wait(hwnd: HWND, exe: &Path, args: &str) -> bool {
     sei.lpParameters = PCWSTR(params.as_ptr());
     sei.nShow = SW_HIDE;
 
-    let ok = unsafe { ShellExecuteExW(&mut sei) }.is_ok();
-    if !ok {
-        return false;
+    if unsafe { ShellExecuteExW(&mut sei) }.is_err() {
+        return None;
     }
+    let mut code = 0u32;
     if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
         unsafe {
             WaitForSingleObject(sei.hProcess.0, 15_000);
+            let _ = GetExitCodeProcess(sei.hProcess.0, &mut code);
             CloseHandle(sei.hProcess.0);
         }
     }
-    true
+    Some(code)
+}
+
+fn shell_runas_wait(hwnd: HWND, exe: &Path, args: &str) -> bool {
+    shell_runas_wait_code(hwnd, exe, args).is_some()
 }
 
 fn pick_folder(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathBuf> {
@@ -1318,6 +1437,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--fix-pagefile-auto") => {
+            let code = i32::from(setup::apply_pagefile_system_managed().is_err());
+            std::process::exit(code);
+        }
+        Some("--fix-hags-on") => {
+            let code = i32::from(setup::apply_hags_enable().is_err());
+            std::process::exit(code);
+        }
+        _ => {}
+    }
+
     // Per-Monitor V2 DPI awareness (-4) so typography is crisp on 1440p/4K displays.
     unsafe {
         SetProcessDpiAwarenessContext(-4isize);

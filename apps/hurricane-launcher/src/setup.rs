@@ -44,6 +44,7 @@ pub struct PcSetupReport {
     pub remappers: Vec<String>,
     pub steam_running: bool,
     pub disk_free_gb: u64,
+    pub os_disk_free_gb: u64,
     pub runtime_missing: Vec<String>,
     pub amd_antilag2_dll: bool,
 }
@@ -57,6 +58,7 @@ impl PcSetupReport {
             scan_shader_replacements(&cfg.root_dir);
         let (remappers, steam_running) = scan_controller_remappers();
         let disk_free_gb = query_free_disk_gb(&cfg.root_dir);
+        let os_disk_free_gb = query_os_disk_free_gb();
         let runtime_missing = scan_missing_runtimes(&cfg.root_dir, hw.vendor);
         let amd_antilag2_dll = if hw.vendor == GpuVendor::Amd {
             Path::new(r"C:\Windows\System32\amdxc64.dll").is_file()
@@ -76,6 +78,7 @@ impl PcSetupReport {
             remappers,
             steam_running,
             disk_free_gb,
+            os_disk_free_gb,
             runtime_missing,
             amd_antilag2_dll,
         }
@@ -96,6 +99,7 @@ impl PcSetupReport {
             remappers: Vec::new(),
             steam_running: false,
             disk_free_gb: 240,
+            os_disk_free_gb: 240,
             runtime_missing: Vec::new(),
             amd_antilag2_dll: true,
         }
@@ -110,10 +114,16 @@ impl PcSetupReport {
     }
 
     pub fn pagefile_level(&self, hw: &HardwareInfo) -> CheckLevel {
-        if self.pagefile_system_managed || hw.commit_ok() {
+        if self.pagefile_system_managed {
+            if hw.commit_ok() || self.os_disk_free_gb >= 20 {
+                CheckLevel::Ok
+            } else {
+                CheckLevel::Warn
+            }
+        } else if hw.commit_ok() {
             CheckLevel::Ok
         } else {
-            CheckLevel::Warn
+            CheckLevel::Fix
         }
     }
 
@@ -347,6 +357,78 @@ fn reg_read_dword(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, va
     };
     unsafe { let _ = RegCloseKey(key); }
     (q.is_ok() && ty == REG_DWORD).then_some(val)
+}
+
+fn encode_multi_sz_utf16(entries: &[&str]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for entry in entries {
+        for unit in std::ffi::OsStr::new(entry).encode_wide().chain([0u16]) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn reg_write_value(
+    subkey: &str,
+    value_name: &str,
+    value_type: windows::Win32::System::Registry::REG_VALUE_TYPE,
+    data: &[u8],
+) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let sub_w = wide_z(subkey);
+    let val_w = wide_z(value_name);
+    let mut key = HKEY::default();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub_w.as_ptr()), Some(0), KEY_SET_VALUE, &mut key) };
+    if let Err(e) = rc.ok() {
+        return Err(format!("Cannot open HKLM\\{subkey} for writing: {e}"));
+    }
+    let set_res = unsafe { RegSetValueExW(key, PCWSTR(val_w.as_ptr()), Some(0), value_type, Some(data)) };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if let Err(e) = set_res.ok() {
+        return Err(format!("Cannot update {value_name} under HKLM\\{subkey}: {e}"));
+    }
+    Ok(())
+}
+
+/// Configures Windows Virtual Memory to System Managed (`PagingFiles = ?:\pagefile.sys`).
+pub fn apply_pagefile_system_managed() -> Result<(), String> {
+    use windows::Win32::System::Registry::REG_MULTI_SZ;
+    let payload = encode_multi_sz_utf16(&[r"?:\pagefile.sys"]);
+    reg_write_value(
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+        "PagingFiles",
+        REG_MULTI_SZ,
+        &payload,
+    )
+}
+
+/// Enables Windows Hardware-Accelerated GPU Scheduling (`HwSchMode = 2`).
+pub fn apply_hags_enable() -> Result<(), String> {
+    use windows::Win32::System::Registry::REG_DWORD;
+    let data = 2u32.to_le_bytes();
+    reg_write_value(
+        r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+        "HwSchMode",
+        REG_DWORD,
+        &data,
+    )
+}
+
+/// Removes a stale non-empty `bin\shader-replace\shader-replace.defines` file if present.
+pub fn clean_stale_shader_defines(root_dir: &Path) -> Result<(), String> {
+    let defines = root_dir.join("bin").join("shader-replace").join("shader-replace.defines");
+    if defines.is_file() {
+        fs::remove_file(&defines).map_err(|e| format!("Failed deleting {}: {e}", defines.display()))?;
+    }
+    Ok(())
 }
 
 fn query_gpu_driver_version(vendor: GpuVendor, gpu_name: &str) -> Option<String> {
@@ -592,6 +674,15 @@ fn query_free_disk_gb(dir: &Path) -> u64 {
     }
 }
 
+fn query_os_disk_free_gb() -> u64 {
+    let root = std::env::var("SystemDrive")
+        .ok()
+        .map(|d| d.trim().trim_end_matches('\\').to_owned())
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| "C:\\".to_owned(), |d| format!("{d}\\"));
+    query_free_disk_gb(Path::new(&root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +751,61 @@ mod tests {
         let (total_clean, _, _, _, foreign_clean) = scan_shader_replacements(&root);
         assert_eq!(total_clean, 5);
         assert!(foreign_clean.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encode_multi_sz_utf16_matches_windows_pagefile_format() {
+        let raw = encode_multi_sz_utf16(&[r"?:\pagefile.sys"]);
+        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let expected: Vec<u16> = r"?:\pagefile.sys".encode_utf16().chain([0, 0]).collect();
+        assert_eq!(units, expected);
+    }
+
+    #[test]
+    fn pagefile_level_distinguishes_system_managed_low_ssd_and_fixed_cap() {
+        let mut hw = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4080".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_mb: 16_384,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 34,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        let mut rep = PcSetupReport::mock_clean();
+        rep.pagefile_system_managed = true;
+        rep.os_disk_free_gb = 40;
+        assert_eq!(rep.pagefile_level(&hw), CheckLevel::Ok);
+
+        // Low OS SSD free space prevents automatic growth -> Warn.
+        rep.os_disk_free_gb = 12;
+        assert_eq!(rep.pagefile_level(&hw), CheckLevel::Warn);
+
+        // Fixed/capped pagefile below 48 GB -> Fix.
+        rep.pagefile_system_managed = false;
+        rep.os_disk_free_gb = 200;
+        assert_eq!(rep.pagefile_level(&hw), CheckLevel::Fix);
+
+        // Fixed pagefile at >= 48 GB commit -> Ok.
+        hw.commit_gb = 64;
+        assert_eq!(rep.pagefile_level(&hw), CheckLevel::Ok);
+    }
+
+    #[test]
+    fn clean_stale_shader_defines_removes_foreign_defines_file() {
+        let root = std::env::temp_dir().join(format!("hurricane-clean-def-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sr = root.join("bin").join("shader-replace");
+        fs::create_dir_all(&sr).unwrap();
+        let defines = sr.join("shader-replace.defines");
+        fs::write(&defines, b"-DFOREIGN=1").unwrap();
+        assert!(defines.is_file());
+        clean_stale_shader_defines(&root).unwrap();
+        assert!(!defines.exists());
+        // Calling again when absent succeeds cleanly.
+        clean_stale_shader_defines(&root).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }
