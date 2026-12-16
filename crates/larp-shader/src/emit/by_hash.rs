@@ -378,7 +378,7 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
 /// (`LARP_CLASSIFIER_UINT=1|0`): unset, ON on AMD hosts and OFF on NVIDIA/Intel
 /// (`vodka-rdna@6b35050b`: fixes AMD shaded areas/tiles while avoiding RTX 5060
 /// tiled shadow breakage).
-fn classifier_uint() -> bool {
+pub(super) fn classifier_uint() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref().map(str::trim) {
         Some("1") => Some(true),

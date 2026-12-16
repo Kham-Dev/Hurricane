@@ -239,8 +239,11 @@ struct File {
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
-    /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
+/// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Sidecar `RWBuffer<float4>` build for Stage-2 shadow tile-list shaders when
+    /// Stage-1 classifiers use `RWBuffer<float4>` (`!classifier_uint_active()`).
+    float4: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -283,6 +286,7 @@ pub(crate) fn identity() -> [u8; 32] {
             if !face_rig_allowed_now() {
                 hash.update(b"skip-radv-face-rig-0aa79340");
             }
+            hash.update(&[u8::from(larp_shader::emit::classifier_uint_active())]);
         }
     }
     *hash.finalize().as_bytes()
@@ -298,7 +302,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "nvidia-float4",
+        "nvidia-float4/heap-2097152",
+        "nvidia-float4/nvidia-od",
+        "nvidia-float4/nvidia-od/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -685,6 +698,22 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        let f4_dir = dir.join("nvidia-float4");
+        if let Some(mut f4) = load_variant(&f4_dir.join(&fname), file, "float4", refused) {
+            f4.wide = load_variant(&f4_dir.join("heap-2097152").join(&fname), file, "float4 wide", refused)
+                .map(Box::new);
+            if let Some(mut od) = load_variant(&f4_dir.join("nvidia-od").join(&fname), file, "float4 -Od", refused) {
+                od.wide = load_variant(
+                    &f4_dir.join("nvidia-od").join("heap-2097152").join(&fname),
+                    file,
+                    "float4 -Od wide",
+                    refused,
+                )
+                .map(Box::new);
+                f4.od = Some(Box::new(od));
+            }
+            file.float4 = Some(Box::new(f4));
+        }
     }
 }
 
@@ -898,6 +927,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        float4: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1109,6 +1139,16 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
+const TILE_LIST_FLOAT4_SHADERS: [&str; 3] = [
+    "191ecaed66eea3b1",
+    "b8f3f7979d6bbc50",
+    "eae3498e6553afa8",
+];
+
+fn use_tile_list_float4(hash: &str, stage: &str, classifier_uint: bool) -> bool {
+    stage == "compute" && !classifier_uint && TILE_LIST_FLOAT4_SHADERS.contains(&hash)
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1125,6 +1165,29 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     let base = entry(hash, stage)?;
+    let base = if use_tile_list_float4(hash, stage, larp_shader::emit::classifier_uint_active()) {
+        if let Some(f4) = base.float4.as_deref() {
+            static FLOAT4_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !FLOAT4_HB.swap(true, Relaxed) {
+                tracing::info!(
+                    hash,
+                    "shader replacements (v88.7): using RWBuffer<float4> tile-list sidecar matching Stage-1 classifier view type (LARP_CLASSIFIER_UINT=0; AMD keeps RWBuffer<uint>)"
+                );
+            }
+            f4
+        } else {
+            static MISSING_FLOAT4_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !MISSING_FLOAT4_HB.swap(true, Relaxed) {
+                tracing::warn!(
+                    hash,
+                    "shader replacements: nvidia-float4 sidecar missing while LARP_CLASSIFIER_UINT=0; falling back to default replacement"
+                );
+            }
+            base
+        }
+    } else {
+        base
+    };
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1681,5 +1744,35 @@ mod env_tests {
         assert!(!face_rig_supported(true, true, false, (1 << 21) - 1));
         assert!(!face_rig_supported(true, true, true, 999_999));
         assert!(!face_rig_supported(false, true, false, 999_999));
+    }
+
+    #[test]
+    fn tile_list_float4_selection_matches_classifier_mode_and_folder_identity() {
+        use super::{TILE_LIST_FLOAT4_SHADERS, folder_identity, use_tile_list_float4};
+        for hash in TILE_LIST_FLOAT4_SHADERS {
+            assert!(use_tile_list_float4(hash, "compute", false));
+            assert!(!use_tile_list_float4(hash, "compute", true));
+            assert!(!use_tile_list_float4(hash, "pixel", false));
+        }
+        assert!(!use_tile_list_float4("1250dc0656b3c091", "compute", false));
+
+        let dir = std::env::temp_dir().join(format!("larp-float4-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f4 = dir.join("nvidia-float4");
+        let f4_wide = f4.join("heap-2097152");
+        let f4_od = f4.join("nvidia-od");
+        let f4_od_wide = f4_od.join("heap-2097152");
+        std::fs::create_dir_all(&f4_wide).unwrap();
+        std::fs::create_dir_all(&f4_od_wide).unwrap();
+        let before = folder_identity(&dir);
+        std::fs::write(f4.join("eae3498e6553afa8.compute.dxil"), b"v1").unwrap();
+        let with_root = folder_identity(&dir);
+        assert_ne!(before, with_root);
+        std::fs::write(f4_od_wide.join("191ecaed66eea3b1.compute.dxil"), b"v2").unwrap();
+        let with_od_wide = folder_identity(&dir);
+        assert_ne!(with_root, with_od_wide);
+        std::fs::write(f4_od_wide.join("191ecaed66eea3b1.compute.dxil"), b"v3").unwrap();
+        assert_ne!(with_od_wide, folder_identity(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

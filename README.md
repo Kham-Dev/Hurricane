@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.6-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v886)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.7-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v887)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.6`
+## What's Inside `Hurricane-v88.7`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -43,13 +43,16 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
   - **1-Click GitHub Releases Auto-Updater:** Automatically checks GitHub Releases on startup (via native WinHTTP, zero bloat), shows patch notes when an update is ready, and updates `bin\larp-hurricane.exe`, runtime DLLs/shaders, and `Hurricane.exe` in-place while preserving saves and shader caches.
   - **Save-Game Snatcher & 1-Click Snapshots:** Automatically locates and migrates saves from older or alternate builds on first launch, plus one-click **Backup**, **Restore**, **Import**, and **`.zip` Export** all cleanly unified under **`UPDATES & SAVES`**.
 
-### 2. In-Game UX, Telemetry & Loading Experience
+### 2. In-Game UX & Telemetry
 - **Pro `F9` Telemetry Card:** Live GPU & CPU model names, Game & System CPU %, frame-time sparkline, `1%` / `0.1%` / Longest lows (`fps` + `ms`), 2×2 VRAM pool breakdown, RAM, Shared memory, and compiled pipeline count.
 - **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, mouse, and controller navigation (plus **`F10 → KEYS`** visual controller-diagram rebinding across all 8 contexts) while leaving the native `ESC` pause menu untouched.
-- **1080p Animated Randomized Loading Backdrop:** Post-plane D3D12 pass shown on the flat startup & Account Picker screens, then **stops permanently with zero overlap** the instant the title's own native loading screens or 3D gameplay begin, releasing all textures to **`0 MB` VRAM and `0.00 ms` gameplay cost**.
-  - Includes a zero-stall async native screen harvester (`loading\native\`) that caches your own local full-res loading screens automatically (up to 16 de-duplicated PNGs) — or drop any custom `.png` / `.jpg` wallpapers into `loading\`. Zero copyrighted art is bundled.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.6`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.7`)
+- **NVIDIA Standing-Still Ground Shadow Fix, Stock Loading Backdrop & Upstream Ports (`v88.7`):**
+  - **NVIDIA Standing-Still Ground Shadow Fix & Lockstep Tile-List Sidecars (`shader_replace.rs`, `build.rs`, `by_hash.rs`, `191ecaed`/`b8f3f797`/`eae3498e`):** Eliminates the `v87` Stage-1/Stage-2 `table 0 +0x780` (`RWBuffer<float4>` vs `RWBuffer<uint>`) mismatch on NVIDIA by compiling `nvidia-float4/` sidecars (including the `88bfe4b8` `[WaveSize(32)]` ballot-reduction `eae3498e` and Blackwell `-Od` variants) selected in lockstep with `LARP_CLASSIFIER_UINT`, while preserving AMD RDNA 2/3/4 `RWBuffer<uint>` parity unchanged.
+  - **Clean Stock Loading Background (`overlay.rs`, removed `loading_bg.rs`):** Removes the custom post-plane loading backdrop and `loading\native\` screen harvester so native loading screens are never zoomed or overlapped, restoring the clean stock startup/Account Picker backdrop.
+  - **Upstream Ports (`#6606`, `#6492`, `#5071`/`#3064`, `#4404`) & NGX Jitter Fix:** Shares exact 16-px render-size math (`larp-core/src/upscale.rs`) between DLSS/FSR and the F10 menu while preserving Hurricane's `0.77` Ultra Quality fix; auto-recaptures the cursor after map, F10, pause, or focus loss without needing mouse movement while keeping controller handoff intact (`gameinput.rs`/`mouse.rs`); defers untouched pre-reset `heap_buffers` slots overlapping GPU-taken buffers (`pieces.rs`/`regions.rs`/`shadow.rs`/`wcheap.rs`/`draw.rs`); refines `Host::mips_send` with lazy `SEEN_MAP_THRESHOLD = 96`, `Shows`-only wave skipping, and self-copy guards (`host.rs`); fixes non-Streamline NGX FG jitter units (`dlssfg.rs`); and updates the `Ultrawide Virtual HUD (Exp.)` tooltip (`render.rs`).
+  - **Fresh 0-Mismatch PGO Build (`x86-64-v3`):** Rebuilt with profile-guided optimization captured on `Hurricane-v88.7` final code.
 - **MnK + Frame Generation Fast-Turn & UI Recomposition Fix, 8-Slot Copy Ring, 1000-Hz Mouse Timing & Ultrawide HUD Sync (`v88.6`):**
   - **FOV-Normalized Fast-Turn Frame Generation History Reset (`dlssfg.rs`, `manifest.rs`):** Detects rapid single-frame mouse flicks above `LARP_FG_TURN_RESET_FRAC` (`0.12` default — viewport-fraction scaled across 16:9, ultrawide, and zoomed ADS; `0` disables) and signals `reset = true` + identity camera delta on both Streamline (`DLSSG.Reset`) and NGX / FSR / MVFG so characters no longer double-expose or tear during fast mouse turns while keeping Depth of Field and Motion Blur enabled.
   - **8-Slot Depth/MV Copy Ring & Aligned Streamline Rings (`dlssfg.rs`, `slfg.rs`):** Doubles `INPUT_COPY_SLOTS` from `4` to `8`, aligns `slfg::ring_len` to `buffers + 2` (`kept_limit`), and adds `OVERWRITTEN_INPUTS` / `TURN_RESETS` diagnostics so async DLSS-G queue reads never race pipelined `CopyResource` passes.

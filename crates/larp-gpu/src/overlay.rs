@@ -15,7 +15,6 @@
 //! on the recording threads.
 
 mod font;
-pub(crate) mod loading_bg;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -309,9 +308,9 @@ pub fn pause_dock_contains(x: i32, y: i32, width: u32, height: u32) -> bool {
     painted::pause_dock::contains(x, y, width, height)
 }
 
-/// Whether a panel (or the startup animated loading backdrop) is to be drawn.
+/// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire) || loading_bg::active()
+    SHOWN.load(Ordering::Acquire)
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1262,14 +1261,6 @@ mod copy {
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let mut buffers: Vec<ID3D12Resource> = Vec::new();
-        // Composite the animated startup loading backdrop FIRST (after all title
-        // planes, before our overlay panels) so no game plane can overwrite it
-        // while Hurricane progress / F9 / F10 always draw crisply on top.
-        if super::loading_bg::active()
-            && let Some(bg) = super::loading_bg::composite_back(host, list, back, format, width, height)
-        {
-            buffers.extend(bg);
-        }
         let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         buffers.extend(
             PLACES
@@ -1289,8 +1280,8 @@ mod copy {
 
     /// Composites already-prepared overlay panels into Streamline's `UI` target
     /// (`R8G8B8A8_UNORM`, already in `RENDER_TARGET` state) so `kBufferTypeUIColorAndAlpha`
-    /// stays continuously active with zero F9/F10 toggle rebuild stall. Returns `None` if an
-    /// active backdrop or non-blended fallback cannot be composited into `UI`.
+    /// stays continuously active with zero F9/F10 toggle rebuild stall. Returns `None` if a
+    /// non-blended fallback cannot be composited into `UI`.
     pub(crate) fn record_ui(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1298,9 +1289,6 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
-        if super::loading_bg::active() {
-            return None;
-        }
         let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let mut buffers = Vec::new();
         for &place in &PLACES {

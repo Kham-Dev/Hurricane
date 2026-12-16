@@ -143,6 +143,12 @@ pub fn heap_nonuniform_key() -> Option<String> {
     shader::nonuniform::cache_key()
 }
 
+/// Whether Stage-1 shadow/raster classifiers use scalar `R32_UINT` (`LARP_CLASSIFIER_UINT`,
+/// default ON on AMD and OFF on NVIDIA/Intel). Stage-2 tile-list replacements match this view type.
+pub fn classifier_uint_active() -> bool {
+    by_hash::classifier_uint()
+}
+
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 4 card
 /// (RX 9000): Navi 48 (RX 9070 XT / 9070 / 9070 GRE, `0x7550`-`0x755F`) and Navi 44
 /// (RX 9060 XT / 9060, `0x7590`-`0x759F`), as Linux's `amdgpu` lists them.

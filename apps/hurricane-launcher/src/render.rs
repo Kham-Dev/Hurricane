@@ -555,7 +555,7 @@ pub fn rows_for_tab_full(
                     id: RowId::UltrawideVirtualHud,
                     label: "Ultrawide Virtual HUD (Exp.)".into(),
                     desc_title: "EXPERIMENTAL ULTRAWIDE VIRTUAL HUD".into(),
-                    desc_body: "Expands the minimap & HUD onto the full 21:9 / 32:9 canvas (sets LARP_EXPERIMENTAL_VIRTUAL_HUD=1 and syncs F10 HUD placement = screen edges) on Xbox Series X. Turn Off to restore the centered 16:9 safe zone.".into(),
+                    desc_body: "Expands the minimap & gameplay HUD onto the full 21:9 / 32:9 edges (sets LARP_EXPERIMENTAL_VIRTUAL_HUD=1 and syncs F10 HUD placement = screen edges) on Xbox Series X. Note: widening the UI stage also causes the title's live 16:9 loading screens to crop slightly vertically. Turn Off to restore the centered 16:9 safe zone.".into(),
                     impact: Some(if cfg.ultrawide_virtual_hud && !eligible {
                         ("REQUIRES XBOX SERIES X & 3440×1440 / 5120×1440".into(), ImpactLevel::Warm)
                     } else if cfg.ultrawide_virtual_hud {

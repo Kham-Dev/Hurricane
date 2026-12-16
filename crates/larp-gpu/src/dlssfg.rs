@@ -2079,7 +2079,6 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
@@ -2102,10 +2101,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
+    // Pass jitter in render pixels verbatim, matching sl.dlss_g.dll's direct
+    // forwarding to nvngx_dlssg.dll (not NDC-scaled).
+    map.set_f32(c"DLSSG.JitterOffsetX", inputs.jitter[0]);
+    map.set_f32(c"DLSSG.JitterOffsetY", inputs.jitter[1]);
     map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
     map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);

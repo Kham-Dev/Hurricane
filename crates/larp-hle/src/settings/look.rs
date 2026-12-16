@@ -1486,16 +1486,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            // Match `larp_gpu::dlss::render_size` exactly: 16px grid, never exceeding
-            // `output / 16` (so 1080p native is 1920x1072, not 1920x1088), and capped at
-            // 4096px per side for the title's 256-tile lighting list (#6127).
-            let longest = f64::from(w.max(h).max(1));
-            let r = asked.min(4096.0 / longest);
-            let side = |x: u32| {
-                let lines = ((f64::from(x) * r) / 16.0 + 0.5).floor() as u32;
-                lines.min(x / 16).max(1) * 16
-            };
-            Some((side(w), side(h)))
+            Some(upscaler_size((w, h), asked))
         }
         _ => None,
     };
@@ -1503,6 +1494,15 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         Some((a, b)) => format!("{text} · {a} × {b}"),
         None => text,
     }
+}
+
+/// The render size the upscaler is given for an output of `output` at `r`, as
+/// the menu shows it: [`larp_core::upscale::render_size`], on the title's grid
+/// and never past the output. The nearest grid line can be past it (1920x1080
+/// at native: 1088), and the menu must not show more than the upscaler gets.
+fn upscaler_size(output: (u32, u32), r: f64) -> (u32, u32) {
+    let (w, h) = larp_core::upscale::render_size(output.0 as i32, output.1 as i32, r);
+    (w as u32, h as u32)
 }
 
 fn brand_wordmark() -> String {
@@ -3451,6 +3451,19 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn the_upscaler_mode_size_is_the_one_the_upscaler_gets() {
+        // #6572: a 1920x1080 output at native. The nearest 16-line multiple is
+        // 1088, past the output; the upscaler is given 1072.
+        assert_eq!(upscaler_size((1920, 1080), 1.0), (1920, 1072));
+        assert_eq!(upscaler_size((1920, 1080), 0.5), (960, 544));
+        assert_eq!(upscaler_size((1920, 1080), 2.0 / 3.0), (1280, 720));
+        // Past the lighting's 4096 pixels a side the scale is held, as the
+        // render size holds it.
+        assert_eq!(upscaler_size((5120, 1440), 1.0), (4096, 1152));
+        assert_eq!(upscaler_size((3840, 2160), 1.0), (3840, 2160));
     }
 
     #[test]

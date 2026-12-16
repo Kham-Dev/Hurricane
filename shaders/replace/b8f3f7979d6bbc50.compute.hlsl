@@ -168,8 +168,12 @@ void main(uint3 group_id : SV_GroupID)
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
     uint width = k.z;
-    // 0x38: table 0 +0x780, the R32_UINT typed buffer read at 0x124 and written at 0x10f4.
+    // 0x38: table 0 +0x780, the typed buffer read at 0x124 and written at 0x10f4.
+#ifdef LARP_TILE_LIST_FLOAT4
+    RWBuffer<float4> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+#else
     RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+#endif
 
     uint x, y;
     divide(gid, width, y, x);                   // v1 = x, v2 = y
@@ -189,7 +193,11 @@ void main(uint3 group_id : SV_GroupID)
     uint word = 0u;
     if (in_x && in_y && gid < count)
     {
+#ifdef LARP_TILE_LIST_FLOAT4
+        word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
+#else
         word = words[min((count << 1u) + gid, MAX_ELEMENT)];
+#endif
         live = true;
     }
 
@@ -300,7 +308,11 @@ void main(uint3 group_id : SV_GroupID)
                 uint first_c = fv.Load((c << 3u) + fs);
                 uint in_wave = below[c] + (upper ? xch[lower_wave + c] : 0u);
                 uint at = first_c + lds[800u + c] + lds[w + (c << 5u)] + in_wave;
+#ifdef LARP_TILE_LIST_FLOAT4
+                words[min(at, MAX_ELEMENT)] = asfloat(uint4(value, value, value, value));
+#else
                 words[min(at, MAX_ELEMENT)] = value;
+#endif
             }
         }
     }

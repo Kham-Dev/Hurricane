@@ -137,6 +137,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UNLOCK_FRAME_WAIT",
     "LARP_ASYNC_PRESENT",
     "LARP_ASYNC_SUBMIT",
+    // Legacy loading-backdrop vars kept runtime-only so stale env vars never invalidate warm manifests.
     "LARP_LOADING_BG",
     "LARP_LOADING_DIR",
     "LARP_RR",

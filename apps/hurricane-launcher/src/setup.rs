@@ -456,7 +456,7 @@ fn scan_shader_replacements(root_dir: &Path) -> (usize, usize, bool, bool, Vec<S
                 total_dxil += sub_n;
                 if low == "heap-2097152" {
                     heap_dxil = sub_n;
-                } else if low != "nvidia-od" {
+                } else if low != "nvidia-od" && low != "nvidia-float4" {
                     foreign_dirs.push(name);
                 }
             } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")) {
@@ -639,5 +639,27 @@ mod tests {
         hw_amd.vendor = GpuVendor::Amd;
         hw_amd.gpu_name = "AMD Radeon RX 7800 XT".into();
         assert_eq!(rep.hags_level(&hw_amd), CheckLevel::Ok);
+    }
+
+    #[test]
+    fn scan_shader_replacements_allows_nvidia_float4_sidecar_dir() {
+        let root = std::env::temp_dir().join(format!("hurricane-setup-sr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sr = root.join("bin").join("shader-replace");
+        for sub in ["", "heap-2097152", "nvidia-od", "nvidia-float4", "nvidia-float4\\heap-2097152", "foreign-pack"] {
+            let dir = if sub.is_empty() { sr.clone() } else { sr.join(sub) };
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("191ecaed66eea3b1.compute.dxil"), b"dxil").unwrap();
+        }
+        let (total, heap, _iface, defines_nonempty, foreign) = scan_shader_replacements(&root);
+        assert_eq!(total, 6);
+        assert_eq!(heap, 1);
+        assert!(!defines_nonempty);
+        assert_eq!(foreign, vec!["foreign-pack".to_owned()]);
+        fs::remove_dir_all(sr.join("foreign-pack")).unwrap();
+        let (total_clean, _, _, _, foreign_clean) = scan_shader_replacements(&root);
+        assert_eq!(total_clean, 5);
+        assert!(foreign_clean.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

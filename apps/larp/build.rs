@@ -193,6 +193,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     defines: &[&str],
+    extra_define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -203,6 +204,9 @@ fn compile(
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
     for def in defines {
+        command.arg(def);
+    }
+    if let Some(def) = extra_define {
         command.arg(def);
     }
     let run = command
@@ -284,7 +288,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -324,23 +328,31 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
-        ]
-        .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
-        }))
-        .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        let needs_tile_float4 = matches!(
+            name,
+            "191ecaed66eea3b1.compute" | "b8f3f7979d6bbc50.compute" | "eae3498e6553afa8.compute"
+        );
+        let tile_variants = |base_out: PathBuf, extra_define: Option<&'static str>| {
+            [
+                (base_out.clone(), uses_layout.then_some(1_000_000), "-O3", extra_define),
+            ]
+            .into_iter()
+            .chain(uses_layout.then(|| (base_out.join("heap-2097152"), Some(2_097_152), "-O3", extra_define)))
+            .chain(needs_nvidia_od.then(|| (base_out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", extra_define)))
+            .chain((needs_nvidia_od && uses_layout).then(|| {
+                (base_out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", extra_define)
+            }))
+        };
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&'static str>)> = tile_variants(out.clone(), None)
+            .chain(needs_tile_float4.then(|| tile_variants(out.join("nvidia-float4"), Some("-DLARP_TILE_LIST_FLOAT4"))).into_iter().flatten())
+            .collect();
+        for (dir, heap_size, opt_flag, extra_define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if same_defines && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, extra_define));
         }
     }
     if !jobs.is_empty() {
@@ -355,10 +367,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, extra_define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, &defines) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, &defines, extra_define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

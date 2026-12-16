@@ -121,17 +121,6 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
-/// Both sides of the title's render size are multiples of this: it makes
-/// targets of a half, a quarter and a sixteenth of the size rounding down
-/// and counts the 16-pixel tiles they hold rounding up.
-const GRID: i32 = 16;
-
-/// The most tiles of [`GRID`] pixels a side of the render size has. The
-/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
-/// masked: tile 256 of a row is listed as tile 0 of another, so past pixel
-/// 4096 no tile is lit (#6127).
-const MAX_TILES: i32 = 256;
-
 /// Whether the optional DittoSR runtime (`bin\dittosr\amd_fidelityfx_dx12.dll`)
 /// is installed and ready on this host.
 pub fn dittosr_ready() -> bool {
@@ -344,12 +333,12 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: the scale taken of it ([`scaled_size`]), bounded to 4096 pixels
-/// per side so the title's 8-bit tiled lighting never wraps (#6127).
+/// `height`: the scale taken of it ([`larp_core::upscale::lit_scale`]), bounded
+/// to 4096 pixels per side so the title's 8-bit tiled lighting never wraps (#6127).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let asked = f64::from(f32::from_bits(taken() as u32));
-    let scale = lit_scale(width, height, asked);
-    let size = scaled_size(width, height, scale);
+    let scale = larp_core::upscale::lit_scale(width, height, asked);
+    let size = larp_core::upscale::scaled_size(width, height, scale);
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -363,23 +352,6 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         }
     }
     size
-}
-
-/// `scale`, or the largest one that keeps both sides of the render size
-/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its shape.
-fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
-    let longest = f64::from(width.max(height).max(1));
-    scale.min(f64::from(MAX_TILES * GRID) / longest)
-}
-
-/// Each side `scale` of the output's, to the nearest line of the title's
-/// grid ([`GRID`]) that is not past the output's.
-fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
 }
 
 /// The title's render scale as the settings set it, for its own temporal
@@ -1654,7 +1626,7 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
+/// title's grid ([`larp_core::upscale::GRID`]) lies a little to either side of its mode's
 /// ratio. NVIDIA NGX rejects `PerfQualityValue = 4` (reserved `UltraQuality`)
 /// with `0xBAD00010` (`UnsupportedParameter`), so ratios in `[0.65, 0.98)`
 /// (including `0.77` Ultra Quality) use `MaxQuality` (`2`) with the exact
@@ -2228,9 +2200,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{
-        GRID, History, MAX_TILES, lit_scale, parse_negate_jitter, parse_preset, perf_quality,
-        perf_quality_for_sizes, scaled_size,
+        History, parse_negate_jitter, parse_preset, perf_quality, perf_quality_for_sizes,
     };
+    use larp_core::upscale::{GRID, MAX_TILES, lit_scale, scaled_size};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
