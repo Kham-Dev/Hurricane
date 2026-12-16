@@ -481,8 +481,10 @@ pub struct HostShader {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
-    /// numbers (its size), or reads or writes the view through a handle that
-    /// is no raw shader view's. With
+    /// numbers (its size), reads or writes the view through a handle that
+    /// is no raw shader view's, or (for the programs
+    /// `by_hash::BOUNDED_SCALAR_READS` names) needs its bounds for a scalar
+    /// buffer read at an offset the code computes. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
@@ -654,6 +656,39 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+}
+
+/// Returns the container hash if `container` uses [`by_hash::BOUNDED_SCALAR_READS`]
+/// for one-time runtime heartbeat logging.
+pub fn bounded_scalar_reads_hash(container: &[u8]) -> Option<u64> {
+    let c = Container::parse(container).ok()?;
+    let h = by_hash::hash(&c);
+    by_hash::lowering(&c).bounded_scalar_reads.then_some(h)
+}
+
+/// Returns `(hash, cb_shader_mask)` if `container` is a pixel shader whose
+/// color exports compact via `CB_SHADER_MASK` (`#3260`) for one-time runtime
+/// heartbeat logging.
+pub fn compact_color_output_info(container: &[u8]) -> Option<(u64, u32)> {
+    let c = Container::parse(container).ok()?;
+    let p = translated_program(&c).ok()?;
+    let crate::native::StageIo::Ps { cb_shader_mask, .. } = p.io else {
+        return None;
+    };
+    let active = (0..8u32).fold(0u32, |m, row| {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 { m | (1 << row) } else { m }
+    });
+    if active == 0 || active == (1u32 << active.count_ones()) - 1 {
+        return None;
+    }
+    let ir = crate::ir::build(&p.patched_code(), p.wave64, p.vgprs).ok()?;
+    let stage_io = crate::io::raise(&ir, &p).ok()?;
+    let outputs = c
+        .part(FourCC::OSG1)
+        .and_then(|part| signature(part.data).ok())
+        .unwrap_or_default();
+    lower::uses_compact_color_outputs(&p.io, &outputs, &stage_io.exports)
+        .then(|| (by_hash::hash(&c), cb_shader_mask))
 }
 
 /// What `LARP_NO_LIVE_QUADS` says of pixel programs whose killed lanes go on with their

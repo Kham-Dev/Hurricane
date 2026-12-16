@@ -122,7 +122,7 @@ pub(crate) fn paint(
     // Signature coral-pink vertical accent bar on the left edge.
     c.fill_rect(0.0, 0.0, accent_w, fh, PINK, 0.96);
 
-    // Row 1: HURRICANE | LOADING CACHED PIPELINES .......... 64,208 / 89,644  71%
+    // Row 1: HURRICANE | LOADING CACHED SHADERS ............ 64,208 / 89,644  71%
     let text_mid = 27.0 * k;
     let mut x = pad_l;
     let drawn_brand = c.text_clean(x, text_mid, Face::Names, brand_size, 700, PINK, 1.0, &brand);
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn progress_card_paints_nonempty_translucent_card() {
-        let (w, h, px) = paint("Loading cached pipelines", 64_208, 89_644, 2560, 1440)
+        let (w, h, px) = paint("Loading cached shaders", 64_208, 89_644, 2560, 1440)
             .expect("progress card should paint");
         assert!(w >= 500 && w < 2560, "unexpected width {w}");
         assert!(h >= 60 && h < 300, "unexpected height {h}");
@@ -210,7 +210,7 @@ mod tests {
             let dir = std::path::Path::new(&dir);
             let _ = std::fs::create_dir_all(dir);
             let (sw, sh) = (1920u32, 1080u32);
-            let (cw, ch, cpx) = paint("Loading cached pipelines", 64_208, 89_644, sw, sh).unwrap();
+            let (cw, ch, cpx) = paint("Loading cached shaders", 64_208, 89_644, sw, sh).unwrap();
             let mut out = vec![[14u8, 12, 20]; (sw * sh) as usize];
             for y in 0..sh {
                 for x in 0..sw {

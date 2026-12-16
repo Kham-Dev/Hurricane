@@ -25,6 +25,8 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static LOGGED_BOUNDED_SCALAR_READS: AtomicBool = AtomicBool::new(false);
+static LOGGED_COMPACT_COLOR_EXPORTS: AtomicBool = AtomicBool::new(false);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -190,7 +192,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
@@ -202,7 +204,28 @@ fn translation(
             translate,
         ),
         None => translate(container),
+    }?;
+    if !LOGGED_BOUNDED_SCALAR_READS.load(Ordering::Relaxed)
+        && let Some(h) = larp_shader::emit::bounded_scalar_reads_hash(container)
+        && !LOGGED_BOUNDED_SCALAR_READS.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            shader = format_args!("{h:016x}"),
+            "heartbeat: BOUNDED_SCALAR_READS decoration blur SRV bounds active"
+        );
     }
+    if shader.stage == HwStage::Ps
+        && !LOGGED_COMPACT_COLOR_EXPORTS.load(Ordering::Relaxed)
+        && let Some((h, cb_shader_mask)) = larp_shader::emit::compact_color_output_info(container)
+        && !LOGGED_COMPACT_COLOR_EXPORTS.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            shader = format_args!("{h:016x}"),
+            cb_shader_mask = format_args!("{cb_shader_mask:#x}"),
+            "heartbeat: compact CB_SHADER_MASK color export routing active"
+        );
+    }
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,

@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.8-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v888)
+[![Build](https://img.shields.io/badge/release-Hurricane--v88.9-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v889)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 88 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 89 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.8`
+## What's Inside `Hurricane-v88.9`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -47,7 +47,11 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 - **Pro `F9` Telemetry Card:** Live GPU & CPU model names, Game & System CPU %, frame-time sparkline, `1%` / `0.1%` / Longest lows (`fps` + `ms`), 2×2 VRAM pool breakdown, RAM, Shared memory, and compiled pipeline count.
 - **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, mouse, and controller navigation (plus **`F10 → KEYS`** visual controller-diagram rebinding across all 8 contexts) while leaving the native `ESC` pause menu untouched.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.8`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.9`)
+- **Female Mirror / Makeup & Cutscene NPC Face Shader Fix (`#3260` + `#3261`), Clearer Shader Progress Labels & Fresh PGO (`v88.9`):**
+  - **Female Mirror / Makeup & Cutscene NPC Face Shader Fix (`#3260` + `#3261`, `native.rs`, `lower.rs`, `bounded_scalar_reads.rs`, `by_hash.rs`, `shader_cache.rs`):** Parses `PS_CB_SHADER_MASK` (`0x13c`) so pixel shaders with non-contiguous render-target masks export compact `mrt` slots without writing garbage into skipped targets, and registers all 4 decoration-blur compute shaders (`fd67a8f1ed9dbd52` & `99c77b686a2d332c` RGBA + both previously missing RGB `dmask:0x7` siblings `a5a79f925460d149` & `b084b0f94910ed53`) for `BOUNDED_SCALAR_READS` — eliminating dark glossy/corrupted faces on `EVERYDAY` / `EVENING` makeup and cutscene NPCs (verified in-game with 0 translation errors).
+  - **Clearer Startup Shader Progress Labels (`locales/*.json`, `progress.rs`):** Renames `"Compiling pipelines"` / `"Loading cached pipelines"` to `"Compiling shaders"` / `"Loading cached shaders"` across all locales.
+  - **Fresh PGO Build (`x86-64-v3`, `99.90B` Profile Counts):** Rebuilt on `Hurricane-v88.9` final code across `39,652` functions (`322,721` blocks, `99.45%` count match).
 - **System-Managed Pagefile Awareness, Clickable Spec Warnings & 1-Click `PC SETUP` Auto-Fix (`v88.8`):**
   - **System-Managed Virtual Memory Awareness (`setup.rs`, `render.rs`):** Eliminates false red `LOW (<48 GB!)` warnings when Windows Pagefile is `System Managed` with `>= 20 GB` free OS SSD space (showing `Auto (... GB idle)`), warns cleanly if OS drive space drops below `20 GB`, and reserves red alerts for fixed/disabled pagefiles capped below `48 GB`.
   - **Clickable Right-Card Diagnostics & 1-Click Win32 Registry `AUTO-FIX` / `CLEAN` (`main.rs`, `setup.rs`, `render.rs`):** Clicking right-card warnings (`Commit / Cache`, `Shaders & Memory`, `Resolution & Cap`) jumps straight to the matching `PC SETUP` row; adds elevated 1-click pure Win32 Registry `--fix-pagefile-auto` and `--fix-hags-on` helpers with live hardware/setup rescan (no external shell scripts), 1-click `CLEAN` for stale `shader-replace.defines`, and clearer plain-English guidance.
