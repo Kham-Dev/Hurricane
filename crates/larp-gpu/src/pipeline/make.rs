@@ -200,12 +200,12 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), drawn_retention_paused());
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), drawn_retention_paused());
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -440,9 +440,29 @@ const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 const GUARD_COOLDOWN: Duration = Duration::from_secs(1);
 
+/// Card VRAM ceiling (in tenths of card budget) above which warm-start drawn/quad/world
+/// pipeline retention pauses (`vodka-rdna @ f48ed069`), leaving headroom for streaming & FG.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// Returns whether `(budget, used)` still has room under [`PRELOAD_CARD_TENTHS`].
+#[inline]
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) if budget > 0 => used <= (budget / 10) * PRELOAD_CARD_TENTHS,
+        _ => true,
+    }
+}
+
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_VRAM_WARNED: AtomicBool = AtomicBool::new(false);
 static GUARD_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[inline]
+fn drawn_retention_paused() -> bool {
+    DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || DRAWN_VRAM_LOW.load(Ordering::Relaxed)
+}
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -475,14 +495,12 @@ fn refresh_if_due(last: &Mutex<Option<Instant>>, now: impl FnOnce() -> Instant, 
 }
 
 fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
         return;
     }
     refresh_if_due(&GUARD_REFRESH, Instant::now, || {
-        if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(commit) = SystemCommit::sample()
+        if !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            && let Some(commit) = SystemCommit::sample()
             && drawn_commit_headroom_low(commit.headroom())
         {
             DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
@@ -494,6 +512,22 @@ fn refresh_drawn_commit_guard() {
                     floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
                     "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
                 );
+            }
+        }
+        if !DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
+            let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+            if let Some((budget, used)) = card
+                && !card_allows_preload(card)
+            {
+                DRAWN_VRAM_LOW.store(true, Ordering::Relaxed);
+                if !DRAWN_VRAM_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        card_used_mib = used >> 20,
+                        card_budget_mib = budget >> 20,
+                        ceiling_mib = ((budget / 10) * PRELOAD_CARD_TENTHS) >> 20,
+                        "pipelines: card memory reached the preload ceiling; pausing drawn-pipeline retention"
+                    );
+                }
             }
         }
     });
@@ -575,7 +609,7 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled() && !drawn_retention_paused() && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -602,21 +636,30 @@ struct SystemCommit {
 }
 
 impl SystemCommit {
+    fn from_pagefile(total: u64, avail: u64) -> Self {
+        Self {
+            used: total.saturating_sub(avail),
+            limit: total,
+        }
+    }
+
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: `dwLength` is initialized to the exact struct size and Windows fills the buffer.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPageFile == 0 {
             return None;
         }
-        Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-        })
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                total_commit_mb = status.ullTotalPageFile >> 20,
+                avail_commit_mb = status.ullAvailPageFile >> 20,
+                "SystemCommit::sample: sampling commit via GlobalMemoryStatusEx"
+            );
+        });
+        Some(Self::from_pagefile(status.ullTotalPageFile, status.ullAvailPageFile))
     }
 
     fn headroom(&self) -> u64 {
@@ -1466,6 +1509,9 @@ fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    if DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
+        return false;
+    }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed) as u64;
     try_mark(&WORLD_LOAD_MARKED, cap, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)
 }
@@ -1724,7 +1770,8 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, u64)> = None;
+        let mut tracker = crate::overlay::ProgressRateTracker::new();
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
@@ -1795,6 +1842,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    tracker.reset();
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1803,11 +1851,18 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-                let title = larp_core::i18n::text(key).to_owned();
-                crate::overlay::show_pipeline_progress(title, made, of);
+            if hold || of >= SHOWN_FROM {
+                let stats = tracker.sample_at(made, of, loading_cache, Instant::now());
+                if shown != Some((made, of, loading_cache, stats.elapsed_secs)) {
+                    shown = Some((made, of, loading_cache, stats.elapsed_secs));
+                    let key = if loading_cache {
+                        "overlay.loading_pipelines"
+                    } else {
+                        "overlay.compiling_pipelines"
+                    };
+                    let title = larp_core::i18n::text(key).to_owned();
+                    crate::overlay::show_pipeline_progress(title, made, of, stats);
+                }
             }
         }
     });
@@ -4173,6 +4228,33 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn system_commit_samples_pagefile_with_consistent_bounds() {
+        let sample = SystemCommit::sample().expect("GlobalMemoryStatusEx must return system commit");
+        assert!(sample.limit > 0);
+        assert!(sample.used <= sample.limit);
+
+        let math = SystemCommit::from_pagefile(32 << 30, 12 << 30);
+        assert_eq!(math.used, 20 << 30);
+        assert_eq!(math.limit, 32 << 30);
+
+        let clamped = SystemCommit::from_pagefile(100, 200);
+        assert_eq!(clamped.used, 0);
+    }
+
+    #[test]
+    fn preloads_stop_at_six_tenths_of_the_card_budget() {
+        const GIB: u64 = 1 << 30;
+        let budget = 71 * GIB / 10;
+        let ceiling = (budget / 10) * PRELOAD_CARD_TENTHS;
+        assert!(card_allows_preload(Some((budget, 2 * GIB))));
+        assert!(card_allows_preload(Some((budget, ceiling))));
+        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
+        assert!(!card_allows_preload(Some((budget, budget))));
+        assert!(card_allows_preload(Some((0, 0))));
+        assert!(card_allows_preload(None));
     }
 }
 

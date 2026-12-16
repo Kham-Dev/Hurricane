@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -31,8 +32,30 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+static MENU_FROM_PAD: AtomicBool = AtomicBool::new(false);
+static MENU_HOVER_INTERACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menu was opened or last driven by a controller (lock-free read).
+pub fn menu_from_pad() -> bool {
+    MENU_FROM_PAD.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_menu_from_pad(pad: bool) {
+    MENU_FROM_PAD.store(pad, Ordering::Relaxed);
+}
+
+/// Whether the pointer is currently hovering an interactive control in the F10 overlay.
+pub fn menu_hover_interactive() -> bool {
+    MENU_HOVER_INTERACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_menu_hover_interactive(interactive: bool) {
+    MENU_HOVER_INTERACTIVE.store(interactive, Ordering::Relaxed);
+}
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
+    MENU_FROM_PAD.store(pad, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.menu.look.pad = pad;
     }
@@ -140,11 +163,14 @@ fn control_rows() -> Vec<ControlRow> {
     rows
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Rebind {
     control_idx: usize,
-    /// Wait for the Enter/A press that started rebinding to be released first.
+    /// Wait for the Enter/A/click press that started rebinding to be released first.
     wait_release: bool,
+    slot: Option<mouse::BindSlot>,
+    scope: mouse::BindScope,
+    label: String,
 }
 
 #[derive(Default)]
@@ -401,6 +427,8 @@ pub fn open_from_pause_dock() -> bool {
     }
     PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
     overlay::hide_pause_dock();
+    MENU_FROM_PAD.store(false, Ordering::Relaxed);
+    MENU_HOVER_INTERACTIVE.store(false, Ordering::Relaxed);
     s.menu.look.pad = false;
     s.menu.open = true;
     super::set_menu_open(true);
@@ -411,6 +439,62 @@ pub fn open_from_pause_dock() -> bool {
         tracing::info!("settings: KhamCity Settings opened from native ESC pause-menu dock");
     }
     true
+}
+
+pub fn handle_pointer_move(x: i32, y: i32, cw: u32, ch: u32) {
+    if !super::menu_open() {
+        return;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open || classic(s) {
+        return;
+    }
+    if super::look::handle_pointer_move(s, x, y, cw, ch) {
+        show(s);
+    }
+}
+
+pub fn handle_pointer_button(right: bool, x: i32, y: i32, cw: u32, ch: u32) -> bool {
+    if !super::menu_open() {
+        return false;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open || classic(s) {
+        return false;
+    }
+    let (handled, redraw) = super::look::handle_pointer_button(s, right, x, y, cw, ch);
+    if redraw && s.menu.open {
+        show(s);
+    }
+    handled
+}
+
+pub fn handle_pointer_wheel(delta: i16, x: i32, y: i32, cw: u32, ch: u32) -> bool {
+    if !super::menu_open() {
+        return false;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open || classic(s) {
+        return false;
+    }
+    let (handled, redraw) = super::look::handle_pointer_wheel(s, delta, x, y, cw, ch);
+    if redraw && s.menu.open {
+        show(s);
+    }
+    handled
+}
+
+pub fn is_rebind_cancel_hit(x: i32, y: i32, cw: u32, ch: u32) -> bool {
+    super::menu_open() && super::keybinds::is_rebind_cancel_hit(x, y, cw, ch)
 }
 
 fn nearest_sens_idx(sens: f32) -> usize {
@@ -511,18 +595,18 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
-        && let Some(mut rb) = s.menu.rebind
+        && let Some(mut rb) = s.menu.rebind.take()
     {
         if rb.wait_release {
             let _ = mouse::take_rebind_mouse_vk();
-            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() && !mouse::any_rebind_mouse_held() {
                 rb.wait_release = false;
-                s.menu.rebind = Some(rb);
             }
+            s.menu.rebind = Some(rb);
             s.menu.held = held;
             return true;
         }
-        // Prefer a side/middle mouse button click or non-modifier keyboard key
+        // Prefer a side/middle mouse button click, wheel notch, or non-modifier keyboard key
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
@@ -535,7 +619,6 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             })
             .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
         if let Some(vk) = key_vk {
-            s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
@@ -543,6 +626,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 s.menu.rebind_got.clear();
                 s.menu.rebind_next.clear();
                 s.menu.note = Some("Rebind cancelled.".to_owned());
+            } else if let Some(slot) = rb.slot {
+                super::look::finish_slot_rebind(s, rb.control_idx, slot, rb.scope, rb.label, vk);
             } else {
                 s.menu.rebind_got.push((rb.control_idx, vk));
                 if s.menu.rebind_next.is_empty() {
@@ -555,6 +640,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 }
             }
             show(s);
+        } else {
+            s.menu.rebind = Some(rb);
         }
         return true;
     }
@@ -599,7 +686,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
-            PAUSE_DOCK_HOVERED.store(false, std::sync::atomic::Ordering::Relaxed);
+            PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
+            MENU_HOVER_INTERACTIVE.store(false, Ordering::Relaxed);
             overlay::hide_pause_dock();
             s.menu.open = true;
             super::set_menu_open(true);
@@ -634,11 +722,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    let mut need_show = false;
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+        need_show = true;
+    }
+    if s.menu.open
+        && !classic(s)
+        && super::look::handle_extra_keys(s, raw_vks, held, pressed)
+    {
+        need_show = true;
+    }
+    if need_show && s.menu.open {
+        show(s);
     }
     true
 }
@@ -687,7 +783,18 @@ fn bind_key(s: &mut State, control_idx: usize, vk: u8) {
 /// The control a key is awaited for, with the step and how many there are.
 pub(super) fn asking(s: &State) -> Option<(usize, usize, usize)> {
     let at = s.menu.rebind_got.len() + 1;
-    s.menu.rebind.map(|r| (r.control_idx, at, at + s.menu.rebind_next.len()))
+    s.menu
+        .rebind
+        .as_ref()
+        .map(|r| (r.control_idx, at, at + s.menu.rebind_next.len()))
+}
+
+pub(super) fn asking_label(s: &State) -> Option<String> {
+    s.menu
+        .rebind
+        .as_ref()
+        .filter(|r| !r.label.is_empty())
+        .map(|r| r.label.clone())
 }
 
 /// Waits for the key that `mouse::CONTROLS[control_idx]` is to have.
@@ -696,15 +803,49 @@ pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
     s.menu.rebind = Some(Rebind {
         control_idx,
         wait_release: true,
+        slot: None,
+        scope: mouse::BindScope::Global,
+        label: String::new(),
     });
     s.menu.note = Some(
         "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
     );
 }
 
+pub(super) fn start_rebind_slot(
+    s: &mut State,
+    control_idx: usize,
+    slot: mouse::BindSlot,
+    scope: mouse::BindScope,
+    label: String,
+) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind {
+        control_idx,
+        wait_release: true,
+        slot: Some(slot),
+        scope,
+        label,
+    });
+    s.menu.note = Some(
+        "Press any key, mouse button, or wheel notch (Esc cancels, Del clears).".to_owned(),
+    );
+}
+
+pub(super) fn cancel_rebind(s: &mut State) {
+    if s.menu.rebind.take().is_some() {
+        mouse::set_capturing_rebind(false);
+        s.menu.rebind_got.clear();
+        s.menu.rebind_next.clear();
+        s.menu.note = Some("Rebind cancelled.".to_owned());
+    }
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    MENU_HOVER_INTERACTIVE.store(false, Ordering::Relaxed);
+    super::look::on_close(s);
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;

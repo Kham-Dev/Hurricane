@@ -889,7 +889,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     menu::sync_pause_dock(LAST_PAD.load(Ordering::Relaxed));
     larp_gpu::frame::set_ui_state(
         crate::vehicle::is_pause_menu_active(),
-        crate::mapmouse::is_map_active(),
+        crate::mapmouse::is_map_visible_for_pacing(),
     );
     taken
 }

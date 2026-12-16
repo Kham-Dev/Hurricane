@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod keybinds;
 mod look;
 mod menu;
 mod share;
@@ -33,7 +34,9 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open, open_from_pause_dock, set_pause_dock_hover, sync_pause_dock,
+    handle_pointer_button, handle_pointer_move, handle_pointer_wheel, input_with_state, is_open,
+    is_rebind_cancel_hit, menu_from_pad, menu_hover_interactive, open_from_pause_dock, set_pause_dock_hover,
+    sync_pause_dock,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -239,6 +242,16 @@ pub(super) fn set_menu_open(open: bool) {
 #[cfg(test)]
 pub(crate) fn set_menu_open_for_test(open: bool) {
     set_menu_open(open);
+}
+
+#[cfg(test)]
+pub(crate) fn set_menu_from_pad_for_test(pad: bool) {
+    menu::set_menu_from_pad(pad);
+}
+
+#[cfg(test)]
+pub(crate) fn set_menu_hover_interactive_for_test(interactive: bool) {
+    menu::set_menu_hover_interactive(interactive);
 }
 
 /// The settings of this run, locked.

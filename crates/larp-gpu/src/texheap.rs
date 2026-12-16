@@ -86,20 +86,23 @@ const LARGE_VRAM_BLOCK: u64 = 64 << 20;
 /// use the smaller block sizes for finer heap reclamation.
 const SMALL_VRAM_THRESHOLD: u64 = 10 << 30;
 
-/// Whether D3D12 reports the host adapter as unified-memory architecture (UMA).
-fn adapter_is_uma(host: &crate::host::Host) -> bool {
-    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-    // SAFETY: CheckFeatureSupport fills the correctly sized architecture
-    // structure for node zero on this live device.
-    unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_ARCHITECTURE,
-            (&raw mut architecture).cast(),
-            size_of_val(&architecture) as u32,
-        )
-    }
-    .is_ok()
-        && architecture.UMA.0 != 0
+/// Whether D3D12 reports the host adapter as unified-memory architecture (UMA), cached once.
+pub(crate) fn adapter_is_uma(host: &crate::host::Host) -> bool {
+    static UMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UMA.get_or_init(|| {
+        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        // SAFETY: CheckFeatureSupport fills the correctly sized architecture
+        // structure for node zero on this live device.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut architecture).cast(),
+                size_of_val(&architecture) as u32,
+            )
+        }
+        .is_ok()
+            && architecture.UMA.0 != 0
+    })
 }
 
 /// Selects `(perm_block, transient_block)` from the adapter's memory model,

@@ -149,6 +149,23 @@ pub fn classifier_uint_active() -> bool {
     by_hash::classifier_uint()
 }
 
+fn join_edges_for(is_amd: bool, wine: bool, override_val: Option<&str>) -> bool {
+    match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => is_amd && !wine,
+    }
+}
+
+/// `LARP_JOIN_EDGES`: omits empty edge blocks on forward joins (`bitcode::Module::skip_empty_edges`)
+/// so multi-exit loops converge on one join block as DXC emits (~50% lower VGPR pressure on AMD).
+/// Defaults on for native Windows AMD hosts only; key-isolated in `larp-gpu::shader_cache`.
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let override_val = ASKED.get_or_init(|| std::env::var("LARP_JOIN_EDGES").ok()).as_deref();
+    join_edges_for(lower::host_is_amd(), on_wine(), override_val)
+}
+
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 4 card
 /// (RX 9000): Navi 48 (RX 9070 XT / 9070 / 9070 GRE, `0x7550`-`0x755F`) and Navi 44
 /// (RX 9060 XT / 9060, `0x7590`-`0x759F`), as Linux's `amdgpu` lists them.
@@ -2109,5 +2126,21 @@ mod w32_switch_tests {
         lower::TEST_HOST_AMD_FAMILY.set(Some((false, false, false)));
         assert_eq!(amd_fast_fp_mode(), AmdFastFpMode::Off);
         assert_eq!(fast_legacy_mul_mode(), 0);
+    }
+
+    #[test]
+    fn join_edges_defaults_on_for_windows_amd_only_and_honors_overrides() {
+        use super::join_edges_for;
+        assert!(join_edges_for(true, false, None));
+        assert!(!join_edges_for(true, true, None));
+        assert!(!join_edges_for(false, false, None));
+        assert!(!join_edges_for(false, true, None));
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(join_edges_for(false, true, Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!join_edges_for(true, false, Some(off)), "{off:?}");
+        }
+        assert!(!crate::SWITCHES.contains(&"LARP_JOIN_EDGES"));
     }
 }

@@ -504,6 +504,44 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Indirect mesh argument kind handled by [`SOURCE`] (`draw.rs`'s `MESH`).
+const MESH_KIND: u32 = 10;
+
+/// Resolves whether indirect mesh argument clamping is active from `is_amd` and an
+/// optional `LARP_GUARD_MESH_INDIRECT` override string.
+fn mesh_guard_for(is_amd: bool, override_val: Option<&str>) -> bool {
+    match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => is_amd,
+    }
+}
+
+/// Whether indirect mesh dispatches go through [`bound_mesh`] (`LARP_GUARD_MESH_INDIRECT`).
+/// Defaults to on for AMD hosts so unfilled records (`> 65,535` groups) execute empty;
+/// non-AMD hosts opt in via `LARP_GUARD_MESH_INDIRECT=1`.
+pub(crate) fn mesh_guard_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let override_val = ASKED.get_or_init(|| std::env::var("LARP_GUARD_MESH_INDIRECT").ok()).as_deref();
+    mesh_guard_for(larp_shader::emit::host_is_amd(), override_val)
+}
+
+/// Clamps up to `records` indirect mesh records from `src` into list scratch space so
+/// unfilled entries (`x > 65,535`) run empty (`0, 0, 0`).
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (MESH_KIND, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -870,7 +908,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, expand_rect_vertices, make_for, record_clamp_at, validate_layout};
+    use super::{IN_PARTS, MESH_KIND, SOURCE, expand_rect_vertices, make_for, mesh_guard_for, record_clamp_at, validate_layout};
 
     #[test]
     fn expand_rect_vertices_scales_three_to_six() {
@@ -892,6 +930,29 @@ mod clamp_shader_tests {
         assert_eq!(validate_layout((1, 16, 1), 0, None), None);
         assert_eq!(validate_layout((0, 16, 1), 2, None), None);
         assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+    }
+
+    #[test]
+    fn validate_layout_accepts_mesh_records_for_the_mesh_guard() {
+        assert_eq!(validate_layout((MESH_KIND, 12, 4), 0, None), Some(48));
+        assert_eq!(validate_layout((MESH_KIND, 16, 2), 4, Some(8)), Some(32));
+        assert_eq!(validate_layout((MESH_KIND, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((MESH_KIND, 14, 1), 0, None), None);
+        assert_eq!(validate_layout((MESH_KIND, 12, 1), 2, None), None);
+    }
+
+    #[test]
+    fn mesh_guard_defaults_on_for_amd_only_and_honors_overrides() {
+        assert!(mesh_guard_for(true, None));
+        assert!(!mesh_guard_for(false, None));
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(mesh_guard_for(false, Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!mesh_guard_for(true, Some(off)), "{off:?}");
+        }
+        assert!(mesh_guard_for(true, Some("invalid")));
+        assert!(!mesh_guard_for(false, Some("invalid")));
     }
 
     #[test]

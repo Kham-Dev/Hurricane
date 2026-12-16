@@ -128,22 +128,53 @@ impl Heap {
     }
 }
 
+/// Retry cooldown after transient `E_OUTOFMEMORY` on heap creation (#4620).
+const HEAP_RETRY_MS: u64 = 1_000;
+
+#[inline]
+fn pool_blocked(refused: bool, cooling_until: u64, now_ms: u64) -> bool {
+    refused || (cooling_until != 0 && now_ms < cooling_until)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeapFailure {
+    Cooling,
+    Permanent,
+    AlreadyRefused,
+}
+
+fn record_heap_failure(refused: &mut bool, cooling_until: &mut u64, is_oom: bool, now_ms: u64) -> HeapFailure {
+    if *refused {
+        return HeapFailure::AlreadyRefused;
+    }
+    if is_oom {
+        *cooling_until = now_ms.saturating_add(HEAP_RETRY_MS);
+        HeapFailure::Cooling
+    } else {
+        *refused = true;
+        *cooling_until = 0;
+        HeapFailure::Permanent
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Temporary backoff deadline (`now_ms`) after transient `E_OUTOFMEMORY`.
+    cooling_until: u64,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 5]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: 0 },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: 0 },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: 0 },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: 0 },
+    Pool { heaps: Vec::new(), refused: false, cooling_until: 0 },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -207,8 +238,11 @@ fn refill_zeroed() {
     if ZEROED_REFILLING.load(Ordering::Relaxed) || zeroed_room() >= ZEROED_ROOM / 2 {
         return;
     }
-    if pools()[Kind::Zeroed as usize].refused {
-        return;
+    {
+        let pool = &pools()[Kind::Zeroed as usize];
+        if pool_blocked(pool.refused, pool.cooling_until, crate::host::now_ms()) {
+            return;
+        }
     }
     if ZEROED_REFILLING.swap(true, Ordering::AcqRel) {
         return;
@@ -278,7 +312,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if pool_blocked(pool.refused, pool.cooling_until, crate::host::now_ms()) {
             return None;
         }
     }
@@ -289,8 +323,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 /// `len` bytes (`0` for background pre-warming), and installs it under `POOLS`.
 #[track_caller]
 fn make(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    if pools()[kind as usize].refused {
-        return None;
+    {
+        let pool = &pools()[kind as usize];
+        if pool_blocked(pool.refused, pool.cooling_until, crate::host::now_ms()) {
+            return None;
+        }
     }
     let size = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
@@ -314,12 +351,31 @@ fn make(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let is_oom = made
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.code() == windows::core::HRESULT(crate::object::E_OUTOFMEMORY));
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        match record_heap_failure(&mut pool.refused, &mut pool.cooling_until, is_oom, crate::host::now_ms()) {
+            HeapFailure::Cooling => {
+                static OOM_ONCE: std::sync::Once = std::sync::Once::new();
+                OOM_ONCE.call_once(|| {
+                    tracing::warn!(
+                        kind = kind as usize,
+                        retry_ms = HEAP_RETRY_MS,
+                        "heap of placed buffers: transient E_OUTOFMEMORY; cooling down for 1 s before retrying (said once)"
+                    );
+                });
+            }
+            HeapFailure::Permanent => {
+                tracing::warn!(
+                    kind = kind as usize,
+                    "no heap for placed buffers: buffers of this kind are committed from now on"
+                );
+            }
+            HeapFailure::AlreadyRefused => {}
         }
         return None;
     };
@@ -672,5 +728,24 @@ mod tests {
         assert!(should_release_zeroed(ZEROED_HEAP, 0, ZEROED_HEAP));
         // Fresh untouched heap (16 MiB unused, 0 cut, 0 dead) -> MUST NOT release.
         assert!(!should_release_zeroed(ZEROED_HEAP, ZEROED_HEAP, 0));
+    }
+
+    #[test]
+    fn transient_oom_cools_down_instead_of_permanently_disabling_heaps() {
+        let mut refused = false;
+        let mut cooling_until = 0u64;
+
+        // Transient E_OUTOFMEMORY sets a 1 s retry window without setting `refused`.
+        assert_eq!(record_heap_failure(&mut refused, &mut cooling_until, true, 5_000), HeapFailure::Cooling);
+        assert!(!refused);
+        assert_eq!(cooling_until, 5_000 + HEAP_RETRY_MS);
+        assert!(pool_blocked(refused, cooling_until, 5_999));
+        assert!(!pool_blocked(refused, cooling_until, 6_000));
+
+        // Non-OOM failure permanently disables the pool.
+        assert_eq!(record_heap_failure(&mut refused, &mut cooling_until, false, 6_000), HeapFailure::Permanent);
+        assert!(refused);
+        assert!(pool_blocked(refused, cooling_until, 99_999));
+        assert_eq!(record_heap_failure(&mut refused, &mut cooling_until, true, 99_999), HeapFailure::AlreadyRefused);
     }
 }

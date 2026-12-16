@@ -1045,6 +1045,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
+        drop(g);
+        DRAINED.notify_all();
         return;
     };
     let (to, offset_in) = to;
@@ -1079,10 +1081,21 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
+/// Subtracts the byte lengths of drained copies from `in_flight` while keeping any unqueued reservations.
+#[inline]
+fn subtract_taken_bytes(in_flight: &mut u64, copy_lens: impl IntoIterator<Item = u64>) -> u64 {
+    let taken: u64 = copy_lens.into_iter().sum();
+    *in_flight = in_flight.saturating_sub(taken);
+    taken
+}
+
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+    let mut g = state();
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
     }
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -1098,13 +1111,16 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    let taken_bytes = subtract_taken_bytes(&mut s.bytes, copies.iter().map(|c| c.len));
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if taken_bytes != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("pieces::take: subtracted drained copy bytes while preserving concurrent reservations");
+        });
         DRAINED.notify_all();
     }
     copies
@@ -2153,5 +2169,35 @@ mod tests {
         assert_eq!(piece.with_source(from, 49, || Some(())), None);
         released(from, 1);
         assert_eq!(piece.with_source(from, 48, || Some(())), None);
+    }
+
+    #[test]
+    fn take_preserves_unqueued_bytes_and_release_room_wakes_waiters() {
+        let mut total = 1024u64;
+        assert_eq!(subtract_taken_bytes(&mut total, [256u64, 512u64]), 768);
+        assert_eq!(total, 256);
+
+        let bytes = [0x22; 64];
+        let range = PieceRange::new();
+        range.place(&bytes);
+        {
+            let mut g = state();
+            g.as_mut().unwrap().bytes = MOST;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_for_room(128);
+            let _ = tx.send(());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        release_room(MOST);
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("release_room must wake a thread blocked in wait_for_room");
+        handle.join().unwrap();
+        // Clean up any bytes left by the test before PieceRange drops.
+        let mut g = state();
+        if let Some(s) = g.as_mut() {
+            s.bytes = 0;
+        }
     }
 }

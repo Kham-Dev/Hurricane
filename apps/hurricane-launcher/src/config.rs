@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v88.9",
+    _ => "Hurricane-v89",
 };
 
 pub const RESOLUTION_PRESETS: &[&str] = &[
@@ -135,10 +135,14 @@ pub struct LauncherConfig {
     pub audio_buffer: String,       // "default" | "low" | "normal" | "high" | "safe"
     pub audio_force_stereo: bool,
     pub diagnostics_mode: bool,
+    pub dred_mode: bool,
     pub pgo_gen_mode: bool,
     /// One-time migration flag so legacy v1-v87 `frame_rate = 60` (which used to run uncapped)
     /// migrates once to `default` (Unlimited) without overriding deliberate post-v88 `60` picks.
     pub fps_cap_migrated_v88: bool,
+    /// One-time v89 migration flag so any pre-v89 non-Unlimited FPS cap migrates once to
+    /// `default` (Unlimited) while keeping the FPS cap picker selectable afterward.
+    pub fps_cap_migrated_v89: bool,
     // Mods, Saves, Builds & Cache
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
@@ -283,6 +287,12 @@ impl LauncherConfig {
             frame_rate = "default".to_owned();
         }
         fps_cap_migrated_v88 = true;
+        let mut fps_cap_migrated_v89 = ini_bool(&kham_text, "fps_cap_migrated_v89", false);
+        let migrated_v89 = !fps_cap_migrated_v89 && frame_rate != "default";
+        if migrated_v89 {
+            frame_rate = "default".to_owned();
+        }
+        fps_cap_migrated_v89 = true;
         let stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
 
         let console = pick_one(ini_get(&menu_text, "console"), &["series-x", "series-s"], "series-x");
@@ -355,7 +365,7 @@ impl LauncherConfig {
             "medium",
         );
         // Auto-configured optimal hardware flags (not exposed as error-prone UI switches).
-        let feed_direct = true;
+        let feed_direct = ini_bool(&kham_text, "feed_direct", true);
         let shader_suite = vendor != GpuVendor::Amd;
         let async_compute_mode = false;
         let kept_mips_override = pick_one(
@@ -366,6 +376,7 @@ impl LauncherConfig {
         let ultrawide_virtual_hud = ini_bool(&kham_text, "ultrawide_virtual_hud", false);
         let audio_force_stereo = ini_bool(&kham_text, "audio_force_stereo", false);
         let diagnostics_mode = ini_bool(&kham_text, "diagnostics_mode", false);
+        let dred_mode = ini_bool(&kham_text, "dred_mode", false);
         let pgo_gen_mode = ini_bool(&kham_text, "pgo_gen_mode", false);
 
         let mut cfg = Self {
@@ -404,8 +415,10 @@ impl LauncherConfig {
             audio_buffer,
             audio_force_stereo,
             diagnostics_mode,
+            dred_mode,
             pgo_gen_mode,
             fps_cap_migrated_v88,
+            fps_cap_migrated_v89,
             mods: Vec::new(),
             has_vice_hook: false,
             save_file_count: 0,
@@ -424,8 +437,8 @@ impl LauncherConfig {
         cfg.scan_builds();
         cfg.scan_cache();
         cfg.scan_console_overrides();
-        if migrated_legacy_60 {
-            // Persist migrated `frame_rate = default` (Unlimited) + `fps_cap_migrated_v88 = 1`
+        if migrated_legacy_60 || migrated_v89 {
+            // Persist migrated `frame_rate = default` (Unlimited) + migration flags
             // immediately so clicking PLAY right after upgrading unlocks full PC frame rate.
             let _ = cfg.save_all();
         }
@@ -1236,8 +1249,10 @@ impl LauncherConfig {
              ultrawide_virtual_hud = {}\r\n\
              audio_force_stereo = {}\r\n\
              diagnostics_mode = {}\r\n\
+             dred_mode = {}\r\n\
              pgo_gen_mode = {}\r\n\
-             fps_cap_migrated_v88 = {}\r\n",
+             fps_cap_migrated_v88 = {}\r\n\
+             fps_cap_migrated_v89 = {}\r\n",
             self.profile.as_ini(),
             b01(self.skip_intro),
             b01(self.advanced_info),
@@ -1251,8 +1266,10 @@ impl LauncherConfig {
             b01(self.ultrawide_virtual_hud),
             b01(self.audio_force_stereo),
             b01(self.diagnostics_mode),
+            b01(self.dred_mode),
             b01(self.pgo_gen_mode),
             b01(self.fps_cap_migrated_v88),
+            b01(self.fps_cap_migrated_v89),
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
@@ -1513,6 +1530,9 @@ impl LauncherConfig {
         if self.diagnostics_mode {
             cmd.env("LARP_CARD_TIMES", "1")
                 .env("LARP_SUBMIT_STATS", "1");
+        }
+        if self.dred_mode {
+            cmd.env("LARP_D3D12_DRED", "1");
         }
         if self.async_compute_mode {
             // Keep the title's native 5 recording workers so its built-in Async Compute
@@ -2631,6 +2651,38 @@ mod tests {
         cfg.save_all().expect("save explicit 60");
         let reloaded = LauncherConfig::load(base.clone(), &hw);
         assert_eq!(reloaded.frame_rate, "60", "explicit post-v88 60 FPS cap must persist");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v89_migrates_pre_v89_fps_caps_once_and_persists_dred_and_feed_direct() {
+        let base = std::env::temp_dir().join(format!("hurricane_v89_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("settings.ini"), "[picture]\r\nframe_rate = 45\r\n").unwrap();
+        fs::write(
+            base.join("hurricane.ini"),
+            "profile = auto\r\nfps_cap_migrated_v88 = 1\r\nfeed_direct = 0\r\ndred_mode = 1\r\n",
+        )
+        .unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 16_384, 1920, 1080);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.frame_rate, "default", "pre-v89 cap must reset once to Unlimited");
+        assert!(cfg.fps_cap_migrated_v89);
+        assert!(!cfg.feed_direct, "feed_direct must load from hurricane.ini");
+        assert!(cfg.dred_mode, "dred_mode must load from hurricane.ini");
+
+        // Deliberate subsequent selections must persist across reloads.
+        cfg.frame_rate = "90".to_owned();
+        cfg.feed_direct = true;
+        cfg.dred_mode = false;
+        cfg.save_all().expect("save updated v89 config");
+        let reloaded = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(reloaded.frame_rate, "90");
+        assert!(reloaded.feed_direct);
+        assert!(!reloaded.dred_mode);
         let _ = fs::remove_dir_all(&base);
     }
 

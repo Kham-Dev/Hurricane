@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -257,6 +257,36 @@ pub fn camera_live() -> bool {
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
+const LOOK_RECENT_US: u64 = 120_000;
+
+fn look_called_recently_at(now: u64, last: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < LOOK_RECENT_US
+}
+
+/// True while the title's camera update (`look_pull`) was invoked within 120 ms.
+/// Unlike [`camera_live`], this remains true during radial wheel / positional stick
+/// holds as long as the title continues polling camera look.
+pub fn look_recently_called() -> bool {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    let recent = look_called_recently_at(now_us(), last);
+    static LAST_LOGGED: AtomicU8 = AtomicU8::new(2);
+    if crate::vehicle::playing() {
+        let code = u8::from(recent);
+        if LAST_LOGGED.swap(code, Ordering::Relaxed) != code {
+            tracing::info!(
+                look_recent = recent,
+                "mousehook: look_pull cadence changed"
+            );
+        }
+    } else {
+        LAST_LOGGED.store(2, Ordering::Relaxed);
+    }
+    recent
+}
+
 /// How strongly the even hand-out's clock is pulled to where it should be, per ask.
 const EVEN_PULL: f64 = 0.125;
 /// How fast the even hand-out's delay shrinks again, in ask intervals per ask.
@@ -473,6 +503,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         clear_motion();
         return;
     }
@@ -1015,8 +1046,11 @@ mod tests {
         assert_eq!(*super::BLEND_LATCH.lock().unwrap(), (0, 0, 0.0, 0.0));
     }
 
+    static BASE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn radial_wheel_hud_query_base_is_independent_of_direct_hook() {
+        let _guard = BASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_base = super::BASE.swap(0, std::sync::atomic::Ordering::AcqRel);
         let prev_img = super::IMAGE_BASE.swap(0x14000_0000, std::sync::atomic::Ordering::AcqRel);
         assert_eq!(super::hud_query_base(), 0x14000_0000);
@@ -1024,5 +1058,26 @@ mod tests {
         assert!(!super::camera_live(), "direct camera must remain inactive when BASE == 0");
         super::IMAGE_BASE.store(prev_img, std::sync::atomic::Ordering::Release);
         super::BASE.store(prev_base, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn look_recently_called_tracks_recency_without_camera_live() {
+        use std::sync::atomic::Ordering;
+        let _guard = BASE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = super::BASE.swap(0, Ordering::AcqRel);
+        let prev_last = super::LAST_LOOK_US.swap(0, Ordering::AcqRel);
+
+        assert!(!super::look_recently_called());
+        super::BASE.store(0x14000_1000, Ordering::Release);
+        super::LAST_LOOK_US.store(super::now_us(), Ordering::Release);
+        assert!(super::look_recently_called());
+
+        assert!(!super::look_called_recently_at(500_000, 0));
+        assert!(super::look_called_recently_at(500_000, 450_000));
+        assert!(!super::look_called_recently_at(500_000, 500_000 - super::LOOK_RECENT_US));
+        assert!(!super::look_called_recently_at(500_000, 300_000));
+
+        super::LAST_LOOK_US.store(prev_last, Ordering::Release);
+        super::BASE.store(prev_base, Ordering::Release);
     }
 }

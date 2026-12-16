@@ -40,6 +40,8 @@ pub(super) struct Place {
     keys_at: Option<usize>,
     /// The keys tab's layout shown, an index into [`SCHEMES`] (not saved).
     keys_scheme: usize,
+    /// Interactive Key Bindings state (`List` / `Keyboard` / `Pad`, hover, conflict).
+    pub(super) kb: super::keybinds::KeybindsState,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -67,6 +69,12 @@ pub(super) enum Item {
     SmoothSteering,
     /// Pilot-seat mouse flying (pitch/roll with mouse; takes effect at once).
     FlightMouse,
+    /// Active PC controls preset (`Classic PC` / `Modern PC` / `Custom`).
+    Profile,
+    /// On-foot unarmed Left Mouse Button sends melee (`X`).
+    LmbMelee,
+    /// Restores all PC keys & mouse options to defaults (asks confirmation).
+    RestoreKeys,
     /// The keys tab's pad layout: Default, Classic or Left-handed.
     Scheme,
     /// The keys tab's preview of one of [`CONTEXTS`].
@@ -74,10 +82,10 @@ pub(super) enum Item {
 }
 
 /// The keys tab's pad layouts.
-const SCHEMES: [&str; 3] = ["look.keys.scheme.default", "look.keys.scheme.classic", "look.keys.scheme.left"];
+pub(super) const SCHEMES: [&str; 3] = ["look.keys.scheme.default", "look.keys.scheme.classic", "look.keys.scheme.left"];
 
 /// The keys tab's previews.
-const CONTEXTS: [&str; 8] = [
+pub(super) const CONTEXTS: [&str; 8] = [
     "look.keys.ctx.foot",
     "look.keys.ctx.aim",
     "look.keys.ctx.melee",
@@ -89,7 +97,7 @@ const CONTEXTS: [&str; 8] = [
 ];
 
 /// The pad's slots, left column then right: mark, `controls.ini` key, place and size in [`PAD_PATH`].
-const SLOTS: [(&str, &str, (f32, f32), (f32, f32)); 18] = [
+pub(super) const SLOTS: [(&str, &str, (f32, f32), (f32, f32)); 18] = [
     ("⧉", "view", (249.0, 212.0), (16.0, 0.0)),
     ("L1", "weapon_wheel", (125.0, 84.0), (90.0, 12.0)),
     ("L2", "aim_key", (118.0, 54.0), (60.0, 24.0)),
@@ -112,7 +120,7 @@ const SLOTS: [(&str, &str, (f32, f32), (f32, f32)); 18] = [
 
 /// What each slot does in each preview, in the Default layout ("": nothing).
 #[rustfmt::skip]
-const ACTIONS: [[&str; 18]; 8] = [
+pub(super) const ACTIONS: [[&str; 18]; 8] = [
     [
         "map", "holster", "aim_interact", "phone", "radio", "objective", "detonate", "sprint", "move",
         "pause", "cover", "shoot", "interact", "melee", "crouch", "jump_climb", "look_behind", "look",
@@ -149,7 +157,7 @@ const ACTIONS: [[&str; 18]; 8] = [
 
 /// The Classic layout's changes to the Default one: preview, slot, action.
 #[rustfmt::skip]
-const CLASSIC: [(usize, usize, &str); 23] = [
+pub(super) const CLASSIC: [(usize, usize, &str); 23] = [
     (0, 7, "crouch"), (0, 13, "jump_climb"), (0, 14, "melee"), (0, 15, "sprint"), (1, 7, "crouch"),
     (1, 13, "jump_climb"), (1, 14, "melee"), (1, 15, "sprint"), (2, 13, "block"), (2, 14, "punch"),
     (2, 15, ""), (3, 13, "lights"), (3, 14, "melee"), (5, 2, "rear_brake"), (5, 11, "front_brake"),
@@ -157,7 +165,7 @@ const CLASSIC: [(usize, usize, &str); 23] = [
     (6, 14, "melee"), (6, 15, "swim_fast"), (6, 12, ""),
 ];
 
-fn action(scheme: usize, ctx: usize, slot: usize) -> &'static str {
+pub(super) fn action(scheme: usize, ctx: usize, slot: usize) -> &'static str {
     let slot = match (scheme, slot) {
         (2, 1 | 2 | 7 | 8) => slot + 9,
         (2, 10 | 11 | 16 | 17) => slot - 9,
@@ -167,12 +175,12 @@ fn action(scheme: usize, ctx: usize, slot: usize) -> &'static str {
     classic.map_or(ACTIONS[ctx][slot], |c| c.2)
 }
 
-fn boxed(mark: &str) -> bool {
+pub(super) fn boxed(mark: &str) -> bool {
     matches!(mark, "L1" | "L2" | "R1" | "R2")
 }
 
 /// The `controls.ini` keys that work `slot` in preview `ctx`: at the wheel and in the pilot's seat some differ.
-fn slot_controls(ctx: usize, slot: usize, driving: bool, flying: bool) -> Vec<&'static str> {
+pub(super) fn slot_controls(ctx: usize, slot: usize, driving: bool, flying: bool) -> Vec<&'static str> {
     let bound = |key| mouse::format_binding(key) != "(unbound)";
     let one = match (ctx, slot) {
         (3 | 5, 2) if driving => "move_down",
@@ -198,31 +206,15 @@ fn slot_controls(ctx: usize, slot: usize, driving: bool, flying: bool) -> Vec<&'
     vec![one]
 }
 
-fn controls_now(ctx: usize, slot: usize) -> Vec<&'static str> {
+pub(super) fn controls_now(ctx: usize, slot: usize) -> Vec<&'static str> {
     slot_controls(ctx, slot, mouse::keyboard_driving_wanted(), mouse::flight_keys_wanted())
-}
-
-fn slot_key(ctx: usize, slot: usize) -> String {
-    match controls_now(ctx, slot)[..] {
-        [] => t("look.section.mouse").to_uppercase(),
-        [key] => match mouse::format_binding(key).to_uppercase() {
-            none if none == "(UNBOUND)" => "—".into(),
-            lean if matches!(ctx, 3 | 5) && mouse::keyboard_driving_wanted() && matches!(&*lean, "SHIFT" | "CTRL") => "—".into(),
-            text => text,
-        },
-        ref keys => {
-            let first = |k: &&str| mouse::format_binding(k).split(',').next().unwrap_or_default().to_uppercase();
-            let arrow = |k: String| match &*k { "UP" => "↑".into(), "LEFT" => "←".into(), "DOWN" => "↓".into(), "RIGHT" => "→".into(), _ => k };
-            keys.iter().map(first).map(arrow).collect::<Vec<_>>().join(" ")
-        }
-    }
 }
 
 fn scheme(s: &State) -> usize {
     s.menu.look.keys_scheme
 }
 
-fn action_words(id: &str) -> String {
+pub(super) fn action_words(id: &str) -> String {
     if id.is_empty() { String::new() } else { t(&format!("look.keys.act.{id}")).to_uppercase() }
 }
 
@@ -396,9 +388,13 @@ fn tabs_for_vendor(s: &State, vendor: larp_gpu::HostVendor) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
-    let previews = (0..CONTEXTS.len()).map(Item::Context).collect();
+    let mut previews: Vec<Item> = (0..CONTEXTS.len()).map(Item::Context).collect();
+    previews.push(Item::RestoreKeys);
     let keys_tab = vec![
-        Section { title: "look.section.keys_scheme", items: vec![Item::Scheme] },
+        Section {
+            title: "look.section.keys_scheme",
+            items: vec![Item::Profile, Item::LmbMelee, Item::Scheme],
+        },
         Section { title: "look.section.keys_preview", items: previews },
     ];
     tabs.insert(2, Tab { name: "look.tab.keys", sections: keys_tab });
@@ -432,7 +428,7 @@ fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
 
-fn t(key: &str) -> &str {
+pub(super) fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
@@ -458,6 +454,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         Item::SmoothSteering => Some((2, usize::from(mouse::smooth_steering_wanted()))),
         Item::FlightMouse => Some((2, usize::from(mouse::flight_mouse_wanted()))),
+        Item::Profile => Some((2, usize::from(mouse::profile() == mouse::Profile::Modern))),
+        Item::LmbMelee => Some((2, usize::from(mouse::lmb_melee_wanted()))),
         _ => None,
     }
 }
@@ -499,7 +497,551 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::SmoothSteering => menu::set_smooth_steering(s, to != 0),
         Item::FlightMouse => menu::set_flight_mouse(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Scheme | Item::Context(_) => {}
+        Item::Profile => {
+            let target = if to == 1 { mouse::Profile::Modern } else { mouse::Profile::Classic };
+            if let Err(e) = mouse::set_profile(target) {
+                s.menu.note = Some(e);
+            }
+        }
+        Item::LmbMelee => {
+            if let Err(e) = mouse::set_lmb_melee(to != 0) {
+                s.menu.note = Some(e);
+            }
+        }
+        Item::Restart | Item::Export | Item::Import | Item::RestoreKeys | Item::Scheme | Item::Context(_) => {}
+    }
+}
+
+fn active_keys_context(s: &State) -> usize {
+    let tabs = tabs(s);
+    if tabs.is_empty() {
+        return 0;
+    }
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    match list.get(at) {
+        Some(&Item::Context(c)) => c,
+        _ => 0,
+    }
+}
+
+fn current_key_rows(s: &State, ctx: usize) -> Vec<super::keybinds::BindRow> {
+    super::keybinds::build_rows(
+        scheme(s),
+        ctx,
+        mouse::keyboard_driving_wanted() || matches!(ctx, 3 | 5),
+        mouse::flight_keys_wanted() || ctx == 4,
+        s.menu.look.kb.ps_glyphs,
+    )
+}
+
+fn resolve_conflict(s: &mut State, choice: usize) {
+    let Some(prompt) = s.menu.look.kb.conflict.take() else {
+        return;
+    };
+    let res: Result<String, String> = match choice {
+        0 => {
+            if let Some(&(other_key, other_slot, _)) = prompt.conflicts.first() {
+                mouse::swap_control_slot(prompt.control_key, prompt.slot, other_key, other_slot)
+                    .map(|path| format!(
+                        "Swapped {} with {} (saved to {}).",
+                        prompt.control_label,
+                        mouse::vk_name(prompt.vk),
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+            } else {
+                Ok("Nothing to swap.".to_owned())
+            }
+        }
+        1 => {
+            let clear: Vec<(&str, mouse::BindSlot)> = prompt
+                .conflicts
+                .iter()
+                .map(|&(k, sl, _)| (k, sl))
+                .collect();
+            mouse::replace_control_slot(prompt.control_key, prompt.slot, prompt.vk, &clear).map(
+                |(name, path)| {
+                    format!(
+                        "Bound {} -> {name} and cleared previous holder(s) (saved to {}).",
+                        prompt.control_label,
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                },
+            )
+        }
+        2 => mouse::set_control_slot(prompt.control_key, prompt.slot, Some(prompt.vk)).map(
+            |(name, path)| {
+                format!(
+                    "Bound {} -> {} (kept shared; saved to {}).",
+                    prompt.control_label,
+                    name.unwrap_or_default(),
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )
+            },
+        ),
+        _ => Ok("Rebind cancelled.".to_owned()),
+    };
+    if choice < 3 {
+        s.menu.look.kb.selected_vk = Some(prompt.vk);
+    }
+    s.menu.note = Some(match res {
+        Ok(msg) => msg,
+        Err(e) => format!("Could not update controls.ini ({e})."),
+    });
+}
+
+pub(super) fn finish_slot_rebind(
+    s: &mut State,
+    control_idx: usize,
+    slot: mouse::BindSlot,
+    scope: mouse::BindScope,
+    label: String,
+    vk: u8,
+) {
+    let Some(meta) = mouse::CONTROLS.get(control_idx) else {
+        return;
+    };
+    if vk == 0x2E {
+        match mouse::set_control_slot(meta.key, slot, None) {
+            Ok((_, path)) => {
+                s.menu.note = Some(format!(
+                    "Cleared {} (saved to {}).",
+                    label,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Err(e) => s.menu.note = Some(format!("Clear failed ({e}).")),
+        }
+        return;
+    }
+    let conflicts = mouse::find_conflicts(meta.key, scope, vk);
+    if !conflicts.is_empty() {
+        let labeled: Vec<(&'static str, mouse::BindSlot, String)> = conflicts
+            .into_iter()
+            .map(|(ck, cslot)| {
+                let clbl = mouse::CONTROLS
+                    .iter()
+                    .find(|m| m.key == ck)
+                    .map_or(ck, |m| m.label)
+                    .to_owned();
+                (ck, cslot, clbl)
+            })
+            .collect();
+        s.menu.look.kb.conflict = Some(super::keybinds::ConflictPrompt {
+            control_key: meta.key,
+            control_label: label,
+            slot,
+            vk,
+            conflicts: labeled,
+            selected: 0,
+        });
+        return;
+    }
+    match mouse::set_control_slot(meta.key, slot, Some(vk)) {
+        Ok((name, path)) => {
+            s.menu.look.kb.selected_vk = Some(vk);
+            s.menu.note = Some(format!(
+                "Bound {} -> {} (saved to {}).",
+                label,
+                name.unwrap_or_default(),
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        Err(e) => s.menu.note = Some(format!("Could not save controls.ini ({e}).")),
+    }
+}
+
+pub(super) fn on_close(s: &mut State) {
+    s.menu.look.kb.conflict = None;
+    s.menu.look.kb.hover = None;
+    s.menu.look.kb.live_vk = None;
+    s.menu.look.kb.focused_row = None;
+    super::keybinds::clear_hit_map();
+}
+
+pub(super) fn handle_extra_keys(s: &mut State, raw_vks: &[u8], _held: u32, _pressed: u32) -> bool {
+    let tabs = tabs(s);
+    if tabs.is_empty() {
+        return false;
+    }
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    if tabs[tab].name != "look.tab.keys"
+        || s.menu.look.ask_reset
+        || s.menu.look.choosing.is_some()
+        || s.menu.look.kb.conflict.is_some()
+        || menu::asking(s).is_some()
+    {
+        return false;
+    }
+    let next_live = raw_vks
+        .iter()
+        .copied()
+        .find(|&vk| vk != 0x79)
+        .map(mouse::normalize_key_vk);
+    let prev_live = s.menu.look.kb.live_vk;
+    s.menu.look.kb.live_vk = next_live;
+    let mut changed = next_live != prev_live;
+    let fresh = next_live.filter(|&vk| Some(vk) != prev_live);
+
+    if let Some(vk) = fresh {
+        let ctx = active_keys_context(s);
+        let key_rows = current_key_rows(s, ctx);
+        let row_idx = s.menu.look.kb.focused_row.unwrap_or(0).min(key_rows.len().saturating_sub(1));
+        if vk == 0x2E && let Some(row) = key_rows.get(row_idx) {
+            let _ = mouse::set_control_slot(row.control_key, s.menu.look.kb.focused_slot, None);
+            changed = true;
+        } else if vk == b'T'
+            && s.menu.look.kb.mode == super::keybinds::ViewMode::List
+            && s.menu.look.kb.focused_row.is_some()
+            && let Some(row) = key_rows.get(row_idx)
+            && row.toggleable
+        {
+            let _ = mouse::set_toggle_enabled(row.control_key, !row.toggle_on);
+            changed = true;
+        } else if matches!(vk, 0xDB | 0xDD)
+            && let Some(row) = key_rows.get(row_idx)
+            && row.analog_pct.is_some()
+        {
+            let step = if vk == 0xDB { -1 } else { 1 };
+            let _ = mouse::step_analog_pct(row.control_key, step);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(super) fn handle_pointer_move(s: &mut State, x: i32, y: i32, cw: u32, ch: u32) -> bool {
+    let next = super::keybinds::hit_test(x, y, cw, ch);
+    let interactive = matches!(
+        next,
+        Some(t) if !matches!(t, super::keybinds::HitTarget::ModalBackdrop)
+    );
+    super::menu::set_menu_hover_interactive(interactive);
+    if next != s.menu.look.kb.hover {
+        s.menu.look.kb.hover = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn unbind_vk_in_ctx(s: &mut State, ctx: usize, vk: u8) -> bool {
+    let norm = mouse::normalize_key_vk(vk);
+    let rows = current_key_rows(s, ctx);
+    let mut cleared = false;
+    for r in rows {
+        if r.pair[1] == Some(norm) {
+            let _ = mouse::set_control_slot(r.control_key, mouse::BindSlot::Secondary, None);
+            cleared = true;
+        }
+        if r.pair[0] == Some(norm) {
+            let _ = mouse::set_control_slot(r.control_key, mouse::BindSlot::Primary, None);
+            cleared = true;
+        }
+    }
+    if cleared {
+        s.menu.note = Some(format!("Unbound {} from {}.", mouse::vk_name(vk), t(CONTEXTS[ctx])));
+    }
+    cleared
+}
+
+pub(super) fn handle_pointer_button(
+    s: &mut State,
+    right: bool,
+    x: i32,
+    y: i32,
+    cw: u32,
+    ch: u32,
+) -> (bool, bool) {
+    use super::keybinds::{HitTarget, LIST_VISIBLE, ViewMode, hit_test};
+    s.menu.look.pad = false;
+    super::menu::set_menu_from_pad(false);
+    let Some(target) = hit_test(x, y, cw, ch) else {
+        return (false, false);
+    };
+
+    // Modals take priority when open.
+    if menu::asking(s).is_some() {
+        if target == HitTarget::RebindCancel {
+            menu::cancel_rebind(s);
+            return (true, true);
+        }
+        return (true, false);
+    }
+    if s.menu.look.kb.conflict.is_some() {
+        match target {
+            HitTarget::ConflictChoice(i) => resolve_conflict(s, i),
+            HitTarget::ModalBackdrop => resolve_conflict(s, 3),
+            _ => return (true, false),
+        }
+        return (true, true);
+    }
+    if s.menu.look.ask_reset {
+        match target {
+            HitTarget::ResetYes => act_on(s, CONFIRM),
+            HitTarget::ResetNo | HitTarget::ModalBackdrop => act_on(s, BACK),
+            _ => return (true, false),
+        }
+        return (true, true);
+    }
+
+    let tabs = tabs(s);
+    let n = tabs.len().max(1);
+    s.menu.look.row.resize(n, 0);
+    let tab = s.menu.look.tab.min(n - 1);
+    let list = rows(&tabs[tab]);
+    let ctx = active_keys_context(s);
+
+    match target {
+        HitTarget::Tab(t_idx) if t_idx < n => {
+            s.menu.look.tab = t_idx;
+            s.menu.look.choosing = None;
+            s.menu.look.keys_at = None;
+            s.menu.look.kb.focused_row = None;
+            s.menu.look.kb.scroll = 0;
+        }
+        HitTarget::PrevTab => {
+            act_on(s, PREV_PAGE);
+        }
+        HitTarget::NextTab => {
+            act_on(s, NEXT_PAGE);
+        }
+        HitTarget::LeftRow(row_i) if row_i < list.len() => {
+            let was_selected = s.menu.look.row[tab] == row_i;
+            s.menu.look.row[tab] = row_i;
+            s.menu.look.choosing = None;
+            s.menu.look.keys_at = None;
+            s.menu.look.kb.focused_row = None;
+            s.menu.look.kb.scroll = 0;
+            if let Some(item) = list.get(row_i).copied() {
+                match item {
+                    Item::RestoreKeys => s.menu.look.ask_reset = true,
+                    Item::Context(_) => {}
+                    Item::Profile | Item::LmbMelee | Item::Scheme | Item::Style | Item::KeyboardDriving | Item::SmoothSteering | Item::FlightMouse => {
+                        act_on(s, if right { LEFT } else { RIGHT });
+                    }
+                    Item::Opt(o) => {
+                        let is_switch = s.opts[o].def.choices.len() == 2
+                            && s.opts[o].def.choices.iter().all(|c| matches!(c.text, "off" | "on"));
+                        if is_switch || was_selected {
+                            act_on(s, if right { LEFT } else { RIGHT });
+                        }
+                    }
+                    Item::Export | Item::Import | Item::Restart | Item::Text | Item::Heap | Item::Start(_) | Item::See | Item::Console => {
+                        act_on(s, if right { LEFT } else { CONFIRM });
+                    }
+                }
+            }
+        }
+        HitTarget::OptionPick(opt_i) => {
+            let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+            if let Some(item) = list.get(at).copied() {
+                s.menu.look.choosing = None;
+                set_to(s, item, opt_i);
+            }
+        }
+        HitTarget::Mode(m) => {
+            s.menu.look.kb.mode = m;
+            s.menu.look.keys_at = if m == ViewMode::Pad {
+                Some(next_slot(scheme(s), ctx, 8, 1))
+            } else {
+                None
+            };
+            if m == ViewMode::List && s.menu.look.kb.focused_row.is_none() {
+                s.menu.look.kb.focused_row = Some(0);
+            } else if m == ViewMode::Keyboard && s.menu.look.kb.selected_vk.is_none() {
+                let rows_now = current_key_rows(s, ctx);
+                s.menu.look.kb.selected_vk = rows_now.iter().find_map(|r| r.pair[0]);
+            }
+        }
+        HitTarget::ToggleGlyphs => {
+            s.menu.look.kb.ps_glyphs = !s.menu.look.kb.ps_glyphs;
+        }
+        HitTarget::ToggleIso => {
+            s.menu.look.kb.iso = !s.menu.look.kb.iso;
+        }
+        HitTarget::ToggleNumpad => {
+            let cur = s.menu.look.kb.numpad_visible(ctx);
+            s.menu.look.kb.numpad = Some(!cur);
+        }
+        HitTarget::ListCell { row, slot } => {
+            let key_rows = current_key_rows(s, ctx);
+            if let Some(r) = key_rows.get(row) {
+                s.menu.look.kb.focused_row = Some(row);
+                s.menu.look.kb.focused_slot = slot;
+                if row < s.menu.look.kb.scroll {
+                    s.menu.look.kb.scroll = row;
+                } else if row >= s.menu.look.kb.scroll + LIST_VISIBLE {
+                    s.menu.look.kb.scroll = row + 1 - LIST_VISIBLE;
+                }
+                if right {
+                    let _ = mouse::set_control_slot(r.control_key, slot, None);
+                } else if let Some(idx) = mouse::CONTROLS.iter().position(|m| m.key == r.control_key) {
+                    menu::start_rebind_slot(s, idx, slot, r.scope, r.action_label.clone());
+                }
+            }
+        }
+        HitTarget::RowToggle(row) => {
+            let key_rows = current_key_rows(s, ctx);
+            if let Some(r) = key_rows.get(row) && r.toggleable {
+                s.menu.look.kb.focused_row = Some(row);
+                let _ = mouse::set_toggle_enabled(r.control_key, !r.toggle_on);
+            }
+        }
+        HitTarget::Keycap(vk) => {
+            if right {
+                unbind_vk_in_ctx(s, ctx, vk);
+            } else {
+                s.menu.look.kb.selected_vk = Some(vk);
+                s.menu.look.kb.live_vk = None;
+            }
+        }
+        HitTarget::PadSlot(slot_i) => {
+            s.menu.look.keys_at = Some(slot_i);
+            if right {
+                act_on(s, RESET);
+            } else {
+                act_on(s, CONFIRM);
+            }
+        }
+        HitTarget::ToggleHoldMode => {
+            let key_rows = current_key_rows(s, ctx);
+            let idx = s.menu.look.kb.focused_row.unwrap_or(0).min(key_rows.len().saturating_sub(1));
+            if let Some(r) = key_rows.get(idx) && r.toggleable {
+                let _ = mouse::set_toggle_enabled(r.control_key, !r.toggle_on);
+            }
+        }
+        HitTarget::AnalogStep(delta) => {
+            let key_rows = current_key_rows(s, ctx);
+            let idx = s.menu.look.kb.focused_row.unwrap_or(0).min(key_rows.len().saturating_sub(1));
+            if let Some(r) = key_rows.get(idx) && r.analog_pct.is_some() {
+                let _ = mouse::step_analog_pct(r.control_key, delta);
+            }
+        }
+        HitTarget::ClearSlot(slot) => {
+            let key_rows = current_key_rows(s, ctx);
+            let idx = s.menu.look.kb.focused_row.unwrap_or(0).min(key_rows.len().saturating_sub(1));
+            if let Some(r) = key_rows.get(idx) {
+                let _ = mouse::set_control_slot(r.control_key, slot, None);
+            }
+        }
+        HitTarget::ResetRow => {
+            let key_rows = current_key_rows(s, ctx);
+            let idx = s.menu.look.kb.focused_row.unwrap_or(0).min(key_rows.len().saturating_sub(1));
+            if let Some(r) = key_rows.get(idx) {
+                if let Err(e) = mouse::reset_control(r.control_key) {
+                    s.menu.note = Some(e);
+                }
+            }
+        }
+        HitTarget::UnbindKey(vk) => {
+            unbind_vk_in_ctx(s, ctx, vk);
+        }
+        HitTarget::AssignKey => {
+            let key_rows = current_key_rows(s, ctx);
+            if s.menu.look.kb.mode == ViewMode::Keyboard {
+                if let Some(vk) = s.menu.look.kb.live_vk.or(s.menu.look.kb.selected_vk) {
+                    let norm = mouse::normalize_key_vk(vk);
+                    if let Some(bound_row) = key_rows.iter().find(|r| r.pair[0] == Some(norm) || r.pair[1] == Some(norm)) {
+                        let bslot = if bound_row.pair[0] == Some(norm) {
+                            mouse::BindSlot::Primary
+                        } else {
+                            mouse::BindSlot::Secondary
+                        };
+                        if let Some(cidx) = mouse::CONTROLS.iter().position(|m| m.key == bound_row.control_key) {
+                            menu::start_rebind_slot(s, cidx, bslot, bound_row.scope, bound_row.action_label.clone());
+                        }
+                    } else if let Some(sel_row) = s.menu.look.kb.focused_row.and_then(|i| key_rows.get(i)) {
+                        if let Some(cidx) = mouse::CONTROLS.iter().position(|m| m.key == sel_row.control_key) {
+                            finish_slot_rebind(
+                                s,
+                                cidx,
+                                s.menu.look.kb.focused_slot,
+                                sel_row.scope,
+                                sel_row.action_label.clone(),
+                                norm,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let idx = s.menu.look.kb.focused_row.unwrap_or(0).min(key_rows.len().saturating_sub(1));
+                if let Some(r) = key_rows.get(idx)
+                    && let Some(cidx) = mouse::CONTROLS.iter().position(|m| m.key == r.control_key)
+                {
+                    menu::start_rebind_slot(s, cidx, s.menu.look.kb.focused_slot, r.scope, r.action_label.clone());
+                }
+            }
+        }
+        _ => return (true, false),
+    }
+    (true, true)
+}
+
+pub(super) fn handle_pointer_wheel(
+    s: &mut State,
+    delta: i16,
+    x: i32,
+    _y: i32,
+    cw: u32,
+    ch: u32,
+) -> (bool, bool) {
+    let tabs = tabs(s);
+    if tabs.is_empty()
+        || delta == 0
+        || menu::asking(s).is_some()
+        || s.menu.look.kb.conflict.is_some()
+        || s.menu.look.ask_reset
+    {
+        return (false, false);
+    }
+    let n = tabs.len();
+    s.menu.look.row.resize(n, 0);
+    let tab = s.menu.look.tab.min(n - 1);
+    let over_right_keys = tabs[tab].name == "look.tab.keys"
+        && s.menu.look.kb.mode == super::keybinds::ViewMode::List
+        && super::keybinds::ref_coords(x, 0, cw, ch).is_none_or(|(rx, _)| rx >= 550.0);
+    if over_right_keys {
+        let ctx = active_keys_context(s);
+        let rows = current_key_rows(s, ctx);
+        let max_scroll = rows.len().saturating_sub(super::keybinds::LIST_VISIBLE);
+        let step = ((i32::from(delta).abs() / 120).max(1) * 2) as usize;
+        let next = if delta > 0 {
+            s.menu.look.kb.scroll.saturating_sub(step)
+        } else {
+            (s.menu.look.kb.scroll + step).min(max_scroll)
+        };
+        return if next != s.menu.look.kb.scroll {
+            s.menu.look.kb.scroll = next;
+            (true, true)
+        } else {
+            (true, false)
+        };
+    }
+    if s.menu.look.choosing.is_some() {
+        act_on(s, if delta > 0 { UP } else { DOWN });
+        return (true, true);
+    }
+    let list = rows(&tabs[tab]);
+    if list.is_empty() {
+        return (false, false);
+    }
+    let cur = s.menu.look.row[tab].min(list.len() - 1);
+    let next = if delta > 0 {
+        cur.saturating_sub(1)
+    } else {
+        (cur + 1).min(list.len() - 1)
+    };
+    if next != cur {
+        s.menu.look.row[tab] = next;
+        s.menu.look.choosing = None;
+        s.menu.look.keys_at = None;
+        s.menu.look.kb.focused_row = None;
+        s.menu.look.kb.scroll = 0;
+        (true, true)
+    } else {
+        (true, false)
     }
 }
 
@@ -514,6 +1056,24 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
+    // Conflict resolution modal takes priority when open.
+    if s.menu.look.kb.conflict.is_some() {
+        let cur = s.menu.look.kb.conflict.as_ref().map_or(0, |c| c.selected);
+        if act & (LEFT | UP) != 0 {
+            if let Some(ref mut c) = s.menu.look.kb.conflict {
+                c.selected = (cur + 3) % 4;
+            }
+        } else if act & (RIGHT | DOWN) != 0 {
+            if let Some(ref mut c) = s.menu.look.kb.conflict {
+                c.selected = (cur + 1) % 4;
+            }
+        } else if act & CONFIRM != 0 {
+            resolve_conflict(s, cur);
+        } else if act & BACK != 0 {
+            resolve_conflict(s, 3);
+        }
+        return;
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -526,6 +1086,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             if list.contains(&Item::Scheme) {
                 s.menu.look.keys_scheme = 0;
+                s.menu.look.kb.conflict = None;
                 s.menu.note = mouse::reset_defaults().err();
             }
             s.menu.look.ask_reset = false;
@@ -577,15 +1138,73 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
+    if tabs[tab].name == "look.tab.keys"
+        && s.menu.look.kb.mode == super::keybinds::ViewMode::List
+        && let Some(row_i) = s.menu.look.kb.focused_row
+        && act & (PREV_PAGE | NEXT_PAGE) == 0
+    {
+        let ctx = match list.get(at) {
+            Some(&Item::Context(c)) => c,
+            _ => 0,
+        };
+        let key_rows = current_key_rows(s, ctx);
+        if key_rows.is_empty() {
+            s.menu.look.kb.focused_row = None;
+            return;
+        }
+        let row_i = row_i.min(key_rows.len() - 1);
+        if act & UP != 0 {
+            let next = (row_i + key_rows.len() - 1) % key_rows.len();
+            s.menu.look.kb.focused_row = Some(next);
+            if next < s.menu.look.kb.scroll {
+                s.menu.look.kb.scroll = next;
+            } else if next >= s.menu.look.kb.scroll + super::keybinds::LIST_VISIBLE {
+                s.menu.look.kb.scroll = next + 1 - super::keybinds::LIST_VISIBLE;
+            }
+        } else if act & DOWN != 0 {
+            let next = (row_i + 1) % key_rows.len();
+            s.menu.look.kb.focused_row = Some(next);
+            if next < s.menu.look.kb.scroll {
+                s.menu.look.kb.scroll = next;
+            } else if next >= s.menu.look.kb.scroll + super::keybinds::LIST_VISIBLE {
+                s.menu.look.kb.scroll = next + 1 - super::keybinds::LIST_VISIBLE;
+            }
+        } else if act & (LEFT | RIGHT) != 0 {
+            s.menu.look.kb.focused_slot = match s.menu.look.kb.focused_slot {
+                mouse::BindSlot::Primary => mouse::BindSlot::Secondary,
+                mouse::BindSlot::Secondary => mouse::BindSlot::Primary,
+            };
+        } else if act & CONFIRM != 0 {
+            let r = &key_rows[row_i];
+            if let Some(cidx) = mouse::CONTROLS.iter().position(|m| m.key == r.control_key) {
+                menu::start_rebind_slot(s, cidx, s.menu.look.kb.focused_slot, r.scope, r.action_label.clone());
+            }
+        } else if act & RESET != 0 {
+            s.menu.note = mouse::reset_control(key_rows[row_i].control_key).err();
+        } else if act & RESET_ALL != 0 {
+            s.menu.look.ask_reset = true;
+        } else if act & BACK != 0 {
+            s.menu.look.kb.focused_row = None;
+        }
+        return;
+    }
     s.menu.look.keys_at = None;
     if act & UP != 0 {
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        s.menu.look.kb.focused_row = None;
+        s.menu.look.kb.scroll = 0;
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
+        s.menu.look.kb.focused_row = None;
+        s.menu.look.kb.scroll = 0;
     } else if act & PREV_PAGE != 0 {
         s.menu.look.tab = (tab + n - 1) % n;
+        s.menu.look.kb.focused_row = None;
+        s.menu.look.kb.scroll = 0;
     } else if act & NEXT_PAGE != 0 {
         s.menu.look.tab = (tab + 1) % n;
+        s.menu.look.kb.focused_row = None;
+        s.menu.look.kb.scroll = 0;
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
@@ -598,7 +1217,35 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         match list.get(at) {
             Some(&Item::Context(ctx)) => {
                 if act & CONFIRM != 0 {
-                    s.menu.look.keys_at = Some(next_slot(scheme(s), ctx, 8, 1));
+                    if s.menu.look.kb.mode == super::keybinds::ViewMode::Pad {
+                        s.menu.look.keys_at = Some(next_slot(scheme(s), ctx, 8, 1));
+                    } else {
+                        s.menu.look.kb.focused_row = Some(0);
+                        s.menu.look.kb.scroll = 0;
+                    }
+                }
+            }
+            Some(Item::RestoreKeys) => {
+                if act & CONFIRM != 0 {
+                    s.menu.look.ask_reset = true;
+                }
+            }
+            Some(Item::Profile) => {
+                let now = mouse::profile();
+                let to = if act & RESET != 0 || now == mouse::Profile::Modern {
+                    mouse::Profile::Classic
+                } else {
+                    mouse::Profile::Modern
+                };
+                if let Err(e) = mouse::set_profile(to) {
+                    s.menu.note = Some(e);
+                }
+            }
+            Some(Item::LmbMelee) => {
+                let now = mouse::lmb_melee_wanted();
+                let to = if act & RESET != 0 { true } else { !now };
+                if to != now && let Err(e) = mouse::set_lmb_melee(to) {
+                    s.menu.note = Some(e);
                 }
             }
             Some(Item::Scheme) => {
@@ -726,7 +1373,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 
 /// A row's control at the right of the list.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Control {
+pub(super) enum Control {
     /// Off or on, as a switch.
     Switch(bool),
     /// A stepped numeric value shown as a coral-pink horizontal slider (`0.0..=1.0`).
@@ -825,14 +1472,14 @@ fn is_slider_key(key: &str) -> bool {
 
 /// A line of the list as it is laid out.
 #[derive(Clone)]
-enum Line {
+pub(super) enum Line {
     Heading(String),
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
 /// A note inside the right-hand inspector callout box.
 #[derive(Clone, Debug)]
-enum NoteKind {
+pub(super) enum NoteKind {
     /// Immediate / live-applied effect (calm green).
     Live,
     /// Restart-required, environment-locked, or advisory notice (warm gold).
@@ -844,56 +1491,59 @@ enum NoteKind {
 /// What the picture shows, read from the state under its lock, so that the
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
-struct View {
-    chinese: bool,
-    brand: String,
-    title: String,
-    build_tag: String,
-    tabs: Vec<String>,
-    tab: usize,
-    lines: Vec<Line>,
-    picked: usize,
-    help_title: String,
-    help_text: String,
-    options: Vec<(String, bool)>,
+pub(super) struct View {
+    pub(super) chinese: bool,
+    pub(super) brand: String,
+    pub(super) title: String,
+    pub(super) build_tag: String,
+    pub(super) tabs: Vec<String>,
+    pub(super) tab: usize,
+    pub(super) lines: Vec<Line>,
+    pub(super) picked: usize,
+    pub(super) help_title: String,
+    pub(super) help_text: String,
+    pub(super) options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
     /// The keys tab's pad, drawn in place of the help inspector.
-    keys: Option<Keys>,
-    notes: Vec<(NoteKind, String)>,
-    foot_note: Option<String>,
-    pad: bool,
-    ask_reset: bool,
+    pub(super) keys: Option<Keys>,
+    /// The interactive Key Bindings panel (`List` / `Keyboard` / `Pad`).
+    pub(super) keybinds: Option<super::keybinds::PanelView>,
+    pub(super) notes: Vec<(NoteKind, String)>,
+    pub(super) foot_note: Option<String>,
+    pub(super) pad: bool,
+    pub(super) ask_reset: bool,
     /// The window waiting for a key: its title, what for, and how to leave.
-    ask_key: Option<[String; 3]>,
-    see: u8,
+    pub(super) ask_key: Option<[String; 3]>,
+    pub(super) see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
-    text: f32,
+    pub(super) text: f32,
     /// True when the active tab holds experimental engine-level settings.
-    experimental: bool,
-    words: Words,
+    pub(super) experimental: bool,
+    pub(super) hover: Option<super::keybinds::HitTarget>,
+    pub(super) words: Words,
 }
 
 /// The keys tab's pad: the preview's name, each slot's action and key, the slot picked.
 #[derive(Clone)]
-struct Keys {
-    title: String,
-    slots: Vec<(String, String)>,
-    at: Option<usize>,
+pub(super) struct Keys {
+    pub(super) title: String,
+    pub(super) slots: Vec<(String, String)>,
+    pub(super) at: Option<usize>,
 }
 
 /// The look's own words in the language shown.
 #[derive(Clone)]
-struct Words {
-    options: String,
-    buttons: [(String, char); 5],
-    reset_title: String,
-    reset_text: String,
-    yes: String,
-    no: String,
+pub(super) struct Words {
+    pub(super) options: String,
+    pub(super) buttons: [(String, char); 5],
+    pub(super) reset_title: String,
+    pub(super) reset_text: String,
+    pub(super) yes: String,
+    pub(super) no: String,
 }
 
-fn upper(text: &str, chinese: bool) -> String {
+pub(super) fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
@@ -947,6 +1597,41 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::Profile => {
+                    let cur = mouse::profile();
+                    let label = match cur {
+                        mouse::Profile::Classic => "Classic PC",
+                        mouse::Profile::Modern => "Modern PC",
+                        mouse::Profile::Custom => "Custom",
+                    };
+                    Line::Row {
+                        label: t("look.keys.profile").to_owned(),
+                        value: label.to_owned(),
+                        values: vec!["Classic PC".to_owned(), "Modern PC".to_owned()],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::LmbMelee => {
+                    let on = mouse::lmb_melee_wanted();
+                    Line::Row {
+                        label: t("look.keys.lmb_melee").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::RestoreKeys => Line::Row {
+                    label: t("look.keys.restore_all").to_owned(),
+                    value: String::new(),
+                    values: Vec::new(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Scheme => {
                     let values: Vec<String> = SCHEMES.iter().map(|&n| t(n).to_owned()).collect();
                     Line::Row {
@@ -1152,7 +1837,9 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
-        Some(Item::Scheme | Item::Context(_)) => (String::new(), String::new(), Vec::new(), Vec::new()),
+        Some(Item::Profile | Item::LmbMelee | Item::RestoreKeys | Item::Scheme | Item::Context(_)) => {
+            (String::new(), String::new(), Vec::new(), Vec::new())
+        }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -1372,39 +2059,52 @@ fn view(s: &State) -> View {
         help_text,
         options,
         choosing: s.menu.look.choosing,
-        keys: (tabs[tab].name == "look.tab.keys").then(|| {
-            let (sc, ctx) = (
+        keys: None,
+        keybinds: (tabs[tab].name == "look.tab.keys").then(|| {
+            let ctx = match list.get(at) {
+                Some(&Item::Context(c)) => c,
+                _ => 0,
+            };
+            let driving = mouse::keyboard_driving_wanted();
+            let flying = mouse::flight_keys_wanted();
+            super::keybinds::build_panel_view(
+                &s.menu.look.kb,
                 scheme(s),
-                match list.get(at) {
-                    Some(&Item::Context(c)) => c,
-                    _ => 0,
-                },
-            );
-            Keys {
-                title: upper(t(CONTEXTS[ctx]), chinese),
-                slots: (0..18).map(|i| (action_words(action(sc, ctx, i)), slot_key(ctx, i))).collect(),
-                at: s.menu.look.keys_at,
-            }
+                ctx,
+                s.menu.look.keys_at,
+                chinese,
+                &mouse::control_binds,
+                &mouse::toggle_enabled,
+                &mouse::analog_pct,
+                mouse::truekeys_detected().map(ToOwned::to_owned),
+                driving,
+                flying,
+            )
         }),
         notes,
         foot_note,
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
         ask_key: menu::asking(s).map(|(c, step, of)| {
-            let arrow = match mouse::CONTROLS[c].key.rsplit('_').next() {
-                Some("up") => "↑",
-                Some("left") => "←",
-                Some("down") => "↓",
-                _ => "→",
+            let what = if let Some(lbl) = menu::asking_label(s) {
+                lbl
+            } else {
+                let arrow = match mouse::CONTROLS[c].key.rsplit('_').next() {
+                    Some("up") => "↑",
+                    Some("left") => "←",
+                    Some("down") => "↓",
+                    _ => "→",
+                };
+                let ctx = if let Some(&Item::Context(c)) = list.get(at) { c } else { 0 };
+                let name = s.menu.look.keys_at.map_or(String::new(), |k| action_words(action(scheme(s), ctx, k)));
+                if of > 1 { format!("{arrow}   [{step}/{of}]") } else { name }
             };
-            let ctx = if let Some(&Item::Context(c)) = list.get(at) { c } else { 0 };
-            let name = s.menu.look.keys_at.map_or(String::new(), |k| action_words(action(scheme(s), ctx, k)));
-            let what = if of > 1 { format!("{arrow}   [{step}/{of}]") } else { name };
             [upper(t("look.keys.press"), chinese), what, upper(t("look.keys.cancel"), chinese)]
         }),
         see: menu::see(s),
         text: text_size(s).2,
         experimental,
+        hover: s.menu.look.kb.hover,
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -1568,53 +2268,53 @@ pub(super) fn show(s: &State) -> bool {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+pub(super) type Rgb = (u8, u8, u8);
 
 // Hurricane Studio Obsidian-Plum palette (unified with Hurricane.exe & F9 Telemetry HUD).
-const BG_TL: Rgb = (0x1B, 0x0C, 0x26);
-const BG_BL: Rgb = (0x10, 0x07, 0x17);
-const BG_TR: Rgb = (0x2D, 0x14, 0x3C);
-const BG_BR: Rgb = (0x1C, 0x0C, 0x28);
+pub(super) const BG_TL: Rgb = (0x1B, 0x0C, 0x26);
+pub(super) const BG_BL: Rgb = (0x10, 0x07, 0x17);
+pub(super) const BG_TR: Rgb = (0x2D, 0x14, 0x3C);
+pub(super) const BG_BR: Rgb = (0x1C, 0x0C, 0x28);
 
-const BAR_TOP: Rgb = (0x12, 0x08, 0x1C);
-const BAR_BOT: Rgb = (0x1A, 0x0C, 0x26);
-const FOOT_BG: Rgb = (0x0D, 0x06, 0x15);
+pub(super) const BAR_TOP: Rgb = (0x12, 0x08, 0x1C);
+pub(super) const BAR_BOT: Rgb = (0x1A, 0x0C, 0x26);
+pub(super) const FOOT_BG: Rgb = (0x0D, 0x06, 0x15);
 
-const CARD_TOP: Rgb = (0x15, 0x0B, 0x20);
-const CARD_BOT: Rgb = (0x0F, 0x07, 0x18);
-const RECESS_BG: Rgb = (0x0B, 0x05, 0x12);
-const PILL_BG: Rgb = (0x24, 0x12, 0x35);
-const TAB_ACTIVE: Rgb = (0x2F, 0x17, 0x45);
+pub(super) const CARD_TOP: Rgb = (0x15, 0x0B, 0x20);
+pub(super) const CARD_BOT: Rgb = (0x0F, 0x07, 0x18);
+pub(super) const RECESS_BG: Rgb = (0x0B, 0x05, 0x12);
+pub(super) const PILL_BG: Rgb = (0x24, 0x12, 0x35);
+pub(super) const TAB_ACTIVE: Rgb = (0x2F, 0x17, 0x45);
 
-const PALM_DARK: Rgb = (0x0A, 0x04, 0x10);
-const MODAL_BG: Rgb = (0x19, 0x0C, 0x25);
-const MODAL_FOOT: Rgb = (0x10, 0x07, 0x19);
+pub(super) const PALM_DARK: Rgb = (0x0A, 0x04, 0x10);
+pub(super) const MODAL_BG: Rgb = (0x19, 0x0C, 0x25);
+pub(super) const MODAL_FOOT: Rgb = (0x10, 0x07, 0x19);
 
-const ROW_SEL_L: Rgb = (0x36, 0x1B, 0x4D);
-const ROW_SEL_R: Rgb = (0x22, 0x10, 0x34);
-const ROW_OPT_ACTIVE: Rgb = (0x26, 0x13, 0x38);
-const ROW_OPT_CHOOSE: Rgb = (0x3B, 0x1E, 0x52);
+pub(super) const ROW_SEL_L: Rgb = (0x36, 0x1B, 0x4D);
+pub(super) const ROW_SEL_R: Rgb = (0x22, 0x10, 0x34);
+pub(super) const ROW_OPT_ACTIVE: Rgb = (0x26, 0x13, 0x38);
+pub(super) const ROW_OPT_CHOOSE: Rgb = (0x3B, 0x1E, 0x52);
 
-const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const BODY_TEXT: Rgb = (0xEF, 0xE6, 0xF5);
-const LILAC: Rgb = (0xC6, 0xAC, 0xD4);
-const DIM: Rgb = (0x8D, 0x77, 0x9C);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const PINK_LIGHT: Rgb = (0xFF, 0xA8, 0xD0);
-const LIVE_MINT: Rgb = (0x8A, 0xEC, 0xB8);
-const LIVE_BG: Rgb = (0x14, 0x30, 0x26);
-const AMBER: Rgb = (0xFF, 0xC8, 0x6B);
-const AMBER_BG: Rgb = (0x35, 0x22, 0x13);
-const LOCK_BG: Rgb = (0x38, 0x15, 0x2C);
-const EXP_BG: Rgb = (0x28, 0x19, 0x3C);
-const CALLOUT_BG: Rgb = (0x1A, 0x0E, 0x26);
-const TRACK_BG: Rgb = (0x0B, 0x05, 0x12);
-const SWITCH_OFF: Rgb = (0x2F, 0x1B, 0x40);
-const KEYCAP_BG: Rgb = (0x26, 0x14, 0x38);
+pub(super) const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+pub(super) const BODY_TEXT: Rgb = (0xEF, 0xE6, 0xF5);
+pub(super) const LILAC: Rgb = (0xC6, 0xAC, 0xD4);
+pub(super) const DIM: Rgb = (0x8D, 0x77, 0x9C);
+pub(super) const PINK: Rgb = (0xFD, 0x74, 0xAF);
+pub(super) const PINK_LIGHT: Rgb = (0xFF, 0xA8, 0xD0);
+pub(super) const LIVE_MINT: Rgb = (0x8A, 0xEC, 0xB8);
+pub(super) const LIVE_BG: Rgb = (0x14, 0x30, 0x26);
+pub(super) const AMBER: Rgb = (0xFF, 0xC8, 0x6B);
+pub(super) const AMBER_BG: Rgb = (0x35, 0x22, 0x13);
+pub(super) const LOCK_BG: Rgb = (0x38, 0x15, 0x2C);
+pub(super) const EXP_BG: Rgb = (0x28, 0x19, 0x3C);
+pub(super) const CALLOUT_BG: Rgb = (0x1A, 0x0E, 0x26);
+pub(super) const TRACK_BG: Rgb = (0x0B, 0x05, 0x12);
+pub(super) const SWITCH_OFF: Rgb = (0x2F, 0x1B, 0x40);
+pub(super) const KEYCAP_BG: Rgb = (0x26, 0x14, 0x38);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Segoe UI";
+pub(super) const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(super) const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(super) const BODY_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1711,12 +2411,12 @@ const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const DEFAULT_CHARSET: u32 = 1;
 
-type Font = (&'static str, u32, i32);
+pub(super) type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
 /// [`Canvas::finish`] makes solid).
-struct Canvas {
+pub(super) struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
@@ -1730,7 +2430,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    pub(super) fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1796,7 +2496,7 @@ impl Canvas {
         })
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
+    pub(super) fn width(&mut self, text: &str, font: Font) -> f32 {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = GdiSize { cx: 0, cy: 0 };
@@ -1809,7 +2509,7 @@ impl Canvas {
     }
 
     /// Text at `x` with its visual cap-height middle centered accurately at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    pub(super) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: our DC and font; `tm` is initialized before GDI populates it.
@@ -1831,14 +2531,14 @@ impl Canvas {
         self.gdi_dirty = true;
     }
 
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
+    pub(super) fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
         let w = self.width(text, font);
         self.text(right - w, mid, text, font, rgb);
     }
 
     #[allow(clippy::too_many_arguments)]
     /// `text` in `room`, on two lines if wider; `right`: ending at `x`.
-    fn two_lines(&mut self, x: f32, mid: f32, room: f32, text: &str, font: Font, rgb: Rgb, right: bool) {
+    pub(super) fn two_lines(&mut self, x: f32, mid: f32, room: f32, text: &str, font: Font, rgb: Rgb, right: bool) {
         let lines = if self.width(text, font) > room {
             self.wrap(&text.replace('/', "/ "), font, room)
         } else {
@@ -1853,7 +2553,7 @@ impl Canvas {
     }
 
     /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
+    pub(super) fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
@@ -1868,7 +2568,7 @@ impl Canvas {
     }
 
     /// `text` broken into lines no wider than `room`.
-    fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
+    pub(super) fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
@@ -1922,7 +2622,7 @@ impl Canvas {
         }
     }
 
-    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
+    pub(super) fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let (left, right) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
@@ -1944,7 +2644,7 @@ impl Canvas {
         }
     }
 
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
+    pub(super) fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
         self.rect(x0, y0, x1, y0 + t, rgb, a, true);
         self.rect(x0, y1 - t, x1, y1, rgb, a, true);
         self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
@@ -1952,7 +2652,7 @@ impl Canvas {
     }
 
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
-    fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
+    pub(super) fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(h) {
@@ -1982,7 +2682,7 @@ impl Canvas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, rgb: Rgb, a: f32, solid: bool) {
+    pub(super) fn rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, rgb: Rgb, a: f32, solid: bool) {
         let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
         let (ix0, iy0, ix1, iy1) = (x0 + r, y0 + r, x1 - r, y1 - r);
         self.shape((x0, y0, x1, y1), rgb, a, solid, |px, py| {
@@ -2001,7 +2701,7 @@ impl Canvas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rounded_outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, t: f32, rgb: Rgb, a: f32) {
+    pub(super) fn rounded_outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, t: f32, rgb: Rgb, a: f32) {
         let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
         let (ix0, iy0, ix1, iy1) = (x0 + r, y0 + r, x1 - r, y1 - r);
         let half = (t * 0.5).max(0.5);
@@ -2061,7 +2761,7 @@ impl Canvas {
 
     /// Vertical gradient rectangle with crisp edges (fast row-constant interior span blend).
     #[allow(clippy::too_many_arguments)]
-    fn fill_rect_grad_y(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, top: Rgb, bot: Rgb, a: f32, solid: bool) {
+    pub(super) fn fill_rect_grad_y(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, top: Rgb, bot: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let span = (y1 - y0).max(1.0);
@@ -2087,17 +2787,17 @@ impl Canvas {
         }
     }
 
-    fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
+    pub(super) fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
         self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
     }
 
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
+    pub(super) fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
         self.shape((cx - r - t, cy - r - t, cx + r + t, cy + r + t), rgb, 1.0, true, |px, py| {
             (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0
         });
     }
 
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+    pub(super) fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
@@ -2119,7 +2819,7 @@ impl Canvas {
     /// Horizontal gradient rectangle interpolating both RGB and opacity from left to right.
     /// Iterates row-major with a precomputed column LUT to stay sequential in L1 cache.
     #[allow(clippy::too_many_arguments)]
-    fn fade_rect_x(
+    pub(super) fn fade_rect_x(
         &mut self,
         x0: f32,
         y0: f32,
@@ -2219,33 +2919,36 @@ fn mix(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
 }
 
-fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+pub(super) fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
 }
 
 /// The reference's measures scaled into the picture: `k` reference pixels to one, and the
 /// 16:9 area's corner.
 #[derive(Clone, Copy)]
-struct Geo {
-    k: f32,
-    ox: f32,
-    oy: f32,
+pub(super) struct Geo {
+    pub(super) k: f32,
+    pub(super) ox: f32,
+    pub(super) oy: f32,
     /// The text's own scale ([`TEXTS`]).
-    text: f32,
+    pub(super) text: f32,
 }
 
 impl Geo {
-    fn x(&self, v: f32) -> f32 {
+    pub(super) fn x(&self, v: f32) -> f32 {
         self.ox + v * self.k
     }
-    fn y(&self, v: f32) -> f32 {
+    pub(super) fn y(&self, v: f32) -> f32 {
         self.oy + v * self.k
     }
-    fn s(&self, v: f32) -> f32 {
+    pub(super) fn s(&self, v: f32) -> f32 {
         v * self.k
     }
-    fn px(&self, v: f32) -> u32 {
+    pub(super) fn px(&self, v: f32) -> u32 {
         (v * self.k * self.text).round().max(8.0) as u32
+    }
+    pub(super) fn px_min(&self, v: f32, min_px: f32) -> u32 {
+        (v * self.k * self.text).round().max(min_px) as u32
     }
 }
 
@@ -2403,10 +3106,11 @@ fn stamp_palm(
 
 /// Renders two atmospheric layers of tropical palm tree silhouettes in the bottom-right.
 fn draw_palm_silhouettes(c: &mut Canvas, geo: Geo) {
-    let rx0 = geo.x(920.0).floor().max(0.0) as usize;
-    let ry0 = geo.y(460.0).floor().max(0.0) as usize;
-    let rx1 = (c.w as usize).min(geo.x(1920.0).ceil() as usize);
-    let ry1 = (c.h as usize).min(geo.y(1080.0).ceil() as usize);
+    let palm_geo = Geo { ox: c.w as f32 - 1920.0 * geo.k, ..geo };
+    let rx0 = palm_geo.x(920.0).floor().max(0.0) as usize;
+    let ry0 = palm_geo.y(460.0).floor().max(0.0) as usize;
+    let rx1 = c.w as usize;
+    let ry1 = c.h as usize;
     if rx1 <= rx0 + 8 || ry1 <= ry0 + 8 {
         return;
     }
@@ -2415,14 +3119,14 @@ fn draw_palm_silhouettes(c: &mut Canvas, geo: Geo) {
 
     // Layer 1: soft distant palms (faint atmospheric depth).
     let mut far_mask = vec![0u8; mw * mh];
-    stamp_palm(&mut far_mask, mw, mh, ox, oy, geo, (1175.0, 1110.0), (1152.0, 965.0), (1125.0, 868.0), 13.0, 5.5, 130.0, 1.2);
-    stamp_palm(&mut far_mask, mw, mh, ox, oy, geo, (1825.0, 1115.0), (1800.0, 930.0), (1765.0, 805.0), 14.0, 6.0, 150.0, 3.7);
+    stamp_palm(&mut far_mask, mw, mh, ox, oy, palm_geo, (1175.0, 1110.0), (1152.0, 965.0), (1125.0, 868.0), 13.0, 5.5, 130.0, 1.2);
+    stamp_palm(&mut far_mask, mw, mh, ox, oy, palm_geo, (1825.0, 1115.0), (1800.0, 930.0), (1765.0, 805.0), 14.0, 6.0, 150.0, 3.7);
 
     // Layer 2: foreground palms rising gently behind the bottom-right corner.
     let mut near_mask = vec![0u8; mw * mh];
-    stamp_palm(&mut near_mask, mw, mh, ox, oy, geo, (1475.0, 1125.0), (1440.0, 885.0), (1385.0, 695.0), 21.0, 8.5, 225.0, 0.4);
-    stamp_palm(&mut near_mask, mw, mh, ox, oy, geo, (1695.0, 1125.0), (1675.0, 935.0), (1642.0, 790.0), 17.0, 7.0, 180.0, 2.3);
-    stamp_palm(&mut near_mask, mw, mh, ox, oy, geo, (1915.0, 1120.0), (1895.0, 965.0), (1870.0, 865.0), 15.0, 6.5, 165.0, 5.1);
+    stamp_palm(&mut near_mask, mw, mh, ox, oy, palm_geo, (1475.0, 1125.0), (1440.0, 885.0), (1385.0, 695.0), 21.0, 8.5, 225.0, 0.4);
+    stamp_palm(&mut near_mask, mw, mh, ox, oy, palm_geo, (1695.0, 1125.0), (1675.0, 935.0), (1642.0, 790.0), 17.0, 7.0, 180.0, 2.3);
+    stamp_palm(&mut near_mask, mw, mh, ox, oy, palm_geo, (1915.0, 1120.0), (1895.0, 965.0), (1870.0, 865.0), 15.0, 6.5, 165.0, 5.1);
 
     let (w, h) = (c.w, c.h);
     let px = c.px();
@@ -2441,7 +3145,7 @@ fn draw_palm_silhouettes(c: &mut Canvas, geo: Geo) {
 }
 
 /// The pad's outline (580 x 580 box), `;` between shapes: a start point, then three a curve.
-const PAD_PATH: &str = "\
+pub(super) const PAD_PATH: &str = "\
     506 152 490 141 501 135 484 122 468 110 399 88 387 98 376 108 362 110 362 110 362 110 290 110 290 110 290 110 290 110 290 110 290 110 \
     218 110 218 110 218 110 204 108 193 98 181 88 113 110 96 122 79 135 91 141 74 152 58 162 16 306 16 306 16 306 -40 465 59 485 59 485 83 469 \
     104 445 125 420 165 385 187 384 208 384 286 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 290 384 \
@@ -2458,7 +3162,7 @@ const PAD_PATH: &str = "\
     424 277 413 266 413 252 413 238 424 227 438 227 452 227 463 238 463 252 463 266 452 277 438 277 ; 479 237 465 237 454 226 454 212 454 198 \
     465 187 479 187 493 187 504 198 504 212 504 226 493 237 479 237";
 
-fn pad_lines() -> Vec<((f32, f32), (f32, f32))> {
+pub(super) fn pad_lines() -> Vec<((f32, f32), (f32, f32))> {
     let mut out = Vec::new();
     for shape in PAD_PATH.split(';') {
         let n: Vec<f32> = shape.split_whitespace().filter_map(|w| w.parse().ok()).collect();
@@ -2475,12 +3179,10 @@ fn pad_lines() -> Vec<((f32, f32), (f32, f32))> {
     out
 }
 
-/// The pad outline centered inside the right Hurricane card, with the picked slot in coral-pink.
-fn draw_pad(c: &mut Canvas, geo: Geo, k: &Keys) {
-    let s = geo.s(0.68);
-    let (cx, cy) = (geo.x(1222.0), geo.y(568.0));
+/// Draws the pad silhouette centered at `(cx, cy)` with scale `s`, highlighting all `active` slots.
+pub(super) fn draw_pad_at(c: &mut Canvas, cx: f32, cy: f32, s: f32, base_scale: f32, active: &[usize]) {
     let p = |(x, y): (f32, f32)| (cx + (x - 290.0) * s, cy + (y - 291.0) * s);
-    let t = (1.4 * s / 0.68).max(1.0);
+    let t = (1.4 * s / base_scale.max(0.1)).max(1.0);
     for (a, b) in pad_lines() {
         let ((x0, y0), (x1, y1)) = (p(a), p(b));
         let (dx, dy) = (x1 - x0, y1 - y0);
@@ -2491,7 +3193,7 @@ fn draw_pad(c: &mut Canvas, geo: Geo, k: &Keys) {
         });
     }
     for (i, &(mark, _, xy, (a, b))) in SLOTS.iter().enumerate() {
-        let on = k.at == Some(i);
+        let on = active.contains(&i);
         let (mx, my) = p(xy);
         if b == 0.0 {
             if on {
@@ -2506,6 +3208,12 @@ fn draw_pad(c: &mut Canvas, geo: Geo, k: &Keys) {
             });
         }
     }
+}
+
+/// The pad outline centered inside the right Hurricane card, with the picked slot in coral-pink.
+pub(super) fn draw_pad(c: &mut Canvas, geo: Geo, k: &Keys) {
+    let active: Vec<usize> = k.at.into_iter().collect();
+    draw_pad_at(c, geo.x(1222.0), geo.y(568.0), geo.s(0.68), 0.68, &active);
 }
 
 /// Renders the visual Keys diagram, controller marks, action names, and live keycaps inside the right card.
@@ -2819,13 +3527,14 @@ fn inspector_badge(v: &View) -> Option<(&'static str, Rgb, Rgb)> {
 }
 
 /// The picture of `v` for an output `w` x `h` in the Hurricane Studio Obsidian-Plum look.
-fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    let mut hits: Vec<([f32; 4], super::keybinds::HitTarget)> = Vec::new();
 
     // 1. Deep cinematic obsidian-plum scrim + Vice palm silhouettes, cached per (w, h, see)
     // so arrow-key / tab navigation reuses the pre-rendered static backdrop in a single memcpy
@@ -2969,18 +3678,38 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             continue;
         }
         let active = i == v.tab;
+        let hovered_tab = !active && v.hover == Some(super::keybinds::HitTarget::Tab(i));
         if active {
             c.rounded_rect(x0, ty0, x1, ty1, geo.s(4.5), TAB_ACTIVE, 0.98, true);
             c.rounded_outline(x0, ty0, x1, ty1, geo.s(4.5), line_t, PINK, 0.36);
             // Signature coral-pink bottom indicator line on the active tab.
             c.rect(x0 + geo.s(3.0), ty1 - geo.s(3.2).max(2.0), x1 - geo.s(3.0), ty1, PINK, 1.0, true);
-        } else if i + 1 < v.tabs.len() && i + 1 != v.tab {
-            // Delicate hairline separator between inactive tabs.
-            let sep = x1 + gap * 0.5;
-            c.rect(sep, tmid - geo.s(8.0), sep + line_t, tmid + geo.s(8.0), WHITE, 0.09, false);
+        } else {
+            if hovered_tab {
+                c.rounded_rect(x0, ty0, x1, ty1, geo.s(4.5), ROW_OPT_ACTIVE, 0.88, true);
+                c.rounded_outline(x0, ty0, x1, ty1, geo.s(4.5), line_t, PINK, 0.42);
+            }
+            if i + 1 < v.tabs.len() && i + 1 != v.tab {
+                // Delicate hairline separator between inactive tabs.
+                let sep = x1 + gap * 0.5;
+                c.rect(sep, tmid - geo.s(8.0), sep + line_t, tmid + geo.s(8.0), WHITE, 0.09, false);
+            }
         }
         let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { WHITE } else { LILAC });
+        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active || hovered_tab { WHITE } else { LILAC });
+        let vis_x0 = x0.max(room0);
+        let vis_x1 = x1.min(room1);
+        if vis_x1 > vis_x0 + 4.0 && geo.k > 0.0 {
+            hits.push((
+                [
+                    (vis_x0 - geo.ox) / geo.k,
+                    84.0,
+                    (vis_x1 - geo.ox) / geo.k,
+                    84.0 + tab_h,
+                ],
+                super::keybinds::HitTarget::Tab(i),
+            ));
+        }
     }
 
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -3013,18 +3742,33 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // Precision [Q] / [E] (or [LB] / [RB]) tab keycaps.
     let right_key = (room0 + row_len.min(room) + geo.s(34.0)).min(geo.x(1862.0));
     let kf = (HEAD_FACE, geo.px(16.0), 700);
-    for (kname, kx) in [(key_l, geo.x(58.0)), (key_r, right_key)] {
+    for (kname, kx, target) in [
+        (key_l, geo.x(58.0), super::keybinds::HitTarget::PrevTab),
+        (key_r, right_key, super::keybinds::HitTarget::NextTab),
+    ] {
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(16.0 * ts.min(1.18))).max(geo.s(32.0 * ts.min(1.18))), geo.s(25.0 * ts.min(1.18)));
         let x0 = kx - bw / 2.0;
         let y0 = tmid - bh / 2.0;
-        c.rounded_rect(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), KEYCAP_BG, 0.98, true);
-        c.rounded_outline(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), line_t, WHITE, 0.40);
+        let hov = v.hover == Some(target);
+        c.rounded_rect(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), if hov { ROW_SEL_L } else { KEYCAP_BG }, 0.98, true);
+        c.rounded_outline(x0, y0, x0 + bw, y0 + bh, geo.s(5.0), line_t, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.40 });
         c.text(kx - kw / 2.0, tmid, kname, kf, WHITE);
+        if geo.k > 0.0 {
+            hits.push((
+                [
+                    (x0 - geo.ox) / geo.k,
+                    (y0 - geo.oy) / geo.k,
+                    (x0 + bw - geo.ox) / geo.k,
+                    (y0 + bh - geo.oy) / geo.k,
+                ],
+                target,
+            ));
+        }
     }
 
     // --------------------------------------------------- 3. Left Settings Glass Card
-    let narrow = v.keys.is_some();
+    let narrow = v.keys.is_some() || v.keybinds.is_some();
     let (card_y0, card_y1) = (156.0f32, 974.0f32);
     let (lcard_x0, lcard_x1) = (content_l, if narrow { 540.0f32 } else { 1070.0f32 });
     c.fill_rect_grad_y(geo.x(lcard_x0), geo.y(card_y0), geo.x(lcard_x1), geo.y(card_y1), CARD_TOP, CARD_BOT, 0.93, true);
@@ -3032,15 +3776,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     c.rect(geo.x(lcard_x0 + 1.0), geo.y(card_y0 + 1.0), geo.x(lcard_x1 - 1.0), geo.y(card_y0 + 2.5), WHITE, 0.05, false);
 
     let (top, bottom): (f32, f32) = (card_y0 + 16.0, card_y1 - 56.0);
-    let row_h = (54.0 * ts.min(1.22)).round();
-    let head_h = (38.0 * ts.min(1.20)).round();
+    let row_h = if narrow { (44.0 * ts.min(1.16)).round() } else { (54.0 * ts.min(1.22)).round() };
+    let head_h = if narrow { (30.0 * ts.min(1.14)).round() } else { (38.0 * ts.min(1.20)).round() };
     let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
     let mut y = top;
     for (i, l) in v.lines.iter().enumerate() {
         let h_line = match l {
             Line::Heading(_) => {
                 if i > 0 {
-                    y += 18.0;
+                    y += if narrow { 10.0 } else { 18.0 };
                 }
                 head_h
             }
@@ -3069,6 +3813,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut counter = (0usize, 0usize);
 
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
+        let row_idx_before = counter.1;
         if matches!(l, Line::Row { .. }) {
             counter.1 += 1;
             if i == v.picked {
@@ -3097,7 +3842,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if *dim { DIM } else if picked { WHITE } else { BODY_TEXT };
+                let hovered_row = v.hover == Some(super::keybinds::HitTarget::LeftRow(row_idx_before));
+                let ink = if *dim { DIM } else if picked || hovered_row { WHITE } else { BODY_TEXT };
                 if picked {
                     // Elevated dark-violet highlight row with coral-pink accent bar & rose rim.
                     c.fade_rect_x(
@@ -3113,6 +3859,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                     );
                     c.outline(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), line_t, PINK, 0.52);
                     c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 4.0), geo.y(y1 - 2.0), PINK, 1.0, true);
+                } else if hovered_row {
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), ROW_OPT_ACTIVE, 0.72, true);
                 } else {
                     c.rect(geo.x(lx0 + 4.0), geo.y(y1) - line_t, geo.x(lx1 - 6.0), geo.y(y1), WHITE, 0.07, false);
                 }
@@ -3121,7 +3869,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 }
                 let rfont = if picked { label_bold } else { label_font };
                 let label_x = geo.x(lx0 + if *pending { 24.0 } else { 16.0 });
-                let max_lw = if narrow { geo.s(360.0) } else { geo.s(460.0) };
+                let max_lw = if narrow {
+                    if matches!(control, Control::Radio(_)) { geo.s(380.0) } else { geo.s(235.0) }
+                } else {
+                    geo.s(460.0)
+                };
                 let label = c.fitted(label, rfont, max_lw);
                 c.text(label_x, mid, &label, rfont, ink);
                 let label_end = label_x + c.width(&label, rfont);
@@ -3139,6 +3891,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                     label_end,
                     yes_no,
                 );
+                hits.push(([lx0, y0, lx1, y1], super::keybinds::HitTarget::LeftRow(row_idx_before)));
             }
         }
     }
@@ -3159,13 +3912,16 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let lfoot_y = card_y1 - 46.0;
     c.rect(geo.x(lcard_x0 + 16.0), geo.y(lfoot_y), geo.x(lcard_x1 - 16.0), geo.y(lfoot_y) + line_t, WHITE, 0.09, false);
     let lfoot_mid = geo.y(lfoot_y + 23.0);
+    let mut counter_end_x = geo.x(lx0 + 4.0);
     if counter.0 > 0 {
         let cf = (HEAD_FACE, geo.px(17.5), 700);
         let here = format!("{:02}", counter.0);
         let rest = format!("  /  {:02}", counter.1);
-        c.text(geo.x(lx0 + 4.0), lfoot_mid, &here, cf, WHITE);
+        c.text(counter_end_x, lfoot_mid, &here, cf, WHITE);
         let hw = c.width(&here, cf);
-        c.text(geo.x(lx0 + 4.0) + hw, lfoot_mid, &rest, cf, DIM);
+        let rw = c.width(&rest, cf);
+        c.text(counter_end_x + hw, lfoot_mid, &rest, cf, DIM);
+        counter_end_x += hw + rw;
     }
     let hint = if narrow {
         "Enter Pick Slot   ·   Space Reset"
@@ -3175,7 +3931,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         "Left / Right Adjust   ·   Enter Choose From List"
     };
     let hint_font = (BODY_FACE, geo.px(15.5), 400);
-    c.text_right(geo.x(lcard_x1 - 24.0), lfoot_mid, hint, hint_font, DIM);
+    let hint_right = geo.x(lcard_x1 - 24.0);
+    let avail = (hint_right - (counter_end_x + geo.s(14.0))).max(geo.s(40.0));
+    let fitted_hint = c.fitted(hint, hint_font, avail);
+    c.text_right(hint_right, lfoot_mid, &fitted_hint, hint_font, DIM);
 
     // --------------------------------------------------- 4. Right Inspector Glass Card (or Visual Keys Diagram)
     let (rcard_x0, rcard_x1) = (if narrow { 560.0f32 } else { 1094.0f32 }, content_r);
@@ -3184,7 +3943,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // Matching 3px Hurricane coral-pink top accent cap on the inspector card.
     c.rect(geo.x(rcard_x0), geo.y(card_y0), geo.x(rcard_x1), geo.y(card_y0) + geo.s(3.2).max(2.0), PINK, 0.98, true);
 
-    if let Some(k) = &v.keys {
+    if let Some(ref kb_view) = v.keybinds {
+        super::keybinds::paint_keys_panel(&mut c, geo, kb_view, &mut hits);
+    } else if let Some(k) = &v.keys {
         paint_keys(&mut c, geo, k, help_title_font, label_font, line_t);
     } else {
     let (hx0, hx1): (f32, f32) = (rcard_x0 + 30.0, rcard_x1 - 30.0);
@@ -3290,10 +4051,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             let r1 = oy + opt_row_h - 2.0;
             let omid = geo.y((r0 + r1) * 0.5);
             let is_chosen = v.choosing == Some(n);
+            let is_hovered = !is_chosen && v.hover == Some(super::keybinds::HitTarget::OptionPick(n));
             if is_chosen {
                 c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), ROW_OPT_CHOOSE, 0.98, true);
                 c.outline(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), line_t, PINK, 0.72);
                 c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx0 + 13.5), geo.y(r1), PINK, 1.0, true);
+            } else if is_hovered {
+                c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), ROW_SEL_L, 0.78, true);
+                c.outline(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), line_t, PINK, 0.45);
             } else if *current {
                 c.rect(geo.x(hx0 + 10.0), geo.y(r0), geo.x(hx1 - 10.0), geo.y(r1), ROW_OPT_ACTIVE, 0.92, true);
             }
@@ -3310,6 +4075,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             if *current {
                 c.text_right(geo.x(hx1 - 22.0), omid, "ACTIVE", active_tag_font, PINK);
             }
+            hits.push(([hx0 + 10.0, r0, hx1 - 10.0, r1], super::keybinds::HitTarget::OptionPick(n)));
             oy += opt_row_h;
         }
     }
@@ -3366,6 +4132,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // --------------------------------------------------- 6. Reset Confirmation Modal
     if v.ask_reset {
         c.rect(0.0, 0.0, w as f32, h as f32, (0x0A, 0x04, 0x10), 0.82, true);
+        hits.push(([-1e6, -1e6, 1e6, 1e6], super::keybinds::HitTarget::ModalBackdrop));
         let (mx0, my0, mx1, my1) = (560.0f32, 368.0f32, 1360.0f32, 692.0f32);
         c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), MODAL_BG, 0.98, true);
         c.outline(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), line_t, WHITE, 0.20);
@@ -3391,14 +4158,21 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rect(geo.x(mx0 + 1.0), geo.y(mf_top), geo.x(mx1 - 1.0), geo.y(mf_top) + line_t, WHITE, 0.14, true);
         let mf_mid = geo.y((mf_top + my1) / 2.0);
         let mut mright = geo.x(mx1 - 32.0);
+        let no_end = (mright - geo.ox) / geo.k.max(1e-4);
         mright = foot_button(&mut c, geo, mright, mf_mid, &v.words.no, 'B', v.pad, foot_px);
+        let no_start = (mright - geo.ox) / geo.k.max(1e-4);
+        hits.push(([no_start, mf_top, no_end, my1], super::keybinds::HitTarget::ResetNo));
         mright -= geo.s(28.0);
-        foot_button(&mut c, geo, mright, mf_mid, &v.words.yes, 'A', v.pad, foot_px);
+        let yes_end = (mright - geo.ox) / geo.k.max(1e-4);
+        let yes_left = foot_button(&mut c, geo, mright, mf_mid, &v.words.yes, 'A', v.pad, foot_px);
+        let yes_start = (yes_left - geo.ox) / geo.k.max(1e-4);
+        hits.push(([yes_start, mf_top, yes_end, my1], super::keybinds::HitTarget::ResetYes));
     }
 
     // --------------------------------------------------- 7. Live Key-Rebind Capture Modal
     if let Some([title, what, cancel]) = &v.ask_key {
         c.rect(0.0, 0.0, w as f32, h as f32, (0x0A, 0x04, 0x10), 0.78, true);
+        hits.push(([-1e6, -1e6, 1e6, 1e6], super::keybinds::HitTarget::ModalBackdrop));
         let (mx0, my0, mx1, my1) = (560.0f32, 360.0f32, 1360.0f32, 700.0f32);
         c.rect(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), MODAL_BG, 0.98, true);
         c.outline(geo.x(mx0), geo.y(my0), geo.x(mx1), geo.y(my1), line_t, WHITE, 0.22);
@@ -3411,6 +4185,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rounded_rect(left, geo.y(396.0), geo.x(1320.0), geo.y(444.0), geo.s(5.0), KEYCAP_BG, 0.98, true);
         c.rounded_outline(left, geo.y(396.0), geo.x(1320.0), geo.y(444.0), geo.s(5.0), line_t, PINK, 0.65);
         c.text(left + (width - wide) / 2.0, geo.y(420.0), cancel, button, WHITE);
+        if geo.k > 0.0 {
+            hits.push(([((left - geo.ox) / geo.k), 396.0, 1320.0, 444.0], super::keybinds::HitTarget::RebindCancel));
+        }
         c.fade_rect_x(geo.x(600.0), geo.y(460.0), geo.x(1320.0), geo.y(460.0) + geo.s(1.6).max(1.0), PINK, PINK, 0.75, 0.0, false);
 
         let (arrow, count) = what.split_once("   ").unwrap_or(("", what));
@@ -3436,11 +4213,22 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
 
+    // --------------------------------------------------- 8. Smart Key Conflict Modal
+    if let Some(ref kb_view) = v.keybinds
+        && let Some(ref conflict) = kb_view.conflict
+    {
+        super::keybinds::paint_conflict_modal(&mut c, geo, w, h, conflict, kb_view.hover, &mut hits);
+    }
+
+    if w >= 640 && h >= 360 {
+        super::keybinds::commit_hit_map(hits);
+    }
+
     Some((w, h, c.finish()))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -3506,6 +4294,7 @@ mod tests {
 
     #[test]
     fn enter_on_a_slot_with_several_controls_asks_for_each_in_turn() {
+        let _hit_guard = HIT_MAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = State {
             path: std::path::PathBuf::new(),
             file: super::super::file::File::parse(""),
@@ -3533,6 +4322,7 @@ mod tests {
 
     #[test]
     fn every_slot_key_is_a_control_and_paints() {
+        let _hit_guard = HIT_MAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let slots = (0..8).flat_map(|c| (0..18).map(move |i| (c, i))).filter(|&(c, i)| !matches!((c, i), (3 | 5, 4 | 13)));
         let keys = slots.flat_map(|(c, i)| slot_controls(c, i, true, true)).chain(["radio_wheel", "headlights"]);
         for key in keys {
@@ -3542,7 +4332,7 @@ mod tests {
         assert_eq!(slot_controls(3, 11, false, false), ["shoot_key"]);
         assert_eq!(slot_controls(4, 8, false, true), ["flight_pitch_down", "flight_roll_left", "flight_pitch_up", "flight_roll_right"]);
         let slots = (0..18).map(|i| (action(0, 4, i).to_owned(), "K".to_owned())).collect();
-        let v = View { keys: Some(Keys { title: "AIRCRAFT".into(), slots, at: Some(8) }), ..sample(false) };
+        let v = View { keys: Some(Keys { title: "AIRCRAFT".into(), slots, at: Some(8) }), keybinds: None, ..sample(false) };
         assert!(paint(&v, 1280, 720).is_some());
     }
 
@@ -3561,7 +4351,7 @@ mod tests {
         assert!((numeric_slider_fraction(&gain, 0) - (8.0 / 14.0)).abs() < 1e-3);
     }
 
-    fn sample(ask_reset: bool) -> View {
+    pub(in crate::settings) fn sample(ask_reset: bool) -> View {
         let choice = |label: &str, value: &str, values: &[&str], pending: bool| Line::Row {
             label: label.into(),
             value: value.into(),
@@ -3632,6 +4422,7 @@ mod tests {
             ],
             choosing: None,
             keys: None,
+            keybinds: None,
             notes: vec![
                 (NoteKind::Live, "Takes effect at once.".into()),
                 (NoteKind::Info, "Output: 2560 × 1440 · DLSS Quality (1712 × 960).".into()),
@@ -3643,6 +4434,7 @@ mod tests {
             see: 18,
             text: 1.0,
             experimental: false,
+            hover: None,
             words: Words {
                 options: "Options".into(),
                 buttons: [
@@ -3766,6 +4558,7 @@ mod tests {
 
     #[test]
     fn paints_keyboard_and_pad_at_fractional_1440p_and_ultrawide_resolutions() {
+        let _hit_guard = HIT_MAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for pad in [false, true] {
             for (w, h) in [(1280, 720), (2560, 1440), (3440, 1440), (3840, 2160)] {
                 let mut v = sample(false);
@@ -3777,8 +4570,11 @@ mod tests {
         }
     }
 
+    static HIT_MAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn paints() {
+        let _hit_guard = HIT_MAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
@@ -3791,14 +4587,23 @@ mod tests {
         if let Some(dir) = std::env::var_os("LARP_UI_PREVIEW_DIR") {
             let dir = std::path::Path::new(&dir);
             let _ = std::fs::create_dir_all(dir);
+            let mut xlarge = sample(false);
+            xlarge.text = 1.4;
+            let mut display_tab = sample(false);
+            display_tab.tab = 0;
             let previews = [
-                ("f10_studio_upscaling_1080p.ppm", sample(false)),
-                ("f10_studio_controls_1080p.ppm", sample_controls()),
-                ("f10_studio_water_1080p.ppm", sample_water()),
-                ("f10_studio_reset_1080p.ppm", sample(true)),
+                ("f10_studio_upscaling_1080p.ppm", sample(false), 1920u32, 1080u32),
+                ("f10_studio_display_720p_small.ppm", display_tab.clone(), 1280, 720),
+                ("f10_studio_display_1080p_xlarge.ppm", xlarge, 1920, 1080),
+                ("f10_studio_display_21_9_3440x1440.ppm", display_tab.clone(), 3440, 1440),
+                ("f10_studio_display_32_9_5120x1440.ppm", display_tab.clone(), 5120, 1440),
+                ("f10_studio_display_4k_3840x2160.ppm", display_tab, 3840, 2160),
+                ("f10_studio_controls_1080p.ppm", sample_controls(), 1920, 1080),
+                ("f10_studio_water_1080p.ppm", sample_water(), 1920, 1080),
+                ("f10_studio_reset_1080p.ppm", sample(true), 1920, 1080),
             ];
-            for (name, view) in previews {
-                let (w, h, px) = paint(&view, 1920, 1080).unwrap();
+            for (name, view, pw, ph) in previews {
+                let (w, h, px) = paint(&view, pw, ph).unwrap();
                 let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
                 for (idx, p) in px.iter().enumerate() {
                     // Composite over a vibrant Vice sunset scene backdrop to verify card contrast.
@@ -3927,5 +4732,35 @@ mod tests {
         assert_eq!(to_rgba(&raw[1..]), expected);
         let aligned = [10u8, 20, 30, 0, 40, 50, 60, 180];
         assert_eq!(to_rgba(&aligned), expected);
+    }
+
+    #[test]
+    fn ultrawide_backdrop_and_footer_prev_next_and_wheel_work() {
+        use super::super::keybinds::HitTarget;
+        let _hit_guard = HIT_MAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let _ = paint(&sample(true), 3440, 1440).expect("ultrawide reset modal");
+        if larp_gpu::overlay::middle_layout().is_none() {
+            assert_eq!(super::super::keybinds::hit_test(10, 500, 3440, 1440), Some(HitTarget::ModalBackdrop));
+            assert_eq!(super::super::keybinds::hit_test(3430, 500, 3440, 1440), Some(HitTarget::ModalBackdrop));
+        }
+
+        // Paint standard 1080p view and verify wheel scrolling works on non-Keybinds tabs.
+        let _ = paint(&sample(false), 1920, 1080).expect("1080p view");
+        let mut st = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        st.menu.look.tab = 0;
+        let (consumed, redraw) = handle_pointer_wheel(&mut st, -120, 400, 400, 1920, 1080);
+        assert!(consumed && redraw, "mouse wheel must scroll rows on Display tab too");
+        assert!(st.menu.look.row[0] > 0);
+        let (_, _) = handle_pointer_wheel(&mut st, 120, 400, 400, 1920, 1080);
+        assert_eq!(st.menu.look.row[0], 0);
     }
 }

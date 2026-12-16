@@ -1233,8 +1233,9 @@ impl View {
 
     /// Fraction of the viewport (width or height) that the center forward ray
     /// jumped between `earlier` and `self`, plus an equivalent roll guard.
-    /// Resolution-, aspect-, and FOV-independent: `0.12` means 12% of screen
-    /// width or height (~11.2 deg at 78.8 deg hipfire HFOV, ~6.5 deg when ADS-zoomed).
+    /// Resolution-, aspect-, and FOV-independent: `0.075` means 7.5% of screen
+    /// width or height (~7.0 deg at 78.8 deg hipfire HFOV, ~5.3 deg at 38 deg VFOV,
+    /// ~4.1 deg when ADS-zoomed), catching fast PC mouse whips even at 50–90+ FPS.
     fn screen_turn_shift_frac(&self, earlier: &View) -> f64 {
         let row = |m: &M4, i: usize, s: f64| [m[i][0] * s, m[i][1] * s, m[i][2] * s];
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1259,7 +1260,7 @@ impl View {
     }
 }
 
-const DEFAULT_TURN_RESET_FRAC: f64 = 0.12;
+const DEFAULT_TURN_RESET_FRAC: f64 = 0.075;
 
 fn parse_turn_reset_frac(value: Option<&str>) -> f64 {
     let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -3613,33 +3614,33 @@ mod streamline_camera_tests {
     fn turn_reset_scales_universally_across_aspect_ratios_and_ads_zoom() {
         use super::{DEFAULT_TURN_RESET_FRAC, exceeds_turn_reset, streamline_camera_with_turn_reset};
         let thresh = DEFAULT_TURN_RESET_FRAC;
-        // Hipfire 16:9 (VFOV 49.6 deg -> HFOV 78.8 deg): 8 deg steady pan stays in FG; 13 deg flick resets.
+        // Hipfire 16:9 (VFOV 49.6 deg -> HFOV 78.8 deg): 5 deg steady pan stays in FG; 8.5 deg flick resets.
         let base_16_9 = view_with(49.6, 16.0 / 9.0, 0.0, 0.0, 0.0);
-        let gentle_yaw = view_with(49.6, 16.0 / 9.0, 8.0, 0.0, 0.0);
-        let whip_yaw = view_with(49.6, 16.0 / 9.0, 13.0, 0.0, 0.0);
+        let gentle_yaw = view_with(49.6, 16.0 / 9.0, 5.0, 0.0, 0.0);
+        let whip_yaw = view_with(49.6, 16.0 / 9.0, 8.5, 0.0, 0.0);
         assert!(exceeds_turn_reset(Some(base_16_9), Some(gentle_yaw), thresh).is_none());
         assert!(exceeds_turn_reset(Some(base_16_9), Some(whip_yaw), thresh).is_some());
         assert!(exceeds_turn_reset(Some(base_16_9), Some(whip_yaw), 0.0).is_none());
 
-        // Zoomed ADS (VFOV 30 deg): 8 deg exceeds the narrower HFOV threshold even though it passed hipfire!
+        // Zoomed ADS (VFOV 30 deg): 5 deg exceeds the narrower HFOV threshold even though it passed hipfire!
         let ads_base = view_with(30.0, 16.0 / 9.0, 0.0, 0.0, 0.0);
-        let ads_8deg = view_with(30.0, 16.0 / 9.0, 8.0, 0.0, 0.0);
-        assert!(exceeds_turn_reset(Some(ads_base), Some(ads_8deg), thresh).is_some());
+        let ads_5deg = view_with(30.0, 16.0 / 9.0, 5.0, 0.0, 0.0);
+        assert!(exceeds_turn_reset(Some(ads_base), Some(ads_5deg), thresh).is_some());
 
         // Ultrawide 21:9 scales horizontal shift proportionally to wider HFOV; vertical pitch stays aspect-invariant.
         let uw_base = view_with(49.6, 3440.0 / 1440.0, 0.0, 0.0, 0.0);
-        let uw_12deg_yaw = view_with(49.6, 3440.0 / 1440.0, 12.0, 0.0, 0.0);
-        let uw_17deg_yaw = view_with(49.6, 3440.0 / 1440.0, 17.0, 0.0, 0.0);
-        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_12deg_yaw), thresh).is_none());
-        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_17deg_yaw), thresh).is_some());
-        let uw_7deg_pitch = view_with(49.6, 3440.0 / 1440.0, 0.0, 7.0, 0.0);
-        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_7deg_pitch), thresh).is_some());
+        let uw_7deg_yaw = view_with(49.6, 3440.0 / 1440.0, 7.0, 0.0, 0.0);
+        let uw_11_5deg_yaw = view_with(49.6, 3440.0 / 1440.0, 11.5, 0.0, 0.0);
+        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_7deg_yaw), thresh).is_none());
+        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_11_5deg_yaw), thresh).is_some());
+        let uw_4_5deg_pitch = view_with(49.6, 3440.0 / 1440.0, 0.0, 4.5, 0.0);
+        assert!(exceeds_turn_reset(Some(uw_base), Some(uw_4_5deg_pitch), thresh).is_some());
 
         // Extreme >= 90 deg whip and pure roll trigger reset cleanly.
         let whip_95 = view_with(49.6, 16.0 / 9.0, 95.0, 0.0, 0.0);
-        let roll_16 = view_with(49.6, 16.0 / 9.0, 0.0, 0.0, 16.0);
+        let roll_10 = view_with(49.6, 16.0 / 9.0, 0.0, 0.0, 10.0);
         assert_eq!(whip_95.screen_turn_shift_frac(&base_16_9), 1.0);
-        assert!(exceeds_turn_reset(Some(base_16_9), Some(roll_16), thresh).is_some());
+        assert!(exceeds_turn_reset(Some(base_16_9), Some(roll_10), thresh).is_some());
 
         // Streamline fast turn sets reset and clears `earlier` (IDENTITY transforms), then immediately recovers on next calm frame.
         let (cam_reset, anew_reset, shift) =
@@ -3657,7 +3658,7 @@ mod streamline_camera_tests {
             }
         }
 
-        let calm_next = view_with(49.6, 16.0 / 9.0, 15.0, 0.0, 0.0);
+        let calm_next = view_with(49.6, 16.0 / 9.0, 10.5, 0.0, 0.0);
         let (cam_ok, anew_ok, shift_ok) =
             streamline_camera_with_turn_reset(Some(Some(whip_yaw)), Some(calm_next), thresh);
         assert!(!anew_ok && shift_ok.is_none());

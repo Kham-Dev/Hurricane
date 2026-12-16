@@ -451,16 +451,18 @@ pub(crate) extern "system" fn wait(
     // - If uncapped (`CAP == 0`, Default/Unlimited) and `LARP_UNLOCK_FRAME_WAIT=1`, skip
     //   the console 60 Hz wait completely for full PC frame rates.
     let active_cap = CAP.load(Ordering::Relaxed);
+    let map_open = MAP_ACTIVE.load(Ordering::Relaxed);
+    let gameplay_cap = gameplay_cap_for_state(active_cap, map_open);
     if !origin
         && limit >= interval_hint
-        && IN_GAME.load(Ordering::Relaxed)
+        && (IN_GAME.load(Ordering::Relaxed) || map_open)
     {
         let fg_gen = if crate::slfg::live() {
             crate::slfg::shown_per_frame().saturating_sub(1)
         } else {
             crate::dlssfg::generated_each()
         };
-        if let Some(cap_interval) = effective_gameplay_cap_interval(active_cap, fg_gen) {
+        if let Some(cap_interval) = effective_gameplay_cap_interval(gameplay_cap, fg_gen) {
             let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
             let fg_mult = fg_gen.saturating_add(1);
             let tag = (u64::from(active_cap) << 8) | u64::from(fg_mult);
@@ -745,5 +747,42 @@ mod tests {
         assert_eq!(compute_gameplay_target_ns(125_000_000, 100_000_000, cap_ns), 125_000_000);
         // Very late after a hitch (130 ms > 2 * cap_ns): 0 ms sleep, NEVER add another full cap_ns!
         assert_eq!(compute_gameplay_target_ns(230_000_000, 100_000_000, cap_ns), 230_000_000);
+    }
+
+    #[test]
+    fn world_map_bypasses_gameplay_and_fg_caps_while_menus_stay_30fps() {
+        // Explicit 60 FPS cap with 2x FG normally halves base renders to 30 FPS;
+        // when the World Map is open, gameplay cap must resolve to uncapped (None).
+        assert_eq!(
+            effective_gameplay_cap_interval(gameplay_cap_for_state(60, false), 1),
+            Some(Duration::from_nanos(33_333_333))
+        );
+        assert_eq!(
+            effective_gameplay_cap_interval(gameplay_cap_for_state(60, true), 1),
+            None
+        );
+        assert_eq!(
+            effective_gameplay_cap_interval(gameplay_cap_for_state(120, true), 0),
+            None
+        );
+        // Pause and main menus keep the 30 FPS cap when the World Map is closed.
+        assert!(!should_cap_menu_fps(false, true, true, false));
+        assert!(should_cap_menu_fps(true, false, true, false));
+        assert!(should_cap_menu_fps(false, false, false, false));
+    }
+}
+
+/// Resolves the gameplay FPS cap for the current UI state (`0` while the World Map is open
+/// so map panning/zooming never stalls under a gameplay cap or FG base-rate split).
+#[inline]
+fn gameplay_cap_for_state(active_cap: u32, map_open: bool) -> u32 {
+    if map_open {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("frame::wait: bypassing gameplay FPS cap while World Map is open");
+        });
+        0
+    } else {
+        active_cap
     }
 }

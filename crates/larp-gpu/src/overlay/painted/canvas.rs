@@ -259,6 +259,224 @@ impl Canvas {
         self.fill_rect(x1 - t, y0 + t, x1, y1 - t, color, alpha);
     }
 
+    /// Filled rounded rectangle with SDF anti-aliased edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let sd = rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(x, y, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Vertical gradient rounded rectangle with SDF anti-aliased edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_grad_y(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        top: [u8; 3],
+        bottom: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let span = (y1 - y0).max(1.0);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let t = ((py - y0) / span).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(top[0]) + (f32::from(bottom[0]) - f32::from(top[0])) * t).round() as u8,
+                (f32::from(top[1]) + (f32::from(bottom[1]) - f32::from(top[1])) * t).round() as u8,
+                (f32::from(top[2]) + (f32::from(bottom[2]) - f32::from(top[2])) * t).round() as u8,
+            ];
+            for x in ix0..ix1 {
+                let sd = rounded_rect_sdf(x as f32 + 0.5, py, x0, y0, x1, y1, r);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Horizontal gradient rounded rectangle with SDF anti-aliased edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_grad_x(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        left: [u8; 3],
+        right: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let span = (x1 - x0).max(1.0);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5;
+            let t = ((px - x0) / span).clamp(0.0, 1.0);
+            let col = [
+                (f32::from(left[0]) + (f32::from(right[0]) - f32::from(left[0])) * t).round() as u8,
+                (f32::from(left[1]) + (f32::from(right[1]) - f32::from(left[1])) * t).round() as u8,
+                (f32::from(left[2]) + (f32::from(right[2]) - f32::from(left[2])) * t).round() as u8,
+            ];
+            for y in iy0..iy1 {
+                let sd = rounded_rect_sdf(px, y as f32 + 0.5, x0, y0, x1, y1, r);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Crisp rounded rectangle outline inside `[x0..x1, y0..y1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let half = (thickness * 0.5).max(0.5);
+        let inner_r = (r - half).max(0.0);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (y1.ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let sd = rounded_rect_sdf(
+                    x as f32 + 0.5,
+                    py,
+                    x0 + half,
+                    y0 + half,
+                    x1 - half,
+                    y1 - half,
+                    inner_r,
+                );
+                let cov = (0.5 - (sd.abs() - half)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(x, y, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased filled circle centered at `(cx, cy)`.
+    pub fn disc(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
+        if alpha <= 0.0 || r <= 0.0 {
+            return;
+        }
+        let ix0 = ((cx - r - 1.0).floor() as i32).max(0);
+        let iy0 = ((cy - r - 1.0).floor() as i32).max(0);
+        let ix1 = ((cx + r + 1.0).ceil() as i32).min(self.w as i32);
+        let iy1 = ((cy + r + 1.0).ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in ix0..ix1 {
+                let sd = ((x as f32 + 0.5) - cx).hypot(dy) - r;
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(x, y, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Paints a `bar_h` top accent strip masked cleanly inside the rounded card `[x0..x1, y0..y1, r]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_top_accent_clipped(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        bar_h: f32,
+        left: [u8; 3],
+        right: [u8; 3],
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || x1 <= x0 || y1 <= y0 || bar_h <= 0.0 {
+            return;
+        }
+        let bar_y1 = (y0 + bar_h).min(y1);
+        let span = (x1 - x0).max(1.0);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(self.w as i32);
+        let iy1 = (bar_y1.ceil() as i32).min(self.h as i32);
+        for y in iy0..iy1 {
+            let cy = (bar_y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            if cy <= 0.0 {
+                continue;
+            }
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let sd = rounded_rect_sdf(px, py, x0, y0, x1, y1, r);
+                let cov = (0.5 - sd).clamp(0.0, 1.0) * cy;
+                if cov > 0.0 {
+                    let t = ((px - x0) / span).clamp(0.0, 1.0);
+                    let col = [
+                        (f32::from(left[0]) + (f32::from(right[0]) - f32::from(left[0])) * t).round() as u8,
+                        (f32::from(left[1]) + (f32::from(right[1]) - f32::from(left[1])) * t).round() as u8,
+                        (f32::from(left[2]) + (f32::from(right[2]) - f32::from(left[2])) * t).round() as u8,
+                    ];
+                    self.put(x, y, col, alpha * cov);
+                }
+            }
+        }
+    }
+
     /// Measures `text` rasterized with `face`, `size`, `weight`.
     pub fn measure(face: Face, size: f32, weight: i32, text: &str) -> (f32, f32) {
         GDI.with(|g| {
@@ -314,6 +532,21 @@ impl Canvas {
             }
         }
         w as f32
+    }
+}
+
+/// Signed distance from `(px, py)` to the rounded box `[x0..x1, y0..y1]` with corner radius `r`.
+fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+    let (ix0, iy0, ix1, iy1) = (x0 + r, y0 + r, x1 - r, y1 - r);
+    let qx = px.clamp(ix0, ix1);
+    let qy = py.clamp(iy0, iy1);
+    let dx = (px - qx).abs();
+    let dy = (py - qy).abs();
+    if dx > 0.0 || dy > 0.0 {
+        dx.hypot(dy) - r
+    } else {
+        -(px - x0).min(x1 - px).min(py - y0).min(y1 - py)
     }
 }
 

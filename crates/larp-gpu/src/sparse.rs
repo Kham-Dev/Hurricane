@@ -299,38 +299,50 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 /// ultrawide / DLSS Frame Generation stays comfortably inside the 16 GB DXGI
 /// budget, while 24–32 GB GPUs still commit streamed geometry whole.
 const GEOMETRY_WHOLE_VRAM: u64 = 20 << 30;
+const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
 
-/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
-/// commit streamed geometry buffers whole instead of tile-mapping them.
+/// Whether an adapter with `dedicated_vram` bytes and host `physical_ram` has
+/// enough of both to commit streamed geometry buffers whole instead of tile-mapping them.
 #[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_whole_fits(dedicated_vram: u64, physical_ram: Option<u64>) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram.is_some_and(|ram| ram >= GEOMETRY_WHOLE_RAM)
 }
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 20 GiB dedicated VRAM, or
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 20 GiB dedicated VRAM and
+    /// at least 20 GiB physical RAM, or
     /// where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        // Streamed geometry on a card with >= 20 GiB dedicated VRAM: commit
-        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
-        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
-        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
-        // whole when `None` is returned (zero system RAM commit).
+        // Streamed geometry on a card with >= 20 GiB dedicated VRAM and >= 20 GiB physical RAM:
+        // commit whole instead of tile-mapping. Each `UpdateTileMappings` on the graphics queue
+        // stalls the copy queue (`Host::copies_behind_tiles`), causing streaming hitches; on
+        // systems with < 20 GiB RAM, keeping sparse avoids pushing system commit up.
         if class == Class::Geometry {
             let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+            let ram = crate::host::total_physical_ram();
+            if geometry_whole_fits(vram, ram) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
                         vram_mb = vram >> 20,
+                        ram_mb = ram.unwrap_or(0) >> 20,
                         "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 20 GiB)"
+                         (dedicated VRAM >= 20 GiB and physical RAM >= 20 GiB)"
                     );
                 });
                 return None;
+            } else if vram >= GEOMETRY_WHOLE_VRAM && tier(&host.device) >= class.tier() {
+                static HELD: std::sync::Once = std::sync::Once::new();
+                HELD.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        ram_mb = ram.unwrap_or(0) >> 20,
+                        "streamed geometry: keeping sparse tile-mapping because physical RAM is below 20 GiB"
+                    );
+                });
             }
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
@@ -736,18 +748,23 @@ mod span_tests {
     }
 
     #[test]
-    fn geometry_whole_threshold_keeps_16gb_cards_sparse_and_fits_20gb_plus() {
+    fn geometry_whole_threshold_requires_both_20gb_vram_and_20gb_ram() {
+        let enough_ram = Some(32 << 30);
         // Unknown (0), 8 GB, 12 GB, and 16 GB cards stay on Tier-2 sparse tile-mapping.
-        assert!(!geometry_whole_fits(0));
-        assert!(!geometry_whole_fits(8 << 30));
-        assert!(!geometry_whole_fits(12 << 30));
-        assert!(!geometry_whole_fits(16_064 << 20));
-        assert!(!geometry_whole_fits(16_338 << 20));
-        assert!(!geometry_whole_fits((20 << 30) - 1));
-        // 20 GiB boundary and 24–32 GB cards commit streamed geometry whole.
-        assert!(geometry_whole_fits(20 << 30));
-        assert!(geometry_whole_fits(24 << 30));
-        assert!(geometry_whole_fits(32 << 30));
+        assert!(!geometry_whole_fits(0, enough_ram));
+        assert!(!geometry_whole_fits(8 << 30, enough_ram));
+        assert!(!geometry_whole_fits(12 << 30, enough_ram));
+        assert!(!geometry_whole_fits(16_064 << 20, enough_ram));
+        assert!(!geometry_whole_fits(16_338 << 20, enough_ram));
+        assert!(!geometry_whole_fits((20 << 30) - 1, enough_ram));
+        // 24 GB GPU with < 20 GiB physical RAM (e.g. 16 GiB) or unknown RAM must stay sparse.
+        assert!(!geometry_whole_fits(24 << 30, None));
+        assert!(!geometry_whole_fits(24 << 30, Some(16 << 30)));
+        assert!(!geometry_whole_fits(24 << 30, Some((20 << 30) - 1)));
+        // 20 GiB boundary and 24–32 GB cards with >= 20 GiB RAM commit streamed geometry whole.
+        assert!(geometry_whole_fits(20 << 30, Some(20 << 30)));
+        assert!(geometry_whole_fits(24 << 30, enough_ram));
+        assert!(geometry_whole_fits(32 << 30, enough_ram));
     }
 
     #[test]

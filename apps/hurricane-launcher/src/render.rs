@@ -200,6 +200,7 @@ pub enum RowId {
     ImportBuild,
     SelectArchivedBuild,
     DiagnosticsMode,
+    DredMode,
     PgoGenMode,
     // Updates & Saves
     GitHubUpdate,
@@ -586,7 +587,7 @@ pub fn rows_for_tab_full(
                     id: RowId::FrameRate,
                     label: "Frame-Rate Cap".into(),
                     desc_title: "MAXIMUM FPS LIMIT (FG-AWARE)".into(),
-                    desc_body: "Caps your total displayed FPS — including Frame Generation. Pick Unlimited for max FPS, or 60–240 for steady pacing. Menus & loading auto-cap to 30 FPS.".into(),
+                    desc_body: "Caps your total displayed FPS — including Frame Generation. Unlimited is recommended; you can pick 30–240 for steady pacing. Start & pause menus auto-cap to 30 FPS while the World Map stays uncapped.".into(),
                     impact: Some(fps_impact),
                     kind: RowKind::Picker { value: fps_display, count: 10 },
                 },
@@ -879,6 +880,18 @@ pub fn rows_for_tab_full(
                         ("OFF FOR MAXIMUM SPEED".into(), ImpactLevel::Cool)
                     }),
                     kind: RowKind::Toggle(cfg.diagnostics_mode),
+                },
+                UiRow {
+                    id: RowId::DredMode,
+                    label: "GPU Crash Details (DRED)".into(),
+                    desc_title: "D3D12 DEVICE REMOVED DIAGNOSTICS".into(),
+                    desc_body: "Enables D3D12 DRED breadcrumbs & page-fault reporting (LARP_D3D12_DRED=1) so GPU hang logs pinpoint the exact failing command/shader. Keep Off unless reproducing a GPU hang.".into(),
+                    impact: Some(if cfg.dred_mode {
+                        ("EXTRA GPU OVERHEAD (CRASH DEBUG)".into(), ImpactLevel::Warm)
+                    } else {
+                        ("OFF FOR MAXIMUM SPEED".into(), ImpactLevel::Cool)
+                    }),
+                    kind: RowKind::Toggle(cfg.dred_mode),
                 },
             ]);
             if cfg.pgo_gen_exe().is_file() || cfg.pgo_gen_mode {
@@ -2124,6 +2137,7 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         }
         RowId::AudioForceStereo => cfg.audio_force_stereo = !cfg.audio_force_stereo,
         RowId::DiagnosticsMode => cfg.diagnostics_mode = !cfg.diagnostics_mode,
+        RowId::DredMode => cfg.dred_mode = !cfg.dred_mode,
         RowId::PgoGenMode => cfg.pgo_gen_mode = !cfg.pgo_gen_mode,
         RowId::ModItem(idx) => {
             let msg = cfg.toggle_mod(idx)?;

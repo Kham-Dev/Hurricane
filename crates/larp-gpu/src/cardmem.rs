@@ -136,6 +136,50 @@ impl Figures {
     }
 }
 
+/// Reserve the last 5% of the shared DXGI segment as headroom for required uploads (#6911).
+const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
+
+/// Combined local + non-local DXGI video memory snapshot from a single look.
+#[derive(Debug, Clone, Copy)]
+struct Snapshot {
+    local: Figures,
+    non_local_tight: bool,
+}
+
+impl Snapshot {
+    fn from_video_memory(
+        [system, used, non_local_budget, non_local_used]: [u64; 4],
+        asked: u64,
+        uma: bool,
+    ) -> Self {
+        Self {
+            local: Figures {
+                budget: if asked == 0 { system } else { system.min(asked) },
+                system,
+                used,
+            },
+            // UMA shares system RAM across both segments; only discrete cards track
+            // shared-segment spill pressure independently.
+            non_local_tight: !uma
+                && non_local_budget != 0
+                && non_local_used >= non_local_budget - non_local_budget / NON_LOCAL_MARGIN_DIVISOR,
+        }
+    }
+
+    fn spill_cap(self, used: u64) -> Option<u64> {
+        let threshold = self.local.budget - self.local.budget / 4;
+        (self.non_local_tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+    }
+
+    // When shared memory is nearly full, cap new placements past 75% local use while
+    // allowing one request starting below 75% to cross up to 80% instead of falling
+    // directly into the tight shared segment.
+    fn placement_cap(self, used_before_request: u64) -> u64 {
+        self.spill_cap(used_before_request)
+            .unwrap_or_else(|| self.local.budget / 10 * 8)
+    }
+}
+
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
@@ -150,7 +194,7 @@ const HELD: Duration = Duration::from_millis(50);
 struct Look {
     frame: u64,
     at: Option<Instant>,
-    figures: Option<Figures>,
+    figures: Option<Snapshot>,
     heaps: u64,
 }
 
@@ -161,7 +205,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn look() -> (Option<Snapshot>, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
         return (None, 0);
@@ -172,16 +216,15 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
+    let uma = crate::texheap::adapter_is_uma(host);
+    l.figures = host
+        .video_memory()
+        .map(|v| Snapshot::from_video_memory(v, asked, uma));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|s| s.local.used > s.local.target()) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
@@ -190,7 +233,7 @@ fn look() -> (Option<Figures>, u64) {
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look().0.map(|s| s.local)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -241,20 +284,34 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(s), at_look) = look() else { return true };
+    let f = s.local;
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
+/// under four fifths of the budget, or 75% once the shared segment passes 95%.
+/// Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let Some(s) = look().0 else { return true };
+    let used = s.local.used.saturating_add(PLACED_SINCE.load(Relaxed));
+    let cap = s.placement_cap(used);
+    if s.spill_cap(used).is_some() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                local_used_mib = used >> 20,
+                cap_mib = cap >> 20,
+                "card memory: shared segment tight; capping card placements at 75% of local budget (#6911)"
+            );
+        });
+    }
+    let may = used.saturating_add(bytes) <= cap;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -364,4 +421,35 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Snapshot;
+
+    #[test]
+    fn discrete_shared_pressure_caps_placements_at_75_percent_and_uma_ignores_it() {
+        let local_budget = 10 << 30;
+        let non_local_budget = 8 << 30;
+        let threshold_95 = non_local_budget - non_local_budget / 20;
+
+        // Below 95% shared usage: full 80% local placement cap applies even past 75% local.
+        let calm = Snapshot::from_video_memory([local_budget, 76 << 28, non_local_budget, threshold_95 - 1], 0, false);
+        assert_eq!(calm.spill_cap(8 << 30), None);
+        assert_eq!(calm.placement_cap(8 << 30), local_budget / 10 * 8);
+
+        // At 95% shared usage on discrete adapter:
+        // - starting below 75% local still allows crossing up to 80%;
+        // - once at >= 75% local, cap tightens to 75%.
+        let tight = Snapshot::from_video_memory([local_budget, 75 << 28, non_local_budget, threshold_95], 0, false);
+        assert_eq!(tight.spill_cap(local_budget * 74 / 100), None);
+        assert_eq!(tight.placement_cap(local_budget * 74 / 100), local_budget / 10 * 8);
+        assert_eq!(tight.spill_cap(local_budget * 75 / 100), Some(local_budget - local_budget / 4));
+        assert_eq!(tight.placement_cap(local_budget * 75 / 100), local_budget - local_budget / 4);
+
+        // UMA adapter ignores shared-segment tightness and keeps the 80% cap.
+        let uma = Snapshot::from_video_memory([local_budget, 8 << 30, non_local_budget, threshold_95], 0, true);
+        assert_eq!(uma.spill_cap(8 << 30), None);
+        assert_eq!(uma.placement_cap(8 << 30), local_budget / 10 * 8);
+    }
 }

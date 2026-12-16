@@ -8595,7 +8595,10 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, &buffer, 0, width);
+                if host.raw_at(view, &buffer, 0, width).is_none() {
+                    self.singles.1.push(view);
+                    return None;
+                }
                 self.list_views.insert((heap_key, chunk), view);
                 view
             }
@@ -8944,12 +8947,13 @@ impl State {
                         }
                         cached
                     } else {
-                        let index = self.single(heap_key, host)?;
                         // (With the room a constant buffer view of them had:
                         // each source holds them on 256 bytes.)
-                        host.raw_at(index, &buffer, offset, rounded);
-                        self.const_views.insert(key, index);
-                        count(constant_made_kind);
+                        let (index, made_live) = self.raw_constant_slot(heap_key, host, &buffer, offset, rounded)?;
+                        if made_live {
+                            self.const_views.insert(key, index);
+                            count(constant_made_kind);
+                        }
                         index
                     };
                     count(constant_kind);
@@ -8957,12 +8961,13 @@ impl State {
                 }
                 Some(Constants::ScratchNew(buffer, offset)) => {
                     let rounded = u64::from(size).next_multiple_of(256);
-                    let index = self.single(heap_key, host)?;
-                    host.raw_at(index, &buffer, offset, rounded);
-                    self.scratch_const_views
-                        .insert((heap_key, list.refresh_key(), address, size), index);
+                    let (index, made_live) = self.raw_constant_slot(heap_key, host, &buffer, offset, rounded)?;
+                    if made_live {
+                        self.scratch_const_views
+                            .insert((heap_key, list.refresh_key(), address, size), index);
+                        count(constant_made_kind);
+                    }
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 None => {
@@ -9204,6 +9209,24 @@ impl State {
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
         }
+    }
+
+    /// Allocates a dynamic slot and binds a raw buffer view, recycling the slot
+    /// and falling back to `null_constants` when view creation is refused.
+    fn raw_constant_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        rounded: u64,
+    ) -> Option<(u32, bool)> {
+        let index = self.single(heap_key, host)?;
+        if host.raw_at(index, buffer, offset, rounded).is_none() {
+            self.singles.1.push(index);
+            return self.null_constants(heap_key, host).map(|null_idx| (null_idx, false));
+        }
+        Some((index, true))
     }
 
     /// The slot of the list's own, in the view heap `heap_key`, that reads
@@ -9872,6 +9895,29 @@ impl State {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset))
                     .map(|(b, o)| (Some(b), o, kind, stride))
+            } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                ran_compute = true;
+                match crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max, count_arg) {
+                    Some((b, o)) => {
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            tracing::info!("indirect mesh guard active (LARP_GUARD_MESH_INDIRECT)");
+                        });
+                        Some((Some(b), o, kind, stride))
+                    }
+                    None => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                stride,
+                                max,
+                                "indirect mesh guard: record set could not be clamped; running as submitted (said once)"
+                            );
+                        });
+                        Some((None, offset, kind, stride))
+                    }
+                }
             } else {
                 Some((None, offset, kind, stride))
             };

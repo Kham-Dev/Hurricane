@@ -280,6 +280,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier (`false` on native AMD Windows
+    /// by default; Wine and other vendors retain batching).
+    copy_enhanced_barrier: bool,
     /// Static adapter facts cached once at device creation so hot admission
     /// paths never repeat `IDXGIAdapter1::GetDesc1` COM calls (Legend `4f382150`).
     adapter_info: AdapterInfo,
@@ -1525,7 +1529,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 }
 
 /// Installed physical RAM, cached because it cannot change during a run.
-fn total_physical_ram() -> Option<u64> {
+pub(crate) fn total_physical_ram() -> Option<u64> {
     static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *TOTAL.get_or_init(|| {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -3724,6 +3728,7 @@ fn create() -> windows::core::Result<Host> {
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 no_live_quads = ?larp_shader::emit::no_live_quads_key(),
                 kills_go_on = ?larp_shader::emit::kills_go_on_key(),
+                join_edges = larp_shader::emit::join_edges(),
                 "host device (v87): AMD GPU detected (AMD stability & FAST_FP workarounds active; NVIDIA unaffected)"
             );
         }
@@ -3774,6 +3779,21 @@ fn create() -> windows::core::Result<Host> {
             "host v32 CPU suite: sharded heapfeed CARDS_OWN/STRIPES + TLS counts, SSE2 safecopy, TLS pieces caches, TLS defer_refresh dedup + dirty-clear HostList, O(1) shift check + preloaded view_entry active"
         );
         say_card(adapter.as_ref());
+        let wine = !native;
+        let copy_enhanced_barrier = copy_enhanced_barrier_enabled(
+            is_amd,
+            wine,
+            larp_core::switch::asked_in(
+                "LARP_COPY_ENHANCED_BARRIER",
+                std::env::var_os("LARP_COPY_ENHANCED_BARRIER").as_deref(),
+            ),
+        );
+        tracing::info!(
+            enabled = copy_enhanced_barrier,
+            amd = is_amd,
+            wine,
+            "copy queue: single-list enhanced barrier batching (LARP_COPY_ENHANCED_BARRIER; #2593)"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3798,6 +3818,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            copy_enhanced_barrier,
             adapter_info,
         })
     }
@@ -9977,7 +9998,9 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if copy_submission_path(opt, count, self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -21346,7 +21369,7 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
+        return if message == WM_SETCURSOR { LRESULT(1) } else { LRESULT(0) };
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -23788,5 +23811,76 @@ mod mips_send_wave_tests {
         let (waves, final_states) = collect_waves(&[srv, dst], &[]);
         assert!(waves.is_empty());
         assert_eq!(final_states, vec![srv, dst]);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+fn copy_enhanced_barrier_enabled(is_amd: bool, wine: bool, override_value: Option<bool>) -> bool {
+    override_value.unwrap_or(!(is_amd && !wine))
+}
+
+fn copy_submission_path(
+    opt: bool,
+    run_count: usize,
+    allow_enhanced_barrier: bool,
+) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{CopySubmissionPath, copy_enhanced_barrier_enabled, copy_submission_path};
+
+    #[test]
+    fn defaults_disable_only_native_amd() {
+        let non_amd = copy_enhanced_barrier_enabled(false, false, None);
+        let amd = copy_enhanced_barrier_enabled(true, false, None);
+        let amd_wine = copy_enhanced_barrier_enabled(true, true, None);
+        assert!(non_amd);
+        assert!(!amd);
+        assert!(amd_wine, "AMD under Wine must retain the batching default");
+        assert_eq!(
+            copy_submission_path(true, 3, amd),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 3, amd_wine),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 3, non_amd),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 1, non_amd),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(false, 3, non_amd),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+    }
+
+    #[test]
+    fn explicit_override_wins_over_vendor_default() {
+        assert!(copy_enhanced_barrier_enabled(true, false, Some(true)));
+        assert!(!copy_enhanced_barrier_enabled(false, false, Some(false)));
+        assert_eq!(
+            copy_submission_path(true, 2, true),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, false),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
     }
 }

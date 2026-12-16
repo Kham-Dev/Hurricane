@@ -2280,7 +2280,24 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // Only unused slots return immediately. The set's
+        // own Drop retires its views after this free-list guard is gone.
+        if !self.slots.is_empty() && let Some(heap) = heap() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    reclaimed = self.slots.len(),
+                    "descriptor::stage: reclaiming unused staging slots on thread exit (#6885)"
+                );
+            });
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2293,7 +2310,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2604,10 +2621,13 @@ fn sweep_table_incremental(
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
+    sweep_at(crate::frame::current());
+}
+
+fn sweep_at(frame: u64) {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
-    let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
@@ -2647,7 +2667,21 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Release the registry before locking a mine or dropping its last strong
+    // reference: a worker can exit while the sweep holds that reference.
+    let mines = {
+        let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|entry| {
+            if let Some(mine) = entry.upgrade() {
+                live.push(mine);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
@@ -3067,7 +3101,8 @@ mod tests {
         let mut live = Live::default();
         live.begin();
         for slot in 0..2 {
-            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
+            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot))
+                .expect("staging slot must show the buffer");
         }
         let mut kept = fake_kept(0, None);
         let k = Arc::get_mut(&mut kept).unwrap();
@@ -3205,6 +3240,138 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    fn run_alone(name: &str, body: impl FnOnce()) {
+        const ALONE: &str = "TEST_LARP_STAGE_ALONE";
+        match std::env::var(ALONE) {
+            Ok(of) if of == name => return body(),
+            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
+            Err(_) => {}
+        }
+
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = pipe.read_to_end(&mut out);
+                out
+            })
+        }
+
+        let path = module_path!();
+        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
+        let mut child = Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                &format!("{path}::{name}"),
+                "--include-ignored",
+                "--test-threads=1",
+            ])
+            .env(ALONE, name)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("isolated stage test subprocess started");
+        let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+        let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+        let timeout = Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(None);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(err);
+                }
+            }
+        };
+        let stdout_bytes = read_stdout.join().unwrap_or_default();
+        let stderr_bytes = read_stderr.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        match status {
+            Ok(Some(status)) => assert!(
+                status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                "isolated stage test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ),
+            Ok(None) => panic!(
+                "isolated stage test subprocess timed out after {}s\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                timeout.as_secs()
+            ),
+            Err(err) => panic!(
+                "waiting on isolated stage test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ),
+        }
+    }
+
+    #[test]
+    fn sweep_prunes_exited_threads_and_keeps_the_live_mine() {
+        let name = "sweep_prunes_exited_threads_and_keeps_the_live_mine";
+        run_alone(name, || {
+            let live = MINE.with(Arc::downgrade);
+            let dead = std::thread::spawn(|| MINE.with(Arc::downgrade)).join().unwrap();
+            assert_eq!(MINES.lock().unwrap().len(), 2);
+            sweep_at(SWEEP_FRAMES);
+            let registry = MINES.lock().unwrap();
+            assert_eq!(registry.len(), 1);
+            assert!(registry[0].ptr_eq(&live));
+            assert!(dead.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device for the staging heap"]
+    fn thread_exit_returns_only_unused_slots_after_the_last_mine_reference() {
+        let name = "thread_exit_returns_only_unused_slots_after_the_last_mine_reference";
+        run_alone(name, || {
+            let Some(host) = crate::host::host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: BLOCK,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            };
+            // SAFETY: the live device creates a heap of BLOCK descriptors of the requested type.
+            let object: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.unwrap();
+            // SAFETY: object is live and step is queried for its descriptor type.
+            let (start, step) = unsafe {
+                (object.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(desc.Type))
+            };
+            use_region(&object, start.ptr, step, 0, BLOCK, None);
+            assert!(region_in(&object));
+            let heap = heap().unwrap();
+            for held_by_sweep in [false, true] {
+                let (used, set, held) = std::thread::spawn(move || {
+                    let (used, set) = with_mine(|mine| (mine.slot(heap).unwrap(), Arc::downgrade(&mine.set)));
+                    let held = held_by_sweep.then(|| MINES.lock().unwrap().last().unwrap().upgrade().unwrap());
+                    (used, set, held)
+                }).join().unwrap();
+                if held_by_sweep {
+                    assert!(heap.free.lock().unwrap().is_empty());
+                    assert!(set.upgrade().is_some());
+                }
+                drop(held);
+                let mut free = heap.free.lock().unwrap();
+                free.sort_unstable();
+                assert_eq!(*free, (0..BLOCK).filter(|&slot| slot != used).collect::<Vec<_>>());
+                assert!(set.upgrade().is_none());
+                free.push(used);
+            }
+        });
     }
 
     #[test]

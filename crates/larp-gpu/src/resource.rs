@@ -2843,9 +2843,11 @@ impl Drop for Resource {
                 }
             }
         }
-        // Retire staged views before taking the host copy: kept views hold a
-        // host resource clone that must drop first.
+        // Retire staged views and texture readback tracking before taking the
+        // host copy: kept views and tracked readbacks hold host state that
+        // should disconnect before the host resource drops.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -2878,7 +2880,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,

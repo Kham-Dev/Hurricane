@@ -111,23 +111,63 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// First host byte offset past the runtime's 4 GiB element-mode limit
+/// (`CreateShaderResourceView` takes raw views ending at `0xFFFF_FFC0`, not `0xFFFF_FFF0`).
+const LIMIT: u64 = 0xFFFF_FFC0;
+
+/// Where a buffer view by element of `count` elements from `first`, each of
+/// `element` bytes, ends, in bytes; saturating so an overflowing multiplication
+/// never wraps inside the first 4 GiB.
+fn view_end(first: u64, count: u32, element: u64) -> u64 {
+    first
+        .saturating_add(u64::from(count))
+        .saturating_mul(element)
+}
+
+/// Completes a buffer SRV creation result: only publishes `buffer` on `S_OK`,
+/// otherwise writes a null view so stale references never linger in reused slots.
+fn finish_srv<'a, T>(made: HRESULT, buffer: &'a T, write: impl FnOnce(Option<&'a T>)) -> Option<&'a T> {
+    let shown = made.is_ok().then_some(buffer);
+    write(shown);
+    shown
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
-pub(crate) fn srv(
+/// structured one, the format's size of a typed one). Returns the buffer
+/// shown, or writes a null buffer view and returns `None` on refusal.
+pub(crate) fn srv<'a>(
     device: &ID3D12Device,
-    buffer: &ID3D12Resource,
+    buffer: &'a ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> Option<&'a ID3D12Resource> {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // By element (devices without byte offset views, including AMD RDNA 2 and
+        // `LARP_BYTE_VIEWS=0`): Microsoft's D3D12 runtime refuses views ending past 4 GiB.
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        let end = view_end(view.FirstElement, view.NumElements, element);
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    end = format_args!("{end:#x}"),
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+                );
+            });
+            crate::descriptor::host::null_buffer_view_on(device, at);
+            return None;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return Some(buffer);
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
@@ -142,9 +182,6 @@ pub(crate) fn srv(
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
     if made.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -155,8 +192,37 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, made null (said once)"
             );
         });
+    }
+    finish_srv(made, buffer, |shown| match shown {
+        Some(_) => crate::shows::wrote(at, shown, "as a buffer view"),
+        None => crate::descriptor::host::null_buffer_view_on(device, at),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIMIT, finish_srv, view_end};
+    use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
+
+    #[test]
+    fn view_end_checks_element_4gib_limit_without_wrapping() {
+        assert_eq!(view_end(0x3FFF_FFF0, 1, 4), LIMIT + 4);
+        assert!(view_end(0, 0x3FFF_FFF0, 4) <= LIMIT);
+        assert!(view_end(0, 0x3FFF_FFFC, 4) > LIMIT);
+        assert_eq!(view_end(u64::MAX, 16, 4), u64::MAX);
+    }
+
+    #[test]
+    fn refused_srv_clears_the_previous_buffer() {
+        let mut slot = Some(7);
+        let kept = finish_srv(S_OK, &11, |shown| slot = shown.copied());
+        assert_eq!(slot, Some(11));
+        assert_eq!(kept, Some(&11));
+        let kept = finish_srv(E_INVALIDARG, &23, |shown| slot = shown.copied());
+        assert_eq!(slot, None, "slot must be cleared to null after refused view creation");
+        assert_eq!(kept, None, "refused buffer must not be published");
     }
 }

@@ -204,6 +204,34 @@ fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    if place == Place::Middle {
+        set_middle_layout(None);
+    }
+}
+
+/// Exact output geometry used to present the latest `Place::Middle` painted overlay
+/// so client-space mouse coordinates invert DXGI stretching, aspect squeeze, and padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MiddleLayout {
+    pub buf_w: u32,
+    pub buf_h: u32,
+    pub paint_w: u32,
+    pub paint_h: u32,
+    pub left: u32,
+    pub top: u32,
+    pub drawn_w: u32,
+    pub drawn_h: u32,
+}
+
+static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
+
+/// Latest geometry used to present the `Place::Middle` (`F10`) overlay.
+pub fn middle_layout() -> Option<MiddleLayout> {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_middle_layout(layout: Option<MiddleLayout>) {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = layout;
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -265,9 +293,16 @@ pub(crate) fn show_painted_at_top(painter: Painter) {
     put_content(Place::Top, Content::Painted(painter));
 }
 
+pub(crate) use painted::progress::{RateTracker as ProgressRateTracker, Telemetry as ProgressTelemetry};
+
 /// Shows the Studio-styled startup pipeline progress card at the top.
-pub(crate) fn show_pipeline_progress(title: String, made: u64, of: u64) {
-    show_painted_at_top(painted::progress::painter(title, made, of));
+pub(crate) fn show_pipeline_progress(
+    title: String,
+    made: u64,
+    of: u64,
+    stats: ProgressTelemetry,
+) {
+    show_painted_at_top(painted::progress::painter(title, made, of, stats));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -691,7 +726,7 @@ fn picture(
     output: (u32, u32),
     squeeze_by: (f32, f32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Picture, u32, (u32, u32))> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -703,7 +738,8 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            let paint_size = (picture.width, picture.height);
+            Some((number, picture, inset, paint_size))
         }
         Content::Painted(paint) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
@@ -713,7 +749,7 @@ fn picture(
             // Keep `pixels` empty when `rgba` is present: the D3D12 blend path uses `rgba`
             // directly, avoiding a redundant 3.7M-8.3M pixel RGB copy on the Present thread.
             let picture = Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, (width, height)))
         }
     }
 }
@@ -1063,6 +1099,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Un-squeezed painted pixel dimensions (`paint(buf_w, buf_h)` output).
+        paint_size: (u32, u32),
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1114,6 +1152,7 @@ mod copy {
             output: OutputKey,
             buffer: Option<(SendResource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
             blend: bool,
+            paint_size: (u32, u32),
         }
 
         struct State {
@@ -1128,7 +1167,7 @@ mod copy {
         );
         static WORKER: OnceLock<()> = OnceLock::new();
 
-        fn build_painted(job: &Job) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, bool)> {
+        fn build_painted(job: &Job) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, bool, (u32, u32))> {
             let host = crate::host::host_if_initialized()?;
             let (w, h, pixels) = (job.paint)(job.output.0, job.output.1)?;
             if w == 0 || h == 0 || pixels.len() != (w * h) as usize {
@@ -1158,7 +1197,7 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
-                return Some((resource, footprint, true));
+                return Some((resource, footprint, true, (w, h)));
             }
             let pitch = (u64::from(picture.width) * job.texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -1176,7 +1215,7 @@ mod copy {
             };
             // SAFETY: newly created mapped upload buffer holds `pitch` bytes per row; nothing reads it yet.
             unsafe { super::super::encode(&picture, job.texel, data, pitch as usize) };
-            Some((resource, footprint, false))
+            Some((resource, footprint, false, (w, h)))
         }
 
         fn ensure_worker() {
@@ -1192,13 +1231,13 @@ mod copy {
                             let Some(job) = st.pending.take() else { continue };
                             job
                         };
-                        let (buffer, blend) = match build_painted(&job) {
-                            Some((r, f, b)) => (Some((SendResource(r), f)), b),
-                            None => (None, false),
+                        let (buffer, blend, paint_size) = match build_painted(&job) {
+                            Some((r, f, b, ps)) => (Some((SendResource(r), f)), b, ps),
+                            None => (None, false, (0, 0)),
                         };
                         let mut st = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
                         if st.ready.as_ref().is_none_or(|prev| job.number >= prev.number || prev.output != job.output) {
-                            st.ready = Some(Done { number: job.number, output: job.output, buffer, blend });
+                            st.ready = Some(Done { number: job.number, output: job.output, buffer, blend, paint_size });
                         }
                     }
                 });
@@ -1208,11 +1247,11 @@ mod copy {
         pub(super) fn take_ready(
             output: OutputKey,
             drawn_number: u64,
-        ) -> Option<(u64, Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, bool)> {
+        ) -> Option<(u64, Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, bool, (u32, u32))> {
             let mut st = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
             if st.ready.as_ref().is_some_and(|r| r.output == output && r.number > drawn_number) {
                 let done = st.ready.take()?;
-                return Some((done.number, done.buffer.map(|(r, f)| (r.0, f)), done.blend));
+                return Some((done.number, done.buffer.map(|(r, f)| (r.0, f)), done.blend, done.paint_size));
             }
             None
         }
@@ -1331,7 +1370,14 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            number: 0,
+            inset: 0,
+            blend: false,
+            paint_size: (0, 0),
+        });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1363,11 +1409,12 @@ mod copy {
                 }
             };
             if let Some((latest_num, paint)) = painted {
-                if let Some((done_num, buffer, is_blend)) = middle_async::take_ready(output, d.number) {
+                if let Some((done_num, buffer, is_blend, paint_size)) = middle_async::take_ready(output, d.number) {
                     d.buffer = buffer;
                     d.number = done_num;
                     d.inset = 0;
                     d.blend = is_blend;
+                    d.paint_size = paint_size;
                 }
                 if latest_num != d.number {
                     middle_async::request(
@@ -1382,7 +1429,7 @@ mod copy {
                 if d.blend {
                     return blended(host, list, back, format, width, height, d, place);
                 }
-            } else if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+            } else if let Some((number, picture, inset, paint_size)) = picture(place, d.number, (width, height), (fx, fy), draw) {
                 d.blend = false;
                 let pitch = (picture.width as u64 * texel.bytes() as u64)
                     .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -1403,8 +1450,9 @@ mod copy {
                 d.buffer = Some((resource, footprint));
                 d.number = number;
                 d.inset = inset;
+                d.paint_size = paint_size;
             }
-        } else if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        } else if let Some((number, picture, inset, paint_size)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1424,6 +1472,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
+                d.paint_size = paint_size;
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
@@ -1446,6 +1495,7 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
+            d.paint_size = paint_size;
         }
         if d.blend {
             return blended(host, list, back, format, width, height, d, place);
@@ -1463,6 +1513,18 @@ mod copy {
             Place::PauseDock => super::painted::pause_dock::rect(width, height)
                 .map_or((inset, height.saturating_sub(f.Height + inset)), |(rx, ry, _, _)| (rx, ry)),
         };
+        if place == Place::Middle && d.paint_size.0 > 0 && d.paint_size.1 > 0 {
+            super::set_middle_layout(Some(super::MiddleLayout {
+                buf_w: width,
+                buf_h: height,
+                paint_w: d.paint_size.0,
+                paint_h: d.paint_size.1,
+                left: x,
+                top: y,
+                drawn_w: f.Width,
+                drawn_h: f.Height,
+            }));
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1501,6 +1563,21 @@ mod copy {
         }
     }
 
+    fn record_middle_layout(place: Place, width: u32, height: u32, at: (u32, u32), f: D3D12_SUBRESOURCE_FOOTPRINT, paint_size: (u32, u32)) {
+        if place == Place::Middle && paint_size.0 > 0 && paint_size.1 > 0 {
+            super::set_middle_layout(Some(super::MiddleLayout {
+                buf_w: width,
+                buf_h: height,
+                paint_w: paint_size.0,
+                paint_h: paint_size.1,
+                left: at.0,
+                top: at.1,
+                drawn_w: f.Width,
+                drawn_h: f.Height,
+            }));
+        }
+    }
+
     /// The painted picture in `d`, blended over the middle of the output.
     fn blended(
         host: &crate::host::Host,
@@ -1518,6 +1595,7 @@ mod copy {
             return None;
         }
         let at = blend_placement(width, height, f.Width, f.Height, place);
+        record_middle_layout(place, width, height, at, f, d.paint_size);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
@@ -1537,6 +1615,7 @@ mod copy {
             return None;
         }
         let at = blend_placement(width, height, f.Width, f.Height, place);
+        record_middle_layout(place, width, height, at, f, d.paint_size);
         super::blend::draw_ui(host, list, target, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }

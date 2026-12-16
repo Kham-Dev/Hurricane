@@ -6,8 +6,8 @@
 
 *Flower in a Hurricane* — **A community-focused, stability-first PC build & native desktop launcher**, by **`-Kham-`**
 
-[![Build](https://img.shields.io/badge/release-Hurricane--v88.9-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v889)
+[![Build](https://img.shields.io/badge/release-Hurricane--v89-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-6d28d9?style=flat-square)](#whats-inside-hurricane-v89)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Built For Community](https://img.shields.io/badge/community%20build-with%20Google%20Gemini-14b8a6?style=flat-square)](#about-hurricane)
 
@@ -23,7 +23,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 89 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
+**Hurricane** exists for one simple reason: to give the community the **most stable, playable, and frustration-free PC build possible** right out of the box. Maintained by **`-Kham-`** alongside **Google Gemini** across 90 measured builds, every change is driven by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware — no placebo flags, no hidden visual downgrades pretending to be "FPS boosts," and no bloated wrappers.
 
 The goal is simple: open the launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, native PC controls + automatic controller switching, and a clean, clutter-free launcher that respects both casual players and tinkerers.
 
@@ -31,7 +31,7 @@ The goal is simple: open the launcher, pick your folder, and play — with authe
 
 ---
 
-## What's Inside `Hurricane-v88.9`
+## What's Inside `Hurricane-v89`
 
 ### 1. Simplified Native Win32 Desktop Launcher (`Hurricane.exe`)
 Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electron overhead) in a unified **Studio Obsidian-Plum** theme matching the in-game F10 overlay:
@@ -45,9 +45,16 @@ Built from scratch in pure Rust + Win32 GDI/DWM (~`1.2 MB`, zero WebView/Electro
 
 ### 2. In-Game UX & Telemetry
 - **Pro `F9` Telemetry Card:** Live GPU & CPU model names, Game & System CPU %, frame-time sparkline, `1%` / `0.1%` / Longest lows (`fps` + `ms`), 2×2 VRAM pool breakdown, RAM, Shared memory, and compiled pipeline count.
-- **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, mouse, and controller navigation (plus **`F10 → KEYS`** visual controller-diagram rebinding across all 8 contexts) while leaving the native `ESC` pause menu untouched.
+- **Studio Obsidian-Plum In-Game Settings (`F10` / `View + Menu`):** Crisp live settings overlay with full keyboard, OS mouse cursor/wheel, and controller navigation across 720p–4K and 21:9/32:9 ultrawide (`MiddleLayout`), plus **`F10 → Key Bindings`** (categorized action list, interactive Keyboard & Pad views, conflict prompt, and full Primary/Secondary rebinding across contexts) while leaving the native `ESC` pause menu untouched.
 
-### 3. Engine Architecture & Performance Overhaul (`v1` → `v88.9`)
+### 3. Engine Architecture & Performance Overhaul (`v1` → `v89`)
+- **AMD RDNA Stability, Uncapped Default & Map FPS, `F10 → Key Bindings` + Pointer Scaling, Studio Progress Banner & Fast-Turn FG Fix (`v89`):**
+  - **AMD RDNA 2/3/4 Stability & Upstream GPU/Shader Hardening (`#2593`, `#6862`, `#6894`, `#6911`, `shader_replace.rs`, `host.rs`, `larp-shader`, `indirect.rs`, `draw.rs`, `dlss.rs`, `list.rs`, `byteviews.rs`, `cardmem.rs`, `heaps.rs`, `copyback.rs`, `sparse.rs`, `texheap.rs`, `apps/larp/src/pieces.rs`, `config.rs`):** Skips the 8 AMD-unstable RT walk compute replacements (`AMD_SKIP_RT_WALK_COMPUTE`), disables copy enhanced barriers and enables empty-edge joins on Windows AMD (`LARP_COPY_ENHANCED_BARRIER`, `LARP_JOIN_EDGES`), adds AMD indirect mesh-draw guards (`LARP_GUARD_MESH_INDIRECT`), guards `bvh_index_count`, hardens DLSS pre-exposure/feature-render (`#6894`), `resolve_dispatch` (`#6862`), 4 GiB byte-view limits, non-local VRAM spill caps (`#6911`), 1 s OOM heap cooldown, copyback source retention, and `dred_mode`/`feed_direct` ini persistence.
+  - **Uncapped Default Frame Rate & Smooth Uncapped World Map (`frame.rs`, `mapmouse.rs`, `config.rs`):** Defaults frame-rate limit to **Unlimited** (one-time migration `fps_cap_migrated_v89` while keeping the manual FPS cap selector available), keeps the 30 FPS start/pause menu power-saver cap, and removes frame-rate/FG caps on the World Map (`gameplay_cap_for_state`).
+  - **PC Controls, Categorized `F10 → Key Bindings` & Multi-Res / Ultrawide `F10` UI (`keybinds.rs`, `look.rs`, `menu.rs`, `mouse.rs`, `mousehook.rs`, `vehicle.rs`):** Adds a categorized action list + interactive Keyboard/Pad view inside `F10 → Key Bindings` (Primary/Secondary, mouse/wheel, hold/toggle, conflict prompt), restores the OS mouse cursor with full pointer/wheel navigation inside `F10`, scales `F10` cleanly across 720p/1080p/1440p/4K and ultrawide displays (`MiddleLayout`), fixes in-vehicle `Ctrl` phone exit (`WheelPhone` / `Seat::BikeDriver`), adds positional `Alt` right-stick drag (`MINIGAME_STICK`), `Tab+Q` (`LB+RB`), and defaults `lmb_melee = 1`.
+  - **Studio Obsidian-Plum Shader Progress Banner (`progress.rs`, `canvas.rs`, `pipeline/make.rs`, `overlay.rs`, `locales/en.json`):** Redesigned rounded Obsidian-Plum glass banner with coral-pink accent bar and live shader count, compile rate, elapsed time, and EMA-smoothed ETA telemetry.
+  - **Fast-Turn Frame Generation Flicker Fix (`dlssfg.rs`):** Lowers `DEFAULT_TURN_RESET_FRAC` from `0.12` to `0.075` so fast mouse flicks cleanly trigger `DLSSG.Reset` at higher base frame rates (`LARP_REFLEX_SLEEP=0`), eliminating fast-turn optical-flow ghosting/blur.
+  - **Fresh PGO Build (`x86-64-v3`, `112.16B` Profile Counts):** Rebuilt on `Hurricane-v89` final code across `39,728` functions (`328,496` blocks).
 - **Female Mirror / Makeup & Cutscene NPC Face Shader Fix (`#3260` + `#3261`), Clearer Shader Progress Labels & Fresh PGO (`v88.9`):**
   - **Female Mirror / Makeup & Cutscene NPC Face Shader Fix (`#3260` + `#3261`, `native.rs`, `lower.rs`, `bounded_scalar_reads.rs`, `by_hash.rs`, `shader_cache.rs`):** Parses `PS_CB_SHADER_MASK` (`0x13c`) so pixel shaders with non-contiguous render-target masks export compact `mrt` slots without writing garbage into skipped targets, and registers all 4 decoration-blur compute shaders (`fd67a8f1ed9dbd52` & `99c77b686a2d332c` RGBA + both previously missing RGB `dmask:0x7` siblings `a5a79f925460d149` & `b084b0f94910ed53`) for `BOUNDED_SCALAR_READS` — eliminating dark glossy/corrupted faces on `EVERYDAY` / `EVENING` makeup and cutscene NPCs (verified in-game with 0 translation errors).
   - **Clearer Startup Shader Progress Labels (`locales/*.json`, `progress.rs`):** Renames `"Compiling pipelines"` / `"Loading cached pipelines"` to `"Compiling shaders"` / `"Loading cached shaders"` across all locales.

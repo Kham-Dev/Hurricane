@@ -1826,7 +1826,7 @@ fn set_eval_common(
     map.set_f32(c"Sharpness", 0.0);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-    map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 });
+    map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
 }
@@ -1992,7 +1992,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        if ctx.max_render[0] > upscale[0] || ctx.max_render[1] > upscale[1] {
+            static CLAMP_HB: AtomicBool = AtomicBool::new(false);
+            if !CLAMP_HB.load(Relaxed) && !CLAMP_HB.swap(true, Relaxed) {
+                tracing::info!(
+                    max_render_w = ctx.max_render[0],
+                    max_render_h = ctx.max_render[1],
+                    output_w = upscale[0],
+                    output_h = upscale[1],
+                    "DLSS: clamped feature render size to output bounds (#6894)"
+                );
+            }
+        }
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let mut used_reset = reset;
 
@@ -2316,6 +2328,35 @@ mod tests {
         assert_eq!(super::default_preset(Some("NVIDIA RTX 4000 Ada Generation")), 13);
         assert_eq!(super::default_preset(None), 13);
     }
+
+    #[test]
+    fn only_a_finite_positive_pre_exposure_reaches_dlss() {
+        assert_eq!(super::usable_pre_exposure(0.25), 0.25);
+        assert_eq!(super::usable_pre_exposure(4.0), 4.0);
+        for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(super::usable_pre_exposure(bad), 1.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+        assert_eq!(super::feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+        assert_eq!(super::feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+        assert_eq!(super::feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+        assert_eq!(super::feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+    }
+}
+
+/// The title's pre-exposure where DLSS can use it (finite and above 0),
+/// else 1 (#6894).
+fn usable_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
+/// The render size a DLSS feature is made for: at most the output and at
+/// least this dispatch's render size (#6894).
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
 }
 
 /// The report's line (diagnostics builds): what was counted since the last.

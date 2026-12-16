@@ -75,6 +75,7 @@ const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BIKE_MASK: u32 = (1 << 2) | (1 << 7) | (1 << 8);
 const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
@@ -182,6 +183,7 @@ pub enum Seat {
     #[default]
     None,
     Driver,
+    BikeDriver,
     BoatDriver,
     AircraftPilot,
     Passenger,
@@ -476,6 +478,7 @@ pub fn is_pause_menu_active() -> bool {
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
+    let mut veh_type = None;
     let seat = if base == 0 || !in_play(base) {
         Seat::None
     } else {
@@ -490,7 +493,8 @@ pub fn seat() -> Seat {
                 match vehicle_ped_is_in(base, player, handle) {
                     None => Seat::None,
                     Some(veh) if is_driver_of(base, veh, player) => {
-                        classify_driver_seat(vehicle_model_type(veh))
+                        veh_type = vehicle_model_type(veh);
+                        classify_driver_seat(veh_type)
                     }
                     Some(_) => Seat::Passenger,
                 }
@@ -499,7 +503,7 @@ pub fn seat() -> Seat {
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        tracing::info!(?seat, ?veh_type, "vehicle controls: seat changed");
     }
     seat
 }
@@ -552,9 +556,26 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
+}
+
+/// Returns `true` when a scripted / non-gameplay camera director (`"non_gameplay"`)
+/// is dominant (excluding player-toggled auto-drive cinematic cameras).
+pub fn is_script_camera_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals lie in `.data`.
+    unsafe { matches!(cinematic_camera_active_in(base), (true, "non_gameplay")) }
+}
+
+/// Returns `true` when the title's in-game shop / wardrobe menu HUD component is visible.
+pub fn is_shop_menu_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base) && unsafe { hud_comp_visible(base, HUD_SHOP_MENU) }
 }
 
 /// # Safety
@@ -744,6 +765,7 @@ fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
     match veh_type {
         Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
         Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
+        Some(t) if t <= 31 && (VEH_TYPE_BIKE_MASK >> t) & 1 != 0 => Seat::BikeDriver,
         _ => Seat::Driver,
     }
 }
@@ -852,7 +874,10 @@ mod tests {
         for boat in [9, 10, 11] {
             assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
         }
-        for land in [0, 2, 7, 8, 12, 13] {
+        for bike in [2, 7, 8] {
+            assert_eq!(classify_driver_seat(Some(bike)), Seat::BikeDriver);
+        }
+        for land in [0, 12, 13] {
             assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
         }
         assert_eq!(classify_driver_seat(None), Seat::Driver);

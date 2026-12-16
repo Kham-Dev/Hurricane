@@ -106,6 +106,23 @@ const AMD_SKIP_NVIDIA_COMPUTE: [&str; 7] = [
     "f0c91b4d2578f5bf", // CS_GenerateMaterialMasks (WaveSize 32, asfloat -> RWTexture2D<float4>)
 ];
 
+/// Stale pre-compiled compute replacements superseded by `larp-shader`
+/// (`larp-amd` 4.7.4 issues #1131/#1120/#1150 ray-walking programs using
+/// `sites::TABLE` + #663/#675 local light march `6697dff15287e544`).
+/// Overriding the translator with these older DXIL files caused `0x887A0006`
+/// hangs/faults or fog blocks on AMD GPUs. Skipped automatically on AMD
+/// hosts (NVIDIA untouched). Opt back in on AMD with `LARP_AMD_RT_REPLACE=1`.
+const AMD_SKIP_RT_WALK_COMPUTE: [&str; 8] = [
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "6697dff15287e544",
+    "b58eb3ca6ee46427",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
+
 fn amd_extra_replace_opt_in() -> bool {
     static OPT_IN: OnceLock<bool> = OnceLock::new();
     *OPT_IN.get_or_init(|| {
@@ -116,13 +133,27 @@ fn amd_extra_replace_opt_in() -> bool {
     })
 }
 
+fn amd_rt_replace_opt_in() -> bool {
+    static OPT_IN: OnceLock<bool> = OnceLock::new();
+    *OPT_IN.get_or_init(|| larp_core::switch::on("LARP_AMD_RT_REPLACE"))
+}
+
 /// Whether this run skips [`AMD_SKIP_NVIDIA_COMPUTE`] on AMD hosts (always `false` on NVIDIA).
 pub(crate) fn amd_skip_nvidia_compute_enabled() -> bool {
     larp_shader::emit::host_is_amd() && !amd_extra_replace_opt_in()
 }
 
+/// Whether this run skips [`AMD_SKIP_RT_WALK_COMPUTE`] on AMD hosts (always `false` on NVIDIA).
+pub(crate) fn amd_skip_rt_walk_enabled() -> bool {
+    larp_shader::emit::host_is_amd() && !amd_rt_replace_opt_in()
+}
+
 fn amd_skips_replacement(hash: &str, stage: &str) -> bool {
     stage == "compute" && amd_skip_nvidia_compute_enabled() && AMD_SKIP_NVIDIA_COMPUTE.contains(&hash)
+}
+
+fn amd_skips_rt_walk(hash: &str, stage: &str, enabled: bool) -> bool {
+    enabled && stage == "compute" && AMD_SKIP_RT_WALK_COMPUTE.binary_search(&hash).is_ok()
 }
 
 /// Whether `name` (file name with `.dxil`, `.views`, or `.interface` suffix)
@@ -282,6 +313,9 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             if amd_skip_nvidia_compute_enabled() {
                 hash.update(b"amd-skip-nvidia-compute-7");
+            }
+            if amd_skip_rt_walk_enabled() {
+                hash.update(b"amd-skip-rt-walk-compute-8");
             }
             if !face_rig_allowed_now() {
                 hash.update(b"skip-radv-face-rig-0aa79340");
@@ -1164,6 +1198,17 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::info!(hash, stage, "shader replacement skipped on AMD host (using translated DXIL)");
         return None;
     }
+    if amd_skips_rt_walk(hash, stage, amd_skip_rt_walk_enabled()) {
+        static RT_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !RT_HB.swap(true, Relaxed) {
+            tracing::info!(
+                count = AMD_SKIP_RT_WALK_COMPUTE.len(),
+                "shader replacements: skipping stale RT-walk and local-light compute replacements on AMD host (set LARP_AMD_RT_REPLACE=1 to opt in)"
+            );
+        }
+        tracing::info!(hash, stage, "shader replacement skipped on AMD host (using larp-shader sites::TABLE)");
+        return None;
+    }
     let base = entry(hash, stage)?;
     let base = if use_tile_list_float4(hash, stage, larp_shader::emit::classifier_uint_active()) {
         if let Some(f4) = base.float4.as_deref() {
@@ -1731,6 +1776,21 @@ mod env_tests {
         assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"191ecaed66eea3b1"));
         assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"eae3498e6553afa8"));
         assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&"0aa7934094794dbf"));
+    }
+
+    #[test]
+    fn amd_skip_rt_walk_compute_list_is_sorted_disjoint_and_compute_only() {
+        use super::{AMD_SKIP_NVIDIA_COMPUTE, AMD_SKIP_RT_WALK_COMPUTE, amd_skips_rt_walk};
+        assert_eq!(AMD_SKIP_RT_WALK_COMPUTE.len(), 8);
+        assert!(AMD_SKIP_RT_WALK_COMPUTE.is_sorted(), "binary_search requires sorted hashes");
+        for h in AMD_SKIP_RT_WALK_COMPUTE {
+            assert!(super::ReplacementHash::parse(h).is_some(), "{h} must be valid 16-hex hash");
+            assert!(!AMD_SKIP_NVIDIA_COMPUTE.contains(&h), "{h} must not overlap AMD_SKIP_NVIDIA_COMPUTE");
+            assert!(amd_skips_rt_walk(h, "compute", true));
+            assert!(!amd_skips_rt_walk(h, "compute", false));
+            assert!(!amd_skips_rt_walk(h, "pixel", true));
+        }
+        assert!(!amd_skips_rt_walk("191ecaed66eea3b1", "compute", true));
     }
 
     #[test]

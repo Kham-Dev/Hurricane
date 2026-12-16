@@ -68,8 +68,9 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// sent in that frame: keeps both the readback buffer and source host texture
+/// alive until the submission has run ([`ran`]).
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<crate::resource::HostTexture>, u64);
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -271,16 +272,21 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("copyback: retaining source host textures across deferred readback submissions");
+        });
+        last.defer_texture_backs(kept.into_iter().map(|(k, source)| Back(k, source, frame)).collect());
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), then the retained source textures drop.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, source, sent) in backs {
         buffers::ran(&k, sent);
+        drop(source);
     }
 }
 

@@ -88,7 +88,9 @@ const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
 /// The map counts as open while its handler updated this recently.
-const MAP_UPDATE_STALE_US: u64 = 250_000;
+/// Set to 1 second so brief frame hitches while opening or panning the map
+/// never momentarily drop out of `is_map_active()` into a 30 FPS menu cap.
+const MAP_UPDATE_STALE_US: u64 = 1_000_000;
 
 const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
@@ -132,14 +134,11 @@ fn mouse_map_on() -> bool {
     *MODE != MapMouse::Off && crate::modules::gameinput::mouse::mnk_enabled()
 }
 
-/// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
-/// on map unless locked to pad mode, or PlayStation capacitive touchpad map pan/pinch-zoom).
-static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
-    *MODE != MapMouse::Off
-        && (crate::modules::gameinput::mouse::controls_mode()
-            != crate::modules::gameinput::mouse::ControlsMode::Pad
-            || crate::modules::gameinput::playstation_touchpad_map_enabled())
-});
+/// Whether the `MapInputHandler` / `MapCam` hooks should be installed.
+/// Always enabled so frame pacing (`is_map_visible_for_pacing`) can keep the
+/// World Map uncapped even in controller-only mode or `LARP_MAP_MOUSE=0`;
+/// when `!mouse_map_on()`, the hooks stay strictly read-only observers.
+static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| true);
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
 
@@ -331,11 +330,14 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
     }
 }
 
-/// Whether the title's interactive world map is open and updating (and the
-/// F10 menu is closed).
-pub fn is_map_active() -> bool {
+#[inline]
+fn map_active_for_mode(mode: MapMouse) -> bool {
+    mode != MapMouse::Off
+}
+
+fn map_widget_active(ignore_settings: bool) -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || crate::settings::is_open() {
+    if base == 0 || (!ignore_settings && crate::settings::is_open()) {
         return false;
     }
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
@@ -344,6 +346,30 @@ pub fn is_map_active() -> bool {
     let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
     // SAFETY: `BASE` is set only for the matching build.
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
+}
+
+/// Whether the title's interactive world map is open and updating (and the
+/// F10 menu is closed, and `LARP_MAP_MOUSE` is not `0`).
+pub fn is_map_active() -> bool {
+    map_active_for_mode(*MODE) && map_widget_active(false)
+}
+
+/// Whether the World Map screen is currently visible for frame pacing,
+/// regardless of controller/mouse mode (`ControlsMode::Pad`, `LARP_MAP_MOUSE=0`,
+/// or `F10` opened over the map).
+pub fn is_map_visible_for_pacing() -> bool {
+    let visible = map_widget_active(true);
+    if visible {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                observe_only = !mouse_map_on(),
+                map_mouse_off = *MODE == MapMouse::Off,
+                "frame pacing: world map active; keeping FPS uncapped"
+            );
+        });
+    }
+    visible
 }
 
 fn forget_map() {
@@ -602,7 +628,10 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     }
     LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
     if !LOGGED_ACTIVE.load(Ordering::Relaxed) && !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
-        tracing::info!("mouse and keyboard: the world map is open (mouse cursor, click, drag and wheel on it)");
+        tracing::info!(
+            observe_only = !mouse_map_on(),
+            "mouse and keyboard: the world map is open"
+        );
     }
     // While the map is still opening, keep what was queued.
     // SAFETY: `rax` is a validated live `MapCam*`.
@@ -1136,6 +1165,7 @@ pub unsafe fn install(base: usize) {
         helpers_ok,
         cursor_kept,
         drag_sens = *DRAG_SENS,
+        observe_only = !mouse_map_on(),
         "mouse and keyboard: map mouse hooks installed (click = A, drag pans, wheel zooms, right click = B)"
     );
 }
@@ -1279,5 +1309,17 @@ mod tests {
         CURSOR_ACTIVE.store(true, Ordering::Relaxed);
         assert!(ui.sync(true));
         assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn map_pacing_hooks_stay_armed_and_stale_window_handles_hitches() {
+        assert!(*HOOKS_ON, "map hooks must install unconditionally to keep world map uncapped");
+        assert!(
+            MAP_UPDATE_STALE_US >= 1_000_000,
+            "stale window must absorb brief frame hitches without dropping into 30 FPS menu cap"
+        );
+        assert!(!map_active_for_mode(MapMouse::Off));
+        assert!(map_active_for_mode(MapMouse::Full));
+        assert!(map_active_for_mode(MapMouse::Wheel));
     }
 }

@@ -139,14 +139,35 @@ static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
+static REBIND_MOUSE_HELD: AtomicU32 = AtomicU32::new(0);
+static LAST_TOGGLE_SEAT: AtomicU8 = AtomicU8::new(0);
+static TOGGLE_PREV: AtomicU64 = AtomicU64::new(0);
+static TOGGLE_LATCHED: AtomicU64 = AtomicU64::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
-/// `lmb_melee` / `LARP_LMB_MELEE` (off by default): on foot and unarmed, the
-/// left mouse button also presses X (melee). Needs the weapon read
+/// `lmb_melee` / `LARP_LMB_MELEE` (on by default in native PC builds): on foot
+/// and unarmed, the left mouse button also presses X (melee). Needs the weapon read
 /// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
 static LMB_MELEE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const VK_WHEEL_UP: u8 = 0x88;
+pub(crate) const VK_WHEEL_DOWN: u8 = 0x89;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum BindSlot {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BindScope {
+    Global,
+    Driving,
+    Flying,
+}
 /// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -232,9 +253,20 @@ const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F10_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
+/// Whether the F10 overlay has restored a visible desktop cursor (`IDC_ARROW` / `IDC_HAND`).
+static MENU_CURSOR_SYNCED: AtomicBool = AtomicBool::new(false);
+/// Whether physical mouse movement occurred while the F10 overlay is open.
+static MENU_MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
+/// Previous `settings::is_open()` state seen by [`retake_after_release`].
+static MENU_WAS_OPEN: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Previous `wheel_open` state observed by `mnk_pad` so edges clear `mousehook` motion.
+static WAS_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+/// `wheel_phone_back` / `LARP_WHEEL_PHONE_BACK` (default true): while driving a bike or boat,
+/// tracks when the in-game phone opens via D-pad Up and yields Shift/Ctrl lean until exited with B.
+static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
 /// Cached map-open flag updated every 8 ms poll so high-rate `WM_INPUT` packets
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
 /// a 50 ms staleness guard for hybrid `HOST_PAD_USED` sessions).
@@ -540,7 +572,37 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Pilot seat only: landing gear (sends Left Stick click). Unbound by default (Classic PC profile: G).",
         default_text: "none",
     },
+    ControlMeta {
+        key: "veh_gas",
+        aliases: &[],
+        label: "Driving: gas override (RT)",
+        about: "Optional driving-only accelerator key (Right Trigger). When unbound, uses Move forward (W).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "veh_brake",
+        aliases: &[],
+        label: "Driving: brake / reverse override (LT)",
+        about: "Optional driving-only brake/reverse key (Left Trigger). When unbound, uses Move backward (S).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "veh_lean_fwd",
+        aliases: &[],
+        label: "Driving: lean forward override (LS Up)",
+        about: "Optional bike/boat lean-forward key while driving. When unbound, bikes/boats use Shift (cars leave Shift free).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "veh_lean_back",
+        aliases: &[],
+        label: "Driving: lean back override (LS Down)",
+        about: "Optional bike/boat lean-back key while driving. When unbound, bikes/boats use Ctrl (cars leave Ctrl free for phone Exit).",
+        default_text: "none",
+    },
 ];
+
+const _: () = assert!(CONTROLS.len() <= 64);
 
 /// The keys that fly an aircraft from the pilot's seat (`flight_*`,
 /// `flight_gear` in `controls.ini`). All unbound by default (the Modern PC
@@ -593,6 +655,59 @@ const MB_RIGHT: u32 = 1 << 1;
 const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
+const MB_WHEEL_UP: u32 = 1 << 5;
+const MB_WHEEL_DOWN: u32 = 1 << 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleTarget {
+    Button { bit: u32, scope: BindScope },
+    Headlights,
+    LeftTrigger(BindScope),
+    RightTrigger(BindScope),
+    LeftStickDrag,
+    RightStickDrag,
+    Walk,
+}
+
+/// The title's in-game controller layout that a `controls.ini` profile targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PadLayout {
+    /// Title's Default layout (`Classic PC` preset): `B` toggles headlights (`X` is door shove).
+    Default,
+    /// Title's Classic layout (`Modern PC` preset): `X` toggles headlights (`B` is door shove).
+    Classic,
+}
+
+impl PadLayout {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+
+    const fn headlights_button(self) -> u32 {
+        match self {
+            Self::Default => B,
+            Self::Classic => X,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ToggleBind {
+    index: u8,
+    vks: Vec<u8>,
+    target: ToggleTarget,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
@@ -600,15 +715,15 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     /// Keys or side mouse buttons that press LS + RS simultaneously (Focus / Special).
     focus_vks: Vec<u8>,
-    left_trigger_vk: u8,
-    right_trigger_vk: u8,
+    left_trigger_vks: Vec<u8>,
+    right_trigger_vks: Vec<u8>,
     move_up: Vec<u8>,
     move_down: Vec<u8>,
     move_left: Vec<u8>,
     move_right: Vec<u8>,
-    /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
+    /// Vehicle handbrake key(s) when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
-    handbrake_vk: u8,
+    handbrake_vks: Vec<u8>,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
@@ -619,13 +734,59 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses X). None by default.
+    /// Held while driving: headlights / duck (`pad_layout.headlights_button()`:
+    /// `B` on Classic PC / Default game layout, `X` on Modern PC / Classic game layout).
+    /// None by default.
     headlights_vks: Vec<u8>,
+    /// Title controller layout targeted by the active bindings (`Default` -> `B`,
+    /// `Classic` -> `X` for `headlights_vks` while driving).
+    pad_layout: PadLayout,
+    /// Optional driving-only overrides (default empty -> fall back to `move_*` / bike `Shift`/`Ctrl`).
+    veh_gas_vks: Vec<u8>,
+    veh_brake_vks: Vec<u8>,
+    veh_lean_fwd_vks: Vec<u8>,
+    veh_lean_back_vks: Vec<u8>,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Bitmask into `CONTROLS` for Hold -> Toggle controls.
+    toggle_mask: u64,
+    /// Per-control toggle target and VK list (empty by default).
+    toggle_binds: Vec<ToggleBind>,
+    /// Custom trigger analog press strength (`0.10..=1.0`, default `1.0`).
+    analog_lt: f32,
+    analog_rt: f32,
+}
+
+impl Bindings {
+    fn claims_vk(&self, vk: u8) -> bool {
+        if vk == 0 {
+            return false;
+        }
+        self.buttons.iter().any(|&(k, _)| k == vk)
+            || self.focus_vks.contains(&vk)
+            || self.left_trigger_vks.contains(&vk)
+            || self.right_trigger_vks.contains(&vk)
+            || self.move_up.contains(&vk)
+            || self.move_down.contains(&vk)
+            || self.move_left.contains(&vk)
+            || self.move_right.contains(&vk)
+            || self.handbrake_vks.contains(&vk)
+            || self.right_stick_mouse_vk == vk
+            || self.walk_vks.contains(&vk)
+            || self.horn_vks.contains(&vk)
+            || self.radio_vks.contains(&vk)
+            || self.headlights_vks.contains(&vk)
+            || self.veh_gas_vks.contains(&vk)
+            || self.veh_brake_vks.contains(&vk)
+            || self.veh_lean_fwd_vks.contains(&vk)
+            || self.veh_lean_back_vks.contains(&vk)
+            || self.left_drag_vks.contains(&vk)
+            || self.right_drag_vks.contains(&vk)
+            || self.flight.claims(vk)
+    }
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -647,6 +808,9 @@ fn parse_vk(name: &str) -> Option<u8> {
         "MOUSE3" | "MMB" => Some(0x04),
         "MOUSE4" | "XBUTTON1" => Some(0x05),
         "MOUSE5" | "XBUTTON2" => Some(0x06),
+        "WHEELUP" | "MWHEELUP" | "MOUSEWHEELUP" => Some(VK_WHEEL_UP),
+        "WHEELDOWN" | "MWHEELDOWN" | "MOUSEWHEELDOWN" => Some(VK_WHEEL_DOWN),
+        "OEM102" | "OEM_102" | "ISO_BACKSLASH" => Some(0xE2),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
@@ -714,7 +878,7 @@ fn parse_vk(name: &str) -> Option<u8> {
     }
 }
 
-fn vk_name(vk: u8) -> String {
+pub(crate) fn vk_name(vk: u8) -> String {
     if vk.is_ascii_uppercase() || vk.is_ascii_digit() {
         return (vk as char).to_string();
     }
@@ -724,6 +888,9 @@ fn vk_name(vk: u8) -> String {
         0x04 => "Mouse3".to_owned(),
         0x05 => "Mouse4".to_owned(),
         0x06 => "Mouse5".to_owned(),
+        VK_WHEEL_UP => "WheelUp".to_owned(),
+        VK_WHEEL_DOWN => "WheelDown".to_owned(),
+        0xE2 => "OEM102".to_owned(),
         0x20 => "Space".to_owned(),
         0x10 => "Shift".to_owned(),
         0xA0 => "LShift".to_owned(),
@@ -778,6 +945,139 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
         0xA4 | 0xA5 => 0x12, // LAlt / RAlt -> Alt
         other => other,
     }
+}
+
+pub(crate) fn normalize_key_vk(vk: u8) -> u8 {
+    normalize_rebind_vk(vk)
+}
+
+pub(crate) fn any_rebind_mouse_held() -> bool {
+    REBIND_MOUSE_HELD.load(Ordering::Relaxed) != 0
+}
+
+pub(crate) fn vk_short_label(vk: u8) -> String {
+    if vk.is_ascii_uppercase() || vk.is_ascii_digit() {
+        return (vk as char).to_string();
+    }
+    match vk {
+        0x01 => "LMB".to_owned(),
+        0x02 => "RMB".to_owned(),
+        0x04 => "MMB".to_owned(),
+        0x05 => "M4".to_owned(),
+        0x06 => "M5".to_owned(),
+        VK_WHEEL_UP => "WHL↑".to_owned(),
+        VK_WHEEL_DOWN => "WHL↓".to_owned(),
+        0x20 => "SPACE".to_owned(),
+        0x10 | 0xA0 | 0xA1 => "SHIFT".to_owned(),
+        0x11 | 0xA2 | 0xA3 => "CTRL".to_owned(),
+        0x12 | 0xA4 | 0xA5 => "ALT".to_owned(),
+        0x09 => "TAB".to_owned(),
+        0x0D => "ENTER".to_owned(),
+        0x1B => "ESC".to_owned(),
+        0x08 => "BKSP".to_owned(),
+        0x26 => "↑".to_owned(),
+        0x28 => "↓".to_owned(),
+        0x25 => "←".to_owned(),
+        0x27 => "→".to_owned(),
+        0x14 => "CAPS".to_owned(),
+        0x2D => "INS".to_owned(),
+        0x2E => "DEL".to_owned(),
+        0x24 => "HOME".to_owned(),
+        0x23 => "END".to_owned(),
+        0x21 => "PGUP".to_owned(),
+        0x22 => "PGDN".to_owned(),
+        0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
+        0x60..=0x69 => format!("N{}", vk - 0x60),
+        0x6A => "N*".to_owned(),
+        0x6B => "N+".to_owned(),
+        0x6D => "N-".to_owned(),
+        0x6E => "N.".to_owned(),
+        0x6F => "N/".to_owned(),
+        0xE2 => "\\|".to_owned(),
+        0xBD => "-".to_owned(),
+        0xBB => "=".to_owned(),
+        0xBC => ",".to_owned(),
+        0xBE => ".".to_owned(),
+        0xBF => "/".to_owned(),
+        0xBA => ";".to_owned(),
+        0xDB => "[".to_owned(),
+        0xDD => "]".to_owned(),
+        0xDC => "\\".to_owned(),
+        0xC0 => "`".to_owned(),
+        0xDE => "'".to_owned(),
+        _ => vk_name(vk).to_ascii_uppercase(),
+    }
+}
+
+pub(crate) fn control_scope(control_key: &str) -> BindScope {
+    if control_key.starts_with("flight_") {
+        BindScope::Flying
+    } else if matches!(
+        control_key,
+        "handbrake"
+            | "horn"
+            | "radio_wheel"
+            | "headlights"
+            | "veh_gas"
+            | "veh_brake"
+            | "veh_lean_fwd"
+            | "veh_lean_back"
+    ) {
+        BindScope::Driving
+    } else {
+        BindScope::Global
+    }
+}
+
+fn toggle_target_for(control_key: &str) -> Option<ToggleTarget> {
+    match control_key {
+        "sprint" => Some(ToggleTarget::Button { bit: A, scope: BindScope::Global }),
+        "jump" => Some(ToggleTarget::Button { bit: X, scope: BindScope::Global }),
+        "reload" => Some(ToggleTarget::Button { bit: B, scope: BindScope::Global }),
+        "enter_vehicle" => Some(ToggleTarget::Button { bit: Y, scope: BindScope::Global }),
+        "interact" | "dpad_right" => Some(ToggleTarget::Button { bit: RIGHT, scope: BindScope::Global }),
+        "weapon_wheel" => Some(ToggleTarget::Button { bit: LEFT_SHOULDER, scope: BindScope::Global }),
+        "cover" => Some(ToggleTarget::Button { bit: RIGHT_SHOULDER, scope: BindScope::Global }),
+        "crouch" => Some(ToggleTarget::Button { bit: LEFT_STICK, scope: BindScope::Global }),
+        "look_behind" => Some(ToggleTarget::Button { bit: RIGHT_STICK, scope: BindScope::Global }),
+        "focus" => Some(ToggleTarget::Button { bit: LEFT_STICK | RIGHT_STICK, scope: BindScope::Global }),
+        "view" => Some(ToggleTarget::Button { bit: VIEW, scope: BindScope::Global }),
+        "dpad_up" => Some(ToggleTarget::Button { bit: UP, scope: BindScope::Global }),
+        "dpad_down" => Some(ToggleTarget::Button { bit: DOWN, scope: BindScope::Global }),
+        "dpad_left" => Some(ToggleTarget::Button { bit: LEFT, scope: BindScope::Global }),
+        "aim_key" => Some(ToggleTarget::LeftTrigger(BindScope::Global)),
+        "shoot_key" => Some(ToggleTarget::RightTrigger(BindScope::Global)),
+        "walk" => Some(ToggleTarget::Walk),
+        "handbrake" => Some(ToggleTarget::Button { bit: A, scope: BindScope::Driving }),
+        "horn" => Some(ToggleTarget::Button { bit: LEFT_STICK, scope: BindScope::Driving }),
+        "radio_wheel" => Some(ToggleTarget::Button { bit: LEFT, scope: BindScope::Driving }),
+        "headlights" => Some(ToggleTarget::Headlights),
+        "veh_brake" => Some(ToggleTarget::LeftTrigger(BindScope::Driving)),
+        "veh_gas" => Some(ToggleTarget::RightTrigger(BindScope::Driving)),
+        "left_stick_drag" => Some(ToggleTarget::LeftStickDrag),
+        "right_stick_drag" => Some(ToggleTarget::RightStickDrag),
+        "flight_throttle_down" => Some(ToggleTarget::LeftTrigger(BindScope::Flying)),
+        "flight_throttle_up" => Some(ToggleTarget::RightTrigger(BindScope::Flying)),
+        "flight_yaw_left" => Some(ToggleTarget::Button { bit: X, scope: BindScope::Flying }),
+        "flight_yaw_right" => Some(ToggleTarget::Button { bit: B, scope: BindScope::Flying }),
+        "flight_fire" => Some(ToggleTarget::Button { bit: RIGHT_SHOULDER, scope: BindScope::Flying }),
+        "flight_gear" => Some(ToggleTarget::Button { bit: LEFT_STICK, scope: BindScope::Flying }),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_toggleable(control_key: &str) -> bool {
+    toggle_target_for(control_key).is_some()
+}
+
+fn step_toggle_mask(raw_down: u64, enabled: u64, prev: u64, latched: u64) -> (u64, u64, u64) {
+    let down = raw_down & enabled;
+    let rising = down & !(prev & enabled);
+    let next_latched = (latched & enabled) ^ rising;
+    let effective = next_latched & !down;
+    // Note: while physically held, direct eval already activates the control;
+    // once released, `next_latched` keeps it active until the next rising press.
+    (next_latched | effective, down, next_latched)
 }
 
 pub(crate) fn parse_ini_text(text: &str) -> HashMap<String, String> {
@@ -846,6 +1146,8 @@ struct LiveStore {
     keyboard_driving: bool,
     smooth_steering_ms: Option<f32>,
     flight_mouse: bool,
+    lmb_melee: bool,
+    walk_scale: f32,
     enabled: bool,
     profile: Profile,
 }
@@ -1011,10 +1313,6 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             buttons.push((vk, X));
         }
     }
-    buttons.push((b'1', UP));
-    buttons.push((b'2', DOWN));
-    buttons.push((b'3', LEFT));
-    buttons.push((b'4', RIGHT));
 
     let single_key = |names: &[&str], default: u8| -> u8 {
         for &name in names {
@@ -1038,35 +1336,203 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
     };
 
+    let left_trigger_vks = key_for(&["lt", "aim_key"], b'Z');
+    let right_trigger_vks = key_for(&["rt", "shoot_key"], b'X');
+    let move_up = key_list(custom, &["moveup", "move_up"], b'W');
+    let move_down = key_list(custom, &["movedown", "move_down"], b'S');
+    let move_left = key_list(custom, &["moveleft", "move_left"], b'A');
+    let move_right = key_list(custom, &["moveright", "move_right"], b'D');
+    let handbrake_vks = key_for(&["handbrake"], 0x20);
+    let focus_vks = key_for(&["focus"], 0x14);
+    let right_stick_mouse_vk = single_key(&["rightstickmouse", "right_stick_mouse"], 0x12);
+    let walk_vks = walk_keys(custom);
+    let horn_vks = optional_keys(&["horn"]);
+    let radio_vks = optional_keys(&["radio_wheel"]);
+    let headlights_vks = optional_keys(&["headlights"]);
+    let veh_gas_vks = optional_keys(&["veh_gas"]);
+    let veh_brake_vks = optional_keys(&["veh_brake"]);
+    let veh_lean_fwd_vks = optional_keys(&["veh_lean_fwd"]);
+    let veh_lean_back_vks = optional_keys(&["veh_lean_back"]);
+    let left_drag_vks = optional_keys(&["left_stick_drag"]);
+    let right_drag_vks = optional_keys(&["right_stick_drag"]);
+    let flight = FlightBinds {
+        throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
+        throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
+        yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
+        yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
+        pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
+        pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
+        roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
+        roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
+        fire: optional_keys(&["flight_fire", "flightfire"]),
+        gear: optional_keys(&["flight_gear", "flightgear"]),
+    };
+    let user_claims = |vk: u8| -> bool {
+        buttons.iter().any(|&(k, _)| k == vk)
+            || focus_vks.contains(&vk)
+            || left_trigger_vks.contains(&vk)
+            || right_trigger_vks.contains(&vk)
+            || move_up.contains(&vk)
+            || move_down.contains(&vk)
+            || move_left.contains(&vk)
+            || move_right.contains(&vk)
+            || handbrake_vks.contains(&vk)
+            || right_stick_mouse_vk == vk
+            || walk_vks.contains(&vk)
+            || horn_vks.contains(&vk)
+            || radio_vks.contains(&vk)
+            || headlights_vks.contains(&vk)
+            || veh_gas_vks.contains(&vk)
+            || veh_brake_vks.contains(&vk)
+            || veh_lean_fwd_vks.contains(&vk)
+            || veh_lean_back_vks.contains(&vk)
+            || left_drag_vks.contains(&vk)
+            || right_drag_vks.contains(&vk)
+            || flight.claims(vk)
+    };
+    let extra_dpad: Vec<(u8, u32)> = [(b'1', UP), (b'2', DOWN), (b'3', LEFT), (b'4', RIGHT)]
+        .into_iter()
+        .filter(|&(vk, _)| !user_claims(vk))
+        .collect();
+    buttons.extend(extra_dpad);
+    let pad_layout = resolve_pad_layout(custom, &buttons);
+
+    let on_word = |v: &str| {
+        let low = v.trim();
+        low == "1" || low.eq_ignore_ascii_case("true") || low.eq_ignore_ascii_case("on")
+    };
+    let mut toggle_mask = 0u64;
+    let mut toggle_binds = Vec::new();
+    for (idx, meta) in CONTROLS.iter().enumerate() {
+        let Some(target) = toggle_target_for(meta.key) else { continue };
+        let tkey = format!("toggle_{}", meta.key);
+        if custom.get(&tkey).is_some_and(|v| on_word(v)) {
+            let vks = match meta.key {
+                "sprint" => key_for(&["a", "sprint"], 0x10),
+                "jump" => key_for(&["x", "jump"], 0x20),
+                "reload" => key_for(&["b", "reload"], b'R'),
+                "enter_vehicle" => key_for(&["y", "enter_vehicle"], b'F'),
+                "interact" => key_for(&["interact"], b'E'),
+                "weapon_wheel" => key_for(&["lb", "weapon_wheel"], 0x09),
+                "cover" => key_for(&["rb", "cover"], b'Q'),
+                "crouch" => key_for(&["ls", "crouch"], 0x11),
+                "look_behind" => key_for(&["rs", "look_behind"], b'C'),
+                "focus" => focus_vks.clone(),
+                "view" => key_for(&["view", "back", "select"], b'V'),
+                "dpad_up" => key_for(&["dpadup", "dpad_up"], 0x26),
+                "dpad_down" => key_for(&["dpaddown", "dpad_down"], 0x28),
+                "dpad_left" => key_for(&["dpadleft", "dpad_left"], 0x25),
+                "dpad_right" => key_for(&["dpadright", "dpad_right"], 0x27),
+                "aim_key" => left_trigger_vks.clone(),
+                "shoot_key" => right_trigger_vks.clone(),
+                "walk" => walk_vks.clone(),
+                "handbrake" => handbrake_vks.clone(),
+                "horn" => horn_vks.clone(),
+                "radio_wheel" => radio_vks.clone(),
+                "headlights" => headlights_vks.clone(),
+                "veh_brake" => veh_brake_vks.clone(),
+                "veh_gas" => veh_gas_vks.clone(),
+                "left_stick_drag" => left_drag_vks.clone(),
+                "right_stick_drag" => right_drag_vks.clone(),
+                "flight_throttle_down" => flight.throttle_down.clone(),
+                "flight_throttle_up" => flight.throttle_up.clone(),
+                "flight_yaw_left" => flight.yaw_left.clone(),
+                "flight_yaw_right" => flight.yaw_right.clone(),
+                "flight_fire" => flight.fire.clone(),
+                "flight_gear" => flight.gear.clone(),
+                _ => Vec::new(),
+            };
+            toggle_mask |= 1u64 << idx;
+            toggle_binds.push(ToggleBind { index: idx as u8, vks, target });
+        }
+    }
+    let parse_pct = |key: &str| -> f32 {
+        let pct = custom
+            .get(key)
+            .and_then(|s| s.trim().trim_end_matches('%').parse::<u8>().ok())
+            .unwrap_or(100)
+            .clamp(10, 100);
+        f32::from(pct) / 100.0
+    };
+
     Bindings {
         buttons,
-        focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_list(custom, &["moveup", "move_up"], b'W'),
-        move_down: key_list(custom, &["movedown", "move_down"], b'S'),
-        move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
-        move_right: key_list(custom, &["moveright", "move_right"], b'D'),
-        handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
-        walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
-        radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
-        left_drag_vks: optional_keys(&["left_stick_drag"]),
-        right_drag_vks: optional_keys(&["right_stick_drag"]),
-        flight: FlightBinds {
-            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
-            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
-            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
-            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
-            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
-            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
-            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
-            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
-            fire: optional_keys(&["flight_fire", "flightfire"]),
-            gear: optional_keys(&["flight_gear", "flightgear"]),
-        },
+        focus_vks,
+        left_trigger_vks,
+        right_trigger_vks,
+        move_up,
+        move_down,
+        move_left,
+        move_right,
+        handbrake_vks,
+        right_stick_mouse_vk,
+        walk_vks,
+        horn_vks,
+        radio_vks,
+        headlights_vks,
+        pad_layout,
+        veh_gas_vks,
+        veh_brake_vks,
+        veh_lean_fwd_vks,
+        veh_lean_back_vks,
+        left_drag_vks,
+        right_drag_vks,
+        flight,
+        toggle_mask,
+        toggle_binds,
+        analog_lt: parse_pct("analog_lt"),
+        analog_rt: parse_pct("analog_rt"),
+    }
+}
+
+/// Resolves which title controller layout (`Default` vs `Classic`) the active
+/// bindings target, so vehicle `headlights` emits the matching pad button
+/// (`B` on Default, `X` on Classic):
+/// 1. Explicit `pad_layout` key (`default` / `classic`).
+/// 2. Explicit preset `profile` (`classic` -> Default, `modern` -> Classic),
+///    preserving layout identity even if all sentinel keys are rebound.
+/// 3. Key-binding heuristics for bare or `profile = custom` configs without
+///    `pad_layout`: `Space`, `Shift` (generic / `VK_LSHIFT` / `VK_RSHIFT`),
+///    `Ctrl`, and `R` / `E` / `B`, defaulting to `PadLayout::Classic` (Modern PC).
+fn resolve_pad_layout(custom: &HashMap<String, String>, buttons: &[(u8, u32)]) -> PadLayout {
+    if let Some(layout) = custom.get("pad_layout").and_then(|v| PadLayout::parse(v)) {
+        return layout;
+    }
+    if let Some(layout) = custom
+        .get("profile")
+        .and_then(|v| Profile::parse(v))
+        .and_then(Profile::pad_layout)
+    {
+        return layout;
+    }
+    let has = |vk: u8, bit: u32| buttons.iter().any(|&(k, b)| k == vk && b == bit);
+    let any_shift = |bit: u32| has(0x10, bit) || has(0xA0, bit) || has(0xA1, bit);
+    let any_ctrl = |bit: u32| has(0x11, bit) || has(0xA2, bit) || has(0xA3, bit);
+
+    let space_a = has(0x20, A);
+    let space_x = has(0x20, X);
+    if space_a != space_x {
+        return if space_a { PadLayout::Default } else { PadLayout::Classic };
+    }
+
+    let shift_ls = any_shift(LEFT_STICK);
+    let shift_a = any_shift(A);
+    if shift_ls != shift_a {
+        return if shift_ls { PadLayout::Default } else { PadLayout::Classic };
+    }
+
+    let ctrl_b = any_ctrl(B);
+    let ctrl_ls = any_ctrl(LEFT_STICK);
+    if ctrl_b != ctrl_ls {
+        return if ctrl_b { PadLayout::Default } else { PadLayout::Classic };
+    }
+
+    if has(b'R', B) || has(b'E', RIGHT) {
+        PadLayout::Classic
+    } else if has(b'B', X) || has(b'E', Y) {
+        PadLayout::Default
+    } else {
+        PadLayout::Classic
     }
 }
 
@@ -1128,6 +1594,8 @@ fn sync_atomics(s: &LiveStore) {
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     set_smooth_steering_ms(s.smooth_steering_ms);
     FLIGHT_MOUSE.store(s.flight_mouse, Ordering::Relaxed);
+    LMB_MELEE.store(s.lmb_melee, Ordering::Relaxed);
+    WALK_SCALE_BITS.store(s.walk_scale.to_bits(), Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1240,10 +1708,13 @@ fn store() -> &'static Mutex<LiveStore> {
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite())
         };
-        let lmb_melee = custom
-            .get("lmb_melee")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+        let lmb_melee = if let Some(v) = custom.get("lmb_melee") {
+            on_off(v)
+        } else if let Ok(v) = std::env::var("LARP_LMB_MELEE") {
+            on_off(v.trim())
+        } else {
+            true
+        };
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1271,16 +1742,23 @@ fn store() -> &'static Mutex<LiveStore> {
             // (zero effect when using a physical controller; toggleable live in F10 -> Controls).
             Some(DEFAULT_STEERING_RAMP_MS)
         };
-        let drag_range = custom
+        let drag_range_override = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
-            .unwrap_or(DEFAULT_DRAG_RANGE)
-            .clamp(50.0, 5000.0);
+            .map(|v| v.clamp(50.0, 5000.0));
+        let wheel_phone_back = if let Some(v) = custom.get("wheel_phone_back") {
+            on_off(v)
+        } else if let Ok(v) = std::env::var("LARP_WHEEL_PHONE_BACK") {
+            on_off(v.trim())
+        } else {
+            true
+        };
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         set_smooth_steering_ms(smooth_steering_ms);
-        DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
+        DRAG_RANGE_BITS.store(drag_range_override.map_or(0, f32::to_bits), Ordering::Relaxed);
+        WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
@@ -1301,7 +1779,7 @@ fn store() -> &'static Mutex<LiveStore> {
             tracing::info!(
                 left_stick_drag = ?names(&bindings.left_drag_vks),
                 right_stick_drag = ?names(&bindings.right_drag_vks),
-                stick_drag_range = drag_range,
+                stick_drag_range = drag_range_override.unwrap_or_else(|| drag_range_for(sens)),
                 flight_keys = bindings.flight.any(),
                 flight_mouse,
                 "mouse & keyboard: puzzle drag / pilot-seat flight keys"
@@ -1333,6 +1811,8 @@ fn store() -> &'static Mutex<LiveStore> {
             keyboard_driving,
             smooth_steering_ms,
             flight_mouse,
+            lmb_melee,
+            walk_scale,
             enabled,
             profile,
         };
@@ -1598,6 +2078,365 @@ fn default_binding(raw_text: &mut String, entries: &mut HashMap<String, String>,
     }
 }
 
+fn parse_two_vks(raw: &str) -> [Option<u8>; 2] {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+        return [None, None];
+    }
+    let mut out = [None, None];
+    let mut len = 0usize;
+    for part in trimmed.split(',') {
+        let Some(vk) = parse_vk(part.trim()).map(normalize_rebind_vk) else {
+            continue;
+        };
+        if out[..len].contains(&Some(vk)) {
+            continue;
+        }
+        out[len] = Some(vk);
+        len += 1;
+        if len == 2 {
+            break;
+        }
+    }
+    out
+}
+
+fn resolve_slot_pair_in_entries(
+    entries: &HashMap<String, String>,
+    walk_vks: &[u8],
+    meta: &ControlMeta,
+) -> [Option<u8>; 2] {
+    let lookup = std::iter::once(meta.key)
+        .chain(meta.aliases.iter().copied())
+        .find_map(|k| entries.get(k));
+    match lookup {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+                [None, None]
+            } else {
+                let pair = parse_two_vks(trimmed);
+                if pair == [None, None] {
+                    parse_two_vks(meta.default_text)
+                } else {
+                    pair
+                }
+            }
+        }
+        None if meta.key == "walk" => {
+            let a = walk_vks.first().copied().map(normalize_rebind_vk);
+            let b = walk_vks
+                .get(1)
+                .copied()
+                .map(normalize_rebind_vk)
+                .filter(|&vk| Some(vk) != a);
+            [a, b]
+        }
+        None if meta.default_text == "none" => [None, None],
+        None => parse_two_vks(meta.default_text),
+    }
+}
+
+fn format_slot_pair(pair: [Option<u8>; 2]) -> String {
+    match pair {
+        [Some(a), Some(b)] => format!("{}, {}", vk_name(a), vk_name(b)),
+        [Some(a), None] | [None, Some(a)] => vk_name(a),
+        [None, None] => "none".to_owned(),
+    }
+}
+
+fn set_slot_in_store(
+    s: &mut LiveStore,
+    meta: &ControlMeta,
+    slot: BindSlot,
+    raw_vk: Option<u8>,
+) -> Option<String> {
+    let mut pair = resolve_slot_pair_in_entries(&s.entries, &s.bindings.walk_vks, meta);
+    let vk = raw_vk.map(normalize_rebind_vk);
+    match slot {
+        BindSlot::Primary => {
+            pair[0] = vk;
+            if vk.is_some() && pair[1] == vk {
+                pair[1] = None;
+            }
+            if pair[0].is_none() && pair[1].is_some() {
+                pair[0] = pair[1].take();
+            }
+        }
+        BindSlot::Secondary => {
+            if vk.is_some() && pair[0] == vk {
+                pair[1] = None;
+            } else if pair[0].is_none() {
+                pair[0] = vk;
+                pair[1] = None;
+            } else {
+                pair[1] = vk;
+            }
+        }
+    }
+    let formatted = format_slot_pair(pair);
+    for &alias in meta.aliases {
+        s.entries.remove(alias);
+    }
+    s.entries.insert(meta.key.to_owned(), formatted.clone());
+    s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &formatted);
+    vk.map(vk_name)
+}
+
+fn find_conflicts_in_entries(
+    entries: &HashMap<String, String>,
+    walk_vks: &[u8],
+    target_key: &str,
+    scope: BindScope,
+    raw_vk: u8,
+) -> Vec<(&'static str, BindSlot)> {
+    let needle = normalize_rebind_vk(raw_vk);
+    let mut hits = Vec::new();
+    for meta in CONTROLS {
+        if meta.key == target_key || control_scope(meta.key) != scope {
+            continue;
+        }
+        let pair = resolve_slot_pair_in_entries(entries, walk_vks, meta);
+        if pair[0] == Some(needle) {
+            hits.push((meta.key, BindSlot::Primary));
+        }
+        if pair[1] == Some(needle) {
+            hits.push((meta.key, BindSlot::Secondary));
+        }
+    }
+    hits
+}
+
+pub(crate) fn control_binds(control_key: &str) -> [Option<u8>; 2] {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
+        return [None, None];
+    };
+    resolve_slot_pair_in_entries(&guard.entries, &guard.bindings.walk_vks, meta)
+}
+
+pub(crate) fn set_control_slot(
+    control_key: &str,
+    slot: BindSlot,
+    raw_vk: Option<u8>,
+) -> Result<(Option<String>, PathBuf), String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let mut bound_name = None;
+    let path = mutate_and_save(|s| {
+        bound_name = set_slot_in_store(s, meta, slot, raw_vk);
+        mark_custom(s);
+    })?;
+    Ok((bound_name, path))
+}
+
+pub(crate) fn find_conflicts(
+    control_key: &str,
+    scope: BindScope,
+    raw_vk: u8,
+) -> Vec<(&'static str, BindSlot)> {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    find_conflicts_in_entries(
+        &guard.entries,
+        &guard.bindings.walk_vks,
+        control_key,
+        scope,
+        raw_vk,
+    )
+}
+
+pub(crate) fn swap_control_slot(
+    a_key: &str,
+    a_slot: BindSlot,
+    b_key: &str,
+    b_slot: BindSlot,
+) -> Result<PathBuf, String> {
+    let meta_a = CONTROLS
+        .iter()
+        .find(|m| m.key == a_key)
+        .ok_or_else(|| format!("unknown control: {a_key}"))?;
+    let meta_b = CONTROLS
+        .iter()
+        .find(|m| m.key == b_key)
+        .ok_or_else(|| format!("unknown control: {b_key}"))?;
+    mutate_and_save(|s| {
+        let a_cur = resolve_slot_pair_in_entries(&s.entries, &s.bindings.walk_vks, meta_a);
+        let b_cur = resolve_slot_pair_in_entries(&s.entries, &s.bindings.walk_vks, meta_b);
+        let a_vk = match a_slot {
+            BindSlot::Primary => a_cur[0],
+            BindSlot::Secondary => a_cur[1],
+        };
+        let b_vk = match b_slot {
+            BindSlot::Primary => b_cur[0],
+            BindSlot::Secondary => b_cur[1],
+        };
+        set_slot_in_store(s, meta_a, a_slot, b_vk);
+        set_slot_in_store(s, meta_b, b_slot, a_vk);
+        mark_custom(s);
+    })
+}
+
+pub(crate) fn replace_control_slot(
+    control_key: &str,
+    slot: BindSlot,
+    raw_vk: u8,
+    clear: &[(&str, BindSlot)],
+) -> Result<(String, PathBuf), String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let mut name = String::new();
+    let path = mutate_and_save(|s| {
+        for &(ck, cslot) in clear {
+            if let Some(cmeta) = CONTROLS.iter().find(|m| m.key == ck) {
+                set_slot_in_store(s, cmeta, cslot, None);
+            }
+        }
+        name = set_slot_in_store(s, meta, slot, Some(raw_vk)).unwrap_or_default();
+        mark_custom(s);
+    })?;
+    Ok((name, path))
+}
+
+pub fn lmb_melee_wanted() -> bool {
+    let _ = load_config();
+    LMB_MELEE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_lmb_melee(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.lmb_melee = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("lmb_melee".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "lmb_melee", &[], val);
+    })
+}
+
+pub(crate) fn toggle_enabled(control_key: &str) -> bool {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    CONTROLS
+        .iter()
+        .position(|m| m.key == control_key)
+        .is_some_and(|i| (guard.bindings.toggle_mask & (1u64 << i)) != 0)
+}
+
+pub(crate) fn set_toggle_enabled(control_key: &str, on: bool) -> Result<PathBuf, String> {
+    if !is_toggleable(control_key) {
+        return Err(format!("{control_key} does not support toggle mode"));
+    }
+    let key_name = format!("toggle_{control_key}");
+    mutate_and_save(|s| {
+        if on {
+            s.entries.insert(key_name.clone(), "1".to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, &key_name, &[], "1");
+        } else {
+            s.entries.remove(&key_name);
+            s.raw_text = remove_ini_keys(&s.raw_text, &[key_name.as_str()]);
+        }
+    })
+}
+
+fn analog_key_for(control_key: &str) -> Option<(&'static str, u8)> {
+    match control_key {
+        "aim_key" | "veh_brake" | "flight_throttle_down" => Some(("analog_lt", 100)),
+        "shoot_key" | "veh_gas" | "flight_throttle_up" => Some(("analog_rt", 100)),
+        "walk" => Some(("walk_scale", 90)),
+        _ => None,
+    }
+}
+
+pub(crate) fn analog_pct(control_key: &str) -> Option<u8> {
+    let (ini_key, max_pct) = analog_key_for(control_key)?;
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    if ini_key == "walk_scale" {
+        let pct = ((guard.walk_scale * 100.0).round() as i32).clamp(10, i32::from(max_pct)) as u8;
+        return Some(pct);
+    }
+    let pct = guard
+        .entries
+        .get(ini_key)
+        .and_then(|s| s.trim().trim_end_matches('%').parse::<u8>().ok())
+        .unwrap_or(100)
+        .clamp(10, max_pct);
+    Some(pct)
+}
+
+pub(crate) fn step_analog_pct(control_key: &str, delta_steps: i8) -> Result<u8, String> {
+    let (ini_key, max_pct) =
+        analog_key_for(control_key).ok_or_else(|| format!("no analog setting for {control_key}"))?;
+    let cur = analog_pct(control_key).unwrap_or(max_pct);
+    let next = (i32::from(cur) + i32::from(delta_steps) * 10).clamp(10, i32::from(max_pct)) as u8;
+    mutate_and_save(|s| {
+        if ini_key == "walk_scale" {
+            let scale = f32::from(next) / 100.0;
+            s.walk_scale = scale;
+            let val = format!("{scale:.2}");
+            s.entries.insert("walk_scale".to_owned(), val.clone());
+            s.raw_text = upsert_ini_key(&s.raw_text, "walk_scale", &[], &val);
+        } else {
+            let val = next.to_string();
+            s.entries.insert(ini_key.to_owned(), val.clone());
+            s.raw_text = upsert_ini_key(&s.raw_text, ini_key, &[], &val);
+        }
+    })?;
+    Ok(next)
+}
+
+fn find_truekeys_in_names(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find(|&&name| {
+            let low = name.to_ascii_lowercase();
+            low.contains("truekeys") && (low.ends_with(".dll") || low.ends_with(".asi"))
+        })
+        .map(|&name| name.to_owned())
+}
+
+pub(crate) fn truekeys_detected() -> Option<&'static str> {
+    static FOUND: OnceLock<Option<String>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            if larp_core::switch::on("LARP_NO_MODS") {
+                return None;
+            }
+            let mut dirs = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    dirs.push(dir.join("mods"));
+                    if let Some(parent) = dir.parent() {
+                        dirs.push(parent.join("mods"));
+                    }
+                }
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                dirs.push(PathBuf::from(local).join("larp").join("mods"));
+            }
+            for dir in dirs {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let file_names: Vec<String> = entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                let refs: Vec<&str> = file_names.iter().map(String::as_str).collect();
+                if let Some(hit) = find_truekeys_in_names(&refs) {
+                    tracing::info!(
+                        file = %hit,
+                        "controls: third-party truekeys mod detected; external hooks may override built-in key bindings"
+                    );
+                    return Some(hit);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
@@ -1625,6 +2464,7 @@ pub(crate) fn clean_binding(text: &str) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ControlsImport {
     pub(crate) profile: Option<Profile>,
+    pub(crate) pad_layout: Option<PadLayout>,
     pub(crate) enabled: Option<bool>,
     pub(crate) sensitivity: Option<f32>,
     pub(crate) invert_y: Option<bool>,
@@ -1640,6 +2480,7 @@ impl ControlsImport {
     pub(crate) fn count(&self) -> usize {
         [
             self.profile.is_some(),
+            self.pad_layout.is_some(),
             self.enabled.is_some(),
             self.sensitivity.is_some(),
             self.invert_y.is_some(),
@@ -1662,6 +2503,14 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
         if let Some(p) = c.profile {
             apply_profile_to(&mut s.raw_text, &mut s.entries, p);
             s.profile = p;
+        }
+        if let Some(layout) = c.pad_layout {
+            let val = layout.as_str();
+            s.entries.insert("pad_layout".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "pad_layout", &[], val);
+            if s.profile.pad_layout().is_some_and(|preset| preset != layout) {
+                set_profile_entry(s, Profile::Custom);
+            }
         }
         if let Some(on) = c.enabled
             && controls_mode() != ControlsMode::Pad
@@ -1763,6 +2612,15 @@ impl Profile {
         match self {
             Profile::Classic => CLASSIC_PRESET,
             Profile::Modern | Profile::Custom => &[],
+        }
+    }
+
+    /// Target in-game controller layout for a preset profile, if fixed by it.
+    fn pad_layout(self) -> Option<PadLayout> {
+        match self {
+            Profile::Classic => Some(PadLayout::Default),
+            Profile::Modern => Some(PadLayout::Classic),
+            Profile::Custom => None,
         }
     }
 }
@@ -2005,16 +2863,35 @@ fn set_profile_entry(s: &mut LiveStore, p: Profile) {
     s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], p.as_str());
 }
 
-/// Any edit of a single binding makes the profile Custom.
+fn preserve_pad_layout(raw_text: &mut String, entries: &mut HashMap<String, String>, layout: PadLayout) {
+    if !entries.get("pad_layout").is_some_and(|v| PadLayout::parse(v).is_some()) {
+        let val = layout.as_str();
+        entries.insert("pad_layout".to_owned(), val.to_owned());
+        *raw_text = upsert_ini_key(raw_text, "pad_layout", &[], val);
+    }
+}
+
+/// Any edit of a single binding makes the profile Custom while keeping its
+/// target in-game pad layout in `controls.ini`.
 fn mark_custom(s: &mut LiveStore) {
+    let layout = s.profile.pad_layout().unwrap_or(s.bindings.pad_layout);
+    preserve_pad_layout(&mut s.raw_text, &mut s.entries, layout);
     set_profile_entry(s, Profile::Custom);
 }
 
 /// Makes `p` the active profile in the file's text and entries: a preset
 /// replaces every binding (options such as sensitivity stay), Custom only
-/// names the bindings as they are.
+/// names the bindings as they are while preserving any preset pad layout.
 fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
-    if p != Profile::Custom {
+    if p == Profile::Custom {
+        if let Some(layout) = entries
+            .get("profile")
+            .and_then(|v| Profile::parse(v))
+            .and_then(Profile::pad_layout)
+        {
+            preserve_pad_layout(raw_text, entries, layout);
+        }
+    } else {
         let names = binding_key_names();
         *raw_text = remove_ini_keys(raw_text, &names);
         entries.retain(|k, _| !names.contains(&k.as_str()));
@@ -2022,6 +2899,8 @@ fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>
             entries.insert(k.to_owned(), v.to_owned());
             *raw_text = upsert_ini_key(raw_text, k, &[], v);
         }
+        entries.remove("pad_layout");
+        *raw_text = remove_ini_keys(raw_text, &["pad_layout"]);
     }
     entries.insert("profile".to_owned(), p.as_str().to_owned());
     *raw_text = upsert_ini_key(raw_text, "profile", &[], p.as_str());
@@ -2032,9 +2911,19 @@ pub(crate) fn profile() -> Profile {
     store().lock().unwrap_or_else(|e| e.into_inner()).profile
 }
 
+/// The active target in-game controller layout.
+#[allow(dead_code)]
+pub(crate) fn pad_layout() -> PadLayout {
+    store().lock().unwrap_or_else(|e| e.into_inner()).bindings.pad_layout
+}
+
 /// Switches to profile `p` and saves `controls.ini`.
 pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
+        if p == Profile::Custom {
+            let layout = s.profile.pad_layout().unwrap_or(s.bindings.pad_layout);
+            preserve_pad_layout(&mut s.raw_text, &mut s.entries, layout);
+        }
         apply_profile_to(&mut s.raw_text, &mut s.entries, p);
         s.profile = p;
     })
@@ -2054,6 +2943,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         ),
         "smooth_steering = 1".to_owned(),
         "flight_mouse = 0".to_owned(),
+        "lmb_melee = 1".to_owned(),
     ];
     for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
         lines.push(format!("{} = {}", m.key, m.default_text));
@@ -2064,10 +2954,15 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
 }
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
+    TOGGLE_PREV.store(0, Ordering::Relaxed);
+    TOGGLE_LATCHED.store(0, Ordering::Relaxed);
+    LAST_TOGGLE_SEAT.store(0, Ordering::Relaxed);
     mutate_and_save(|s| {
         s.keyboard_driving = true;
         s.smooth_steering_ms = Some(DEFAULT_STEERING_RAMP_MS);
         s.flight_mouse = false;
+        s.lmb_melee = true;
+        s.walk_scale = DEFAULT_WALK_SCALE;
         s.raw_text = default_controls_ini_text(s.keyboard_driving);
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
@@ -2147,8 +3042,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftTrigger, then(vec![VK_RBUTTON], &cfg.left_trigger_vks)),
+        (C::RightTrigger, then(vec![VK_LBUTTON], &cfg.right_trigger_vks)),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -2203,11 +3098,17 @@ pub(super) fn discard_motion() {
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     WHEEL_GAP.store(false, Ordering::Relaxed);
     MOUSE_PRESSED.store(0, Ordering::Relaxed);
+    TOGGLE_PREV.store(0, Ordering::Relaxed);
+    TOGGLE_LATCHED.store(0, Ordering::Relaxed);
+    LAST_TOGGLE_SEAT.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+    WAS_WHEEL_OPEN.store(false, Ordering::Relaxed);
+    *MINIGAME_STICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()) = WheelPhone::default();
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
@@ -2437,6 +3338,8 @@ struct MockOsState {
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
     foreground: usize,
+    ensure_visible_cursor_calls: usize,
+    last_cursor_hand: bool,
 }
 
 #[cfg(all(windows, test))]
@@ -2520,6 +3423,77 @@ fn os_show_cursor() {
     unsafe {
         while ShowCursor(1) < 0 {}
     }
+}
+
+/// Ensures the OS cursor display count is non-negative and loads a visible
+/// desktop cursor (`IDC_ARROW` or `IDC_HAND`) on the window thread.
+#[cfg(windows)]
+fn os_ensure_visible_cursor(hand: bool) {
+    #[cfg(test)]
+    if with_mock_os(|mock| {
+        mock.ensure_visible_cursor_calls += 1;
+        mock.last_cursor_hand = hand;
+    })
+    .is_some()
+    {
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(0));
+        unsafe {
+            for _ in 0..32 {
+                let count = wm::ShowCursor(1);
+                if count >= 0 {
+                    if count > 0 {
+                        wm::ShowCursor(0);
+                    }
+                    break;
+                }
+            }
+            let id = if hand { wm::IDC_HAND } else { wm::IDC_ARROW };
+            let cursor = wm::LoadCursorW(std::ptr::null_mut(), id);
+            if !cursor.is_null() {
+                wm::SetCursor(cursor);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn menu_wants_visible_cursor() -> bool {
+    !crate::settings::menu_from_pad() || MENU_MOUSE_MOVED.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn handle_menu_setcursor(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    target: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if (lparam as u16) != wm::HTCLIENT as u16 {
+        return false;
+    }
+    if menu_wants_visible_cursor() {
+        os_ensure_visible_cursor(crate::settings::menu_hover_interactive());
+        MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
+        static LOGGED_MENU_CURSOR: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_MENU_CURSOR.load(Ordering::Relaxed)
+            && !LOGGED_MENU_CURSOR.swap(true, Ordering::Relaxed)
+        {
+            tracing::info!("mouse: F10 overlay OS cursor restored (IDC_ARROW)");
+        }
+        return true;
+    }
+    if !hwnd.is_null() && os_is_foreground(target) {
+        #[cfg(not(test))]
+        unsafe {
+            wm::SetCursor(std::ptr::null_mut());
+        }
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -2942,10 +3916,18 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 #[cfg(windows)]
 pub(super) fn retake_after_release() {
     let hwnd = raw_input_hwnd();
-    if hwnd == 0 || !mnk_enabled() || PAD_HIDES_CURSOR.load(Ordering::Relaxed) {
+    if hwnd == 0 {
         return;
     }
-    if crate::settings::is_open() {
+    let menu_open = crate::settings::is_open();
+    let was_open = MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed);
+    if menu_open {
+        if !was_open {
+            MENU_MOUSE_MOVED.store(false, Ordering::Relaxed);
+            if MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_F10_PENDING {
+                MENU_CURSOR_SYNCED.store(false, Ordering::Relaxed);
+            }
+        }
         // Promote an F10 press observed before the poll thread opened the menu
         // even when no window message arrives while the menu is open.
         let _ = MENU_CAPTURE.compare_exchange(
@@ -2954,6 +3936,23 @@ pub(super) fn retake_after_release() {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+        if (is_captured()
+            || ((PAD_HIDES_CURSOR.load(Ordering::Relaxed) || MAP_RELEASED.load(Ordering::Relaxed))
+                && !MENU_CURSOR_SYNCED.load(Ordering::Relaxed)
+                && menu_wants_visible_cursor()))
+            && os_is_foreground(hwnd)
+        {
+            os_post_cursor_sync(hwnd);
+        }
+        return;
+    } else if was_open {
+        MENU_MOUSE_MOVED.store(false, Ordering::Relaxed);
+        let had_synced = MENU_CURSOR_SYNCED.swap(false, Ordering::Relaxed);
+        if had_synced && PAD_HIDES_CURSOR.load(Ordering::Relaxed) && os_is_foreground(hwnd) {
+            os_post_cursor_sync(hwnd);
+        }
+    }
+    if !mnk_enabled() || PAD_HIDES_CURSOR.load(Ordering::Relaxed) {
         return;
     }
     let pending = MAP_RELEASED.load(Ordering::Relaxed)
@@ -3022,6 +4021,132 @@ fn pause_dock_hit(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> 
 }
 
 #[cfg(windows)]
+fn client_pointer_coords(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: isize,
+    screen_coords: bool,
+) -> Option<(i32, i32, u32, u32)> {
+    let px = (lparam as u32 & 0xFFFF) as i16 as i32;
+    let py = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+    #[cfg(test)]
+    if with_mock_os(|_| {}).is_some() {
+        return Some((px, py, 1920, 1080));
+    }
+    if hwnd.is_null() {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: live window handle passed by WndProc.
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+        return None;
+    }
+    let cw = (rc.right - rc.left).max(0) as u32;
+    let ch = (rc.bottom - rc.top).max(0) as u32;
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    if screen_coords {
+        let mut pt = POINT { x: px, y: py };
+        // SAFETY: live window handle and stack POINT.
+        if unsafe { ScreenToClient(hwnd, &mut pt) } == 0 {
+            return None;
+        }
+        Some((pt.x, pt.y, cw, ch))
+    } else {
+        Some((px, py, cw, ch))
+    }
+}
+
+#[cfg(windows)]
+fn menu_mouse_button(message: u32, wparam: usize) -> Option<(u32, u8, bool)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => Some((MB_LEFT, 0x01, true)),
+        wm::WM_LBUTTONUP => Some((MB_LEFT, 0x01, false)),
+        wm::WM_RBUTTONDOWN => Some((MB_RIGHT, 0x02, true)),
+        wm::WM_RBUTTONUP => Some((MB_RIGHT, 0x02, false)),
+        wm::WM_MBUTTONDOWN => Some((MB_MIDDLE, 0x04, true)),
+        wm::WM_MBUTTONUP => Some((MB_MIDDLE, 0x04, false)),
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let hi = (wparam >> 16) as u16;
+            let down = message == wm::WM_XBUTTONDOWN;
+            match hi {
+                1 => Some((MB_X1, 0x05, down)),
+                2 => Some((MB_X2, 0x06, down)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Routes pointer/wheel/rebind messages inside the F10 settings overlay without
+/// stealing capture or calling controller/KB+M handoff timers (C3 invariant).
+#[cfg(windows)]
+fn dispatch_menu_pointer(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if message == wm::WM_MOUSEMOVE {
+        MENU_MOUSE_MOVED.store(true, Ordering::Relaxed);
+        if let Some((px, py, cw, ch)) = client_pointer_coords(hwnd, lparam, false) {
+            crate::settings::handle_pointer_move(px, py, cw, ch);
+        }
+        os_ensure_visible_cursor(crate::settings::menu_hover_interactive());
+        MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
+        return Some(false);
+    }
+    if message == wm::WM_MOUSEWHEEL {
+        let delta = ((wparam >> 16) as u16) as i16;
+        if REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if delta != 0 {
+                REBIND_MOUSE_VK.store(if delta > 0 { VK_WHEEL_UP } else { VK_WHEEL_DOWN }, Ordering::Relaxed);
+            }
+            return Some(true);
+        }
+        if let Some((px, py, cw, ch)) = client_pointer_coords(hwnd, lparam, true) {
+            crate::settings::handle_pointer_wheel(delta, px, py, cw, ch);
+        }
+        return Some(true);
+    }
+    if let Some((bit, vk, down)) = menu_mouse_button(message, wparam) {
+        if !down {
+            // Let WM_*BUTTONUP fall through to clear `MOUSE_BUTTONS` cleanly.
+            return None;
+        }
+        REBIND_MOUSE_HELD.fetch_or(bit, Ordering::Relaxed);
+        static MENU_PTR_HB: AtomicBool = AtomicBool::new(false);
+        if !MENU_PTR_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!("mouse: F10 overlay pointer/wheel routing active");
+        }
+        if REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if vk == 0x01
+                && let Some((px, py, cw, ch)) = client_pointer_coords(hwnd, lparam, false)
+                && crate::settings::is_rebind_cancel_hit(px, py, cw, ch)
+            {
+                crate::settings::handle_pointer_button(false, px, py, cw, ch);
+                return Some(true);
+            }
+            REBIND_MOUSE_VK.store(vk, Ordering::Relaxed);
+            return Some(true);
+        }
+        if (vk == 0x01 || vk == 0x02)
+            && let Some((px, py, cw, ch)) = client_pointer_coords(hwnd, lparam, false)
+        {
+            crate::settings::handle_pointer_button(vk == 0x02, px, py, cw, ch);
+        }
+        return Some(true);
+    }
+    None
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -3038,6 +4163,9 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if let Some((bit, _, false)) = menu_mouse_button(message, wparam) {
+        REBIND_MOUSE_HELD.fetch_and(!bit, Ordering::Relaxed);
+    }
     let menu_open = crate::settings::is_open();
     // Interactive ESC pause-menu `KHAMCITY SETTINGS` dock works regardless of MnK toggle
     // and intercepts hover/click before mapmouse or capture logic sees the message.
@@ -3057,6 +4185,8 @@ pub fn handle_window_message(
                 MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
             }
             if crate::settings::open_from_pause_dock() {
+                os_ensure_visible_cursor(crate::settings::menu_hover_interactive());
+                MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
                 return true;
             }
         }
@@ -3070,6 +4200,25 @@ pub fn handle_window_message(
             PAD_RELEASE_POS.store(0, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
+        }
+        if menu_open
+            && let Some(handled) = dispatch_menu_pointer(hwnd, message, wparam, lparam)
+        {
+            return handled;
+        }
+        if menu_open {
+            if message == wm::WM_SETCURSOR {
+                return handle_menu_setcursor(hwnd, target, lparam);
+            }
+            if message == wm::WM_NULL
+                && menu_wants_visible_cursor()
+                && !hwnd.is_null()
+                && os_is_foreground(target)
+            {
+                os_ensure_visible_cursor(crate::settings::menu_hover_interactive());
+                MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
+            }
+            return false;
         }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
@@ -3111,8 +4260,11 @@ pub fn handle_window_message(
         {
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
+        if let Some(handled) = dispatch_menu_pointer(hwnd, message, wparam, lparam) {
+            return handled;
+        }
     }
-    if on_map {
+    if !menu_open && on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
@@ -3185,8 +4337,12 @@ pub fn handle_window_message(
 
     match message {
         wm::WM_NULL => {
-            if !menu_open
-                && !on_map
+            if menu_open {
+                if menu_wants_visible_cursor() && !hwnd.is_null() && os_is_foreground(target) {
+                    os_ensure_visible_cursor(crate::settings::menu_hover_interactive());
+                    MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
+                }
+            } else if !on_map
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
                 && PAD_HIDES_CURSOR.load(Ordering::Relaxed)
                 && !hwnd.is_null()
@@ -3197,27 +4353,38 @@ pub fn handle_window_message(
             false
         }
         wm::WM_SETCURSOR => {
-            if !menu_open
-                && !on_map
+            if menu_open {
+                return handle_menu_setcursor(hwnd, target, lparam);
+            }
+            let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+            if on_map
+                && !crate::mapmouse::wheel_only()
+                && MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_F10_PENDING
+                && foreground
+                && (lparam as u16) == wm::HTCLIENT as u16
+            {
+                MENU_CURSOR_SYNCED.store(false, Ordering::Relaxed);
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
+            }
+            if !on_map
                 && !(on_pause && !PAD_HIDES_CURSOR.load(Ordering::Relaxed))
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
                 && (owns_capture(target) || PAD_HIDES_CURSOR.load(Ordering::Relaxed))
+                && should_hide_pad_cursor(message, lparam, foreground)
             {
-                let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
-                if should_hide_pad_cursor(message, lparam, foreground) {
-                    static LOGGED_CURSOR_HIDE: AtomicBool = AtomicBool::new(false);
-                    if !LOGGED_CURSOR_HIDE.load(Ordering::Relaxed)
-                        && !LOGGED_CURSOR_HIDE.swap(true, Ordering::Relaxed)
-                    {
-                        tracing::info!(
-                            captured = owns_capture(target),
-                            pad_hidden = PAD_HIDES_CURSOR.load(Ordering::Relaxed),
-                            "mouse: WM_SETCURSOR hiding OS cursor over foreground game client"
-                        );
-                    }
-                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
-                    return true;
+                static LOGGED_CURSOR_HIDE: AtomicBool = AtomicBool::new(false);
+                if !LOGGED_CURSOR_HIDE.load(Ordering::Relaxed)
+                    && !LOGGED_CURSOR_HIDE.swap(true, Ordering::Relaxed)
+                {
+                    tracing::info!(
+                        captured = owns_capture(target),
+                        pad_hidden = PAD_HIDES_CURSOR.load(Ordering::Relaxed),
+                        "mouse: WM_SETCURSOR hiding OS cursor over foreground game client"
+                    );
                 }
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
             }
             false
         }
@@ -3237,6 +4404,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KILLFOCUS => {
+            REBIND_MOUSE_HELD.store(0, Ordering::Relaxed);
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -3251,6 +4419,7 @@ pub fn handle_window_message(
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                REBIND_MOUSE_HELD.store(0, Ordering::Relaxed);
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -3272,6 +4441,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            REBIND_MOUSE_HELD.store(0, Ordering::Relaxed);
             let cap = capture_hwnd();
             let owns_focus = if cap != 0 {
                 cap == target
@@ -3400,9 +4570,15 @@ pub fn handle_window_message(
         wm::WM_SYSKEYDOWN => {
             // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
             // Release capture when opening the menu and mark it to re-capture on close.
-            if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
-                set_capture(hwnd, false);
-                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+            if wparam == 0x79 /* VK_F10 */ && !menu_open {
+                if owns_capture(target) {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                }
+                if !crate::settings::menu_from_pad() {
+                    os_ensure_visible_cursor(false);
+                    MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
+                }
             }
             false
         }
@@ -3412,9 +4588,15 @@ pub fn handle_window_message(
             // vehicle camera auto-center when hooked, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
-                if owns_capture(target) && !menu_open {
-                    set_capture(hwnd, false);
-                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                if !menu_open {
+                    if owns_capture(target) {
+                        set_capture(hwnd, false);
+                        MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                    }
+                    if !crate::settings::menu_from_pad() {
+                        os_ensure_visible_cursor(false);
+                        MENU_CURSOR_SYNCED.store(true, Ordering::Relaxed);
+                    }
                 }
             } else if !is_repeat
                 && !menu_open
@@ -3546,6 +4728,8 @@ fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
         0x04 => mb & MB_MIDDLE != 0,
         0x05 => mb & MB_X1 != 0,
         0x06 => mb & MB_X2 != 0,
+        VK_WHEEL_UP => mb & MB_WHEEL_UP != 0,
+        VK_WHEEL_DOWN => mb & MB_WHEEL_DOWN != 0,
         _ => key_held(keys, vk),
     }
 }
@@ -3568,6 +4752,39 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+const fn seat_uses_default_lean(seat: Seat) -> bool {
+    matches!(seat, Seat::BikeDriver | Seat::BoatDriver)
+}
+
+fn vk_overridden_while_driving(cfg: &Bindings, seat: Seat, cinematic: bool, vk: u8) -> bool {
+    let default_lean = seat_uses_default_lean(seat);
+    let lean_fwd = if cfg.veh_lean_fwd_vks.is_empty() {
+        default_lean && matches!(vk, 0x10 | 0xA0 | 0xA1)
+    } else {
+        cfg.veh_lean_fwd_vks.contains(&vk)
+    };
+    let lean_back = if cfg.veh_lean_back_vks.is_empty() {
+        default_lean && matches!(vk, 0x11 | 0xA2 | 0xA3)
+    } else {
+        cfg.veh_lean_back_vks.contains(&vk)
+    };
+    let handbrake = matches!(seat, Seat::Driver | Seat::BikeDriver)
+        && !cinematic
+        && cfg.handbrake_vks.contains(&vk);
+    let gas_default = cfg.veh_gas_vks.is_empty() && cfg.move_up.contains(&vk);
+    let brake_default = cfg.veh_brake_vks.is_empty() && cfg.move_down.contains(&vk);
+    cfg.horn_vks.contains(&vk)
+        || cfg.radio_vks.contains(&vk)
+        || cfg.headlights_vks.contains(&vk)
+        || cfg.veh_gas_vks.contains(&vk)
+        || cfg.veh_brake_vks.contains(&vk)
+        || (!cinematic && (lean_fwd || lean_back))
+        || handbrake
+        || gas_default
+        || brake_default
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3575,29 +4792,57 @@ fn eval_buttons(
     seat: Seat,
     cinematic: bool,
     direct_active: bool,
+    wheel_open: bool,
+    phone_open: bool,
+    stick_puzzle_active: bool,
 ) -> u32 {
-    // Land vehicles (`Seat::Driver`) and boats (`Seat::BoatDriver`) both drive
-    // with the keyboard (Shift / Ctrl lean or trim, horn / radio / headlights).
-    let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
-    // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
-    let in_vehicle = driving;
-    // At the wheel Shift / Ctrl lean, and on land vehicles the configurable
-    // handbrake key (default Space) acts as Xbox A handbrake — yielding back to
-    // its on-foot binding (Xbox X) on boats (`[Space] JUMP`, #1954) and in
-    // Cinematic Camera (Auto Drive).
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = seat == Seat::Driver && !cinematic && cfg.handbrake_vk != 0;
+    // Cars (`Seat::Driver`), motorcycles/bicycles (`Seat::BikeDriver`), and boats
+    // (`Seat::BoatDriver`) drive with the keyboard. Only bikes and boats use Shift/Ctrl
+    // for pitch lean by default; cars leave Shift/Ctrl free so phone `EXIT [Ctrl]` works.
+    let driving = matches!(seat, Seat::Driver | Seat::BikeDriver | Seat::BoatDriver);
+    let lb_key_held = cfg
+        .buttons
+        .iter()
+        .any(|&(vk, bit)| (bit & LEFT_SHOULDER) != 0 && bound_vk_held(keys, mb, vk));
+    // Horn / radio / headlights keys yield when holding LB (`Tab + Q` switches wheel panels),
+    // when the radial wheel is open, or during right-stick minigame puzzles.
+    let in_vehicle = driving && !lb_key_held && !wheel_open && !stick_puzzle_active;
+    let lean_active =
+        driving && !cinematic && !wheel_open && !phone_open && !stick_puzzle_active;
+    let default_lean = seat_uses_default_lean(seat);
+    let lean_fwd_key = |vk: u8| {
+        if cfg.veh_lean_fwd_vks.is_empty() {
+            default_lean && matches!(vk, 0x10 | 0xA0 | 0xA1)
+        } else {
+            cfg.veh_lean_fwd_vks.contains(&vk)
+        }
+    };
+    let lean_back_key = |vk: u8| {
+        if cfg.veh_lean_back_vks.is_empty() {
+            default_lean && matches!(vk, 0x11 | 0xA2 | 0xA3)
+        } else {
+            cfg.veh_lean_back_vks.contains(&vk)
+        }
+    };
+    let handbrake_active = matches!(seat, Seat::Driver | Seat::BikeDriver)
+        && !cinematic
+        && !wheel_open
+        && !phone_open
+        && !stick_puzzle_active
+        && !cfg.handbrake_vks.is_empty();
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
-                && !(handbrake_active && vk == cfg.handbrake_vk)
-                // Horn / radio keys do that, not their on-foot action, at the wheel.
+            !(lean_active && (lean_fwd_key(vk) || lean_back_key(vk)))
+                && !(handbrake_active && cfg.handbrake_vks.contains(&vk))
+                // Driving-only keys act at the wheel, not their on-foot action.
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
                         || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                        || cfg.headlights_vks.contains(&vk)
+                        || cfg.veh_gas_vks.contains(&vk)
+                        || cfg.veh_brake_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -3610,10 +4855,10 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
+            buttons |= cfg.pad_layout.headlights_button();
         }
     }
-    if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
+    if handbrake_active && any_bound_vk_held(keys, mb, &cfg.handbrake_vks) {
         buttons |= A;
     }
 
@@ -3624,17 +4869,22 @@ fn eval_buttons(
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
-            || (handbrake_active && cfg.handbrake_vk == vk)
+            || (handbrake_active && cfg.handbrake_vks.contains(&vk))
             || (direct_active && cfg.right_stick_mouse_vk == vk)
-            || cfg.left_trigger_vk == vk
-            || cfg.right_trigger_vk == vk
+            || cfg.left_trigger_vks.contains(&vk)
+            || cfg.right_trigger_vks.contains(&vk)
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || (lean_active
+                && (cfg.veh_lean_fwd_vks.contains(&vk)
+                    || cfg.veh_lean_back_vks.contains(&vk)))
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+                    || cfg.headlights_vks.contains(&vk)
+                    || cfg.veh_gas_vks.contains(&vk)
+                    || cfg.veh_brake_vks.contains(&vk)))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -3648,19 +4898,28 @@ fn eval_buttons(
     buttons
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_driving_overrides(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
+    seat: Seat,
     radial_wheel_active: bool,
     cinematic: bool,
+    phone_open: bool,
+    stick_puzzle_active: bool,
     buttons: &mut u32,
     left_trigger: &mut f32,
     right_trigger: &mut f32,
     left_y: &mut f32,
 ) {
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+    if stick_puzzle_active {
+        // Minigames in vehicles (hotwiring, lockpicking) need W/S intact on left_y without
+        // triggers or LMB->RB interfering.
+        return;
+    }
+    let on_any_key = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| key_held(keys, vk)) {
             1.0
         } else {
             0.0
@@ -3673,26 +4932,40 @@ fn apply_driving_overrides(
             0.0
         }
     };
-    // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
-    // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    // While the radial wheel is open, leave the on-foot LT / RT triggers
-    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
-    // latch the triggers or LMB fire RB.
+    let gas_vks = if cfg.veh_gas_vks.is_empty() { &cfg.move_up[..] } else { &cfg.veh_gas_vks[..] };
+    let brake_vks = if cfg.veh_brake_vks.is_empty() { &cfg.move_down[..] } else { &cfg.veh_brake_vks[..] };
     if !radial_wheel_active {
         if cinematic {
-            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+            *left_trigger = (*left_trigger).max(on_any(brake_vks));
+            *right_trigger = (*right_trigger).max(on_any(gas_vks));
         } else {
-            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-            if (mb & MB_LEFT) != 0 {
+            *left_trigger = on_any_key(&cfg.left_trigger_vks).max(on_any(brake_vks));
+            *right_trigger = on_any_key(&cfg.right_trigger_vks).max(on_any(gas_vks));
+            if (mb & MB_LEFT) != 0
+                && !cfg.veh_gas_vks.contains(&0x01)
+                && !cfg.veh_brake_vks.contains(&0x01)
+            {
                 *buttons |= RIGHT_SHOULDER;
             }
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    let default_lean = seat_uses_default_lean(seat);
+    let lean_active = !radial_wheel_active && !cinematic && !phone_open;
+    *left_y = if !lean_active {
+        0.0
+    } else {
+        let fwd = if cfg.veh_lean_fwd_vks.is_empty() {
+            if default_lean { on_any(&[0x10u8]) } else { 0.0 }
+        } else {
+            on_any(&cfg.veh_lean_fwd_vks)
+        };
+        let back = if cfg.veh_lean_back_vks.is_empty() {
+            if default_lean { on_any(&[0x11u8]) } else { 0.0 }
+        } else {
+            on_any(&cfg.veh_lean_back_vks)
+        };
+        fwd - back
+    };
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3700,10 +4973,9 @@ fn apply_driving_overrides(
 const DRAG_DEAD_ZONE: f32 = 0.24;
 /// Drags shorter than this (stick units) stay centered.
 const DRAG_REST: f32 = 0.02;
-const DEFAULT_DRAG_RANGE: f32 = 400.0;
 
 /// `stick_drag_range` / `LARP_STICK_DRAG_RANGE`: mouse counts from the center
-/// to a full stick (400 by default: about half an inch at 800 DPI).
+/// to a full stick (when unset, scales dynamically with look sensitivity).
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
@@ -4017,9 +5289,126 @@ fn advance_radial_wheel(
     (Some(radial_wheel_output(pos)), false)
 }
 
-fn drag_range() -> f32 {
+static MINIGAME_STICK: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+#[allow(clippy::too_many_arguments)]
+fn auto_minigame_stick_active(
+    direct_active: bool,
+    captured: bool,
+    map_open: bool,
+    wheel_open: bool,
+    flying: bool,
+    playing: bool,
+    pause_menu: bool,
+    shop_menu: bool,
+    look_recently_called: bool,
+    script_camera: bool,
+) -> bool {
+    direct_active
+        && captured
+        && !map_open
+        && !wheel_open
+        && !flying
+        && playing
+        && !pause_menu
+        && !shop_menu
+        && (!look_recently_called || script_camera)
+}
+
+fn advance_minigame_stick(
+    slot: &mut Option<(f32, f32)>,
+    active: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+    invert_y: bool,
+) -> Option<(f32, f32)> {
+    advance_drag(slot, active, dx, dy, range, invert_y)
+}
+
+const WHEEL_PHONE_IDLE_US: u64 = 30_000_000;
+const WHEEL_PHONE_BACK_GRACE_US: u64 = 2_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WheelPhone {
+    in_vehicle: bool,
+    open: bool,
+    prev_up: bool,
+    prev_b: bool,
+    last_activity_us: u64,
+    back_grace_until_us: u64,
+}
+
+static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone {
+    in_vehicle: false,
+    open: false,
+    prev_up: false,
+    prev_b: false,
+    last_activity_us: 0,
+    back_grace_until_us: 0,
+});
+
+impl WheelPhone {
+    fn is_active(&self, now_us: u64) -> bool {
+        self.open || (self.back_grace_until_us != 0 && now_us < self.back_grace_until_us)
+    }
+
+    fn step(
+        &mut self,
+        now_us: u64,
+        enabled: bool,
+        in_driving_seat: bool,
+        blocked: bool,
+        buttons: u32,
+    ) -> bool {
+        if !enabled {
+            *self = Self::default();
+            return false;
+        }
+        let up_held = (buttons & UP) != 0;
+        let b_held = (buttons & B) != 0;
+        let rising_up = up_held && !self.prev_up;
+        let rising_b = b_held && !self.prev_b;
+        let exited_vehicle = self.in_vehicle && !in_driving_seat;
+        self.prev_up = up_held;
+        self.prev_b = b_held;
+        self.in_vehicle = in_driving_seat;
+
+        if exited_vehicle || blocked {
+            self.open = false;
+            self.last_activity_us = 0;
+            self.back_grace_until_us = 0;
+            return false;
+        }
+
+        const PHONE_ACTIVITY_MASK: u32 = UP | DOWN | LEFT | RIGHT | A | B | X | Y;
+        if rising_up {
+            self.open = true;
+            self.last_activity_us = now_us;
+            self.back_grace_until_us = 0;
+        } else if self.open {
+            if rising_b {
+                self.open = false;
+                self.back_grace_until_us = now_us.saturating_add(WHEEL_PHONE_BACK_GRACE_US);
+            } else if (buttons & PHONE_ACTIVITY_MASK) != 0 {
+                self.last_activity_us = now_us;
+            } else if now_us.saturating_sub(self.last_activity_us) >= WHEEL_PHONE_IDLE_US {
+                self.open = false;
+            }
+        } else if self.back_grace_until_us != 0 {
+            if now_us >= self.back_grace_until_us {
+                self.back_grace_until_us = 0;
+            } else if rising_b {
+                self.back_grace_until_us = now_us.saturating_add(WHEEL_PHONE_BACK_GRACE_US);
+            }
+        }
+        self.is_active(now_us)
+    }
+}
+
+fn drag_range_for(sens: f32) -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
-        0 => DEFAULT_DRAG_RANGE,
+        0 => (200.0 / sens.clamp(0.2, 5.0)).clamp(60.0, 600.0),
         bits => f32::from_bits(bits),
     }
 }
@@ -4039,14 +5428,14 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, Seat::None, false, direct_active)
+    eval_buttons(&free, keys, mb_free, Seat::None, false, direct_active, false, false, false)
 }
 
-/// The seat the keyboard drives from: cars / bikes and boats with
-/// `keyboard_driving` on, else none (on-foot bindings). Boats keep Space's
+/// The seat the keyboard drives from: cars, motorcycles/bicycles, and boats
+/// with `keyboard_driving` on, else none (on-foot bindings). Boats keep Space's
 /// on-foot binding in `eval_buttons`.
 fn driving_seat(keyboard_driving: bool, seat: Seat) -> Seat {
-    if keyboard_driving && matches!(seat, Seat::Driver | Seat::BoatDriver) {
+    if keyboard_driving && matches!(seat, Seat::Driver | Seat::BikeDriver | Seat::BoatDriver) {
         seat
     } else {
         Seat::None
@@ -4142,15 +5531,18 @@ const WHEEL_BACKLOG: i32 = 8;
 fn trigger_for_seat(
     keys: &[KeyState],
     mb: u32,
-    vk: u8,
+    vks: &[u8],
     hard_bit: u32,
     hard_vk: u8,
     flying: bool,
     flight: &FlightBinds,
 ) -> f32 {
-    if !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
+    if vks.iter().any(|&vk| !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk)) {
         1.0
-    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0 {
+    } else if !vks.iter().any(|&vk| is_mouse_vk(vk))
+        && !(flying && flight.claims(hard_vk))
+        && mb & hard_bit != 0
+    {
         1.0
     } else {
         0.0
@@ -4196,7 +5588,7 @@ fn pilot_mouse_flight(
     let lmb_hold = cfg.flight.any()
         && (mb & MB_LEFT) != 0
         && !cfg.flight.claims(0x01)
-        && !is_mouse_vk(cfg.right_trigger_vk);
+        && !cfg.right_trigger_vks.iter().any(|&vk| is_mouse_vk(vk));
     (lmb_hold, lmb_hold)
 }
 
@@ -4216,7 +5608,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = polled_mouse_buttons(captured);
+    let mut mb = polled_mouse_buttons(captured);
+    let wheel = wheel_press();
+    if wheel > 0 {
+        mb |= MB_WHEEL_UP;
+    } else if wheel < 0 {
+        mb |= MB_WHEEL_DOWN;
+    }
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -4259,6 +5657,98 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
 
+    let was_wheel = WAS_WHEEL_OPEN.swap(wheel_open, Ordering::Relaxed);
+    let playing = direct_active && captured && !map_open && !wheel_open && !flying && crate::vehicle::playing();
+    let wp_was_open = WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).open;
+    let script_camera = (playing || driving || wp_was_open) && crate::vehicle::is_script_camera_active();
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+
+    // Clear per-action toggle latches across vehicle/foot seat transitions (Invariant C4).
+    let seat_tag: u8 = match seat {
+        Seat::None => 0,
+        Seat::Driver => 1,
+        Seat::BikeDriver => 2,
+        Seat::BoatDriver => 3,
+        Seat::AircraftPilot => 4,
+        Seat::Passenger => 5,
+    };
+    if LAST_TOGGLE_SEAT.swap(seat_tag, Ordering::Relaxed) != seat_tag {
+        TOGGLE_PREV.store(0, Ordering::Relaxed);
+        TOGGLE_LATCHED.store(0, Ordering::Relaxed);
+    }
+
+    let rt_mb_for_toggles = if suppress_lmb_rt { mb & !MB_LEFT } else { mb };
+    let drag_ok = captured && !map_open;
+    let mut toggle_active = 0u64;
+    let mut left_drag_toggled = false;
+    let mut right_drag_toggled = false;
+    if cfg.toggle_mask != 0 {
+        let mut raw_down = 0u64;
+        for tb in &cfg.toggle_binds {
+            let scope_active = match tb.target {
+                ToggleTarget::Button { scope, .. } => match scope {
+                    BindScope::Global => {
+                        !flying
+                            && !(driving
+                                && tb.vks.iter().any(|&vk| {
+                                    vk_overridden_while_driving(&cfg, driving_seat, cinematic, vk)
+                                }))
+                    }
+                    BindScope::Driving => driving,
+                    BindScope::Flying => flying,
+                },
+                ToggleTarget::Headlights => driving,
+                ToggleTarget::LeftTrigger(scope) | ToggleTarget::RightTrigger(scope) => {
+                    match scope {
+                        BindScope::Global => !driving && !flying,
+                        BindScope::Driving => driving,
+                        BindScope::Flying => flying,
+                    }
+                }
+                ToggleTarget::LeftStickDrag | ToggleTarget::RightStickDrag => drag_ok,
+                ToggleTarget::Walk => !driving && !flying,
+            };
+            if !scope_active {
+                continue;
+            }
+            let extra_mouse = match tb.target {
+                ToggleTarget::LeftTrigger(BindScope::Global) => {
+                    !cfg.left_trigger_vks.iter().any(|&v| is_mouse_vk(v))
+                        && (mb & MB_RIGHT) != 0
+                        && !(flying && cfg.flight.claims(0x02))
+                }
+                ToggleTarget::RightTrigger(BindScope::Global) => {
+                    !cfg.right_trigger_vks.iter().any(|&v| is_mouse_vk(v))
+                        && (rt_mb_for_toggles & MB_LEFT) != 0
+                        && !(flying && cfg.flight.claims(0x01))
+                }
+                _ => false,
+            };
+            if extra_mouse || any_bound_vk_held(keys, mb, &tb.vks) {
+                raw_down |= 1u64 << tb.index;
+            }
+        }
+        let prev = TOGGLE_PREV.load(Ordering::Relaxed);
+        let latched = TOGGLE_LATCHED.load(Ordering::Relaxed);
+        let (active, next_prev, next_latched) =
+            step_toggle_mask(raw_down, cfg.toggle_mask, prev, latched);
+        TOGGLE_PREV.store(next_prev, Ordering::Relaxed);
+        TOGGLE_LATCHED.store(next_latched, Ordering::Relaxed);
+        toggle_active = active;
+        if active != 0 {
+            for tb in &cfg.toggle_binds {
+                if ((active >> tb.index) & 1) == 0 {
+                    continue;
+                }
+                match tb.target {
+                    ToggleTarget::LeftStickDrag => left_drag_toggled = true,
+                    ToggleTarget::RightStickDrag => right_drag_toggled = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
     // steers the 360-degree analog right stick directly with the mouse.
@@ -4267,30 +5757,66 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && cfg.right_stick_mouse_vk != 0
         && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
         && !key_held(keys, 0x0D) // don't collide with Alt+Enter
-        && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
+        && !key_held(keys, 0x09) // don't collide with Alt+Tab
+        && !key_held(keys, 0x73); // don't collide with Alt+F4
+    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held/toggled the
     // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let left_drag_held =
+        drag_ok && (left_drag_toggled || any_bound_vk_held(keys, mb, &cfg.left_drag_vks));
+    let right_drag_held =
+        drag_ok && (right_drag_toggled || any_bound_vk_held(keys, mb, &cfg.right_drag_vks));
+    let auto_minigame = auto_minigame_stick_active(
+        direct_active,
+        captured,
+        map_open,
+        wheel_open,
+        flying,
+        playing,
+        playing && crate::vehicle::is_pause_menu_active(),
+        playing && crate::vehicle::is_shop_menu_active(),
+        playing && crate::mousehook::look_recently_called(),
+        script_camera,
+    );
+    let stick_puzzle_active = rs_mouse_held || left_drag_held || right_drag_held || auto_minigame;
     // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+    let mouse_on_pad = stick_puzzle_active || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
-    if mouse_on_pad && !was_on_pad {
+    if mouse_on_pad != was_on_pad || wheel_open != was_wheel {
         crate::mousehook::clear_motion();
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let now_us = super::now();
+    let wheel_phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed);
+    let prev_phone_open = if wheel_phone_enabled
+        && driving
+        && !wheel_open
+        && !script_camera
+        && !stick_puzzle_active
+    {
+        WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).is_active(now_us)
+    } else {
+        false
+    };
+
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving_seat, cinematic, direct_active)
+        eval_buttons(
+            &cfg,
+            keys,
+            mb,
+            driving_seat,
+            cinematic,
+            direct_active,
+            wheel_open,
+            prev_phone_open,
+            stick_puzzle_active,
+        )
     };
 
-    let wheel = wheel_press();
-    if wheel > 0 {
+    if wheel > 0 && !cfg.claims_vk(VK_WHEEL_UP) {
         buttons |= LEFT;
-    } else if wheel < 0 {
+    } else if wheel < 0 && !cfg.claims_vk(VK_WHEEL_DOWN) {
         buttons |= RIGHT;
     }
 
@@ -4299,10 +5825,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
     let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
-    let rt_mb = if suppress_lmb_rt { mb & !MB_LEFT } else { mb };
+        trigger_for_seat(keys, mb, &cfg.left_trigger_vks, MB_RIGHT, 0x02, flying, &cfg.flight);
+    let rt_mb = rt_mb_for_toggles;
     let mut right_trigger =
-        trigger_for_seat(keys, rt_mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        trigger_for_seat(keys, rt_mb, &cfg.right_trigger_vks, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -4310,8 +5836,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &cfg,
             keys,
             mb,
+            driving_seat,
             wheel_open,
             cinematic,
+            prev_phone_open,
+            stick_puzzle_active,
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
@@ -4328,6 +5857,61 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+
+    let mut walk_toggled = false;
+    if toggle_active != 0 {
+        for tb in &cfg.toggle_binds {
+            if ((toggle_active >> tb.index) & 1) == 0 {
+                continue;
+            }
+            match tb.target {
+                ToggleTarget::Button { bit, .. } => buttons |= bit,
+                ToggleTarget::Headlights => buttons |= cfg.pad_layout.headlights_button(),
+                ToggleTarget::LeftTrigger(_) => {
+                    if !wheel_open {
+                        left_trigger = 1.0;
+                    }
+                }
+                ToggleTarget::RightTrigger(_) => {
+                    if !wheel_open {
+                        right_trigger = 1.0;
+                    }
+                }
+                ToggleTarget::Walk => walk_toggled = true,
+                ToggleTarget::LeftStickDrag | ToggleTarget::RightStickDrag => {}
+            }
+        }
+        static TOGGLE_HB: AtomicBool = AtomicBool::new(false);
+        if !TOGGLE_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!("mouse: custom toggle/analog keybind evaluation active");
+        }
+    }
+
+    let phone_yield = {
+        let mut wp = WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner());
+        wp.step(now_us, wheel_phone_enabled, driving, wheel_open || script_camera, buttons)
+    };
+    if phone_yield && seat_uses_default_lean(driving_seat) {
+        static PHONE_HB: AtomicBool = AtomicBool::new(false);
+        if !PHONE_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!("mouse: WheelPhone active on bike/boat (yielding Shift/Ctrl lean until B exit)");
+        }
+    }
+
+    if left_trigger > 0.0 && cfg.analog_lt < 1.0 {
+        left_trigger *= cfg.analog_lt;
+        static ANALOG_LT_HB: AtomicBool = AtomicBool::new(false);
+        if !ANALOG_LT_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(scale = cfg.analog_lt, "mouse: custom LT analog strength active");
+        }
+    }
+    if right_trigger > 0.0 && cfg.analog_rt < 1.0 {
+        right_trigger *= cfg.analog_rt;
+        static ANALOG_RT_HB: AtomicBool = AtomicBool::new(false);
+        if !ANALOG_RT_HB.swap(true, Ordering::Relaxed) {
+            tracing::info!(scale = cfg.analog_rt, "mouse: custom RT analog strength active");
+        }
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -4367,9 +5951,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
+    let range = drag_range_for(sens);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
+        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, range, invert_y)
     };
     let wheel_active = radial_wheel_selector_active(
         wheel_open,
@@ -4389,10 +5974,39 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         f.last = None;
         f.last_motion = None;
     }
+    let minigame_active = (auto_minigame || rs_mouse_held)
+        && captured
+        && !map_open
+        && !wheel_active
+        && right_drag.is_none()
+        && left_drag.is_none()
+        && !flight_mouse;
+    let minigame_stick = {
+        let mut m = MINIGAME_STICK.lock().unwrap_or_else(|e| e.into_inner());
+        advance_minigame_stick(&mut m, minigame_active, dx, dy, range, invert_y)
+    };
+    if minigame_stick.is_some() {
+        if auto_minigame && !rs_mouse_held {
+            static AUTO_MG_HB: AtomicBool = AtomicBool::new(false);
+            if !AUTO_MG_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    range,
+                    script_camera,
+                    "mouse: automatic positional minigame right-stick active"
+                );
+            }
+        }
+        if rs_mouse_held {
+            static RS_MOUSE_HB: AtomicBool = AtomicBool::new(false);
+            if !RS_MOUSE_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!(range, "mouse: positional right_stick_mouse hold active");
+            }
+        }
+    }
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
-    // selector holds the chosen slot without snapping back to center (#3890); in menus,
-    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
+    // itself (`mousehook`), not the stick; on the radial wheel and minigames (carjacking,
+    // lockpicking, fishing) a positional unit-disc selector holds the direction cleanly
+    // without 40 ms velocity decay; in menus and the map it falls back to the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -4404,7 +6018,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if let Some(w) = wheel_stick {
         w
-    } else if !rs_mouse_held && crate::mousehook::camera_live() {
+    } else if let Some(m) = minigame_stick {
+        m
+    } else if crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
@@ -4419,7 +6035,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
     }
 
-    if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
+    if !driving && !flying && (walk_toggled || cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))) {
         let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_WALK_SCALE,
             bits => f32::from_bits(bits),
@@ -4429,7 +6045,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     left_x = poll_smooth_steering_with_hook(
         left_x,
         super::now,
-        driving_seat == Seat::Driver,
+        matches!(driving_seat, Seat::Driver | Seat::BikeDriver) && !stick_puzzle_active,
         wheel_open,
         map_open,
         left_drag.is_some(),
@@ -4719,15 +6335,16 @@ mod tests {
         b.horn_vks = vec![b'G'];
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::None, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::None, false, false, false, false, false), 0);
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, false, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
-        // On foot H does nothing; driving, H is headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::None, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false), X);
+        // On foot H does nothing; under default_bindings (Modern PC / Classic layout),
+        // driving H is headlights (X).
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::None, false, false, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false, false, false, false), X);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4743,7 +6360,7 @@ mod tests {
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, Seat::None, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, Seat::None, false, false, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -4764,17 +6381,17 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Tab can stay held while the mouse switches panels (LB + RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, Seat::None, false, false),
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, Seat::None, false, false, false, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, Seat::None, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, Seat::None, false, false, false, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, Seat::Driver, false, false), A);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false), X);
+        // In a vehicle: Space handbrake is A, G horn, Q D-pad Left, H headlights (B in Default layout).
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, Seat::Driver, false, false, false, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, false, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false, false, false, false), B);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4917,21 +6534,30 @@ mod tests {
                 (b'C', RIGHT_STICK),
             ],
             focus_vks: vec![0x14],
-            left_trigger_vk: b'Z',
-            right_trigger_vk: b'X',
+            left_trigger_vks: vec![b'Z'],
+            right_trigger_vks: vec![b'X'],
             move_up: vec![b'W'],
             move_down: vec![b'S'],
             move_left: vec![b'A'],
             move_right: vec![b'D'],
-            handbrake_vk: 0x20,
+            handbrake_vks: vec![0x20],
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            pad_layout: PadLayout::Classic,
+            veh_gas_vks: Vec::new(),
+            veh_brake_vks: Vec::new(),
+            veh_lean_fwd_vks: Vec::new(),
+            veh_lean_back_vks: Vec::new(),
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            toggle_mask: 0,
+            toggle_binds: Vec::new(),
+            analog_lt: 1.0,
+            analog_rt: 1.0,
         }
     }
 
@@ -4971,7 +6597,7 @@ mod tests {
         use larp_core::pad::PadControl as C;
         let mut cfg = default_bindings();
         cfg.buttons.push((b'F', Y));
-        cfg.right_trigger_vk = 0x01;
+        cfg.right_trigger_vks = vec![0x01];
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
@@ -5019,21 +6645,21 @@ mod tests {
         let b = build_bindings(&map);
         assert!(!b.buttons.iter().any(|&(_, bit)| bit == X));
         assert!(!b.buttons.iter().any(|&(vk, bit)| bit == A && vk == 0x10));
-        assert_eq!(b.right_trigger_vk, 0);
+        assert!(b.right_trigger_vks.is_empty());
     }
 
     #[test]
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, Seat::None, false, false, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, Seat::None, false, false, false, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, false, false, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -5050,18 +6676,18 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false, false, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), 0);
+        assert_eq!(b.right_trigger_vks, vec![0x05]);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false, false, false, false), 0);
     }
 
     #[test]
     fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, Seat::None, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, Seat::None, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, Seat::None, false, false, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, Seat::None, false, false, false, false, false);
         // An explicit X binding and a separate melee binding both emit X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -5080,7 +6706,7 @@ mod tests {
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, Seat::Driver, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, Seat::Driver, false, false, false, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -5089,15 +6715,15 @@ mod tests {
     fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         let cfg = default_bindings();
         let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_RIGHT, Seat::Driver, false, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
         assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
 
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, Seat::Driver, false, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
 
         let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, Seat::Driver, true, false, false, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(
             wheel_buttons & RIGHT_SHOULDER,
             0,
@@ -5106,7 +6732,7 @@ mod tests {
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, Seat::Driver, false, true, false, false, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
     }
 
@@ -5122,7 +6748,10 @@ mod tests {
             &cfg,
             &[],
             MB_RIGHT,
+            Seat::Driver,
             true,
+            false,
+            false,
             false,
             &mut buttons,
             &mut lt,
@@ -5136,7 +6765,10 @@ mod tests {
             &cfg,
             &[],
             MB_LEFT,
+            Seat::Driver,
             true,
+            false,
+            false,
             false,
             &mut buttons,
             &mut lt,
@@ -5154,8 +6786,11 @@ mod tests {
                 &cfg,
                 &ws,
                 0,
+                Seat::Driver,
                 true,
                 cinematic,
+                false,
+                false,
                 &mut buttons,
                 &mut lt,
                 &mut rt,
@@ -5173,11 +6808,20 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, Seat::Driver, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, Seat::BikeDriver, false, false, false, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &keys, 0, Seat::BikeDriver, false, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
-        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding on bikes");
+
+        // Four-wheel cars/trucks (`Seat::Driver`) leave Shift/Ctrl free and keep ly=0.0.
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let car_keys = [ks(b'W'), ks(0x11)];
+        let mut car_buttons = eval_buttons(&classic, &car_keys, 0, Seat::Driver, false, false, false, false, false);
+        let (mut clt, mut crt, mut cly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(&classic, &car_keys, 0, Seat::Driver, false, false, false, false, &mut car_buttons, &mut clt, &mut crt, &mut cly);
+        assert_eq!((clt, crt, cly), (0.0, 1.0, 0.0));
+        assert_ne!(car_buttons & B, 0, "Ctrl must emit B (phone Exit) inside four-wheel cars");
     }
 
     #[test]
@@ -5186,23 +6830,25 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::None, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::None, false, false, false, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, false, false, false, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::BikeDriver, false, false, false, false, false), A);
         // Boat driving: Space stays X (boat-to-boat jump) instead of car handbrake (#1954).
-        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::BoatDriver, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::BoatDriver, false, false, false, false, false), X);
         assert_eq!(driving_seat(true, Seat::BoatDriver), Seat::BoatDriver);
+        assert_eq!(driving_seat(true, Seat::BikeDriver), Seat::BikeDriver);
         assert_eq!(driving_seat(false, Seat::Driver), Seat::None);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, Seat::Driver, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, Seat::Driver, false, false, false, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, true, false, false, false, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
-        mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::Driver, false, false), A);
+        mb_cfg.handbrake_vks = vec![0x05];
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::None, false, false, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::Driver, false, false, false, false, false), A);
     }
 
     #[test]
@@ -5411,8 +7057,8 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
         assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
-        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, Seat::None, false, false), UP);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, Seat::None, false, false, false, false, false), UP);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false, false, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -5468,16 +7114,16 @@ mod tests {
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, true), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, true, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, true, false, false, false), 0);
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
         // Modern PC default: the side buttons are still LB / RB.
         let d = default_bindings();
-        assert_eq!(eval_buttons(&d, &[], MB_X1, Seat::None, false, true), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&d, &[], MB_X2, Seat::None, false, true), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X1, Seat::None, false, true, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X2, Seat::None, false, true, false, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -5530,8 +7176,23 @@ mod tests {
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
                 foreground: 0,
+                ensure_visible_cursor_calls: 0,
+                last_cursor_hand: false,
             });
             Self
+        }
+
+        fn take_ensure_visible_cursor_calls() -> usize {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_mut()
+                .map(|mock| std::mem::take(&mut mock.ensure_visible_cursor_calls))
+                .unwrap_or(0)
+        }
+
+        fn last_cursor_hand() -> bool {
+            let guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|mock| mock.last_cursor_hand)
         }
 
         fn set_foreground(hwnd: usize) {
@@ -5597,14 +7258,29 @@ mod tests {
         thread_hidden_by_hwnd: usize,
         mnk_live_enabled: bool,
         rebind_capturing: bool,
+        rebind_mouse_held: u32,
+        rebind_mouse_vk: u8,
         map_released: bool,
         focus_released: bool,
         menu_open: bool,
+        menu_from_pad: bool,
+        menu_hover_interactive: bool,
+        menu_cursor_synced: bool,
+        menu_mouse_moved: bool,
+        menu_was_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
+        was_wheel_open: bool,
+        wheel_phone_back: bool,
+        drag_range_bits: u32,
+        minigame_stick: Option<(f32, f32)>,
+        wheel_phone: WheelPhone,
         raw_motion: u64,
         wheel_accum: i32,
+        toggle_prev: u64,
+        toggle_latched: u64,
+        last_toggle_seat: u8,
     }
 
     #[cfg(windows)]
@@ -5625,23 +7301,45 @@ mod tests {
                 thread_hidden_by_hwnd: thread_hidden_by_hwnd(),
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
+                rebind_mouse_held: REBIND_MOUSE_HELD.load(Ordering::Relaxed),
+                rebind_mouse_vk: REBIND_MOUSE_VK.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
                 focus_released: FOCUS_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
+                menu_from_pad: crate::settings::menu_from_pad(),
+                menu_hover_interactive: crate::settings::menu_hover_interactive(),
+                menu_cursor_synced: MENU_CURSOR_SYNCED.load(Ordering::Relaxed),
+                menu_mouse_moved: MENU_MOUSE_MOVED.load(Ordering::Relaxed),
+                menu_was_open: MENU_WAS_OPEN.load(Ordering::Relaxed),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
+                was_wheel_open: WAS_WHEEL_OPEN.load(Ordering::Relaxed),
+                wheel_phone_back: WHEEL_PHONE_BACK.load(Ordering::Relaxed),
+                drag_range_bits: DRAG_RANGE_BITS.load(Ordering::Relaxed),
+                minigame_stick: *MINIGAME_STICK.lock().unwrap_or_else(|e| e.into_inner()),
+                wheel_phone: *WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                toggle_prev: TOGGLE_PREV.load(Ordering::Relaxed),
+                toggle_latched: TOGGLE_LATCHED.load(Ordering::Relaxed),
+                last_toggle_seat: LAST_TOGGLE_SEAT.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
+            REBIND_MOUSE_HELD.store(0, Ordering::Relaxed);
+            REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
             PAD_RELEASED.store(false, Ordering::Relaxed);
             PAD_RELEASE_POS.store(0, Ordering::Relaxed);
             PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
+            crate::settings::set_menu_from_pad_for_test(false);
+            crate::settings::set_menu_hover_interactive_for_test(false);
+            MENU_CURSOR_SYNCED.store(false, Ordering::Relaxed);
+            MENU_MOUSE_MOVED.store(false, Ordering::Relaxed);
+            MENU_WAS_OPEN.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
@@ -5650,9 +7348,17 @@ mod tests {
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            WAS_WHEEL_OPEN.store(false, Ordering::Relaxed);
+            WHEEL_PHONE_BACK.store(true, Ordering::Relaxed);
+            DRAG_RANGE_BITS.store(0, Ordering::Relaxed);
+            *MINIGAME_STICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()) = WheelPhone::default();
             RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             WHEEL_GAP.store(false, Ordering::Relaxed);
+            TOGGLE_PREV.store(0, Ordering::Relaxed);
+            TOGGLE_LATCHED.store(0, Ordering::Relaxed);
+            LAST_TOGGLE_SEAT.store(0, Ordering::Relaxed);
             saved
         }
     }
@@ -5669,19 +7375,34 @@ mod tests {
             set_thread_hidden_by_hwnd_for_test(self.thread_hidden_by_hwnd);
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
+            REBIND_MOUSE_HELD.store(self.rebind_mouse_held, Ordering::Relaxed);
+            REBIND_MOUSE_VK.store(self.rebind_mouse_vk, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
             FOCUS_RELEASED.store(self.focus_released, Ordering::Relaxed);
             PAD_RELEASED.store(false, Ordering::Relaxed);
             PAD_RELEASE_POS.store(0, Ordering::Relaxed);
             PAD_HIDES_CURSOR.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
+            crate::settings::set_menu_from_pad_for_test(self.menu_from_pad);
+            crate::settings::set_menu_hover_interactive_for_test(self.menu_hover_interactive);
+            MENU_CURSOR_SYNCED.store(self.menu_cursor_synced, Ordering::Relaxed);
+            MENU_MOUSE_MOVED.store(self.menu_mouse_moved, Ordering::Relaxed);
+            MENU_WAS_OPEN.store(self.menu_was_open, Ordering::Relaxed);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
+            WAS_WHEEL_OPEN.store(self.was_wheel_open, Ordering::Relaxed);
+            WHEEL_PHONE_BACK.store(self.wheel_phone_back, Ordering::Relaxed);
+            DRAG_RANGE_BITS.store(self.drag_range_bits, Ordering::Relaxed);
+            *MINIGAME_STICK.lock().unwrap_or_else(|e| e.into_inner()) = self.minigame_stick;
+            *WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()) = self.wheel_phone;
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
             WHEEL_GAP.store(false, Ordering::Relaxed);
+            TOGGLE_PREV.store(self.toggle_prev, Ordering::Relaxed);
+            TOGGLE_LATCHED.store(self.toggle_latched, Ordering::Relaxed);
+            LAST_TOGGLE_SEAT.store(self.last_toggle_seat, Ordering::Relaxed);
         }
     }
 
@@ -6489,14 +8210,14 @@ mod tests {
         let cfg = build_bindings(&map);
 
         // On foot: LMB still drives RT via the hard fallback, and shoot_key (X) drives RT.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
-        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, &cfg.right_trigger_vks, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, &cfg.right_trigger_vks, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
 
         // Flying: LMB claimed by flight_fire and X claimed by flight_yaw_left do not bleed into RT,
         // while unclaimed RMB still drives LT.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, &cfg.right_trigger_vks, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
+        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, &cfg.right_trigger_vks, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
+        assert_eq!(trigger_for_seat(&[], MB_RIGHT, &cfg.left_trigger_vks, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
         assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
@@ -6724,7 +8445,7 @@ mod tests {
         assert_eq!(pilot_mouse_flight(true, true, false, false, MB_LEFT, &classic), (true, true));
         // With LMB suppressed, RT is 0 unless W (throttle_up) is held.
         assert_eq!(
-            trigger_for_seat(&[], MB_LEFT & !MB_LEFT, classic.right_trigger_vk, MB_LEFT, 0x01, true, &classic.flight),
+            trigger_for_seat(&[], MB_LEFT & !MB_LEFT, &classic.right_trigger_vks, MB_LEFT, 0x01, true, &classic.flight),
             0.0
         );
         // Full-time F10 flight_mouse toggle still steers without holding LMB.
@@ -6967,5 +8688,373 @@ mod tests {
         let _ = MockOsGuard::take_ops();
         retake_after_release();
         assert_eq!(MockOsGuard::take_ops(), vec![]);
+    }
+
+    #[test]
+    fn wheel_and_oem102_round_trip_and_claims_work() {
+        for vk in [VK_WHEEL_UP, VK_WHEEL_DOWN, 0xE2] {
+            let name = vk_name(vk);
+            assert_eq!(parse_vk(&name), Some(vk), "round-trip failed for {name}");
+        }
+        assert_eq!(vk_short_label(VK_WHEEL_UP), "WHL↑");
+        assert_eq!(vk_short_label(VK_WHEEL_DOWN), "WHL↓");
+        assert_eq!(vk_short_label(0xE2), "\\|");
+
+        let cfg = build_bindings(&parse_ini_text("weapon_wheel = WheelUp\n"));
+        assert!(cfg.claims_vk(VK_WHEEL_UP));
+        assert!(!cfg.claims_vk(VK_WHEEL_DOWN));
+        assert_eq!(eval_buttons(&cfg, &[], MB_WHEEL_UP, Seat::None, false, false, false, false, false), LEFT_SHOULDER);
+    }
+
+    #[test]
+    fn slot_pair_editing_and_scope_conflict_rules() {
+        assert_eq!(parse_two_vks("W, Up, W"), [Some(b'W'), Some(0x26)]);
+        assert_eq!(parse_two_vks("none"), [None, None]);
+
+        let mut live = LiveStore {
+            path: PathBuf::from("test_controls.ini"),
+            raw_text: String::new(),
+            entries: HashMap::new(),
+            bindings: Arc::new(default_bindings()),
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::Auto,
+            keyboard_driving: true,
+            smooth_steering_ms: None,
+            flight_mouse: false,
+            lmb_melee: true,
+            walk_scale: DEFAULT_WALK_SCALE,
+            enabled: true,
+            profile: Profile::Classic,
+        };
+        let jump = CONTROLS.iter().find(|m| m.key == "jump").unwrap();
+        let sprint = CONTROLS.iter().find(|m| m.key == "sprint").unwrap();
+
+        set_slot_in_store(&mut live, jump, BindSlot::Primary, Some(b'J'));
+        set_slot_in_store(&mut live, jump, BindSlot::Secondary, Some(b'K'));
+        assert_eq!(
+            resolve_slot_pair_in_entries(&live.entries, &live.bindings.walk_vks, jump),
+            [Some(b'J'), Some(b'K')]
+        );
+        // Clearing Primary promotes Secondary into Primary.
+        set_slot_in_store(&mut live, jump, BindSlot::Primary, None);
+        assert_eq!(
+            resolve_slot_pair_in_entries(&live.entries, &live.bindings.walk_vks, jump),
+            [Some(b'K'), None]
+        );
+        // Clearing remaining slot sets "none".
+        set_slot_in_store(&mut live, jump, BindSlot::Primary, None);
+        assert_eq!(
+            resolve_slot_pair_in_entries(&live.entries, &live.bindings.walk_vks, jump),
+            [None, None]
+        );
+        assert_eq!(live.entries.get("jump").map(String::as_str), Some("none"));
+
+        // Conflicts stay within the same BindScope: Global conflicts with Global,
+        // whereas Driving handbrake on Space does NOT conflict with Global sprint.
+        set_slot_in_store(&mut live, sprint, BindSlot::Primary, Some(0x20));
+        let global_hits = find_conflicts_in_entries(
+            &live.entries,
+            &live.bindings.walk_vks,
+            "jump",
+            BindScope::Global,
+            0x20,
+        );
+        assert!(global_hits.contains(&("sprint", BindSlot::Primary)));
+        let driving_hits = find_conflicts_in_entries(
+            &live.entries,
+            &live.bindings.walk_vks,
+            "handbrake",
+            BindScope::Driving,
+            0x20,
+        );
+        assert!(driving_hits.is_empty());
+    }
+
+    #[test]
+    fn driving_override_keys_free_movement_and_lean_defaults() {
+        let cfg = build_bindings(&parse_ini_text(
+            "veh_gas = Up\nveh_brake = Down\nveh_lean_fwd = K\nveh_lean_back = J\nsprint = Shift\n",
+        ));
+        // Custom lean override frees Shift to fire Sprint while driving!
+        let keys = [ks(b'K'), ks(0xA0)];
+        let mut buttons = eval_buttons(&cfg, &keys, 0, Seat::Driver, false, false, false, false, false);
+        assert_ne!(buttons & A, 0, "Shift should act as A once veh_lean_fwd overrides it");
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &keys, 0, Seat::Driver, false, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(ly, 1.0);
+
+        // W/S no longer accelerate/brake once veh_gas/veh_brake are customized.
+        let ws = [ks(b'W')];
+        apply_driving_overrides(&cfg, &ws, 0, Seat::Driver, false, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(rt, 0.0);
+        let up = [ks(0x26)];
+        apply_driving_overrides(&cfg, &up, 0, Seat::Driver, false, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(rt, 1.0);
+    }
+
+    #[test]
+    fn toggle_mask_and_analog_triggers_evaluate_and_reset_cleanly() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = build_bindings(&parse_ini_text("toggle_aim_key = 1\nanalog_lt = 40\nanalog_rt = 5\n"));
+        assert_ne!(cfg.toggle_mask, 0);
+        assert!((cfg.analog_lt - 0.4).abs() < 1e-4);
+        assert!((cfg.analog_rt - 0.1).abs() < 1e-4, "analog_rt must clamp up to 10%");
+
+        let mask = 1u64 << 0;
+        let (active1, p1, l1) = step_toggle_mask(mask, mask, 0, 0);
+        assert_eq!((active1, p1, l1), (mask, mask, mask));
+        // Released after first press: stays latched active.
+        let (active2, p2, l2) = step_toggle_mask(0, mask, p1, l1);
+        assert_eq!((active2, p2, l2), (mask, 0, mask));
+        // Second press unlatches (effective drops once released).
+        let (_, p3, l3) = step_toggle_mask(mask, mask, p2, l2);
+        assert_eq!((p3, l3), (mask, 0));
+
+        TOGGLE_PREV.store(mask, Ordering::Relaxed);
+        TOGGLE_LATCHED.store(mask, Ordering::Relaxed);
+        LAST_TOGGLE_SEAT.store(2, Ordering::Relaxed);
+        discard_motion();
+        assert_eq!(TOGGLE_PREV.load(Ordering::Relaxed), 0);
+        assert_eq!(TOGGLE_LATCHED.load(Ordering::Relaxed), 0);
+        assert_eq!(LAST_TOGGLE_SEAT.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn find_truekeys_in_names_matches_dll_or_asi() {
+        assert_eq!(find_truekeys_in_names(&["other.dll", "truekeys.ini"]), None);
+        assert_eq!(
+            find_truekeys_in_names(&["foo.dll", "TrueKeys.asi"]),
+            Some("TrueKeys.asi".to_owned())
+        );
+        assert_eq!(
+            find_truekeys_in_names(&["larp_truekeys.dll"]),
+            Some("larp_truekeys.dll".to_owned())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn menu_open_pointer_and_rebind_routing_respects_c3() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1005;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        assert!(set_capture(hwnd, true));
+        crate::settings::set_menu_open_for_test(true);
+        // Opening menu drops capture and records MENU_CAP_OPEN without recapture on pointer input.
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0x0064_0064));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        assert!(any_rebind_mouse_held());
+
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONUP, 0, 0x0064_0064));
+        assert!(!any_rebind_mouse_held());
+
+        // Rebind capture captures LMB and WheelUp without setting CAPTURED.
+        set_capturing_rebind(true);
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0x0190_0190));
+        assert_eq!(take_rebind_mouse_vk(), Some(0x01));
+        assert!(handle_window_message(hwnd, wm::WM_MOUSEWHEEL, 120usize << 16, 0x0100_0100));
+        assert_eq!(take_rebind_mouse_vk(), Some(VK_WHEEL_UP));
+        assert!(!mouse_captured());
+
+        // Focus loss clears REBIND_MOUSE_HELD.
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!any_rebind_mouse_held());
+
+        // Works even when MnK toggle is off (gamepad active while user clicks F10).
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0x0050_0050));
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0x0050_0050));
+        assert!(!mouse_captured());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f10_os_cursor_visibility_and_c3_guard() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1005;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = TEST_RAW;
+
+        // 1. KB+M opens F10: WM_SETCURSOR (HTCLIENT) returns true and restores IDC_ARROW,
+        //    even when mnk_enabled is false.
+        crate::settings::set_menu_open_for_test(true);
+        crate::settings::set_menu_from_pad_for_test(false);
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, TEST_RAW, wm::HTCAPTION as isize));
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, TEST_RAW, wm::HTCLIENT as isize));
+        assert_eq!(MockOsGuard::take_ensure_visible_cursor_calls(), 1);
+        assert!(!MockOsGuard::last_cursor_hand());
+        assert!(MENU_CURSOR_SYNCED.load(Ordering::Relaxed));
+
+        // 2. Interactive hover switches to IDC_HAND.
+        crate::settings::set_menu_hover_interactive_for_test(true);
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, TEST_RAW, wm::HTCLIENT as isize));
+        assert_eq!(MockOsGuard::take_ensure_visible_cursor_calls(), 1);
+        assert!(MockOsGuard::last_cursor_hand());
+
+        // 3. Pad-opened F10 respects C3 (no OS cursor shown until mouse actually moves).
+        MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+        MENU_CURSOR_SYNCED.store(false, Ordering::Relaxed);
+        MENU_MOUSE_MOVED.store(false, Ordering::Relaxed);
+        crate::settings::set_menu_from_pad_for_test(true);
+        crate::settings::set_menu_hover_interactive_for_test(false);
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, TEST_RAW, wm::HTCLIENT as isize));
+        assert_eq!(MockOsGuard::take_ensure_visible_cursor_calls(), 0);
+        assert!(!MENU_CURSOR_SYNCED.load(Ordering::Relaxed));
+
+        // Moving the mouse while F10 is open unlocks and restores cursor visibility.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0x0040_0040));
+        assert!(MENU_MOUSE_MOVED.load(Ordering::Relaxed));
+        assert!(MENU_CURSOR_SYNCED.load(Ordering::Relaxed));
+        assert_eq!(MockOsGuard::take_ensure_visible_cursor_calls(), 1);
+
+        // 4. Opening F10 while MAP_RELEASED is true nudges one cursor sync if not yet synced.
+        crate::settings::set_menu_from_pad_for_test(false);
+        MENU_WAS_OPEN.store(false, Ordering::Relaxed);
+        MENU_CURSOR_SYNCED.store(false, Ordering::Relaxed);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+    }
+
+    #[test]
+    fn auto_minigame_and_positional_right_stick() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        assert!(auto_minigame_stick_active(true, true, false, false, false, true, false, false, false, false));
+        assert!(auto_minigame_stick_active(true, true, false, false, false, true, false, false, true, true));
+        assert!(!auto_minigame_stick_active(false, true, false, false, false, true, false, false, false, false));
+        assert!(!auto_minigame_stick_active(true, true, false, false, false, true, false, false, true, false));
+        assert!(!auto_minigame_stick_active(true, true, false, false, true, true, false, false, false, true));
+        assert!(!auto_minigame_stick_active(true, true, false, false, false, true, true, false, false, false));
+        assert!(!auto_minigame_stick_active(true, true, false, false, false, true, false, true, false, false));
+
+        // Dynamic drag range scales inversely with look sensitivity when unset.
+        DRAG_RANGE_BITS.store(0, Ordering::Relaxed);
+        assert!((drag_range_for(1.0) - 200.0).abs() < 1e-4);
+        assert!((drag_range_for(2.0) - 100.0).abs() < 1e-4);
+        assert!((drag_range_for(0.2) - 600.0).abs() < 1e-4);
+        DRAG_RANGE_BITS.store(350.0f32.to_bits(), Ordering::Relaxed);
+        assert!((drag_range_for(2.0) - 350.0).abs() < 1e-4);
+
+        // Positional minigame stick holds direction without 40 ms velocity decay.
+        let mut slot = None;
+        let p = advance_minigame_stick(&mut slot, true, 120.0, 0.0, 200.0, false).unwrap();
+        assert!(p.0 > 0.5 && p.1 == 0.0);
+        let held = advance_minigame_stick(&mut slot, true, 0.0, 0.0, 200.0, false).unwrap();
+        assert_eq!(held, p, "right stick direction must hold steady on zero mouse delta");
+        // invert_y flips upward mouse delta cleanly.
+        let mut inv_slot = None;
+        let inv = advance_minigame_stick(&mut inv_slot, true, 0.0, -200.0, 200.0, true).unwrap();
+        assert!(inv.1 < -0.9);
+        assert_eq!(advance_minigame_stick(&mut slot, false, 0.0, 0.0, 200.0, false), None);
+
+        // Hotwire / minigame inside vehicle keeps W/S on left_y without LT/RT or RB interference.
+        let cfg = default_bindings();
+        let keys = [ks(b'W')];
+        let mut buttons = eval_buttons(&cfg, &keys, MB_LEFT, Seat::Driver, false, true, false, false, true);
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 1.0);
+        apply_driving_overrides(&cfg, &keys, MB_LEFT, Seat::Driver, false, false, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt, ly), (0.0, 0.0, 1.0));
+        assert_eq!(buttons & RIGHT_SHOULDER, 0);
+    }
+
+    #[test]
+    fn wheel_phone_bike_lean_tab_q_headlights_and_dpad_guards() {
+        // 1. WheelPhone state machine: opens on UP, survives foot->bike entry, yields for 30s
+        //    and 2s B-back grace (extending on repeat B), clears on exit / wheel / script cam.
+        let mut wp = WheelPhone::default();
+        assert!(!wp.step(1_000, true, false, false, 0));
+        assert!(wp.step(2_000, true, false, false, UP)); // open on foot
+        assert!(wp.step(3_000, true, true, false, 0)); // mounted bike while open
+        // 29 s idle still active if nav activity refreshes timer:
+        assert!(wp.step(29_000_000, true, true, false, DOWN));
+        assert!(wp.step(58_000_000, true, true, false, 0));
+        // 30 s with no activity expires:
+        assert!(!wp.step(59_000_000, true, true, false, 0));
+
+        // B-back grace (2s, extendable on repeat B):
+        assert!(wp.step(60_000_000, true, true, false, UP));
+        assert!(wp.step(61_000_000, true, true, false, B)); // pressing B starts 2s grace
+        assert!(wp.step(62_500_000, true, true, false, 0));
+        assert!(wp.step(62_900_000, true, true, false, B)); // 2nd B extends grace
+        assert!(wp.step(64_000_000, true, true, false, 0));
+        assert!(!wp.step(65_000_000, true, true, false, 0)); // grace elapsed
+
+        // Exiting vehicle clears phone immediately:
+        assert!(wp.step(66_000_000, true, true, false, UP));
+        assert!(!wp.step(67_000_000, true, false, false, 0));
+
+        // 2. Seat::BikeDriver yields Ctrl lean to B when phone_open is true.
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0x11)];
+        let b_lean = eval_buttons(&classic, &ctrl, 0, Seat::BikeDriver, false, false, false, false, false);
+        assert_eq!(b_lean & B, 0, "Bike lean suppresses Ctrl when phone closed");
+        let b_phone = eval_buttons(&classic, &ctrl, 0, Seat::BikeDriver, false, false, false, true, false);
+        assert_ne!(b_phone & B, 0, "Phone open yields Ctrl back to B on bike");
+        let (mut buttons, mut lt, mut rt, mut ly) = (b_phone, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&classic, &[ks(0x10)], 0, Seat::BikeDriver, false, false, true, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(ly, 0.0);
+
+        // 3. Tab + Q in vehicle switches wheel panel (LB + RB), while Q alone is radio (LEFT).
+        let tab_q = [ks(0x09), ks(b'Q')];
+        assert_eq!(eval_buttons(&classic, &tab_q, 0, Seat::Driver, false, false, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&classic, &[ks(b'Q')], 0, Seat::Driver, false, false, false, false, false), LEFT);
+
+        // 4. PadLayout switching / headlights resolution.
+        let modern_h = build_bindings(&parse_ini_text("profile = modern\njump = C\nsprint = D\nheadlights = H\n"));
+        let classic_h = build_bindings(&parse_ini_text("profile = classic\njump = C\nsprint = D\ncrouch = V\nreload = G\nheadlights = H\n"));
+        assert_eq!(eval_buttons(&modern_h, &[ks(b'H')], 0, Seat::Driver, false, false, false, false, false), X);
+        assert_eq!(eval_buttons(&classic_h, &[ks(b'H')], 0, Seat::Driver, false, false, false, false, false), B);
+        let mut custom_text = "profile = modern\njump = C\nsprint = D\nheadlights = H\n".to_owned();
+        let mut custom_entries = parse_ini_text(&custom_text);
+        apply_profile_to(&mut custom_text, &mut custom_entries, Profile::Custom);
+        assert_eq!(custom_entries.get("pad_layout").map(String::as_str), Some("classic"));
+        assert_eq!(build_bindings(&custom_entries).pad_layout, PadLayout::Classic);
+
+        // 5. Hardcoded 1..4 D-pad keys yield when user binds them.
+        let rebound_num = build_bindings(&parse_ini_text("jump = 1\n"));
+        assert_eq!(eval_buttons(&rebound_num, &[ks(b'1')], 0, Seat::None, false, false, false, false, false), X);
+        assert_eq!(eval_buttons(&rebound_num, &[ks(b'2')], 0, Seat::None, false, false, false, false, false), DOWN);
+
+        // 6. veh_gas = Mouse1 does not also press RB in driving.
+        let mut lmb_gas = default_bindings();
+        lmb_gas.veh_gas_vks = vec![0x01];
+        let (mut gbtn, mut glt, mut grt, mut gly) = (0, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&lmb_gas, &[], MB_LEFT, Seat::Driver, false, false, false, false, &mut gbtn, &mut glt, &mut grt, &mut gly);
+        assert_eq!(grt, 1.0);
+        assert_eq!(gbtn & RIGHT_SHOULDER, 0);
+
+        // 7. vk_overridden_while_driving allows Global toggles in cars for non-overridden keys
+        //    (e.g. Ctrl in Seat::Driver) while skipping overridden handbrake Space.
+        assert!(!vk_overridden_while_driving(&classic, Seat::Driver, false, 0x11));
+        assert!(vk_overridden_while_driving(&classic, Seat::Driver, false, 0x20));
+        assert!(vk_overridden_while_driving(&classic, Seat::BikeDriver, false, 0x11));
     }
 }
