@@ -1317,26 +1317,6 @@ impl LauncherConfig {
             add_parent(PathBuf::from(format!("{drive}:\\Games")));
         }
 
-        let skip_dir_name = |name: &str| {
-            let low = name.to_ascii_lowercase();
-            low.starts_with('.')
-                || low.contains("backup")
-                || matches!(
-                    low.as_str(),
-                    "game"
-                        | "cache"
-                        | "logs"
-                        | "mods"
-                        | "bin"
-                        | "shaders"
-                        | "pipelines"
-                        | "target"
-                        | "node_modules"
-                        | "$recycle.bin"
-                        | "system volume information"
-                )
-        };
-
         for parent in search_parents {
             let Ok(rd1) = fs::read_dir(&parent) else { continue };
             for e1 in rd1.flatten() {
@@ -1345,7 +1325,7 @@ impl LauncherConfig {
                     continue;
                 }
                 let name1 = e1.file_name().to_string_lossy().into_owned();
-                if skip_dir_name(&name1) {
+                if should_skip_save_scan_dir(&name1) {
                     continue;
                 }
                 push_root(p1.clone(), name1.clone());
@@ -1358,7 +1338,7 @@ impl LauncherConfig {
                         continue;
                     }
                     let name2 = e2.file_name().to_string_lossy().into_owned();
-                    if skip_dir_name(&name2) {
+                    if should_skip_save_scan_dir(&name2) {
                         continue;
                     }
                     push_root(p2, format!("{name1}\\{name2}"));
@@ -1368,7 +1348,7 @@ impl LauncherConfig {
 
         let mut best: Option<SaveCandidate> = None;
         for (candidate_root, label) in roots {
-            let Some((src, _sub)) = resolve_saves_source(&candidate_root) else {
+            let Some(src) = resolve_auto_saves_source(&candidate_root) else {
                 continue;
             };
             if paths_same(&src, &own_canon) {
@@ -2067,39 +2047,101 @@ fn paths_same(a: &Path, b: &Path) -> bool {
     ca.trim_end_matches(['\\', '/']) == cb.trim_end_matches(['\\', '/'])
 }
 
-/// Resolves any user-selected or auto-discovered folder into `(source_dir, optional_target_subpath)`
+fn should_skip_save_scan_dir(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with('.')
+        || low.contains("backup")
+        || matches!(
+            low.as_str(),
+            "game"
+                | "cache"
+                | "logs"
+                | "mods"
+                | "bin"
+                | "shaders"
+                | "pipelines"
+                | "target"
+                | "node_modules"
+                | "my games"
+                | "saved games"
+                | "$recycle.bin"
+                | "system volume information"
+        )
+}
+
+fn is_hex_user_dir(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn has_title_save_leaf_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        entry.path().is_file() && (name.starts_with("sarc") || name.starts_with("player~"))
+    })
+}
+
+fn has_title_save_tree(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        let child = entry.path();
+        if !child.is_dir() {
+            return false;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if !is_hex_user_dir(&name) {
+            return false;
+        }
+        let title_uuid = child.join(SAVE_TITLE_UUID);
+        if title_uuid.is_dir() && count_files_and_newest(&title_uuid).0 > 0 {
+            return true;
+        }
+        name.eq_ignore_ascii_case(SAVE_USER_DIR)
+            && count_files_and_newest(&child).0 > 0
+            && (title_uuid.is_dir() || has_title_save_leaf_files(&child))
+    })
+}
+
+/// Resolves an auto-discovered candidate root into its validated `7952987A` saves root,
+/// refusing unrelated game `Saves` folders (e.g., `My Games\Fallout4\Saves`).
+pub fn resolve_auto_saves_source(candidate_root: &Path) -> Option<PathBuf> {
+    if !candidate_root.is_dir() {
+        return None;
+    }
+    let nested = [
+        candidate_root.join("data").join(TITLE_ID).join("saves"),
+        candidate_root.join(TITLE_ID).join("saves"),
+        candidate_root.join("saves"),
+    ];
+    nested.into_iter().find(|cand| has_title_save_tree(cand))
+}
+
+/// Resolves any user-selected folder into `(source_dir, optional_target_subpath)`
 /// so builds using `<root>\data\7952987A\saves`, `<root>\7952987A\saves`, `<root>\saves`,
 /// `<user_id>`, or raw `SARC*` / `Player~*` folders all import cleanly into `data\7952987A\saves\`.
 pub fn resolve_saves_source(picked: &Path) -> Option<(PathBuf, Option<&'static str>)> {
     if !picked.is_dir() {
         return None;
     }
-    let nested = [
-        picked.join("data").join(TITLE_ID).join("saves"),
-        picked.join(TITLE_ID).join("saves"),
-        picked.join("saves"),
-    ];
-    for cand in nested {
-        if cand.is_dir() && count_files_and_newest(&cand).0 > 0 {
-            return Some((cand, None));
-        }
+    if let Some(cand) = resolve_auto_saves_source(picked) {
+        return Some((cand, None));
     }
-    if picked.join(SAVE_USER_DIR).is_dir() && count_files_and_newest(picked).0 > 0 {
+    if has_title_save_tree(picked) {
         return Some((picked.to_path_buf(), None));
     }
-    if picked.join(SAVE_TITLE_UUID).is_dir() && count_files_and_newest(picked).0 > 0 {
+    let title_uuid = picked.join(SAVE_TITLE_UUID);
+    if title_uuid.is_dir() && count_files_and_newest(&title_uuid).0 > 0 {
         return Some((picked.to_path_buf(), Some(SAVE_USER_DIR)));
     }
-    // Check if the user selected the deepest UUID folder containing SARC*/Player~*/Settings files.
-    let Ok(rd) = fs::read_dir(picked) else {
-        return None;
-    };
-    let looks_like_save_leaf = rd.flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        entry.path().is_file()
-            && (name.starts_with("sarc") || name.starts_with("player~") || name.starts_with("settings"))
-    });
-    if looks_like_save_leaf {
+    if has_title_save_leaf_files(picked) {
         return Some((picked.to_path_buf(), Some("0009000000000001\\00000000-0000-0000-0000-00007952987a")));
     }
     None
@@ -2904,6 +2946,101 @@ mod tests {
         assert!(cfg.save_file_count >= 1);
 
         assert!(cfg.auto_snatch_if_empty().is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_snatcher_rejects_fallout4_my_games_generic_saves_and_settings_ini() {
+        assert!(should_skip_save_scan_dir("My Games"));
+        assert!(should_skip_save_scan_dir("Saved Games"));
+
+        let base = std::env::temp_dir().join(format!("khamcity-save-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let kham_root = base.join("Khamcity");
+        fs::create_dir_all(&kham_root).unwrap();
+
+        let fo4_root = base.join("Documents").join("My Games").join("Fallout4");
+        let fo4_saves = fo4_root.join("Saves");
+        fs::create_dir_all(&fo4_saves).unwrap();
+        fs::write(fo4_saves.join("Autosave1_1234.fos"), b"FO4_SAVEGAME").unwrap();
+        assert!(resolve_auto_saves_source(&fo4_root).is_none());
+        assert!(resolve_saves_source(&fo4_root).is_none());
+        assert!(resolve_auto_saves_source(&fo4_saves).is_none());
+        assert!(resolve_saves_source(&fo4_saves).is_none());
+
+        let other_game = base.join("OtherGame");
+        let other_saves = other_game.join("saves");
+        fs::create_dir_all(&other_saves).unwrap();
+        fs::write(other_saves.join("slot1.sav"), b"unrelated").unwrap();
+        assert!(resolve_auto_saves_source(&other_game).is_none());
+        assert!(resolve_saves_source(&other_game).is_none());
+
+        let random_app = base.join("RandomApp");
+        fs::create_dir_all(&random_app).unwrap();
+        fs::write(random_app.join("settings.ini"), b"[app]\nkey=1\n").unwrap();
+        assert!(resolve_auto_saves_source(&random_app).is_none());
+        assert!(resolve_saves_source(&random_app).is_none());
+
+        let hw = test_hw(GpuVendor::Amd, 16_191, 1920, 1080);
+        let mut cfg = LauncherConfig::load(kham_root.clone(), &hw);
+        assert!(cfg.import_saves_from(&fo4_root).is_err());
+        assert!(cfg.import_saves_from(&fo4_saves).is_err());
+        assert!(cfg.import_saves_from(&random_app).is_err());
+        assert_eq!(cfg.save_file_count, 0);
+
+        let valid_build = base.join("ValidBuild");
+        let valid_leaf = valid_build
+            .join("data")
+            .join(TITLE_ID)
+            .join("saves")
+            .join(SAVE_USER_DIR)
+            .join(SAVE_TITLE_UUID);
+        fs::create_dir_all(&valid_leaf).unwrap();
+        fs::write(valid_leaf.join("SARC0000"), b"slot-0").unwrap();
+        assert!(resolve_auto_saves_source(&valid_build).is_some());
+        assert!(resolve_saves_source(&valid_build).is_some());
+
+        let alt_xuid = base.join("AltXuidBuild");
+        let alt_leaf = alt_xuid
+            .join("data")
+            .join(TITLE_ID)
+            .join("saves")
+            .join("0009000000000002")
+            .join(SAVE_TITLE_UUID);
+        fs::create_dir_all(&alt_leaf).unwrap();
+        fs::write(alt_leaf.join("SARC0000"), b"alt-xuid").unwrap();
+        assert!(resolve_auto_saves_source(&alt_xuid).is_some());
+        assert!(resolve_saves_source(&alt_xuid).is_some());
+
+        let flat_build = base.join("FlatSavesBuild");
+        let flat_leaf = flat_build
+            .join("saves")
+            .join(SAVE_USER_DIR)
+            .join(SAVE_TITLE_UUID);
+        fs::create_dir_all(&flat_leaf).unwrap();
+        fs::write(flat_leaf.join("Player~3"), b"player").unwrap();
+        assert!(resolve_auto_saves_source(&flat_build).is_some());
+        assert!(resolve_saves_source(&flat_build).is_some());
+
+        let raw_leaf = base.join("RawLeaf");
+        fs::create_dir_all(&raw_leaf).unwrap();
+        fs::write(raw_leaf.join("SARC0001"), b"raw-leaf").unwrap();
+        assert!(resolve_auto_saves_source(&raw_leaf).is_none());
+        assert_eq!(
+            resolve_saves_source(&raw_leaf),
+            Some((raw_leaf.clone(), Some("0009000000000001\\00000000-0000-0000-0000-00007952987a")))
+        );
+
+        let user_dir_only = base.join("UserDirOnly");
+        let user_uuid = user_dir_only.join(SAVE_TITLE_UUID);
+        fs::create_dir_all(&user_uuid).unwrap();
+        fs::write(user_uuid.join("SARC0000"), b"user-uuid").unwrap();
+        assert!(resolve_auto_saves_source(&user_dir_only).is_none());
+        assert_eq!(
+            resolve_saves_source(&user_dir_only),
+            Some((user_dir_only.clone(), Some(SAVE_USER_DIR)))
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
