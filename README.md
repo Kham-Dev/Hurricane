@@ -6,13 +6,13 @@
 
 *Flower in a Hurricane* — **A community-driven, stability-first PC build & native Rust launcher** by **`-Kham-`**
 
-[![Release](https://img.shields.io/badge/release-Hurricane--v92-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-7c3aed?style=flat-square)](#whats-new-in-hurricane-v92)
+[![Release](https://img.shields.io/badge/release-Hurricane--v93-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-7c3aed?style=flat-square)](#whats-new-in-hurricane-v93)
 [![Americas Launcher](https://img.shields.io/badge/Americas%20Launcher-supported-f97316?style=flat-square)](https://github.com/isaac-btw/AmericasLauncher/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](#quick-start)
 
-[What's New](#whats-new-in-hurricane-v92) · [At a Glance](#at-a-glance) · [Quick Start](#quick-start) · [Hotkeys](#in-game-hotkeys) · [History](#full-release-history) · [Build](#building-from-source) · [Docs](#documentation--troubleshooting) · [Credits](#credits--license)
+[What's New](#whats-new-in-hurricane-v93) · [At a Glance](#at-a-glance) · [Quick Start](#quick-start) · [Hotkeys](#in-game-hotkeys) · [History](#full-release-history) · [Build](#building-from-source) · [Docs](#documentation--troubleshooting) · [Credits](#credits--license)
 
 </div>
 
@@ -49,7 +49,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>Fresh 0-Mismatch PGO (<code>x86-64-v3</code>)</h3>
-      Compiled with <code>cargo +stable</code> using a fresh Stage-1 runtime profile (<code>382.9B</code> execution counts across <code>25,004</code> functions &amp; <code>377,627</code> blocks, <code>0</code> LLVM hash mismatches) for low CPU frame-prep overhead and tight frame pacing.
+      Compiled with <code>cargo +stable</code> using a fresh Stage-1 runtime profile (<code>6.98T</code> execution counts across <code>47,424</code> functions &amp; <code>400,835</code> blocks, <code>0</code> discarded counts) for low CPU frame-prep overhead and tight frame pacing.
     </td>
     <td width="50%" valign="top">
       <h3>Drag-and-Drop Safe Updater</h3>
@@ -60,25 +60,23 @@
 
 ---
 
-## What's New in Hurricane-v92
+## What's New in Hurricane-v93
 
 > [!NOTE]
-> **First-Launch Shader Refresh:** `Hurricane-v92` upgrades the shader & GPU core to `vodka v0.7.7` + full S1–S5 shadow stability shaders (`196` replacement files). Your existing GPU driver pipeline blobs stay cached, and after a one-time ~2–3 min shader translation pass on launch #1, subsequent launches load from the warm manifest in ~10–15 s.
+> **First-Launch Shader Refresh:** Updating from `v92` runs one quick ~75 s CPU shader refresh for the road normal-gradient fix (your existing GPU driver pipeline blobs stay cached, and subsequent launches boot from the warm manifest).
 
-- **Major Core Upgrade (`vodka v0.7.7` + `vodka-rdna 1.4.2-pre.3` + `DarlingLucia` + Intel XeSS 3.0.2):**
-  - **AMD Radeon Frame-Pacing & Ghosting Overhaul:** Auto-selects **Intel XeSS 3.0.2 Frame Generation + XeLL** (`bin\xess\`) on Radeon hosts when `frame_generator = auto` (eliminating FSR FG outline/flickering artifacts and turning sawtooth spikes), adds **AMD's native FidelityFX FSR FG swapchain proxy (`fsrfg::wrap`)** with `3.1.x` default + `LARP_FSR_FG_VERSION` override, ports `vodka-rdna`'s **dedicated D3D12 presentation queue (`fgpacing.rs`)**, scoped RT build UAV barriers, RDNA 2/3/4 wave64/branch fixes, and hides NVIDIA-only F10 rows on AMD/Intel while showing **AMD Anti-Lag 2**.
-  - **Restored S1–S5 Shadow Stability Suite (`bin\shader-replace\` — 196 files):** Full nearest-hit + `view_heap_layout.hlsli` distant shadow fixes alongside `v0.7.7` ray-query and volumetric/water improvements.
-  - **Clean Studio Obsidian-Plum UX (`F10`, `F9`, `Hurricane.exe`):**
-    - Preserves Hurricane's Studio Obsidian-Plum `F10` menu and `F9` performance card with calm, neutral white numbers and a smooth framewave bar (no distracting yellow/red load alarms).
-    - Removes the unused DLSS 5 placeholder rows, removes the ESC pause dock banner, and removes the in-game `NVIDIA shader heap` UAC row from F10 (use the safe one-click `NV HEAP` button in `Hurricane.exe` before launching).
-    - Restores Hurricane's 4-stage frame pacing: **Unlimited** active gameplay (with FG-aware cap option), **30 FPS** menu / loading / pipeline-warmup / ESC pause power saver, **20 FPS** minimized power saver, and uncapped World Map.
-- **Cursor Lock & TrueKeys Native Controls Fix (`mnk.rs`, `truekeys.rs`):**
-  - Built-in `mnk::sample()` now yields immediately whenever `TrueKeys` native controls are active (and skips `recenter()` during pipeline compilation), stopping `SetCursorPos(center)` from fighting the mouse during loading screens, `ESC` pause menus, and `F5`/`F6` mod menus.
-- **Upgraded Safe Update Importer & Validated Save Snatcher (`Hurricane.exe`):**
-  - Drag-and-drop or browse any Hurricane release `.zip`, extracted folder, or standalone `.exe` directly in `Hurricane.exe` (or run `Update-Hurricane.bat`) to update `Hurricane.exe`, `bin\larp-hurricane.exe`, `bin\xess\`, `bin\shader-replace\`, `bin\truekeys\`, and `locales\` while preserving saves, caches, mods, and `.ini` files.
-  - Restricts the save snatcher strictly to validated `7952987A` save trees so unrelated game saves are never touched.
-- **Fresh 0-Mismatch PGO Build (`x86-64-v3`, `382.9B` Profile Counts):**
-  - Built on `Hurricane-v92` final code using `cargo +stable` ThinLTO + PGO (`25,004` functions, `377,627` blocks, `382,935,372,248` counts, **`0` LLVM PGO hash mismatches**). *(Note: NVIDIA PGO gameplay, cursor freedom, 30 FPS menu saver, and F10 stability were verified in-game via `play.log`; AMD RX 9000 / XeSS FG / FSR proxy paths are verified by full workspace unit tests and ready for AMD community testing.)*
+- **Night Headlight Black Road Artifacts Fixed (NVIDIA + AMD + Intel):**
+  - **Road Normal-Gradient Fix (`opt.rs`, upstream PR #1566):** Hoists explicit UV fine derivatives (`dx.op.unary.f32` -> `dx.op.sampleGrad.f32`) before divergent material-weight branches in road pixel shader `0xd4f7cbbbf181e452`, eliminating black speckles/blotches under car headlights on all GPUs and upscalers.
+  - **Restored DLSS Preset M Default on RTX 40/50 (`dlss.rs`):** Restores Preset M on Ada/Blackwell GPUs (Preset K on RTX 20/30, `LARP_DLSS_PRESET` override preserved) so DLSS no longer amplifies dark road speckles.
+- **Discord Streaming & Capture Mode Overhaul (`streamline.rs`, `host.rs`, `lifecycle.rs`, `config.rs`, `manifest.rs`):**
+  - **Streamline `USE_DXGI_FACTORY_PROXY` (`1 << 5`) & `DISABLE_DEBUG_TEXT` (`1 << 1`):** Stops Streamline from overwriting the base DXGI factory v-table in-place so injected capture hooks (`DiscordHook64.dll`, OBS) stay intact alongside DLSS Frame Generation.
+  - **Composed Borderless & CPU Headroom in Capture Mode (`Hurricane.exe`):** Enabling **Streaming / Recording Mode** now sets `LARP_BORDERLESS_COMPOSED=1` (focus-gated `HWND_TOPMOST` keeps the taskbar hidden while preventing Streamline Direct Flip from freezing/dropping Discord Screen Share & OBS capture) and `LARP_THIN_PRIORITY=normal` without invalidating the warm pipeline manifest.
+  - **Clean Static Window Title, Icon & Dark Title Bar (`host.rs`, `lifecycle.rs`, `theme.rs`):** Restores the static `"Hurricane"` title (stopping 5-second FPS title-spam that broke Discord window detection), sets `WM_SETICON` + dark title bar + IME detach, and restores the `DiscordHook64.dll` diagnostic log at swap-chain creation.
+- **`F10` `Q`/`E` Tab Switching & Stretched Ultrawide Pause Map Fix (`gameinput.rs`, `larp-ultrawide`, `settings.rs`, `hooks.rs`):**
+  - Restores `Q`/`E` tab switching in the `F10` menu.
+  - Fixes horizontally stretched pause-map markers, labels, and cursor ring on ultrawide / 16:10 displays below 4K (`3440×1440`, `2560×1080`, `5120×1440`, Series X & Series S) out of the box via scaled ultrawide UI-plane sizing (`LARP_UW_MAP=plane`, default on; `LARP_UW_MAP=off` to opt out — ported from `skuza-oss/vodka` PR #2510 & #3500).
+- **Fresh PGO Build (`x86-64-v3`, `6.98T` Profile Counts):**
+  - Built on `Hurricane-v93` final code using `cargo +stable` ThinLTO + PGO (`47,424` functions, `400,835` blocks, `6,976,284,576,091` counts, **`0` discarded execution counts**; only 9 cold `larp_ultrawide` startup functions changed after capture).
 
 ---
 
@@ -86,7 +84,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **FiveNine (`truekeys`)**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** is maintained by **`-Kham-`** alongside **Google Gemini** (`v1 → v92`) with one goal: give players the **most stable, playable, and frustration-free PC build** right out of the box — backed by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware rather than placebo flags or hidden visual downgrades.
+**Hurricane** is maintained by **`-Kham-`** alongside **Google Gemini** (`v1 → v93`) with one goal: give players the **most stable, playable, and frustration-free PC build** right out of the box — backed by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware rather than placebo flags or hidden visual downgrades.
 
 *Open your launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, and native PC controls.*
 
@@ -98,7 +96,7 @@ None of this exists without the people who cracked this open first — **CNF**, 
 > **Native Americas Launcher Support:** Hurricane works natively out of the box with **[Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)** by `@isaac-btw`. Grab Americas Launcher from its Releases page if you prefer managing and launching Hurricane through it — or use Hurricane's built-in **`Hurricane.exe`** launcher below.
 
 ### Option A — Fresh Portable Install (`Hurricane.exe`)
-1. Download **`Hurricane-v92-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a dedicated folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v93-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a dedicated folder (e.g. `C:\Games\Hurricane\`).
 2. Launch **`Hurricane.exe`** (or launch through **[Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)**).
 3. On the **PLAY** tab, select your unpacked game folder containing the unpacked game binary.
 4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).
@@ -106,7 +104,7 @@ None of this exists without the people who cracked this open first — **CNF**, 
 
 ### Option B — Updating an Existing Install
 - **1-Click In-App Update:** Open `Hurricane.exe` → click the top **`UPDATES`** pill (or **`UPDATES & SAVES`** tab) → **`UPDATE NOW`**.
-- **Manual Update:** Extract **`Hurricane-v91-update-x86_64-v3.zip`** over your existing Hurricane folder (`saves`, `data\`, caches, `mods\`, `controls.ini`, and custom `bin\truekeys\truekeys.ini` keybinds are preserved).
+- **Manual Update:** Extract **`Hurricane-v93-update-x86_64-v3.zip`** over your existing Hurricane folder (`saves`, `data\`, caches, `mods\`, `controls.ini`, and custom `bin\truekeys\truekeys.ini` keybinds are preserved).
 
 > **Upgrading from an older `larp` or `Khamcity` build?** Open **`UPDATES & SAVES`** in `Hurricane.exe` — it migrates `khamcity.ini → hurricane.ini` and locates existing saves automatically.
 
@@ -132,8 +130,12 @@ None of this exists without the people who cracked this open first — **CNF**, 
 - **Streaming / Recording Mode, `PC SETUP` & Built-In Auto-Updater:** Tunes swap-chain composition & priorities for Discord Clips / OBS Studio, runs 10 hardware/system health checks with 1-click fixes under `PC SETUP`, checks GitHub Releases natively via WinHTTP, and provides 1-click save snapshots & ZIP export.
 
 <details>
-<summary><strong>Expand full release history &amp; core engine architecture (v1 → v90)</strong></summary>
+<summary><strong>Expand full release history &amp; core engine architecture (v1 → v92)</strong></summary>
 
+- **Major Core Upgrade (`vodka v0.7.7` + `vodka-rdna` + Intel XeSS 3.0.2 FG), S1–S5 Shadows, TrueKeys Cursor Fix & Drag-and-Drop Updater (`v92`):**
+  - Auto-selects Intel XeSS 3.0.2 Frame Generation + XeLL on AMD Radeon, adds native FidelityFX FSR FG swapchain proxy (`fsrfg::wrap`) + dedicated D3D12 presentation queue (`fgpacing.rs`), restores S1–S5 shadow replacements (`196` files), fixes TrueKeys cursor recentering on loading/`ESC`/`F5`, removes the crashing F10 NVIDIA shader heap UAC row, adds drag-and-drop safe update importing, wires `LARP_MODS_DIR` & ultrawide launch resolution, and restricts the save snatcher to validated `7952987A` save trees.
+- **Studio Obsidian-Plum UI & Brand Icon Overhaul, Strix Halo UMA & Americas Launcher Support (`v91`):**
+  - Unified Studio Obsidian-Plum theme and swirl icon across `Hurricane.exe`, `F10`, and `F9`, Strix Halo UMA support, and native Americas Launcher compatibility.
 - **Shadow Stability Suite (S1–S5), Zero-Touch Native PC Controls (`TrueKeys v0.5.2`), 5-Tier PC Graphics Presets & Fresh PGO (`v90`):**
   - **Shadow Stability & Quality Suite (S1–S5):** Switches the 4 sun/local shadow compute replacements (`17829ac7`, `a1b20bc4`, `afeea48b`, `e8c96235`) to nearest-hit traversal (`rq1` contact ray kept first-hit), replaces half-res rotating-stencil shadow reconstruction (`191ecaed`) with deterministic 9:3:3:1 bilinear filtering, adds per-list local shadow texture hazard isolation (`LARP_LOCAL_SHADOW_ISOLATION=1` in `host.rs`/`draw.rs`/`list.rs`), adds priority shadow-caster pipeline waits (`LARP_SHADOW_WAIT=1` in `make.rs`), and splits fused arithmetic across the 18 tiled shadow shaders (`LARP_FMA_SPLIT` in `larp-shader`) to eliminate sun shadow flicker and low-res shadow pop-in.
   - **Zero-Touch Native PC Controls (`FiveNine/truekeys v0.5.2`) & Built-In Fallback Fix:** Bundles `bin\truekeys\` (`truekeys.dll`, `input_icons_truekeys.gfx`, `truekeys.ini` with `ALT` trigger-pressure popup disabled by default, GPL-3.0 licenses) loaded directly by Hurricane (`apps/larp/src/run.rs`) with zero edits to `game\`, automatic live controller hot-swap, live ~1 s `truekeys.ini` hot-reload, `F10 -> Key Bindings` TrueKeys live banner (`look.rs`, `keybinds.rs`), plus vehicle radio-wheel latch (`Q`) fix in built-in pad-emulation mode (`mouse.rs`).

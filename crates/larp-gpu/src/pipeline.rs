@@ -809,6 +809,15 @@ fn translate(
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    if larp_shader::emit::road_normal_gradients_applied() {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                shader = "0xd4f7cbbbf181e452",
+                "road normal gradients: hoisted explicit UV derivatives for 4 divergent road normal samples"
+            );
+        }
+    }
     Ok(native_half(host, programs))
 }
 

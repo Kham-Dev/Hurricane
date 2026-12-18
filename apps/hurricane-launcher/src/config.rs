@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v92",
+    _ => "Hurricane-v93",
 };
 
 /// Launcher-managed 5-tier PC graphics quality presets (+ auto-detected `Custom` when
@@ -1758,8 +1758,16 @@ impl LauncherConfig {
         }
     }
 
-    /// Spawns `bin\larp-khamcity.exe` with the exact tuned Khamcity environment and logs to `logs\play.log`.
-    /// Returns `(Child, swapped_pgo_binary)` so the watcher restores `larp-khamcity.exe` when PGO-Gen ends.
+    pub(crate) fn borderless_composed_env(&self) -> &'static str {
+        if self.capture_mode { "1" } else { "0" }
+    }
+
+    pub(crate) fn thin_priority_env(&self) -> Option<&'static str> {
+        self.capture_mode.then_some("normal")
+    }
+
+    /// Spawns `bin\larp-hurricane.exe` with the exact tuned Hurricane environment and logs to `logs\play.log`.
+    /// Returns `(Child, swapped_pgo_binary)` so the watcher restores `larp-hurricane.exe` when PGO-Gen ends.
     pub fn spawn_game(&self, hw: &HardwareInfo) -> Result<(Child, bool), String> {
         self.save_all()?;
         if !self.game_dir_valid() {
@@ -1830,11 +1838,12 @@ impl LauncherConfig {
             // Frame-rate cap stays unlocked and applies live without restarting (#3563).
             .env("LARP_FSR_PATH", bin_dir.join("fsr"))
             .env("LARP_DISPLAY_MODE", &self.display_mode)
-            // Keep exact monitor height on native-resolution displays so Windows 11 uses
-            // true borderless fullscreen (auto-hiding the taskbar) and hardware Independent Flip /
-            // MPO Direct Flip + VRR/G-SYNC even when Streaming/Recording Mode is enabled
-            // (Windows 11 WGC captures exact borderless cleanly without a 1px-short composed window).
-            .env("LARP_BORDERLESS_COMPOSED", "0")
+            // In Capture Mode, keep borderless 1 px short (`LARP_BORDERLESS_COMPOSED=1`,
+            // with focus-gated `HWND_TOPMOST` hiding the taskbar) so Streamline DLSS Frame Gen
+            // stays in DWM Composed Flip instead of Direct Flip, preventing frozen/black/20fps
+            // Discord Screen Share and OBS capture (#1765/#2121). When Capture Mode is off,
+            // keep exact borderless (`0`) for hardware Independent Flip / lowest latency.
+            .env("LARP_BORDERLESS_COMPOSED", self.borderless_composed_env())
             .env("LARP_CAPTURE_MODE", if self.capture_mode { "1" } else { "0" })
             .env("LARP_TRUEKEYS", if self.truekeys_enabled { "1" } else { "0" })
             // Leave LARP_PROMPTS unset so larp defaults to `auto` with live controller <-> M&K
@@ -1856,10 +1865,13 @@ impl LauncherConfig {
             .env("LARP_COPY_MEMO", "1")
             .env("LARP_OPT_RECORD_PRIORITY", if self.capture_mode { "0" } else { "1" })
             .env("LARP_FEED_DIRECT", if self.feed_direct { "1" } else { "0" })
-            .env("LARP_DEFER_LISTS", "1")
-            // Keep larp-list workers at +1 ABOVE_NORMAL normally, or NORMAL in Capture Mode
-            // so Discord Clips / OBS Studio encoders get clean CPU scheduling headroom.
-            .env("LARP_WORKER_PRIORITY", if self.capture_mode { "normal" } else { "above_normal" });
+            .env("LARP_DEFER_LISTS", "1");
+        // In Capture Mode, drop deferred-list workers (`LARP_THIN_PRIORITY`) to normal
+        // so Discord Screen Share / OBS encoders get clean CPU scheduling headroom.
+        // When off, leave unset so `thin.rs` uses adaptive `demand_above_normal`.
+        if let Some(prio) = self.thin_priority_env() {
+            cmd.env("LARP_THIN_PRIORITY", prio);
+        }
 
         if let Some(mb) = kept_mips {
             cmd.env("LARP_KEPT_MIPS_MB", mb.to_string());
@@ -3728,6 +3740,24 @@ mod tests {
             enabled: true,
         });
         assert_eq!(cfg_3440.ultrawide_launch_env(&hw_3440), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn capture_mode_enables_composed_borderless_and_normal_thin_priority() {
+        let base = std::env::temp_dir().join("hurricane_test_capture_mode_v93");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::create_dir_all(&base);
+        let hw = test_hw(GpuVendor::Nvidia, 24_000, 2560, 1440);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        cfg.capture_mode = false;
+        assert_eq!(cfg.borderless_composed_env(), "0");
+        assert_eq!(cfg.thin_priority_env(), None);
+
+        cfg.capture_mode = true;
+        assert_eq!(cfg.borderless_composed_env(), "1");
+        assert_eq!(cfg.thin_priority_env(), Some("normal"));
 
         let _ = fs::remove_dir_all(&base);
     }

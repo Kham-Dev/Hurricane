@@ -583,7 +583,8 @@ fn backbuffer_budget(
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
-        let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
+        let title = (w, h);
+        let ((w, h), ui) = backbuffer_target(title, target, larp_ultrawide::settle);
         let ready = match early {
             Some((size, patched)) => patched && size == (w, h),
             None => patch_backbuffer_budget(&sites, base, w, h, ui),
@@ -591,7 +592,41 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        // LARP_UW_MAP=plane (default on; skuza-oss/vodka PR #2510 / #1794): ask for the
+        // UI plane at the ultrawide UI size once the back-buffer block has room for it,
+        // so pause-map markers and the cursor ring stay round instead of stretching.
+        let ui_plane = map_plane_to_ask(title, ui, (w, h), ready, larp_ultrawide::map_plane)
+            .unwrap_or_else(|(ui_w, ui_h)| {
+                tracing::warn!(
+                    "hook: LARP_UW_MAP=plane: the {ui_w}x{ui_h} pause map plane could not be asked for, as the \
+                     back-buffer budget was not patched to have room for it; the pause map's markers may be \
+                     misplaced, set LARP_UW_MAP=off"
+                );
+                None
+            });
+        larp_hle::settings::OutputLayout {
+            ui_plane,
+            confirmed_wide: (ready && ui.is_some()).then_some((w, h)),
+        }
     });
+}
+
+/// The UI plane to ask the title for, for a UI laid out at `ui` (none: not a
+/// scaled one) on an `output`, where `wanted` (LARP_UW_MAP=plane) says so.
+/// None where the `title`'s own output is 3840x2160 (the Ultrawide toggle with
+/// no lower Resolution): its UI plane is off there, the pause map is right as
+/// it is, and a plane would draw its markers too small.
+fn map_plane_to_ask(
+    title: (u32, u32),
+    ui: Option<(u32, u32)>,
+    output: (u32, u32),
+    ready: bool,
+    wanted: impl Fn((u32, u32)) -> bool,
+) -> Result<Option<(u32, u32)>, (u32, u32)> {
+    match ui.filter(|&size| title != (3840, 2160) && size != output && wanted(size)) {
+        Some(size) if !ready => Err(size),
+        plane => Ok(plane),
+    }
 }
 
 /// Even a listed mode can be superseded by the Ultrawide toggle.
@@ -3571,8 +3606,24 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now, map_plane_to_ask};
     use crate::mods::UltrawideTarget;
+
+    #[test]
+    fn a_map_plane_without_room_for_it_is_told_of() {
+        let (ui, output) = ((5160, 2160), (3440, 1440));
+        assert_eq!(map_plane_to_ask(output, Some(ui), output, true, |_| true), Ok(Some(ui)));
+        assert_eq!(map_plane_to_ask(output, Some(ui), output, false, |_| true), Err(ui));
+        for ready in [false, true] {
+            assert_eq!(map_plane_to_ask(output, Some(ui), output, ready, |_| false), Ok(None));
+            assert_eq!(map_plane_to_ask(output, None, output, ready, |_| true), Ok(None));
+            assert_eq!(map_plane_to_ask(output, Some(output), output, ready, |_| true), Ok(None));
+            assert_eq!(
+                map_plane_to_ask((3840, 2160), Some((7680, 2160)), (5120, 1440), ready, |_| true),
+                Ok(None)
+            );
+        }
+    }
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {

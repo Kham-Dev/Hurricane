@@ -449,9 +449,10 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: transformer model default for RTX 20/30.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: default for Ada (RTX 40) and Blackwell (RTX 50).
+const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -765,20 +766,67 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
-                },
-            }
+/// Whether `adapter` names an NVIDIA Turing/Ampere GPU (RTX 20/30, RTX A,
+/// Quadro/Titan RTX) lacking FP8 tensor hardware (#6611).
+fn is_turing_or_ampere(adapter: Option<&str>) -> bool {
+    let Some(desc) = adapter else { return false };
+    let upper = desc.to_ascii_uppercase();
+    let has_ada = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ADA");
+    if has_ada
+        || upper.contains("L40")
+        || (upper.contains("RTX 40") && !upper.contains("QUADRO"))
+        || (upper.contains("RTX 50") && !upper.contains("QUADRO"))
+        || upper.contains("BLACKWELL")
+    {
+        return false;
+    }
+    upper.contains("RTX 30")
+        || upper.contains("RTX 20")
+        || upper.contains("RTX A")
+        || upper.contains("QUADRO RTX")
+        || upper.contains("TITAN RTX")
+}
+
+/// Default NGX DLSS preset when `LARP_DLSS_PRESET` is unset: K (11) on RTX 20/30,
+/// M (13) on Ada/Blackwell/other (reduces night headlight speckles vs K).
+fn default_preset(adapter: Option<&str>) -> u32 {
+    if is_turing_or_ampere(adapter) { PRESET_K } else { PRESET_M }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else `default`,
+/// and whether `LARP_DLSS_PRESET` named it. Read once, at NGX's start.
+fn preset(default: u32) -> (u32, bool) {
+    let value = std::env::var("LARP_DLSS_PRESET").ok();
+    let named = value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    match parse_preset(value.as_deref(), default) {
+        Ok(preset) => (preset, named),
+        Err(v) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+                preset_name(default)
+            );
+            (default, false)
         }
-        Err(_) => PRESET_K,
+    }
+}
+
+/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+/// and a number is taken as it is if NGX has it (0, its default, to 15).
+/// Unset or blank is `default`; anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>, default: u32) -> Result<u32, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() {
+        return Ok(default);
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(n),
+        Ok(_) => Err(v),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            _ => Err(v),
+        },
     }
 }
 
@@ -925,7 +973,14 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let adapter_desc = host.adapter_description();
+    let turing_ampere = is_turing_or_ampere(adapter_desc.as_deref());
+    let (preset, named) = preset(default_preset(adapter_desc.as_deref()));
+    let source = match (named, turing_ampere) {
+        (true, _) => "LARP_DLSS_PRESET",
+        (false, true) => "default for RTX 20/30",
+        (false, false) => "default for RTX 40/50",
+    };
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
@@ -942,7 +997,7 @@ pub fn prepare() -> Result<String, String> {
         rr_available,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}), RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         if rr_available { "available" } else { "unavailable" },
@@ -2701,6 +2756,31 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
         assert_eq!(sanitize_pre_exposure(0.25), 0.25);
         assert_eq!(sanitize_pre_exposure(4.0), 4.0);
+    }
+
+    #[test]
+    fn dlss_preset_defaults_to_m_on_ada_blackwell_and_k_on_turing_ampere() {
+        for default in [11, 13] {
+            for value in [None, Some(""), Some("  "), Some("\t")] {
+                assert_eq!(super::parse_preset(value, default), Ok(default), "{value:?}");
+            }
+        }
+        assert_eq!(super::parse_preset(Some("L"), 13), Ok(12));
+        assert_eq!(super::parse_preset(Some(" k "), 13), Ok(11));
+        assert_eq!(super::parse_preset(Some("13"), 13), Ok(13));
+        assert_eq!(super::parse_preset(Some("0"), 13), Ok(0));
+        assert_eq!(super::parse_preset(Some("15"), 13), Ok(15));
+        for default in [11, 13] {
+            for value in ["Z", " z ", "KL", "16", "99", "-1", "1.5"] {
+                assert_eq!(super::parse_preset(Some(value), default), Err(value.trim()), "{value:?}");
+            }
+        }
+        assert_eq!(super::default_preset(Some("NVIDIA GeForce RTX 3080")), 11);
+        assert_eq!(super::default_preset(Some("NVIDIA GeForce RTX 2070 SUPER")), 11);
+        assert_eq!(super::default_preset(Some("NVIDIA GeForce RTX 4090")), 13);
+        assert_eq!(super::default_preset(Some("NVIDIA GeForce RTX 5080")), 13);
+        assert_eq!(super::default_preset(Some("NVIDIA RTX 4000 Ada Generation")), 13);
+        assert_eq!(super::default_preset(None), 13);
     }
 
     /// Each mode's render width on the title's grid, at the common output

@@ -164,6 +164,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
     "LARP_VSYNC",
+    "LARP_BORDERLESS_COMPOSED",
+    "LARP_CAPTURE_MODE",
+    "LARP_THIN_PRIORITY",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
@@ -176,6 +179,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
+    // The ultrawide pause map switch sizes the title's UI plane, no pipeline.
+    "LARP_UW_MAP",
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch

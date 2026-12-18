@@ -51,13 +51,17 @@ const FEATURE_REFLEX: u32 = 3;
 const FEATURE_PCL: u32 = 4;
 const FEATURE_DLSS_G: u32 = 1000;
 
-/// `PreferenceFlags`.
+/// `PreferenceFlags` (`sl_core_types.h`).
 const DISABLE_CL_STATE_TRACKING: u64 = 1 << 0;
+/// `PreferenceFlags::eDisableDebugText`: keep Streamline's on-screen debug text off.
+const DISABLE_DEBUG_TEXT: u64 = 1 << 1;
 const USE_MANUAL_HOOKING: u64 = 1 << 2;
+/// `PreferenceFlags::eUseDXGIFactoryProxy`: wrap DXGI factory in a proxy instead of
+/// patching the base v-table in-place, preventing conflicts with injected overlays
+/// (`DiscordHook64.dll`, `graphics-hook64.dll`, Steam/RTSS).
+const USE_DXGI_FACTORY_PROXY: u64 = 1 << 5;
 /// Needed for slSetTagForFrame (tags by frame token); without it every tag is refused.
 const USE_FRAME_BASED_RESOURCE_TAGGING: u64 = 1 << 7;
-/// `PreferenceFlags::eDisableDebugText`: keep Streamline's on-screen debug text off.
-const DISABLE_DEBUG_TEXT: u64 = 1 << 8;
 
 const RESULT_OK: i32 = 0;
 /// `sl::Result::eWarnOutOfVRAM` in Streamline v2.14.16 (`sl_result.h`: 39; 24 is `eErrorExceptionHandler`).
@@ -377,6 +381,7 @@ pub(crate) fn init(device: &ID3D12Device) {
     let found = API.get_or_init(|| load(device));
     match found {
         Ok(_) => tracing::info!(
+            dxgi_factory_proxy = true,
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
         Err(why) => tracing::info!(
@@ -697,7 +702,13 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         release_callback: std::ptr::null(),
         log_message_callback: Some(log_message),
         // No over-the-air updates: only the signed files in the folder.
-        flags: USE_MANUAL_HOOKING | DISABLE_CL_STATE_TRACKING | USE_FRAME_BASED_RESOURCE_TAGGING | DISABLE_DEBUG_TEXT,
+        // USE_DXGI_FACTORY_PROXY avoids patching the base DXGI factory v-table in-place
+        // so injected capture/overlay hooks (DiscordHook64.dll, OBS) keep working cleanly.
+        flags: USE_MANUAL_HOOKING
+            | USE_DXGI_FACTORY_PROXY
+            | DISABLE_CL_STATE_TRACKING
+            | USE_FRAME_BASED_RESOURCE_TAGGING
+            | DISABLE_DEBUG_TEXT,
         features_to_load: features.as_ptr(),
         num_features_to_load: features.len() as u32,
         application_id: 0,

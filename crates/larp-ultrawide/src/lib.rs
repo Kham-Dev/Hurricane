@@ -114,9 +114,62 @@ pub fn ui_size(res: (u32, u32)) -> (u32, u32) {
     patches::ui_size(&o).unwrap_or(res)
 }
 
+/// The pause map switch `LARP_UW_MAP` as text: unset/empty, `plane`, `1`, and
+/// `on` enable the ultrawide UI plane (default on in Hurricane so 21:9/32:9
+/// pause-map markers and cursor ring are never stretched below 4K; ported from
+/// `skuza-oss/vodka` PR #2510); `0` and `off` turn it off. None for anything else.
+fn parse_map_switch(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "plane" | "1" | "on" => Some(true),
+        "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether this run keeps the pause map in the scaled ultrawide UI size
+/// (`LARP_UW_MAP=plane`, default on; opt out with `LARP_UW_MAP=off`).
+pub fn map_keeps_ui_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let text = std::env::var("LARP_UW_MAP").unwrap_or_default();
+        parse_map_switch(&text).unwrap_or_else(|| {
+            eprintln!("uw: LARP_UW_MAP is plane or off, not {:?}; using plane", text.trim());
+            true
+        })
+    })
+}
+
+/// Whether to ask the title for a UI plane of `ui` (the size the UI is laid
+/// out at) in place of 3840x2160, for `LARP_UW_MAP=plane`.
+pub fn map_plane(ui: (u32, u32)) -> bool {
+    wants_map_plane(map_keeps_ui_size(), ui)
+}
+
+/// The title's planes are 2D textures: nothing past 16384.
+fn wants_map_plane(on: bool, (w, h): (u32, u32)) -> bool {
+    on && (1..=16384).contains(&w) && (1..=16384).contains(&h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{options, patches, resolve_options};
+
+    #[test]
+    fn map_switch_values() {
+        use super::{parse_map_switch, wants_map_plane};
+        assert_eq!(parse_map_switch(""), Some(true));
+        assert_eq!(parse_map_switch("Plane\n"), Some(true));
+        assert_eq!(parse_map_switch("1"), Some(true));
+        assert_eq!(parse_map_switch(" ON "), Some(true));
+        assert_eq!(parse_map_switch(" OFF "), Some(false));
+        assert_eq!(parse_map_switch("0"), Some(false));
+        assert_eq!(parse_map_switch("viewport"), None);
+        assert_eq!(super::ui_size((3440, 1440)), (5160, 2160));
+        assert!(wants_map_plane(true, (5160, 2160)));
+        assert!(!wants_map_plane(false, (5160, 2160)));
+        assert!(!wants_map_plane(true, (0, 2160)));
+        assert!(!wants_map_plane(true, (20000, 2160)));
+    }
 
     #[test]
     fn toggle_path_is_hosted_while_preserving_ini_options() {

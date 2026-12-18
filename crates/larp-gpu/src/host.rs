@@ -17913,17 +17913,40 @@ impl Meter {
                 }
             }
         }
+        let b = build_name();
+        let bl = b.to_ascii_lowercase();
+        let is_custom = bl.starts_with("hurricane") || bl.starts_with("khamcity");
+        if is_custom {
+            // Keep the window title cleanly as "Hurricane" (no live FPS/draw telemetry
+            // spam every 5 seconds) so Discord Game Activity, Go Live window pickers,
+            // and OBS window capture keep a stable title, and post SetWindowTextW +
+            // WM_SETICON once per HWND.
+            static CUSTOM_HWND: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if CUSTOM_HWND.swap(hwnd.0 as usize, Ordering::Relaxed) == hwnd.0 as usize {
+                return;
+            }
+        }
         if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+            let caption: Vec<u16> = if is_custom {
+                "Hurricane".encode_utf16().collect()
+            } else {
+                // The window's own text, read without a message.
+                let mut buffer = vec![0u16; 512];
+                // SAFETY: a window handle and a buffer of that length.
+                let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+                buffer.truncate(n.max(0) as usize);
+                buffer
+            };
+            self.caption = Some(caption);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" — Hurricane | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = if is_custom {
+            caption.clone()
+        } else {
+            let suffix = format!(" — Hurricane | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+            caption.iter().copied().chain(suffix.encode_utf16()).collect()
+        };
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -17935,12 +17958,40 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    let mut icon_hwnd: usize = 0;
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                                let w = HWND(hwnd as *mut _);
+                                if hwnd != icon_hwnd {
+                                    icon_hwnd = hwnd;
+                                    if let Ok(hmod) = GetModuleHandleW(PCWSTR::null()) {
+                                        let res = PCWSTR(1usize as *const u16);
+                                        if let Ok(big) = LoadImageW(Some(hmod.into()), res, IMAGE_ICON, 32, 32, LR_SHARED)
+                                            && !big.is_invalid()
+                                        {
+                                            let _ = SendMessageW(
+                                                w,
+                                                WM_SETICON,
+                                                Some(WPARAM(ICON_BIG as usize)),
+                                                Some(LPARAM(big.0 as isize)),
+                                            );
+                                        }
+                                        if let Ok(small) = LoadImageW(Some(hmod.into()), res, IMAGE_ICON, 16, 16, LR_SHARED)
+                                            && !small.is_invalid()
+                                        {
+                                            let _ = SendMessageW(
+                                                w,
+                                                WM_SETICON,
+                                                Some(WPARAM(ICON_SMALL as usize)),
+                                                Some(LPARAM(small.0 as isize)),
+                                            );
+                                        }
+                                    }
+                                }
+                                let _ = SetWindowTextW(w, PCWSTR(text.as_ptr()));
                             },
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
@@ -18393,6 +18444,45 @@ impl Host {
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            // Read-only diagnostic heartbeat for common third-party capture/overlay hooks
+            // loaded into this process (Discord, OBS, Steam, RTSS) so play.log proves what
+            // shares DXGI Present alongside Streamline/composed borderless.
+            {
+                const HOOK_DLLS: [(&str, PCWSTR); 4] = [
+                    ("DiscordHook64.dll", w!("DiscordHook64.dll")),
+                    ("graphics-hook64.dll", w!("graphics-hook64.dll")),
+                    ("GameOverlayRenderer64.dll", w!("GameOverlayRenderer64.dll")),
+                    ("RTSSHooks64.dll", w!("RTSSHooks64.dll")),
+                ];
+                let detected: Vec<&str> = HOOK_DLLS
+                    .iter()
+                    .filter(|(_, name)| GetModuleHandleW(*name).is_ok())
+                    .map(|(label, _)| *label)
+                    .collect();
+                let env_on = |name: &str| {
+                    std::env::var(name)
+                        .ok()
+                        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+                };
+                let capture_mode = env_on("LARP_CAPTURE_MODE");
+                let borderless_composed = env_on("LARP_BORDERLESS_COMPOSED");
+                if !detected.is_empty() {
+                    tracing::info!(
+                        hooks = ?detected,
+                        capture_mode,
+                        borderless_composed,
+                        streamline = crate::streamline::active(),
+                        "capture: detected injected overlay/recording hook DLL(s) sharing DXGI Present"
+                    );
+                } else {
+                    tracing::info!(
+                        capture_mode,
+                        borderless_composed,
+                        streamline = crate::streamline::active(),
+                        "capture: no injected overlay hook DLLs detected at swap chain creation"
+                    );
+                }
+            }
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -20188,6 +20278,10 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+        // Request foreground cleanly when entering borderless (startup or Alt+Enter)
+        // so focus-gated HWND_TOPMOST under LARP_BORDERLESS_COMPOSED=1 hides the taskbar
+        // immediately without stealing focus during background refits.
+        let _ = SetForegroundWindow(hwnd);
         let Some(fit) = fit_borderless(hwnd) else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
@@ -20370,7 +20464,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Grand Theft Auto VI"),
+            w!("Hurricane"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

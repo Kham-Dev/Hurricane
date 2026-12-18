@@ -96,11 +96,12 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
-    // Includes Hurricane S4 (`LARP_FMA_SPLIT` on scoped tiled shadow shaders).
+    // Includes Hurricane S4 (`LARP_FMA_SPLIT` on scoped tiled shadow shaders)
+    // and PR #1566 (`road_normal_gradients` on `0xd4f7cbbbf181e452`).
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "2ac04c71e11dfbf75295e92d143113bf652ce8434ff1e54967fc5aa3509362fb",
+        "a46bfb6c25b0f238bceb5c92af09e04d8e81ae9d0f3dc694ea446ce162055db0",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");

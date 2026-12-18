@@ -99,6 +99,9 @@
 mod abi;
 mod alike;
 mod bitcode;
+pub fn road_normal_gradients_applied() -> bool {
+    bitcode::opt::road_normal_gradients_applied()
+}
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;

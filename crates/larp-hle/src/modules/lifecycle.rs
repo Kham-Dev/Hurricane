@@ -7,15 +7,16 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR, w};
+use windows_sys::core::{PCSTR, PCWSTR};
 
 use crate::{HleModule, hle_export};
 
@@ -56,8 +57,20 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
     routines().retain(|&(id, ..)| id != registration);
 }
 
-/// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// The window procedure each subclassed title window had before ours, keyed by
+/// `hwnd as usize`. Kept in process-local storage rather than a Win32 window
+/// property (`SetPropW`), because `SetPropW` allocates a global atom and fails
+/// with `ERROR_NOT_ENOUGH_MEMORY` when the session's global atom table is
+/// exhausted (#2155).
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn is_hurricane_build() -> bool {
+    option_env!("LARP_BUILD").is_some_and(|b| {
+        let b = b.trim();
+        b.len() >= 9 && b[..9].eq_ignore_ascii_case("hurricane")
+    })
+}
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -74,6 +87,11 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let name = if parent.is_null() && is_hurricane_build() {
+        windows_sys::w!("Hurricane")
+    } else {
+        name
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -100,6 +118,11 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let name = if parent.is_null() && is_hurricane_build() {
+        c"Hurricane".as_ptr().cast()
+    } else {
+        name
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -153,12 +176,63 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // recorded before installing `window_proc`, so every forwarded message
+    // reaches it without relying on Win32 window properties (`SetPropW`).
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let previous = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if previous == 0 || previous == ours {
+            return;
+        }
+        TITLE_PROCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hwnd as usize, previous);
+        SetLastError(0);
+        let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
+        if replaced == 0 && GetLastError() != 0 {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(hwnd as usize));
+            tracing::warn!(
+                hwnd = hwnd as usize,
+                error = %std::io::Error::last_os_error(),
+                "title window: failed to install window procedure; leaving original intact"
+            );
+            return;
+        }
+        if replaced != 0 && replaced != previous && replaced != ours {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hwnd as usize, replaced);
+        }
+    }
+    super::theme::apply(hwnd);
+    detach_ime(hwnd);
+}
+
+/// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
+/// Sogou, etc.) never pop up candidate boxes or intercept WASD/Shift keys
+/// during gameplay. Opt out with `LARP_IME_DETACH=0`.
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("LARP_IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
+    // HIMC with flags=0 detaches the IME only from this window.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
     }
 }
 
@@ -198,17 +272,28 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    if message == wm::WM_SETTINGCHANGE {
+        super::theme::apply_for_setting(hwnd, lparam);
+    }
     // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
     if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
         return handled;
     }
+    let title = {
+        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+        if message == wm::WM_NCDESTROY {
+            procs.remove(&(hwnd as usize))
+        } else {
+            procs.get(&(hwnd as usize)).copied()
+        }
+    };
+    let Some(title) = title.filter(|&p| p != 0) else {
+        // SAFETY: fallback to default window procedure if no saved proc.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    };
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
-        if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
-        }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+        let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
 }

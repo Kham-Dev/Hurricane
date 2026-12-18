@@ -23,6 +23,7 @@ pub mod net;
 pub mod placement;
 pub mod speech;
 pub mod storage;
+mod theme;
 pub mod waits;
 pub mod xasync;
 pub mod xg;

@@ -652,6 +652,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("ir.rs", "tls", "LOOPS_OPEN", ThreadScope),
     ("ir.rs", "tls", "GONE", ThreadScope),
     ("lib.rs", "paired_shadows", "ENABLED", EnvCache("LARP_PAIRED_SHADOWS")),
+    ("emit/bitcode/opt.rs", "module", "ROAD_NORMAL_GRADIENTS_APPLIED", Diagnostics),
     ("structure.rs", "tls", "LIVE_QUADS", ThreadScope),
 ];
 
