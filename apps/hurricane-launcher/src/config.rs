@@ -516,10 +516,12 @@ impl LauncherConfig {
         let mfg_unlocker = ini_bool(&menu_text, "mfg_unlocker", false);
         let perf_overlay = pick_one(ini_get(&menu_text, "perf_overlay"), &["0", "mini", "1"], "0");
 
-        // On fresh installs on any sub-4K monitor (1080p, 1440p, ultrawide), default to the
-        // user's native monitor resolution for ALL GPUs so Series X does not silently render
-        // 4K back-buffers, waste GPU heat/power, and lower FPS. (4K remains selectable in picker.)
-        let default_resolution = if hw.monitor_w >= 640 && hw.monitor_w < 3840 {
+        // On fresh installs on any sub-4K monitor (1080p, 1440p, 21:9) OR any ultrawide
+        // monitor (including 3840x1600, 5120x1440, 5120x2160), default to the user's native
+        // monitor resolution so Series X does not silently render 16:9 4K back-buffers.
+        let is_ultrawide_monitor =
+            hw.monitor_w >= 640 && hw.monitor_h >= 360 && hw.monitor_w * 9 > hw.monitor_h * 17;
+        let default_resolution = if (hw.monitor_w >= 640 && hw.monitor_w < 3840) || is_ultrawide_monitor {
             hw.monitor_res_str()
         } else {
             "default".to_owned()
@@ -1688,12 +1690,51 @@ impl LauncherConfig {
             return pair;
         }
         let (dw, dh) = (hw.monitor_w.max(640), hw.monitor_h.max(480));
+        let ultrawide = dw * 9 > dh * 17;
         if self.console == "series-s" {
-            if dw >= 1920 && dh >= 1080 { (1920, 1080) } else { (dw, dh) }
-        } else if dw >= 3840 && dh >= 2160 {
+            if !ultrawide && dw >= 1920 && dh >= 1080 { (1920, 1080) } else { (dw, dh) }
+        } else if !ultrawide && dw >= 3840 && dh >= 2160 {
             (3840, 2160)
         } else {
             (dw, dh)
+        }
+    }
+
+    /// Returns the launch env var (`LARP_RESOLUTION` or `LARP_ULTRAWIDE=1`) needed for
+    /// `bin\larp-hurricane.exe`'s built-in `larp-ultrawide` patcher, which starts in
+    /// `main.rs` BEFORE `settings.ini` is loaded. Returns `None` for standard 16:9 title
+    /// sizes or when an enabled external ultrawide mod is already present in `Larp\mods\`.
+    pub fn ultrawide_launch_env(&self, hw: &HardwareInfo) -> Option<(&'static str, String)> {
+        if self
+            .mods
+            .iter()
+            .any(|m| m.enabled && m.name.to_ascii_lowercase().contains("ultrawide"))
+        {
+            return None;
+        }
+        let (w, h) = self.effective_resolution_for(hw);
+        const TITLE_16_9: [(u32, u32); 5] = [
+            (3840, 2160),
+            (2560, 1440),
+            (1920, 1080),
+            (1664, 936),
+            (1280, 720),
+        ];
+        if TITLE_16_9.contains(&(w, h)) {
+            return None;
+        }
+        const UNLISTED_ENGINE_PRESETS: [(u32, u32); 6] = [
+            (3840, 2400),
+            (3440, 1440),
+            (2560, 1600),
+            (1920, 1200),
+            (1680, 1050),
+            (1280, 800),
+        ];
+        if UNLISTED_ENGINE_PRESETS.contains(&(w, h)) {
+            Some(("LARP_RESOLUTION", format!("{w}x{h}")))
+        } else {
+            Some(("LARP_ULTRAWIDE", "1".to_owned()))
         }
     }
 
@@ -1825,6 +1866,17 @@ impl LauncherConfig {
         }
         if self.ultrawide_virtual_hud_active(hw) {
             cmd.env("LARP_EXPERIMENTAL_VIRTUAL_HUD", "1");
+        }
+        // Pass Larp\mods\ explicitly because bin\larp-hurricane.exe's mods loader checks
+        // LARP_MODS_DIR and bin\mods\ (not ..\mods\).
+        if self.mods_dir().is_dir() {
+            cmd.env("LARP_MODS_DIR", self.mods_dir());
+        }
+        // Built-in larp-ultrawide runs in main.rs BEFORE settings.ini is loaded, so non-16:9
+        // resolutions must be signalled via LARP_RESOLUTION (for unlisted engine presets like
+        // 3440x1440 / 16:10) or LARP_ULTRAWIDE=1 (for 5120x1440 / 3840x1600 / 2560x1080 / etc.).
+        if let Some((k, v)) = self.ultrawide_launch_env(hw) {
+            cmd.env(k, v);
         }
 
         // Leave LARP_PRELOAD_THREADS unset on default ("medium" / Auto) so larp-gpu's own
@@ -3628,6 +3680,56 @@ mod tests {
         for blocked in ["LARP_FAST_LEGACY_MUL", "LARP_DATA_DIR", "LARP_UNKNOWN", "LARP_CONTROLS"] {
             assert!(!is_inherited_env_allowed(blocked), "{blocked} must be stripped");
         }
+    }
+
+    #[test]
+    fn ultrawide_launch_env_passes_preset_or_toggle_and_yields_to_external_mod() {
+        let base = std::env::temp_dir().join(format!("hurricane_uw_env_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
+
+        let hw_16_9 = test_hw(GpuVendor::Nvidia, 16_300, 2560, 1440);
+        let cfg_16_9 = LauncherConfig::load(base.clone(), &hw_16_9);
+        assert_eq!(cfg_16_9.ultrawide_launch_env(&hw_16_9), None);
+
+        let hw_3440 = test_hw(GpuVendor::Nvidia, 16_300, 3440, 1440);
+        let mut cfg_3440 = LauncherConfig::load(base.clone(), &hw_3440);
+        assert_eq!(cfg_3440.resolution, "3440x1440");
+        assert_eq!(
+            cfg_3440.ultrawide_launch_env(&hw_3440),
+            Some(("LARP_RESOLUTION", "3440x1440".to_owned()))
+        );
+        // Even with "default" on a 3440x1440 display, Auto resolves to 3440x1440.
+        cfg_3440.resolution = "default".to_owned();
+        assert_eq!(
+            cfg_3440.ultrawide_launch_env(&hw_3440),
+            Some(("LARP_RESOLUTION", "3440x1440".to_owned()))
+        );
+
+        let hw_5120 = test_hw(GpuVendor::Nvidia, 16_300, 5120, 1440);
+        let cfg_5120 = LauncherConfig::load(base.clone(), &hw_5120);
+        assert_eq!(cfg_5120.resolution, "5120x1440");
+        assert_eq!(
+            cfg_5120.ultrawide_launch_env(&hw_5120),
+            Some(("LARP_ULTRAWIDE", "1".to_owned()))
+        );
+
+        let hw_2560_uw = test_hw(GpuVendor::Nvidia, 16_300, 2560, 1080);
+        let cfg_2560_uw = LauncherConfig::load(base.clone(), &hw_2560_uw);
+        assert_eq!(
+            cfg_2560_uw.ultrawide_launch_env(&hw_2560_uw),
+            Some(("LARP_ULTRAWIDE", "1".to_owned()))
+        );
+
+        // External enabled VI-Ultrawide mod in Larp\mods\ takes priority over built-in env.
+        cfg_3440.mods.push(ModEntry {
+            name: "VI-Ultrawide.asi".to_owned(),
+            path: base.join("mods").join("VI-Ultrawide.asi"),
+            enabled: true,
+        });
+        assert_eq!(cfg_3440.ultrawide_launch_env(&hw_3440), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
