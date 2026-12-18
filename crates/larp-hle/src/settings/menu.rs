@@ -73,46 +73,603 @@ pub fn from_pad(pad: bool) {
     }
 }
 
-pub fn sync_pause_dock(show_dock: bool, pad: bool) {
-    if !show_dock || super::menu_open() {
-        PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
-        overlay::hide_pause_dock();
-        return;
+pub fn sync_pause_dock(_show_dock: bool, _pad: bool) {}
+
+const PAUSE_EXIT_SHOW_DELAY: Duration = Duration::from_millis(200);
+const PAUSE_EXIT_SEL_HOLD: Duration = Duration::from_millis(400);
+const PAUSE_EXIT_MISSING_LOG_DELAY: Duration = Duration::from_millis(600);
+const LAST_NATIVE_ROW: usize = crate::pausemenu::NATIVE_ROWS - 1;
+
+static PAUSE_PROMPT_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[derive(Default)]
+struct PauseExitState {
+    opened_at: Option<Instant>,
+    locale_synced: bool,
+    missing_logged: bool,
+    shown_logged: bool,
+    last_sel: Option<(usize, Instant)>,
+    /// Native row (`0` or `5`) focus was transferred from when `Exit Game` owns selection.
+    focus: Option<usize>,
+    /// Whether the pointer is currently hovering the `Exit Game` row.
+    hovered: bool,
+    /// Whether the game's currently selected native row has been dimmed via `pausemenu`.
+    dimmed: bool,
+    confirm_open: bool,
+    confirm_hover: overlay::PauseExitHit,
+    prev_dir: i8,
+    prev_confirm: bool,
+    prev_cancel: bool,
+    prev_toggle: bool,
+    swallow_up: bool,
+    swallow_down: bool,
+    swallow_confirm: bool,
+    swallow_cancel: bool,
+    /// Direction (`-1` or `1`) allowed straight through to the game to perform a wrap;
+    /// suppresses re-masking until released so the game actually sees the wrap press.
+    wrap_release_dir: i8,
+}
+
+static PAUSE_EXIT: std::sync::Mutex<PauseExitState> = std::sync::Mutex::new(PauseExitState {
+    opened_at: None,
+    locale_synced: false,
+    missing_logged: false,
+    shown_logged: false,
+    last_sel: None,
+    focus: None,
+    hovered: false,
+    dimmed: false,
+    confirm_open: false,
+    confirm_hover: overlay::PauseExitHit::None,
+    prev_dir: 0,
+    prev_confirm: false,
+    prev_cancel: false,
+    prev_toggle: false,
+    swallow_up: false,
+    swallow_down: false,
+    swallow_confirm: false,
+    swallow_cancel: false,
+    wrap_release_dir: 0,
+});
+
+fn current_game_locale() -> String {
+    if let Some(loc) = crate::modules::kernel::game_language_override() {
+        return loc.to_owned();
     }
-    let hovered = PAUSE_DOCK_HOVERED.load(Ordering::Relaxed);
-    overlay::show_pause_dock(hovered, pad);
+    let mut buf = [0u16; 85];
+    let len = crate::modules::kernel::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
+    if len > 1 {
+        let slice = &buf[..(len as usize - 1).min(buf.len())];
+        if let Ok(s) = String::from_utf16(slice)
+            && !s.is_empty()
+        {
+            return s;
+        }
+    }
+    "en-US".to_owned()
+}
+
+/// Returns the most recently synced prompt style for the `EXIT GAME?` confirmation banner.
+pub fn pause_exit_prompt_style() -> overlay::PausePromptStyle {
+    match PAUSE_PROMPT_STYLE.load(Ordering::Acquire) {
+        1 => overlay::PausePromptStyle::Xbox,
+        2 => overlay::PausePromptStyle::PlayStation,
+        _ => overlay::PausePromptStyle::Keys,
+    }
+}
+
+/// Input-filtering outcome returned by [`poll_pause_exit`] on each input poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PauseExitPoll {
+    /// Hide all pad and keyboard input from the game (banner open or sitting on `Exit Game`).
+    pub block_all: bool,
+    /// Bottom `EXIT GAME?` confirmation banner is open right now.
+    pub confirm_open: bool,
+    /// Suppress `UP` / left-stick-up / `VK_UP` / `W` from reaching the game.
+    pub mask_up: bool,
+    /// Suppress `DOWN` / left-stick-down / `VK_DOWN` / `S` from reaching the game.
+    pub mask_down: bool,
+    /// Suppress `A` / `Enter` until released.
+    pub swallow_confirm: bool,
+    /// Suppress `B` / `Esc` / `Backspace` until released.
+    pub swallow_cancel: bool,
+}
+
+enum DimOp {
+    None,
+    Deselect(usize),
+    Restore,
+    ClearSaved,
+}
+
+/// Advances the native pause-menu `Exit Game` row and confirmation banner state machine.
+///
+/// Mirrors `HexAbyss/vice-patch`'s navigation (`src/features/exit-game/exit_game.cpp`):
+/// - Pressing Down past `Settings` (or Up past `Map`) transfers selection to `Exit Game`
+///   and dims the game's highlighted row using its own style-refresh function.
+/// - Continuing in the same direction wraps cleanly to the opposite end of the game's list.
+/// - Going back restores the game's highlight without moving it.
+/// - Confirming or clicking opens the full-width bottom `EXIT GAME?` banner.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_pause_exit(
+    pause_hud: bool,
+    f10_open: bool,
+    dir: i8,
+    confirm_down: bool,
+    cancel_down: bool,
+    toggle_down: bool,
+    style: overlay::PausePromptStyle,
+) -> PauseExitPoll {
+    PAUSE_PROMPT_STYLE.store(style as u8, Ordering::Release);
+    if !crate::pausemenu::enabled() {
+        return PauseExitPoll::default();
+    }
+
+    let now = Instant::now();
+    let list_vis = if pause_hud && !f10_open {
+        crate::pausemenu::list_visible()
+    } else {
+        false
+    };
+    let mem_sel = if list_vis {
+        crate::pausemenu::selected_row()
+    } else {
+        None
+    };
+
+    let mut sync_locale = false;
+    let mut note_missing = false;
+    let mut dim_op = DimOp::None;
+    let mut show_row: Option<bool> = None;
+    let mut show_banner: Option<overlay::PauseExitHit> = None;
+    let mut trigger_exit = false;
+    let mut log_shown_ms: Option<u64> = None;
+    let mut log_opened_pad = false;
+
+    let out = {
+        let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+        if dir != -1 {
+            st.swallow_up = false;
+        }
+        if dir != 1 {
+            st.swallow_down = false;
+        }
+        if !confirm_down {
+            st.swallow_confirm = false;
+        }
+        if !cancel_down {
+            st.swallow_cancel = false;
+        }
+        if st.wrap_release_dir != 0 && dir != st.wrap_release_dir {
+            st.wrap_release_dir = 0;
+        }
+
+        let dir_edge = if dir != 0 && dir != st.prev_dir { dir } else { 0 };
+        let confirm_edge = confirm_down && !st.prev_confirm;
+        let cancel_edge = cancel_down && !st.prev_cancel;
+        let toggle_edge = toggle_down && !st.prev_toggle;
+        st.prev_dir = dir;
+        st.prev_confirm = confirm_down;
+        st.prev_cancel = cancel_down;
+        st.prev_toggle = toggle_down;
+
+        if !pause_hud || f10_open {
+            if st.dimmed {
+                dim_op = if f10_open { DimOp::Restore } else { DimOp::ClearSaved };
+                st.dimmed = false;
+            }
+            st.opened_at = None;
+            st.locale_synced = false;
+            st.missing_logged = false;
+            st.shown_logged = false;
+            st.last_sel = None;
+            st.focus = None;
+            st.hovered = false;
+            st.confirm_open = false;
+            st.confirm_hover = overlay::PauseExitHit::None;
+            st.wrap_release_dir = 0;
+            PauseExitPoll {
+                block_all: false,
+                confirm_open: false,
+                mask_up: st.swallow_up,
+                mask_down: st.swallow_down,
+                swallow_confirm: st.swallow_confirm,
+                swallow_cancel: st.swallow_cancel,
+            }
+        } else {
+            let opened = *st.opened_at.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(opened);
+            if !st.locale_synced {
+                st.locale_synced = true;
+                sync_locale = true;
+            }
+
+            if !list_vis && !st.confirm_open {
+                if st.dimmed {
+                    dim_op = DimOp::Restore;
+                    st.dimmed = false;
+                }
+                st.focus = None;
+                st.hovered = false;
+                st.last_sel = None;
+                if !st.missing_logged && elapsed >= PAUSE_EXIT_MISSING_LOG_DELAY && crate::pausemenu::list_addr() == 0 {
+                    st.missing_logged = true;
+                    note_missing = true;
+                }
+                PauseExitPoll {
+                    block_all: false,
+                    confirm_open: false,
+                    mask_up: st.swallow_up,
+                    mask_down: st.swallow_down,
+                    swallow_confirm: st.swallow_confirm,
+                    swallow_cancel: st.swallow_cancel,
+                }
+            } else if elapsed < PAUSE_EXIT_SHOW_DELAY && !st.confirm_open {
+                if let Some(r) = mem_sel {
+                    st.last_sel = Some((r, now));
+                }
+                PauseExitPoll {
+                    block_all: false,
+                    confirm_open: false,
+                    mask_up: st.swallow_up,
+                    mask_down: st.swallow_down,
+                    swallow_confirm: st.swallow_confirm,
+                    swallow_cancel: st.swallow_cancel,
+                }
+            } else if st.confirm_open {
+                if style != overlay::PausePromptStyle::Keys && st.confirm_hover != overlay::PauseExitHit::None {
+                    st.confirm_hover = overlay::PauseExitHit::None;
+                }
+                if confirm_edge {
+                    st.confirm_open = false;
+                    st.confirm_hover = overlay::PauseExitHit::None;
+                    st.swallow_confirm = true;
+                    trigger_exit = true;
+                    PauseExitPoll {
+                        block_all: true,
+                        confirm_open: true,
+                        mask_up: true,
+                        mask_down: true,
+                        swallow_confirm: true,
+                        swallow_cancel: true,
+                    }
+                } else if cancel_edge || toggle_edge {
+                    st.confirm_open = false;
+                    st.confirm_hover = overlay::PauseExitHit::None;
+                    st.swallow_cancel = cancel_edge;
+                    if toggle_edge {
+                        st.focus = None;
+                        st.hovered = false;
+                        if st.dimmed {
+                            dim_op = DimOp::Restore;
+                            st.dimmed = false;
+                        }
+                    } else {
+                        show_row = Some(st.focus.is_some() || st.hovered);
+                    }
+                    PauseExitPoll {
+                        block_all: st.focus.is_some() && !toggle_edge,
+                        confirm_open: false,
+                        mask_up: st.swallow_up,
+                        mask_down: st.swallow_down,
+                        swallow_confirm: st.swallow_confirm,
+                        swallow_cancel: st.swallow_cancel,
+                    }
+                } else {
+                    show_row = Some(true);
+                    show_banner = Some(st.confirm_hover);
+                    PauseExitPoll {
+                        block_all: true,
+                        confirm_open: true,
+                        mask_up: true,
+                        mask_down: true,
+                        swallow_confirm: true,
+                        swallow_cancel: true,
+                    }
+                }
+            } else {
+                // If the game itself lit a native row (e.g. mouse hover moved back
+                // onto Map..Settings while we had dimmed a row), yield focus cleanly.
+                if st.dimmed && mem_sel.is_some() {
+                    st.focus = None;
+                    st.hovered = false;
+                    st.dimmed = false;
+                    dim_op = DimOp::ClearSaved;
+                }
+                if let Some(r) = mem_sel {
+                    st.last_sel = Some((r, now));
+                }
+                let sel = st
+                    .last_sel
+                    .filter(|(_, t)| st.dimmed || now.saturating_duration_since(*t) < PAUSE_EXIT_SEL_HOLD)
+                    .map(|(r, _)| r);
+
+                if !st.shown_logged {
+                    st.shown_logged = true;
+                    log_shown_ms = Some(elapsed.as_millis() as u64);
+                }
+
+                let mut block_all = false;
+                let mut mask_up = st.swallow_up;
+                let mut mask_down = st.swallow_down;
+
+                if let Some(from_row) = st.focus {
+                    let from_top = from_row == 0;
+                    if toggle_edge {
+                        st.focus = None;
+                        st.hovered = false;
+                        if st.dimmed {
+                            dim_op = DimOp::Restore;
+                            st.dimmed = false;
+                        }
+                    } else if cancel_edge {
+                        // Let Back/Esc close the game's pause menu as usual.
+                        st.focus = None;
+                        st.hovered = false;
+                        if st.dimmed {
+                            dim_op = DimOp::Restore;
+                            st.dimmed = false;
+                        }
+                    } else if confirm_edge {
+                        st.confirm_open = true;
+                        st.confirm_hover = overlay::PauseExitHit::None;
+                        st.swallow_confirm = true;
+                        block_all = true;
+                        log_opened_pad = true;
+                        show_banner = Some(overlay::PauseExitHit::None);
+                    } else if dir_edge == -1 {
+                        st.focus = None;
+                        if from_top {
+                            // Came from Map via Up: Up again wraps in-game to Settings.
+                            st.dimmed = false;
+                            dim_op = DimOp::ClearSaved;
+                            st.wrap_release_dir = -1;
+                        } else {
+                            // Came from Settings via Down: Up returns to Settings (already parked).
+                            if st.dimmed {
+                                dim_op = DimOp::Restore;
+                                st.dimmed = false;
+                            }
+                            st.swallow_up = true;
+                            mask_up = true;
+                        }
+                    } else if dir_edge == 1 {
+                        st.focus = None;
+                        if !from_top {
+                            // Came from Settings via Down: Down again wraps in-game to Map.
+                            st.dimmed = false;
+                            dim_op = DimOp::ClearSaved;
+                            st.wrap_release_dir = 1;
+                        } else {
+                            // Came from Map via Up: Down returns to Map (already parked).
+                            if st.dimmed {
+                                dim_op = DimOp::Restore;
+                                st.dimmed = false;
+                            }
+                            st.swallow_down = true;
+                            mask_down = true;
+                        }
+                    } else {
+                        block_all = true;
+                    }
+                } else {
+                    if sel == Some(0) && st.wrap_release_dir != -1 {
+                        mask_up = true;
+                    }
+                    if sel == Some(LAST_NATIVE_ROW) && st.wrap_release_dir != 1 {
+                        mask_down = true;
+                    }
+                    if sel == Some(LAST_NATIVE_ROW) && dir_edge == 1 && st.wrap_release_dir != 1 {
+                        st.focus = Some(LAST_NATIVE_ROW);
+                        st.swallow_down = true;
+                        block_all = true;
+                    } else if sel == Some(0) && dir_edge == -1 && st.wrap_release_dir != -1 {
+                        st.focus = Some(0);
+                        st.swallow_up = true;
+                        block_all = true;
+                    }
+                }
+
+                let lit = st.confirm_open || st.focus.is_some() || st.hovered;
+                if matches!(dim_op, DimOp::None) {
+                    if lit && !st.dimmed {
+                        if let Some(row) = st.focus.or(sel) {
+                            dim_op = DimOp::Deselect(row);
+                            st.dimmed = true;
+                        }
+                    } else if !lit && st.dimmed {
+                        dim_op = DimOp::Restore;
+                        st.dimmed = false;
+                    }
+                }
+
+                if !trigger_exit {
+                    show_row = Some(lit);
+                }
+
+                PauseExitPoll {
+                    block_all,
+                    confirm_open: st.confirm_open,
+                    mask_up,
+                    mask_down,
+                    swallow_confirm: st.swallow_confirm,
+                    swallow_cancel: st.swallow_cancel,
+                }
+            }
+        }
+    };
+
+    if sync_locale {
+        overlay::set_pause_exit_locale(&current_game_locale());
+    }
+    if note_missing {
+        crate::pausemenu::note_missing_list();
+    }
+    if let Some(ms) = log_shown_ms {
+        tracing::info!(ms, "pausemenu: Exit Game row shown");
+    }
+    if log_opened_pad {
+        tracing::info!("pausemenu: Exit Game confirmation opened from pause row");
+    }
+    match dim_op {
+        DimOp::None => {}
+        DimOp::Deselect(row) => {
+            if !crate::pausemenu::queue_deselect(row) {
+                let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+                st.dimmed = false;
+            }
+        }
+        DimOp::Restore => crate::pausemenu::queue_restore(),
+        DimOp::ClearSaved => crate::pausemenu::clear_saved(),
+    }
+    match show_row {
+        Some(lit) => overlay::show_pause_dock(lit),
+        None => {
+            PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
+            overlay::hide_pause_dock();
+        }
+    }
+    match show_banner {
+        Some(hover) => overlay::show_pause_exit_confirm(style, hover),
+        None => overlay::hide_pause_exit_confirm(),
+    }
+    if trigger_exit {
+        crate::modules::lifecycle::end_title("exit from pause menu", Box::new(|| {}));
+    }
+    out
 }
 
 pub fn set_pause_dock_hover(hovered: bool) {
-    let prev = PAUSE_DOCK_HOVERED.swap(hovered, Ordering::Relaxed);
-    if prev != hovered && overlay::pause_dock_visible() && !super::menu_open() {
-        overlay::show_pause_dock(hovered, false);
+    PAUSE_DOCK_HOVERED.store(hovered, Ordering::Relaxed);
+    let mut dim_op = DimOp::None;
+    let lit = {
+        let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+        if st.confirm_open || !overlay::pause_dock_visible() || super::menu_open() {
+            return;
+        }
+        if st.hovered == hovered && (hovered || st.focus.is_none()) {
+            return;
+        }
+        st.hovered = hovered;
+        if hovered {
+            if !st.dimmed
+                && let Some(row) = st.focus.or_else(|| st.last_sel.map(|(r, _)| r))
+            {
+                dim_op = DimOp::Deselect(row);
+                st.dimmed = true;
+            }
+        } else {
+            st.focus = None;
+            if st.dimmed {
+                dim_op = DimOp::Restore;
+                st.dimmed = false;
+            }
+        }
+        st.hovered || st.focus.is_some()
+    };
+    if hovered {
+        MENU_FROM_PAD.store(false, Ordering::Relaxed);
+        PAUSE_PROMPT_STYLE.store(overlay::PausePromptStyle::Keys as u8, Ordering::Release);
+    }
+    match dim_op {
+        DimOp::Deselect(row) => {
+            if !crate::pausemenu::queue_deselect(row) {
+                let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+                st.dimmed = false;
+            }
+        }
+        DimOp::Restore => crate::pausemenu::queue_restore(),
+        _ => {}
+    }
+    overlay::show_pause_dock(lit);
+}
+
+/// Opens the bottom `EXIT GAME?` confirmation banner from a mouse click on the `Exit Game` row.
+pub fn open_from_pause_dock() -> bool {
+    if super::menu_open() {
+        return false;
+    }
+    let mut dim_row = None;
+    {
+        let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+        if st.confirm_open {
+            return false;
+        }
+        st.confirm_open = true;
+        st.hovered = true;
+        st.confirm_hover = overlay::PauseExitHit::None;
+        st.prev_confirm = true;
+        st.prev_cancel = true;
+        st.prev_toggle = true;
+        if !st.dimmed {
+            dim_row = st.focus.or_else(|| st.last_sel.map(|(r, _)| r));
+            if dim_row.is_some() {
+                st.dimmed = true;
+            }
+        }
+    }
+    if let Some(row) = dim_row
+        && !crate::pausemenu::queue_deselect(row)
+    {
+        let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+        st.dimmed = false;
+    }
+    MENU_FROM_PAD.store(false, Ordering::Relaxed);
+    PAUSE_PROMPT_STYLE.store(overlay::PausePromptStyle::Keys as u8, Ordering::Release);
+    mnk::MENU_OPEN.store(true, Ordering::Relaxed);
+    overlay::show_pause_dock(true);
+    overlay::show_pause_exit_confirm(overlay::PausePromptStyle::Keys, overlay::PauseExitHit::None);
+    tracing::info!("pausemenu: Exit Game confirmation opened from row click");
+    true
+}
+
+pub fn set_pause_exit_confirm_hover(hit: overlay::PauseExitHit) {
+    let repaint = {
+        let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.confirm_open || st.confirm_hover == hit {
+            false
+        } else {
+            st.confirm_hover = hit;
+            true
+        }
+    };
+    if repaint {
+        MENU_FROM_PAD.store(false, Ordering::Relaxed);
+        PAUSE_PROMPT_STYLE.store(overlay::PausePromptStyle::Keys as u8, Ordering::Release);
+        overlay::show_pause_exit_confirm(overlay::PausePromptStyle::Keys, hit);
     }
 }
 
-pub fn open_from_pause_dock() -> bool {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else {
-        return false;
-    };
-    if s.menu.open {
-        return false;
+pub fn click_pause_exit_confirm(hit: overlay::PauseExitHit) {
+    match hit {
+        overlay::PauseExitHit::Exit => {
+            {
+                let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.confirm_open {
+                    return;
+                }
+                st.confirm_open = false;
+                st.confirm_hover = overlay::PauseExitHit::None;
+            }
+            overlay::hide_pause_exit_confirm();
+            crate::modules::lifecycle::end_title("exit from pause menu", Box::new(|| {}));
+        }
+        overlay::PauseExitHit::Cancel => {
+            let lit = {
+                let mut st = PAUSE_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.confirm_open {
+                    return;
+                }
+                st.confirm_open = false;
+                st.confirm_hover = overlay::PauseExitHit::None;
+                st.swallow_cancel = true;
+                st.focus.is_some() || st.hovered
+            };
+            overlay::hide_pause_exit_confirm();
+            overlay::show_pause_dock(lit);
+        }
+        overlay::PauseExitHit::None => {}
     }
-    PAUSE_DOCK_HOVERED.store(false, Ordering::Relaxed);
-    overlay::hide_pause_dock();
-    MENU_FROM_PAD.store(false, Ordering::Relaxed);
-    MENU_HOVER_INTERACTIVE.store(false, Ordering::Relaxed);
-    s.menu.look.pad = false;
-    s.menu.open = true;
-    super::set_menu_open(true);
-    mnk::MENU_OPEN.store(true, Ordering::Relaxed);
-    s.menu.swallow = None;
-    show(s);
-    static OPENED_HB: AtomicBool = AtomicBool::new(false);
-    if !OPENED_HB.swap(true, Ordering::Relaxed) {
-        tracing::info!("settings: Hurricane Settings opened from ESC pause-menu dock");
-    }
-    true
 }
 
 pub fn handle_pointer_move(x: i32, y: i32, cw: u32, ch: u32, left_down: bool) {

@@ -765,24 +765,96 @@ fn menu_input(
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let confirm_down = (pad.buttons & A != 0) || raw_vks.contains(&0x0D);
+    let cancel_down = (pad.buttons & B != 0) || back.held != 0 || raw_vks.contains(&0x1B) || raw_vks.contains(&0x08);
+    let toggle_down = chord || raw_vks.contains(&0x79);
+    let dir: i8 = if (pad.buttons & UP != 0)
+        || pad.left_y > 0.5
+        || raw_vks.contains(&0x26)
+        || raw_vks.contains(&b'W')
+    {
+        -1
+    } else if (pad.buttons & DOWN != 0)
+        || pad.left_y < -0.5
+        || raw_vks.contains(&0x28)
+        || raw_vks.contains(&b'S')
+    {
+        1
+    } else {
+        0
+    };
+    let prompt_style = match mnk::prompt_mode() {
+        mnk::PromptMode::Keys => larp_gpu::overlay::PausePromptStyle::Keys,
+        mnk::PromptMode::Xbox => larp_gpu::overlay::PausePromptStyle::Xbox,
+        mnk::PromptMode::PlayStation => larp_gpu::overlay::PausePromptStyle::PlayStation,
+        mnk::PromptMode::Auto => {
+            if !crate::settings::menu_from_pad() {
+                larp_gpu::overlay::PausePromptStyle::Keys
+            } else if playstation::present() {
+                larp_gpu::overlay::PausePromptStyle::PlayStation
+            } else {
+                larp_gpu::overlay::PausePromptStyle::Xbox
+            }
+        }
+    };
+    let pause_open = crate::vehicle::is_pause_menu_active();
+    let map_open = crate::mouselook::ui_mode() == menumouse::UiMode::Map;
+    let pause_hud = crate::vehicle::is_pause_hud_visible() && !map_open;
+    let exit_poll = crate::settings::poll_pause_exit(
+        pause_hud,
+        crate::settings::is_open(),
+        dir,
+        confirm_down,
+        cancel_down,
+        toggle_down,
+        prompt_style,
+    );
+    if exit_poll.confirm_open {
+        mnk::MENU_OPEN.store(true, Ordering::Release);
+        truekeys::sync_menu_state(true, pause_open, pad.pressed(), !raw_vks.is_empty());
+        mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
+        larp_gpu::framewarp::set_menu_locked(true);
+        return (None, Vec::new());
+    }
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
     if chord && closing & crate::settings::TOGGLE != 0 {
         pad.buttons &= !(VIEW | MENU);
     }
-    let pause_open = crate::vehicle::is_pause_menu_active();
+    if exit_poll.mask_up {
+        pad.buttons &= !UP;
+        if pad.left_y > 0.0 {
+            pad.left_y = 0.0;
+        }
+        keys.retain(|k| k.virtual_key != 0x26 && k.virtual_key != b'W');
+    }
+    if exit_poll.mask_down {
+        pad.buttons &= !DOWN;
+        if pad.left_y < 0.0 {
+            pad.left_y = 0.0;
+        }
+        keys.retain(|k| k.virtual_key != 0x28 && k.virtual_key != b'S');
+    }
+    if exit_poll.swallow_cancel {
+        pad.buttons &= !B;
+        keys.retain(|k| k.virtual_key != 0x1B && k.virtual_key != 0x08);
+    }
+    if exit_poll.swallow_confirm {
+        pad.buttons &= !A;
+        keys.retain(|k| k.virtual_key != 0x0D);
+    }
+    if taken {
+        larp_gpu::overlay::hide_pause_dock();
+        larp_gpu::overlay::hide_pause_exit_confirm();
+    }
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
-    mnk::MENU_OPEN.store(taken, Ordering::Release);
-    crate::settings::sync_pause_dock(false, false);
-    larp_gpu::frame::set_ui_state(
-        pause_open,
-        crate::mouselook::ui_mode() == menumouse::UiMode::Map,
-    );
-    truekeys::sync_menu_state(taken, pause_open, pad.pressed(), !raw_vks.is_empty());
+    mnk::MENU_OPEN.store(taken || exit_poll.confirm_open, Ordering::Release);
+    larp_gpu::frame::set_ui_state(pause_open, map_open);
+    truekeys::sync_menu_state(taken || exit_poll.confirm_open, pause_open, pad.pressed(), !raw_vks.is_empty());
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
-    if taken {
+    if taken || exit_poll.block_all {
         (None, Vec::new())
     } else {
         ((!holding).then_some(pad), keys)
@@ -2866,6 +2938,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+    crate::pausemenu::on_game_pad_read();
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.

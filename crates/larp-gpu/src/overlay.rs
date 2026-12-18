@@ -106,9 +106,17 @@ enum Place {
     /// while that one shows (the startup progress bar is never covered).
     Alert = 3,
     PauseDock = 4,
+    PauseConfirm = 5,
 }
 
-const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Alert, Place::PauseDock];
+const PLACES: [Place; 6] = [
+    Place::Middle,
+    Place::Corner,
+    Place::Top,
+    Place::Alert,
+    Place::PauseDock,
+    Place::PauseConfirm,
+];
 
 /// Paints a picture for an output `width` x `height`: its size and its
 /// pixels (straight RGBA in display values, rows top to bottom), or none if it
@@ -129,7 +137,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Content)>>,
 }
 
-static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
+static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -138,7 +146,11 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 static MIDDLE_HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
 static CORNER_FORCE_TOP_RIGHT: AtomicBool = AtomicBool::new(false);
-static PAUSE_DOCK_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PAUSE_DOCK_STATE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static PAUSE_EXIT_CONFIRM_STATE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static PAUSE_EXIT_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub use painted::pause_dock::{ConfirmHit as PauseExitHit, PromptStyle as PausePromptStyle};
 
 /// Geometry of the most recently presented `Place::Middle` painted panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,18 +254,23 @@ pub(crate) fn show_pipeline_progress(title: String, made: u64, of: u64, stats: P
     show_painted_at_top(painted::progress::painter(title, made, of, stats));
 }
 
-/// Shows or updates the ESC pause-menu `HURRICANE SETTINGS` dock button.
-#[allow(dead_code)]
-pub fn show_pause_dock(hovered: bool, pad: bool) {
-    let want = 1u8 | (u8::from(hovered) << 1) | (u8::from(pad) << 2);
+/// Sets the locale used by the native pause-menu `Exit Game` row and confirmation banner.
+pub fn set_pause_exit_locale(locale: &str) {
+    let idx = painted::pause_dock::locale_index(locale);
+    let _ = PAUSE_EXIT_LOCALE.swap(idx, Ordering::AcqRel);
+}
+
+/// Shows or updates the native pause-menu `Exit Game` row.
+pub fn show_pause_dock(selected: bool) {
+    let locale = PAUSE_EXIT_LOCALE.load(Ordering::Acquire);
+    let want = 1u16 | (u16::from(selected) << 1) | (u16::from(locale) << 8);
     if PAUSE_DOCK_STATE.swap(want, Ordering::AcqRel) == want {
         return;
     }
-    put_content(Place::PauseDock, Content::Painted(painted::pause_dock::painter(hovered, pad)));
+    put_content(Place::PauseDock, Content::Painted(painted::pause_dock::painter(selected, locale)));
 }
 
-/// Hides the ESC pause-menu dock button.
-#[allow(dead_code)]
+/// Hides the pause-menu `Exit Game` row.
 pub fn hide_pause_dock() {
     if PAUSE_DOCK_STATE.swap(0, Ordering::AcqRel) == 0 {
         return;
@@ -261,14 +278,42 @@ pub fn hide_pause_dock() {
     take_away(Place::PauseDock);
 }
 
-#[allow(dead_code)]
 pub fn pause_dock_visible() -> bool {
     PAUSE_DOCK_STATE.load(Ordering::Acquire) != 0
 }
 
-#[allow(dead_code)]
 pub fn pause_dock_contains(x: i32, y: i32, width: u32, height: u32) -> bool {
     painted::pause_dock::contains(x, y, width, height)
+}
+
+/// Shows or updates the full-width bottom `EXIT GAME?` confirmation banner (`Place::PauseConfirm`).
+pub fn show_pause_exit_confirm(style: PausePromptStyle, hover: PauseExitHit) {
+    let locale = PAUSE_EXIT_LOCALE.load(Ordering::Acquire);
+    let want = 1u16 | (u16::from(style as u8 & 0x3) << 1) | (u16::from(hover as u8 & 0x3) << 3) | (u16::from(locale) << 8);
+    if PAUSE_EXIT_CONFIRM_STATE.swap(want, Ordering::AcqRel) == want {
+        return;
+    }
+    put_content(
+        Place::PauseConfirm,
+        Content::Painted(painted::pause_dock::confirm_painter(style, hover, locale)),
+    );
+}
+
+/// Hides the bottom `EXIT GAME?` confirmation banner.
+pub fn hide_pause_exit_confirm() {
+    if PAUSE_EXIT_CONFIRM_STATE.swap(0, Ordering::AcqRel) == 0 {
+        return;
+    }
+    take_away(Place::PauseConfirm);
+}
+
+pub fn pause_exit_confirm_visible() -> bool {
+    PAUSE_EXIT_CONFIRM_STATE.load(Ordering::Acquire) != 0
+}
+
+pub fn pause_exit_confirm_hit(x: i32, y: i32, width: u32, height: u32, style: PausePromptStyle) -> PauseExitHit {
+    let locale = PAUSE_EXIT_LOCALE.load(Ordering::Acquire);
+    painted::pause_dock::confirm_hit(x, y, width, height, style, locale)
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -1300,8 +1345,8 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
-    static PAINTED_DRAWN: [Mutex<Option<PaintedDrawn>>; 5] = [const { Mutex::new(None) }; 5];
+    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
+    static PAINTED_DRAWN: [Mutex<Option<PaintedDrawn>>; 6] = [const { Mutex::new(None) }; 6];
 
     struct PaintedDrawn {
         output: Output,
@@ -1613,6 +1658,10 @@ mod copy {
                 .map_or((0, height.saturating_sub(fh)), |(rx, ry, _, _)| {
                     (rx.min(width.saturating_sub(fw)), ry.min(height.saturating_sub(fh)))
                 }),
+            Place::PauseConfirm => super::painted::pause_dock::confirm_rect(width, height)
+                .map_or((0, height.saturating_sub(fh)), |(rx, ry, _, _)| {
+                    (rx.min(width.saturating_sub(fw)), ry.min(height.saturating_sub(fh)))
+                }),
         }
     }
 
@@ -1739,7 +1788,7 @@ mod copy {
             let visible = match place {
                 Place::Middle => menu,
                 Place::Alert => room.reserve_alert,
-                Place::Top | Place::PauseDock => !menu && shown(place),
+                Place::Top | Place::PauseDock | Place::PauseConfirm => !menu && shown(place),
                 Place::Corner => shown(place),
             };
             if !visible {
@@ -1752,7 +1801,7 @@ mod copy {
             match place {
                 Place::Corner if x < width / 2 => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
-                Place::Corner | Place::Middle | Place::Alert | Place::PauseDock => {}
+                Place::Corner | Place::Middle | Place::Alert | Place::PauseDock | Place::PauseConfirm => {}
             }
             items.push(item);
         }
@@ -1790,7 +1839,7 @@ mod copy {
         let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let mut buffers = Vec::new();
         for place in PLACES {
-            if menu_open && matches!(place, Place::Top | Place::PauseDock) {
+            if menu_open && matches!(place, Place::Top | Place::PauseDock | Place::PauseConfirm) {
                 continue;
             }
             if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
@@ -1868,7 +1917,7 @@ mod copy {
                 (s > 0).then(|| Look::menu(s))
             }
             Place::Corner | Place::Top => corner_look(&d.source, output),
-            Place::PauseDock => None,
+            Place::PauseDock | Place::PauseConfirm => None,
             Place::Alert => {
                 let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
                 fit_alert(&d.source, output, room, dpi, client_height)
@@ -1902,6 +1951,8 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, inset),
             Place::PauseDock => super::painted::pause_dock::rect(width, height)
                 .map_or((inset, height.saturating_sub(f.Height + inset)), |(rx, ry, _, _)| (rx, ry)),
+            Place::PauseConfirm => super::painted::pause_dock::confirm_rect(width, height)
+                .map_or((0, height.saturating_sub(f.Height)), |(rx, ry, _, _)| (rx, ry)),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
         Some((
@@ -1938,13 +1989,14 @@ mod copy {
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner, alert, dock] = PLACES.map(output);
+                let [menu, corner, banner, alert, dock, confirm] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);
                 assert_eq!(banner, original[2]);
                 assert_eq!(alert, original[3]);
                 assert_eq!(dock, original[4]);
+                assert_eq!(confirm, original[5]);
             }
         }
 

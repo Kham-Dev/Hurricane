@@ -1,17 +1,17 @@
 <div align="center">
 
 <a href="https://github.com/Kham-Dev/Hurricane/releases/latest">
-  <img src="docs/hurricane-banner.png" alt="Hurricane | Vice v95 — Stability-first PC compatibility build &amp; native Rust launcher by Khameli0n" width="100%" />
+  <img src="docs/hurricane-banner.png" alt="Hurricane | Vice v96 — Stability-first PC compatibility build &amp; native Rust launcher by Khameli0n" width="100%" />
 </a>
 
 <br />
 
-[![Download Hurricane-v95](https://img.shields.io/badge/%E2%96%B6%20DOWNLOAD-HURRICANE--V95-EC4B99?style=for-the-badge)](https://github.com/Kham-Dev/Hurricane/releases/latest)
+[![Download Hurricane-v96](https://img.shields.io/badge/%E2%96%B6%20DOWNLOAD-HURRICANE--V96-EC4B99?style=for-the-badge)](https://github.com/Kham-Dev/Hurricane/releases/latest)
 [![Fluxer Support](https://img.shields.io/badge/FLUXER-SUPPORT-201530?style=for-the-badge)](https://fluxer.gg/q9FQZZRX)
 [![Americas Launcher](https://img.shields.io/badge/AMERICAS_LAUNCHER-READY-F5B041?style=for-the-badge)](https://github.com/isaac-btw/AmericasLauncher/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/LICENSE-GPL--3.0--OR--LATER-170F23?style=for-the-badge)](LICENSE)
 
-[Quick Start](#quick-start) · [Screenshots](#screenshots) · [Highlights](#highlights) · [GPU Support](#gpu--upscaler-support) · [What's New](#whats-new-in-hurricane-v95) · [Hotkeys](#in-game-hotkeys) · [Buy Official](#support-the-official-release) · [Policy](POLICY.md) · [History](#full-release-history) · [Build](#building-from-source) · [Credits](#credits--license)
+[Quick Start](#quick-start) · [Screenshots](#screenshots) · [Highlights](#highlights) · [GPU Support](#gpu--upscaler-support) · [What's New](#whats-new-in-hurricane-v96) · [Hotkeys](#in-game-hotkeys) · [Buy Official](#support-the-official-release) · [Policy](POLICY.md) · [History](#full-release-history) · [Build](#building-from-source) · [Credits](#credits--license)
 
 </div>
 
@@ -30,7 +30,7 @@
   <tr>
     <td valign="top">
       <ol>
-        <li>Download <code>Hurricane-v95-portable-x86_64-v3.zip</code> from <a href="https://github.com/Kham-Dev/Hurricane/releases/latest"><strong>Releases</strong></a> and extract it to its own folder (e.g. <code>C:\Games\Hurricane\</code>).</li>
+        <li>Download <code>Hurricane-v96-portable-x86_64-v3.zip</code> from <a href="https://github.com/Kham-Dev/Hurricane/releases/latest"><strong>Releases</strong></a> and extract it to its own folder (e.g. <code>C:\Games\Hurricane\</code>).</li>
         <li>Open <code>Hurricane.exe</code> (or launch via <a href="https://github.com/isaac-btw/AmericasLauncher/releases"><strong>Americas Launcher</strong></a>).</li>
         <li>Pick <strong>Series S</strong>, <strong>Series X</strong>, or <strong>Custom</strong>, select your game folder, and click <strong>PLAY</strong>.</li>
       </ol>
@@ -38,7 +38,7 @@
     <td valign="top">
       <ul>
         <li><strong>1-Click:</strong> Open <code>Hurricane.exe</code> → <strong>Updates &amp; Saves</strong> → <strong>Update Now</strong>.</li>
-        <li><strong>Drag &amp; Drop:</strong> Drop <code>Hurricane-v95-update-x86_64-v3.zip</code> onto <code>Hurricane.exe</code>.</li>
+        <li><strong>Drag &amp; Drop:</strong> Drop <code>Hurricane-v96-update-x86_64-v3.zip</code> onto <code>Hurricane.exe</code>.</li>
         <li><strong>Manual / v93 crash fix:</strong> Extract the update ZIP and double-click <code>Update-Hurricane.bat</code>.</li>
       </ul>
       <sub>Preserves <code>saves\</code>, <code>data\</code>, <code>cache\</code>, <code>mods\</code>, <code>backups\</code>, <code>hurricane.ini</code>, <code>controls.ini</code>, and <code>bin\truekeys\truekeys.ini</code>.</sub>
@@ -113,12 +113,12 @@
 
 ---
 
-## What's New in Hurricane-v95
+## What's New in Hurricane-v96
 
-- **AMD FSR Frame-Generation Mouse-Turn Fix (`fgspeed.rs`, `dlssfg.rs`):** Subtracts third-person camera orbit rotation (`position = pivot + r * camera_back`, clamped to `7.0 m`) before checking the `10 m/s` (`~36 km/h`) driving-speed pause, adds a 6-frame enter hold against single-frame wall-bounce/camera-pop spikes, and holds the pause state through fast mouse spins while already driving fast. Turning or whipping the mouse on foot, parked, or in a vehicle no longer drops FSR Frame Gen off and back on, while sustained fast driving still pauses cleanly to prevent car-shadow ghosting.
-- **RTSS + FSR Proxy Diagnostic Warning (`host.rs`):** Upgrades the `RTSSHooks64.dll` log line to `WARN` when sharing DXGI `Present` with AMD's FSR Frame Gen swapchain proxy (with a hint to set `larp-hurricane.exe` Detection Level to `None` in RTSS if pacing stutter occurs).
-- **Launcher Diagnostic Env Allowlist (`config.rs`):** Allows `LARP_FG_PAUSE_SPEED` (e.g. `0` to keep FSR FG active even at highway driving speeds) and `LARP_DSTORAGE_WORKERS` through `Hurricane.exe` without stripping them.
-- **Fresh `0`-Mismatch PGO Build (`x86-64-v3`):** Rebuilt on `Hurricane-v95` final code (`47,385` functions, `401,244` blocks, `~5.95T` counts, **`0` hash mismatches**), zero shader-cache rebuild.
+- **Native Pause-Menu `Exit Game` (`pausemenu.rs`, `pause_dock.rs`, `overlay.rs`):** Adds a native-styled **Exit Game** row directly beneath `Settings` in the pause sidebar (transparent when unselected, matching slanted white-to-grey highlight bar when focused, localized across 14 languages) plus the full-width bottom `EXIT GAME?` confirmation banner with Xbox `A`/`B`, PlayStation `✕`/`○`, and `Enter`/`Esc` prompts. Tracks the 6-row pause list widget directly while `HUD_PAUSE_MENU` is active (hides automatically inside submenus, zero work during gameplay/phone UI), dims/restores the game's highlighted row via its own style refresh (`0x669ef0`) on the pad thread, and supports D-pad, left stick, `W`/`S`, arrow keys (with wrap), and mouse hover/click. Rendered natively through Hurricane's D3D12 overlay (no extra transparent `HWND`), drains saves on exit, and can be disabled with `LARP_PAUSE_EXIT=0`. Adapted from **[HexAbyss/vice-patch](https://github.com/HexAbyss/vice-patch)** (`MIT`, Copyright (c) 2026 Fernando F.).
+- **Streaming / Recording Mode & Launcher Env Fixes (`config.rs`, `render.rs`):** Restores **Streaming / Recording Mode** and **FPS Counter (F9)** in the `Play` tab Quick Controls (3×2 grid) and vendor-neutrally at the top of `Advanced`. Switches `LARP_THIN_PRIORITY` to `normal-unthrottled` (disables Windows 11 EcoQoS throttling on deferred-list workers), fixes `LARP_OPT_RECORD_PRIORITY` → `LARP_RECORD_PRIORITY`, and removes the dead `LARP_REFLEX_SLEEP` env export while keeping existing `hurricane.ini` files compatible.
+- **Unchanged `v95` Rendering Engine & Zero Shader-Cache Rebuild:** Keeps the proven `Hurricane-v95` GPU/shader/upscaler pipeline untouched (no new global barriers or upscaler history resets) for identical frame pacing and visual quality.
+- **Fresh `0`-Mismatch PGO Build (`x86-64-v3`):** Rebuilt on `Hurricane-v96` final code (`47,341` functions, `402,224` blocks, `~13.77T` counts, **`0` hash mismatches**), zero shader-cache rebuild.
 
 ---
 
@@ -162,7 +162,10 @@ Full charter: **[POLICY.md](POLICY.md)** · Direct rightsholder contact: `khamci
 ## Full Release History
 
 <details>
-<summary><strong>Expand full release history &amp; core engine architecture (v1 → v94)</strong></summary>
+<summary><strong>Expand full release history &amp; core engine architecture (v1 → v95)</strong></summary>
+
+- **AMD FSR FG Mouse-Turn Fix, RTSS Warning & Env Allowlist (`v95`):**
+  - Subtracts third-person camera orbit rotation before checking the `10 m/s` driving-speed pause with a 6-frame enter hold (`fgspeed.rs`, `dlssfg.rs`), upgrades `RTSSHooks64.dll` + FSR proxy overlap to `WARN` (`host.rs`), allows `LARP_FG_PAUSE_SPEED` and `LARP_DSTORAGE_WORKERS` through the launcher (`config.rs`), and ships a fresh `0`-mismatch PGO build (`47,385` functions, `~5.95T` counts).
 
 - **Vice UI Redesign, Controller Stuck-Key Fix, Series S Ultrawide FG HUD Fix & 8 MiB Launcher Stack (`v94`):**
   - Redesigned `Hurricane | Vice` launcher and matching `F10` menu (`PLAY` button, `Series S` / `Series X` / `Custom` strip, **Khameli0n** Credits & Community page), drag-and-drop local mod manager, TrueKeys v0.5.2 seamless controller switching (`80 ms` cooldown, `40`-count symmetric filter, stuck-key filter `>= 800 ms`), Series S ultrawide matched-aspect UI plane (`LARP_UW_MAP=plane`), `8 MiB` launcher stack reserve + `file_fingerprint` heap buffer + depth-capped save scans (`0xc00000fd` fix), strict Hurricane-only engine task-kill on close/update, smooth TV playback, `>60 FPS` indoor animation speed fix, hidden-by-default `F9`, all 11 `locales/*.json` updated, and fresh `0`-mismatch PGO (`47,366` functions, `~31.8T` counts).
@@ -336,7 +339,7 @@ cargo +stable test -p larp-gpu --lib
 cargo +stable test -p larp-hle --lib
 
 # 2. Build the native Hurricane launcher (embeds Hurricane icon + VERSIONINFO)
-$env:LARP_BUILD = "Hurricane-v95"
+$env:LARP_BUILD = "Hurricane-v96"
 $env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"
 cargo +stable build --release -p hurricane-launcher --target-dir target-launcher
 
@@ -353,17 +356,17 @@ Because the runtime exits via `TerminateProcess`, Stage-1 instrumented builds **
 
 ```powershell
 # Stage 1: Instrumented capture build (pass pgo-flush; keep separate target-dir)
-$env:LARP_BUILD = "Hurricane-v95"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-generate=C:\pgo-v95"
-cargo +stable build --release -p larp --features pgo-flush --target-dir C:\pgo-v95\target
+$env:LARP_BUILD = "Hurricane-v96"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-generate=C:\pgo-v96"
+cargo +stable build --release -p larp --features pgo-flush --target-dir C:\pgo-v96\target
 
 # Stage 2: Capture 2-3 min of gameplay, exit cleanly, then merge with stable's llvm-profdata:
-& "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe" merge -o C:\pgo-v95\merged.profdata <path-to-larp-game-*.profraw>
+& "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe" merge -o C:\pgo-v96\merged.profdata <path-to-larp-game-*.profraw>
 
 # Stage 3: Final PGO-optimized release (WITHOUT pgo-flush, same +stable toolchain)
-$env:LARP_BUILD = "Hurricane-v95"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-use=C:\pgo-v95\merged.profdata -C llvm-args=-pgo-warn-missing-function=false"
-cargo +stable build --release -p larp --target-dir C:\pgo-v95\target-use
+$env:LARP_BUILD = "Hurricane-v96"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-use=C:\pgo-v96\merged.profdata -C llvm-args=-pgo-warn-missing-function=false"
+cargo +stable build --release -p larp --target-dir C:\pgo-v96\target-use
 ```
 
 </details>
@@ -391,13 +394,14 @@ This project stands completely on the shoulders of the open-source emulation and
 - **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — the original `larp` runtime that started it all.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by **Marvisak** and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** (`TrustNo1` & contributors, `GPL-3.0-or-later`) — DualSense HID, prompts, `nv-profile`, HDR10, exposure, AMD fixes, phone audio, direct 1:1 mouse camera, and world-map mouse hooks.
+- **[vice-patch (`HexAbyss/vice-patch`)](https://github.com/HexAbyss/vice-patch)** by **Fernando F.** (`MIT`, Copyright (c) 2026 Fernando F.) — pause-menu `Exit Game` layout, confirmation banner design, 14-locale strings, and pause-list widget highlight/hook RVAs.
 - **FiveNine (`truekeys`)** — zero-touch native PC controls runtime (`v0.5.2`) & 104-keycap prompt icon integration.
 - **[XCL](https://github.com/ivall/xcl)** by **ivall** and contributors (`GPL-2.0-only`) as behavioral reference.
 
 ### Community Contributors, Fork Authors & Testers
 Deep appreciation to everyone across the scene whose PRs, captures, launchers, forks, and late-night debugging pushed this layer forward:
 - **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, `@SousaTrashBin`, `@s3lverd`, `@startRED`, `@byburak3525`, and **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA, Strix Halo UMA, Community Forks & Linux/SteamOS:** `@Naessah` (Strix Halo / UMA D3D12 detection & preload scaling feedback + TrueKeys controller mouse-lock report), `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), **`@skuza-oss` (`VODKA`)**, **`@VGLALALA` (`vodka-rdna`)**, **`@fixafail` (`Legend`)**, **`@funkyraptorzz` (`funk-larp`)**, `@hasmangreg`, `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`), `@cadae`, `@r32601366`.
+- **AMD RDNA, Strix Halo UMA, Community Forks & Linux/SteamOS:** `@Naessah` (Strix Halo / UMA D3D12 detection & preload scaling feedback + TrueKeys controller mouse-lock report), `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), **`@skuza-oss` (`VODKA`)**, **`@VGLALALA` (`vodka-rdna`)**, **`@ka1qux` (`clancy-larp`)**, **`@fixafail` (`Legend`)**, **`@funkyraptorzz` (`funk-larp`)**, `@hasmangreg`, `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`), `@cadae`, `@r32601366`.
 - **Controls, Launchers, Input, Ultrawide, UI & Localisation:** `@isaac-btw` ([Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)), `@Stygia`, `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **Community Moderators & Hardware Testers:** **Xinsys**, **NotPecunia**, and our dedicated AMD & NVIDIA playtesters whose real-world `play.log` captures helped squash audio glitches, VRAM edge cases, and AMD/NVIDIA parity issues.
 - **Community Support:** **[Fluxer (`fluxer.gg/q9FQZZRX`)](https://fluxer.gg/q9FQZZRX)** — please attach a clean `play.log` with mods disabled when reporting issues.

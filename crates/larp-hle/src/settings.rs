@@ -44,10 +44,11 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 pub(crate) use menu::first_binding_row;
 pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
-    from_pad, handle_pointer_button, handle_pointer_move, handle_pointer_release, handle_pointer_wheel,
-    input, input_with_keys, is_open, is_rebind_cancel_hit, menu_from_pad, menu_hover_interactive,
-    open_from_pause_dock, set_pause_dock_hover, sync_pause_dock,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, PauseExitPoll, RESET, RESET_ALL, RIGHT, TOGGLE,
+    UP, click_pause_exit_confirm, from_pad, handle_pointer_button, handle_pointer_move, handle_pointer_release,
+    handle_pointer_wheel, input, input_with_keys, is_open, is_rebind_cancel_hit, menu_from_pad,
+    menu_hover_interactive, open_from_pause_dock, pause_exit_prompt_style, poll_pause_exit, set_pause_dock_hover,
+    set_pause_exit_confirm_hover, sync_pause_dock,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the

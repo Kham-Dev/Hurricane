@@ -798,6 +798,22 @@ pub fn rows_for_tab_all(
                 .unwrap_or_else(|| "None archived yet".into());
             let mut rows = vec![
                 UiRow {
+                    id: RowId::CaptureMode,
+                    label: "Streaming / Recording Mode".into(),
+                    desc_title: "DISCORD & OBS CAPTURE MODE".into(),
+                    desc_body: if is_nvidia {
+                        "Uses composed borderless (LARP_BORDERLESS_COMPOSED=1) and unthrottled normal-priority workers so Discord screen share, Clips, and OBS stay smooth with DLSS Frame Gen. Turn OFF for lowest latency (Independent Flip) when not streaming.".into()
+                    } else {
+                        "Uses composed borderless (LARP_BORDERLESS_COMPOSED=1) and unthrottled normal-priority workers so Discord screen share, Clips, and OBS stay smooth with FSR Frame Gen. Turn OFF for lowest latency (Independent Flip) when not streaming.".into()
+                    },
+                    impact: Some(if cfg.capture_mode {
+                        ("ON · SMOOTH DISCORD / OBS (+1–2F DWM LAG)".into(), ImpactLevel::Cool)
+                    } else {
+                        ("OFF · LOWEST LATENCY (INDEPENDENT FLIP)".into(), ImpactLevel::Neutral)
+                    }),
+                    kind: RowKind::Toggle(cfg.capture_mode),
+                },
+                UiRow {
                     id: RowId::HardwareProfile,
                     label: "PC Performance Tier".into(),
                     desc_title: "AUTO PC PERFORMANCE TIER".into(),
@@ -820,21 +836,6 @@ pub fn rows_for_tab_all(
                 },
             ];
             if is_nvidia {
-                rows.push(UiRow {
-                    id: RowId::ReflexSleep,
-                    label: "Low-Latency Pacing Boost".into(),
-                    desc_title: "NVIDIA FRAME FEEDING (REFLEX SLEEP)".into(),
-                    desc_body: "Fast (Recommended, LARP_REFLEX_SLEEP=0) skips redundant pre-tick CPU wait for +4–6 base FPS while keeping Reflex + DLSS-G active.".into(),
-                    impact: Some(if cfg.reflex_sleep_off {
-                        ("+4–6 BASE FPS · RECOMMENDED".into(), ImpactLevel::Warm)
-                    } else {
-                        ("STANDARD PACING · SLIGHTLY COOLER".into(), ImpactLevel::Cool)
-                    }),
-                    kind: RowKind::Picker {
-                        value: if cfg.reflex_sleep_off { "Fast (Recommended)".into() } else { "Standard (Cooler)".into() },
-                        count: 2,
-                    },
-                });
                 rows.push(UiRow {
                     id: RowId::MfgUnlocker,
                     label: "Multi-Frame Gen (3X–6X)".into(),
@@ -5062,16 +5063,16 @@ impl Canvas {
 
         cy = self.paint_graphics_mode_strip(x0, cy, x1, cfg, ui, k, blocked, hits) + s(20.0);
 
-        // 3. Section 2: QUICK CONTROLS (clean 2×2 card grid)
+        // 3. Section 2: QUICK CONTROLS (clean 3×2 card grid)
         if cy + s(80.0) > y1 {
             return;
         }
         self.text(x0, cy + s(6.0), "QUICK CONTROLS", micro_font, LILAC);
-        cy += s(20.0);
+        cy += s(18.0);
 
-        let gap = s(10.0);
+        let gap = s(8.0);
         let cw = (x1 - x0 - gap) * 0.5;
-        let ch = ((y1 - cy - gap) * 0.5).clamp(s(54.0), s(68.0));
+        let ch = ((y1 - cy - gap * 2.0) / 3.0).clamp(s(44.0), s(58.0));
         let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
 
         let fg_val = if cfg.frame_generation == "off" {
@@ -5092,8 +5093,13 @@ impl Canvas {
             format!("{} FPS", cfg.frame_rate)
         };
         let tk_ok = ui.setup_report.truekeys_bundled_ok || ui.setup_report.truekeys_external_ok;
+        let perf_val = match cfg.perf_overlay.as_str() {
+            "mini" => "MINI HUD",
+            "1" => "FULL CARD",
+            _ => "OFF",
+        };
 
-        let cards: [(&str, &str, String, bool, bool, Action); 4] = [
+        let cards: [(&str, &str, String, bool, bool, Action); 6] = [
             (
                 "Frame Generation",
                 fg_sub,
@@ -5125,6 +5131,22 @@ impl Canvas {
                 true,
                 false,
                 Action::SelectTab(Tab::Mods),
+            ),
+            (
+                "Streaming / Recording",
+                if cfg.capture_mode { "Composed capture · Discord & OBS safe" } else { "Off · lowest latency (Independent Flip)" },
+                if cfg.capture_mode { "ON".to_owned() } else { "OFF".to_owned() },
+                cfg.capture_mode,
+                false,
+                Action::CycleSetting(RowId::CaptureMode, 1),
+            ),
+            (
+                "FPS Counter (F9)",
+                "Press F9 anytime in-game to toggle",
+                perf_val.to_owned(),
+                cfg.perf_overlay != "0",
+                false,
+                Action::CycleSetting(RowId::PerfOverlay, 1),
             ),
         ];
 
@@ -7216,9 +7238,10 @@ mod tests {
         assert_eq!(rows_for_tab(Tab::Builds, &cfg, &hw).len(), 7);
 
         let nv_adv = rows_for_tab(Tab::Advanced, &cfg, &hw);
+        assert!(nv_adv.iter().any(|r| r.id == RowId::CaptureMode));
         assert!(nv_adv.iter().any(|r| r.id == RowId::MfgUnlocker));
         assert!(nv_adv.iter().any(|r| r.id == RowId::RayReconstruction));
-        assert!(nv_adv.iter().any(|r| r.id == RowId::ReflexSleep));
+        assert!(!nv_adv.iter().any(|r| r.id == RowId::ReflexSleep));
         assert!(!nv_adv.iter().any(|r| r.id == RowId::AntiLag2));
 
         let amd_hw = HardwareInfo {

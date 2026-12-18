@@ -29,6 +29,7 @@ const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
+const UI_MODAL_MGR: usize = 0x09e2_4df8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
@@ -543,6 +544,28 @@ pub fn is_pause_menu_active() -> bool {
         }
     }
     active
+}
+
+/// Whether the native ESC/Start pause HUD component itself is visible (excludes
+/// frontend/title screens, cutscenes without `HUD_PAUSE_MENU`, shops, and active
+/// native confirmation modals). Read-only on validated 1.0.2.1 globals.
+pub fn is_pause_hud_visible() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `.data` globals of the validated 1.0.2.1 image.
+    unsafe {
+        let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if local_player == 0
+            || !hud_comp_visible(base, HUD_PAUSE_MENU)
+            || hud_comp_visible(base, HUD_SHOP_MENU)
+        {
+            return false;
+        }
+        let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+        !(ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0)
+    }
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {

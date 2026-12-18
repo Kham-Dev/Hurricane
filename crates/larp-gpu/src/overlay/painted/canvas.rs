@@ -49,7 +49,7 @@ impl Canvas {
     }
 
     /// `color` at `alpha` over what is there, at one pixel.
-    fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
+    pub(crate) fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0 {
             return;
         }

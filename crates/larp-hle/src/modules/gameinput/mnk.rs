@@ -2966,6 +2966,44 @@ pub(super) fn handle_f10_pointer_message(
     wparam: usize,
     lparam: isize,
 ) -> Option<isize> {
+    if larp_gpu::overlay::pause_exit_confirm_visible() {
+        match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                f10_show_cursor(!crate::settings::menu_from_pad());
+                return Some(1);
+            }
+            wm::WM_MOUSEACTIVATE => return Some(wm::MA_ACTIVATE as isize),
+            wm::WM_MOUSEMOVE => {
+                if crate::mouselook::captured() {
+                    crate::mouselook::set_captured(hwnd, false);
+                }
+                if let Some((px, py, cw, ch)) = f10_client_pointer_coords(hwnd, lparam, false) {
+                    let style = crate::settings::pause_exit_prompt_style();
+                    crate::settings::set_pause_exit_confirm_hover(
+                        larp_gpu::overlay::pause_exit_confirm_hit(px, py, cw, ch, style),
+                    );
+                }
+                f10_show_cursor(true);
+                return Some(0);
+            }
+            wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
+                if let Some((px, py, cw, ch)) = f10_client_pointer_coords(hwnd, lparam, false) {
+                    let style = crate::settings::pause_exit_prompt_style();
+                    crate::settings::click_pause_exit_confirm(
+                        larp_gpu::overlay::pause_exit_confirm_hit(px, py, cw, ch, style),
+                    );
+                }
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN => {
+                crate::settings::click_pause_exit_confirm(larp_gpu::overlay::PauseExitHit::Cancel);
+                return Some(0);
+            }
+            wm::WM_LBUTTONUP | wm::WM_RBUTTONUP | wm::WM_MOUSEWHEEL => return Some(0),
+            _ => return None,
+        }
+    }
+
     let menu_open = crate::settings::is_open();
     if menu_open {
         match message {
@@ -3044,7 +3082,21 @@ pub(super) fn handle_f10_pointer_message(
     {
         let hit = larp_gpu::overlay::pause_dock_contains(px, py, cw, ch);
         if message == wm::WM_MOUSEMOVE {
-            crate::settings::set_pause_dock_hover(hit);
+            static LAST_POS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            static LAST_HIT: AtomicBool = AtomicBool::new(false);
+            let packed = (u64::from(px as u32) << 32) | u64::from(py as u32);
+            let prev = LAST_POS.load(Relaxed);
+            let moved = prev != u64::MAX && {
+                let (ox, oy) = ((prev >> 32) as i32, (prev & 0xFFFF_FFFF) as i32);
+                (px - ox).abs() > 4 || (py - oy).abs() > 4
+            };
+            let was_hit = LAST_HIT.swap(hit, Relaxed);
+            if prev == u64::MAX || moved || hit != was_hit {
+                LAST_POS.store(packed, Relaxed);
+            }
+            if hit || was_hit || moved {
+                crate::settings::set_pause_dock_hover(hit);
+            }
             if hit {
                 f10_show_cursor(true);
             }
@@ -3053,7 +3105,7 @@ pub(super) fn handle_f10_pointer_message(
                 crate::mouselook::set_captured(hwnd, false);
             }
             if crate::settings::open_from_pause_dock() {
-                f10_show_cursor(crate::settings::menu_hover_interactive());
+                f10_show_cursor(true);
                 return Some(0);
             }
         }

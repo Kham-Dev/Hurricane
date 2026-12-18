@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v95",
+    _ => "Hurricane-v96",
 };
 
 /// Top-level graphics mode selector shown in the launcher (`Series S` / `Series X` / `Custom`).
@@ -1913,7 +1913,7 @@ impl LauncherConfig {
     }
 
     pub(crate) fn thin_priority_env(&self) -> Option<&'static str> {
-        self.capture_mode.then_some("normal")
+        self.capture_mode.then_some("normal-unthrottled")
     }
 
     /// Spawns `bin\larp-hurricane.exe` with the exact tuned Hurricane environment and logs to `logs\play.log`.
@@ -2013,12 +2013,14 @@ impl LauncherConfig {
             // to E-cores (pinned_bg=true) and homogeneous AMD CPUs auto-scale cleanly by RAM/cores.
             .env("LARP_TEXTURE_AT_CACHE", "1")
             .env("LARP_COPY_MEMO", "1")
-            .env("LARP_OPT_RECORD_PRIORITY", if self.capture_mode { "0" } else { "1" })
+            .env("LARP_RECORD_PRIORITY", if self.capture_mode { "0" } else { "1" })
             .env("LARP_FEED_DIRECT", if self.feed_direct { "1" } else { "0" })
             .env("LARP_DEFER_LISTS", "1");
-        // In Capture Mode, drop deferred-list workers (`LARP_THIN_PRIORITY`) to normal
-        // so Discord Screen Share / OBS encoders get clean CPU scheduling headroom.
-        // When off, leave unset so `thin.rs` uses adaptive `demand_above_normal`.
+        // In Capture Mode, drop deferred-list workers (`LARP_THIN_PRIORITY`) to
+        // `normal-unthrottled` so Discord Screen Share / OBS encoders get clean
+        // CPU scheduling headroom without Windows 11 EcoQoS throttling/parking
+        // the translators onto E-cores. When off, leave unset so `thin.rs` uses
+        // adaptive `demand_above_normal`.
         if let Some(prio) = self.thin_priority_env() {
             cmd.env("LARP_THIN_PRIORITY", prio);
         }
@@ -2050,16 +2052,15 @@ impl LauncherConfig {
         }
 
         // Leave LARP_NO_TEARING unset even in capture_mode so DXGI ALLOW_TEARING stays
-        // enabled for VRR/G-SYNC and Hardware Independent Flip (capture_mode protects
-        // Discord/OBS via Reflex sleep pacing + Normal worker priorities instead).
+        // enabled for VRR/G-SYNC (capture_mode selects DWM Composed Flip via
+        // LARP_BORDERLESS_COMPOSED=1 plus `normal-unthrottled` workers for Discord/OBS).
 
         if is_nvidia {
-            // In Capture Mode, keep Reflex sleep pacing ON so NVENC + DWM capture always
-            // receive clean GPU preemption windows instead of stalling at 99% GPU saturation.
-            let reflex_sleep = if self.capture_mode { "1" } else if self.reflex_sleep_off { "0" } else { "1" };
+            // Streamline manages Reflex pre-tick sleep pacing automatically on v0.7.7+
+            // (`LARP_REFLEX_SLEEP` is no longer read by the engine; `reflex_sleep_off`
+            // is kept in `hurricane.ini` only for backwards-compatible config loading).
             cmd.env("LARP_DLSS_PATH", bin_dir.join("dlss"))
-                .env("LARP_STREAMLINE_DIR", bin_dir.join("streamline"))
-                .env("LARP_REFLEX_SLEEP", reflex_sleep);
+                .env("LARP_STREAMLINE_DIR", bin_dir.join("streamline"));
         } else if is_amd {
             let anti_lag = if self.amd_anti_lag2 { "1" } else { "0" };
             cmd.env("LARP_ANTI_LAG", anti_lag)
@@ -2093,6 +2094,8 @@ impl LauncherConfig {
         if self.dred_mode {
             cmd.env("LARP_D3D12_DRED", "1");
         }
+        // Leave `LARP_ASYNC_COMPUTE` unset when false so `queues.rs` keeps its
+        // upstream default (ON) without regressing existing `hurricane.ini` files.
         if self.async_compute_mode {
             cmd.env("LARP_ASYNC_COMPUTE", "1");
         }
@@ -3963,7 +3966,7 @@ mod tests {
 
         cfg.capture_mode = true;
         assert_eq!(cfg.borderless_composed_env(), "1");
-        assert_eq!(cfg.thin_priority_env(), Some("normal"));
+        assert_eq!(cfg.thin_priority_env(), Some("normal-unthrottled"));
 
         let _ = fs::remove_dir_all(&base);
     }
