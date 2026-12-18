@@ -2218,11 +2218,11 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref().ok())
 }
 
-/// Build tag baked in by `build.rs` (for example `Hurricane-v94`).
+/// Build tag baked in by `build.rs` (for example `Hurricane-v95`).
 pub fn build_name() -> &'static str {
     option_env!("LARP_BUILD")
         .or(option_env!("HURRICANE_BUILD_ID"))
-        .unwrap_or("Hurricane-v94")
+        .unwrap_or("Hurricane-v95")
 }
 
 /// Called before starting title code, after the usual upscaler probes.
@@ -18470,13 +18470,26 @@ impl Host {
                 let capture_mode = env_on("LARP_CAPTURE_MODE");
                 let borderless_composed = env_on("LARP_BORDERLESS_COMPOSED");
                 if !detected.is_empty() {
-                    tracing::info!(
-                        hooks = ?detected,
-                        capture_mode,
-                        borderless_composed,
-                        streamline = crate::streamline::active(),
-                        "capture: detected injected overlay/recording hook DLL(s) sharing DXGI Present"
-                    );
+                    let fsr_proxy = crate::fsrfg::proxy();
+                    if fsr_proxy && detected.contains(&"RTSSHooks64.dll") {
+                        tracing::warn!(
+                            hooks = ?detected,
+                            capture_mode,
+                            borderless_composed,
+                            streamline = crate::streamline::active(),
+                            fsr_proxy,
+                            "capture: RTSSHooks64.dll is sharing DXGI Present with AMD's FSR frame-generation proxy (set larp-hurricane.exe Detection Level to None in RTSS if you see pacing stutter)"
+                        );
+                    } else {
+                        tracing::info!(
+                            hooks = ?detected,
+                            capture_mode,
+                            borderless_composed,
+                            streamline = crate::streamline::active(),
+                            fsr_proxy,
+                            "capture: detected injected overlay/recording hook DLL(s) sharing DXGI Present"
+                        );
+                    }
                 } else {
                     tracing::info!(
                         capture_mode,

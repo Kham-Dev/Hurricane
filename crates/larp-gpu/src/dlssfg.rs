@@ -2096,7 +2096,8 @@ pub(crate) fn present(
     }
     if let Some(threshold) = crate::fgspeed::threshold() {
         let now_inst = Instant::now();
-        let fast = p.speed.observe(view.axes()[3], now_inst, threshold);
+        let axes = view.axes();
+        let fast = p.speed.observe(axes[3], axes[2], now_inst, threshold);
         if p.speed_reported.is_none_or(|at| now_inst.duration_since(at) >= Duration::from_secs(10)) {
             p.speed_reported = Some(now_inst);
             if let Some((peak, paused)) = p.speed.take_report() {
