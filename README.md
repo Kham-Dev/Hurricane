@@ -2,17 +2,18 @@
 
 <img src="docs/hurricane-logo-studio.png" alt="Hurricane — Obsidian-Plum Swirl" width="148" height="148" />
 
-# Hurricane
+# Hurricane | Vice
 
-*Flower in a Hurricane* — **A community-driven, stability-first PC build & native Rust launcher** by **`-Kham-`**
+*Flower in a Hurricane* — **A community-driven, stability-first PC build & native Rust launcher** by **Khameli0n**
 
-[![Release](https://img.shields.io/badge/release-Hurricane--v93-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
-[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-7c3aed?style=flat-square)](#whats-new-in-hurricane-v93)
+[![Release](https://img.shields.io/badge/release-Hurricane--v94-fd74af?style=flat-square)](https://github.com/Kham-Dev/Hurricane/releases)
+[![Target](https://img.shields.io/badge/target-x86--64--v3%20%2B%20PGO-7c3aed?style=flat-square)](#building-from-source)
+[![Fluxer](https://img.shields.io/badge/Fluxer-Support%20%26%20Community-e11d48?style=flat-square)](https://fluxer.gg/q9FQZZRX)
 [![Americas Launcher](https://img.shields.io/badge/Americas%20Launcher-supported-f97316?style=flat-square)](https://github.com/isaac-btw/AmericasLauncher/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](#quick-start)
 
-[What's New](#whats-new-in-hurricane-v93) · [At a Glance](#at-a-glance) · [Quick Start](#quick-start) · [Hotkeys](#in-game-hotkeys) · [History](#full-release-history) · [Build](#building-from-source) · [Docs](#documentation--troubleshooting) · [Credits](#credits--license)
+[Preview](#ui-preview) · [What's New](#whats-new-in-hurricane-v94) · [At a Glance](#at-a-glance) · [Quick Start](#quick-start) · [Hotkeys](#in-game-hotkeys) · [Support](https://fluxer.gg/q9FQZZRX) · [History](#full-release-history) · [Build](#building-from-source) · [Docs](#documentation--troubleshooting) · [Credits](#credits--license)
 
 </div>
 
@@ -23,60 +24,81 @@
 
 ---
 
-## At a Glance
+## UI Preview
+
+<p align="center">
+  <img src="docs/hurricane-launcher-play.png" alt="Hurricane | Vice Launcher — Play & Custom Graphics Presets" width="100%" />
+</p>
 
 <table>
   <tr>
-    <td width="50%" valign="top">
-      <h3>Studio Obsidian-Plum UI &amp; Brand Icon</h3>
-      Unified dark plum &amp; coral-pink theme across the <code>~1.6 MiB</code> pure-Rust Win32 launcher (<code>Hurricane.exe</code>), <code>F10</code> Settings &amp; Key Bindings, and <code>F9</code> Telemetry overlays — paired with the matching Studio Obsidian-Plum swirl icon for Windows, Discord Activity, and GitHub.
+    <td width="50%" align="center">
+      <img src="docs/hurricane-launcher-graphics.png" alt="Hurricane | Vice Launcher — Graphics Settings" width="100%" />
+      <br /><sub><strong>Launcher · Graphics</strong> — Series S / Series X / Custom (Potato → Ultra)</sub>
     </td>
-    <td width="50%" valign="top">
-      <h3>Two Native Launchers</h3>
-      Ships with <strong><code>Hurricane.exe</code></strong> (5 clean everyday tabs, 5-tier Graphics presets, 10-check <code>PC SETUP</code>, auto-updater, and save backups) and works <strong>natively out of the box with <a href="https://github.com/isaac-btw/AmericasLauncher/releases">Americas Launcher</a></strong>.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Zero-Touch PC Controls (<code>TrueKeys v0.5.2</code>)</h3>
-      Bundles <code>bin\truekeys\</code> with zero edits to <code>game\</code>, live ~1 s <code>truekeys.ini</code> hot-reload, seamless KB+M ↔ controller switching, <code>F10</code> cursor support, and <code>F6</code> manual cursor unlock for mouse-based trainers.
-    </td>
-    <td width="50%" valign="top">
-      <h3>NVIDIA, AMD &amp; Intel XeSS 3.0.2</h3>
-      Vendor-adaptive graphics across NVIDIA (DLSS + Reflex 2 Frame Warp + Ray Reconstruction), AMD Radeon (auto XeSS 3.0.2 FG + native FidelityFX FSR FG swapchain proxy + Anti-Lag 2 + RDNA 2/3/4 &amp; Strix Halo fixes), and Intel Arc (XeSS 3.0.2 upscaling + FG + XeLL).
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Fresh 0-Mismatch PGO (<code>x86-64-v3</code>)</h3>
-      Compiled with <code>cargo +stable</code> using a fresh Stage-1 runtime profile (<code>6.98T</code> execution counts across <code>47,424</code> functions &amp; <code>400,835</code> blocks, <code>0</code> discarded counts) for low CPU frame-prep overhead and tight frame pacing.
-    </td>
-    <td width="50%" valign="top">
-      <h3>Drag-and-Drop Safe Updater</h3>
-      Drop any Hurricane <code>.zip</code>, folder, or engine <code>.exe</code> onto <code>Hurricane.exe</code> (or use <code>Update-Hurricane.bat</code>) to update binaries, XeSS/TrueKeys, shaders, and locales while keeping <code>data\</code>, caches, <code>mods\</code>, and <code>.ini</code> intact.
+    <td width="50%" align="center">
+      <img src="docs/hurricane-f10-menu.png" alt="Hurricane | Vice — In-Game F10 Menu" width="100%" />
+      <br /><sub><strong>In-Game <code>F10</code> Menu</strong> — Live Display, Upscaling, Frames &amp; Key Bindings</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## What's New in Hurricane-v93
+## At a Glance
 
-> [!NOTE]
-> **First-Launch Shader Refresh:** Updating from `v92` runs one quick ~75 s CPU shader refresh for the road normal-gradient fix (your existing GPU driver pipeline blobs stay cached, and subsequent launches boot from the warm manifest).
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Unified <code>Hurricane | Vice</code> UI</h3>
+      Pure-Rust Win32 launcher (<code>Hurricane.exe</code> — zero Electron, zero bloat) paired with the matching in-game <code>F10</code> Settings &amp; Key Bindings menu, <code>ESC</code> pause dock, and sleek <code>F9</code> telemetry HUD (hidden until toggled).
+    </td>
+    <td width="50%" valign="top">
+      <h3>Simple Presets &amp; Two Launchers</h3>
+      Pick <strong>Series S</strong>, <strong>Series X</strong>, or <strong>Custom</strong> (<code>Potato → Ultra</code>) in one click, manage PC health under <strong>PC Setup</strong>, or launch straight through <strong><a href="https://github.com/isaac-btw/AmericasLauncher/releases">Americas Launcher</a></strong>.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Zero-Touch PC Controls (<code>TrueKeys v0.5.2</code>)</h3>
+      Bundles <code>bin\truekeys\</code> with zero edits to <code>game\</code>, live <code>truekeys.ini</code> reload, seamless KB+M ↔ controller switching (including hot-plug &amp; reconnect), <code>F10</code> cursor support, and <code>F6</code> manual unlock for trainers.
+    </td>
+    <td width="50%" valign="top">
+      <h3>NVIDIA, AMD &amp; Intel XeSS 3.0.2</h3>
+      Vendor-adaptive graphics across NVIDIA (DLSS + Reflex 2 Frame Warp + Ray Reconstruction), AMD Radeon (auto XeSS 3.0.2 FG + native FidelityFX FSR FG swapchain proxy + Anti-Lag 2 + RDNA 2/3/4 &amp; Strix Halo fixes), and Intel Arc (XeSS 3.0.2 + XeLL).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Drag-and-Drop Updates &amp; Mods</h3>
+      Drop any Hurricane <code>.zip</code> onto <code>Hurricane.exe</code> (or click <strong>Update Now</strong>) — binaries, XeSS/TrueKeys, shaders, and locales update while <code>data\</code>, <code>saves\</code>, <code>mods\</code>, <code>cache\</code>, <code>backups\</code>, and <code>.ini</code> files stay untouched. Drop <code>.zip</code> / <code>.asi</code> mods straight into <strong>Mods</strong> to install and toggle them.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Optimized <code>x86-64-v3</code> + PGO &amp; Live Support</h3>
+      Compiled with <code>cargo +stable</code>, ThinLTO, and fresh Profile-Guided Optimization for low CPU prep overhead and steady pacing. Need help? Jump into our <a href="https://fluxer.gg/q9FQZZRX"><strong>Fluxer Support</strong></a> channel with a clean <code>play.log</code>.
+    </td>
+  </tr>
+</table>
 
-- **Night Headlight Black Road Artifacts Fixed (NVIDIA + AMD + Intel):**
-  - **Road Normal-Gradient Fix (`opt.rs`, upstream PR #1566):** Hoists explicit UV fine derivatives (`dx.op.unary.f32` -> `dx.op.sampleGrad.f32`) before divergent material-weight branches in road pixel shader `0xd4f7cbbbf181e452`, eliminating black speckles/blotches under car headlights on all GPUs and upscalers.
-  - **Restored DLSS Preset M Default on RTX 40/50 (`dlss.rs`):** Restores Preset M on Ada/Blackwell GPUs (Preset K on RTX 20/30, `LARP_DLSS_PRESET` override preserved) so DLSS no longer amplifies dark road speckles.
-- **Discord Streaming & Capture Mode Overhaul (`streamline.rs`, `host.rs`, `lifecycle.rs`, `config.rs`, `manifest.rs`):**
-  - **Streamline `USE_DXGI_FACTORY_PROXY` (`1 << 5`) & `DISABLE_DEBUG_TEXT` (`1 << 1`):** Stops Streamline from overwriting the base DXGI factory v-table in-place so injected capture hooks (`DiscordHook64.dll`, OBS) stay intact alongside DLSS Frame Generation.
-  - **Composed Borderless & CPU Headroom in Capture Mode (`Hurricane.exe`):** Enabling **Streaming / Recording Mode** now sets `LARP_BORDERLESS_COMPOSED=1` (focus-gated `HWND_TOPMOST` keeps the taskbar hidden while preventing Streamline Direct Flip from freezing/dropping Discord Screen Share & OBS capture) and `LARP_THIN_PRIORITY=normal` without invalidating the warm pipeline manifest.
-  - **Clean Static Window Title, Icon & Dark Title Bar (`host.rs`, `lifecycle.rs`, `theme.rs`):** Restores the static `"Hurricane"` title (stopping 5-second FPS title-spam that broke Discord window detection), sets `WM_SETICON` + dark title bar + IME detach, and restores the `DiscordHook64.dll` diagnostic log at swap-chain creation.
-- **`F10` `Q`/`E` Tab Switching & Stretched Ultrawide Pause Map Fix (`gameinput.rs`, `larp-ultrawide`, `settings.rs`, `hooks.rs`):**
-  - Restores `Q`/`E` tab switching in the `F10` menu.
-  - Fixes horizontally stretched pause-map markers, labels, and cursor ring on ultrawide / 16:10 displays below 4K (`3440×1440`, `2560×1080`, `5120×1440`, Series X & Series S) out of the box via scaled ultrawide UI-plane sizing (`LARP_UW_MAP=plane`, default on; `LARP_UW_MAP=off` to opt out — ported from `skuza-oss/vodka` PR #2510 & #3500).
-- **Fresh PGO Build (`x86-64-v3`, `6.98T` Profile Counts):**
-  - Built on `Hurricane-v93` final code using `cargo +stable` ThinLTO + PGO (`47,424` functions, `400,835` blocks, `6,976,284,576,091` counts, **`0` discarded execution counts**; only 9 cold `larp_ultrawide` startup functions changed after capture).
+---
+
+## What's New in Hurricane-v94
+
+- **Redesigned `Hurricane | Vice` Launcher & Matching `F10` Menu:**
+  - Clean left-rail navigation (`Play`, `Graphics`, `Mods`, `Updates & Saves`, `PC Setup`, `Advanced`), sharp `4px` precision cards, clear **`PLAY`** button, **`Series S` / `Series X` / `Custom`** selector (`Potato` → `Ultra`), direct **`Fluxer Support`** shortcut, cleaner header chrome, and a redesigned **`Credits & Community`** page.
+  - Matching unified `Hurricane | Vice` styling across the in-game `F10` menu and `ESC` pause dock.
+- **Drag-and-Drop Local Mod Manager:**
+  - Automatically detects installed `.asi` / `.dll` mods, checks required runtimes, lets you toggle or remove mods cleanly, and accepts drag-and-drop `.zip` / `.asi` mod archives straight onto the launcher.
+- **Seamless KB+M ↔ Controller Switching (`TrueKeys v0.5.2`):**
+  - Removes the 1-count mouse-jitter lockout in KB+M mode (sharing the 40-count / 300 ms filter symmetrically in both directions), cuts the post-KBM switch cooldown from `400 ms` to `80 ms`, allows switching to controller while the game window is visible on another monitor, forwards light stick nudges plus boot/late-connect/reconnect events cleanly across SDL3 and XInput, and keeps the OS cursor hidden in the map/pause menu while playing on controller (`LARP_TRUEKEYS_PAD_PATCH=0` to opt out).
+  - Adds a **stuck-key filter** that automatically suppresses continuously held phantom keys (such as a macro/side-button key stuck down in `GetAsyncKeyState` for `>= 800 ms`) when you press a controller button or push a stick `> 65%`, backdating TrueKeys's KB+M cooldown so controller switching isn't blocked (leaving normal holds untouched while idle, keeping `Esc`/`F9`/`F10` exempt, and re-enabling the key on release).
+- **Gameplay, Ultrawide, Stability & Branding Fixes:**
+  - **Series S Ultrawide Frame-Generation HUD Fix:** Keeps the separate matched-aspect UI plane (`LARP_UW_MAP=plane`, e.g. `5160×2160` on `3440×1440`) instead of forcing single-plane scene UI (`uiOverlay = 0`), preventing FSR, XeSS, and DLSS Frame Generation from warping/ghosting the minimap, clock, and subtitles on ultrawide displays.
+  - **Launcher Startup Crash Fix (`0xc00000fd`) & Clean Shutdown:** Raises `Hurricane.exe`'s main-thread stack reserve from MSVC's 1 MiB default to **8 MiB** (4 KiB on-demand commit), moves `file_fingerprint`'s 64 KiB read buffer off the stack, adds a 32-level depth cap + symlink skip to recursive save scans, and closes any lingering Hurricane engine processes (strictly `larp-hurricane.exe`, `larp-hurricane.*.exe`, `larp.pgo-gen.exe`, `larp-khamcity.exe`, `khamcity-larp.exe` — never other apps) when closing the launcher or applying an update.
+  - Smooths in-game TV video playback, fixes `>60 FPS` indoor animation speedup, keeps the `F9` FPS counter **hidden by default** until toggled, fixes borderless fullscreen taskbar overlap on launch, and cleans up leftover upstream runtime log/tooltip strings to `Hurricane` (`HURRICANE-BUILD-ID:Hurricane-v94;`, `HURRICANE-CPU:x86-64-v3;`, `hurricane-raw-mouse`; zero local username paths in release binaries).
+- **Safe Cross-Version Upgrading & Fresh `0`-Mismatch PGO:**
+  - Upgrading directly over older Hurricane releases pulls in every `v94` launcher, runtime, shader, TrueKeys, and locale update while strictly preserving `saves\`, `data\`, `mods\`, `cache\`, `backups\`, `hurricane.ini`, `controls.ini`, and `truekeys.ini`.
+  - Built with fresh `Hurricane-v94` Profile-Guided Optimization (**0 hash mismatches**).
 
 ---
 
@@ -84,7 +106,7 @@
 
 None of this exists without the people who cracked this open first — **CNF**, **Marvisak (`VIctory`)**, **Darner / TrustNo1**, **FiveNine (`truekeys`)**, **XCL**, and the entire **LarpCity** & fork community. Everything here stands on their work.
 
-**Hurricane** is maintained by **`-Kham-`** alongside **Google Gemini** (`v1 → v93`) with one goal: give players the **most stable, playable, and frustration-free PC build** right out of the box — backed by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware rather than placebo flags or hidden visual downgrades.
+**Hurricane** is maintained by **Khameli0n** alongside **Google Gemini** (`v1 → v94`) with one goal: give players the **most stable, playable, and frustration-free PC build** right out of the box — backed by real `play.log` telemetry, D3D12 profiling, and fresh PGO on real hardware rather than placebo flags or hidden visual downgrades.
 
 *Open your launcher, pick your folder, and play — with authentic console defaults, safe temperatures, clean AMD & NVIDIA support, and native PC controls.*
 
@@ -93,20 +115,20 @@ None of this exists without the people who cracked this open first — **CNF**, 
 ## Quick Start
 
 > [!TIP]
-> **Native Americas Launcher Support:** Hurricane works natively out of the box with **[Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)** by `@isaac-btw`. Grab Americas Launcher from its Releases page if you prefer managing and launching Hurricane through it — or use Hurricane's built-in **`Hurricane.exe`** launcher below.
+> **Native Americas Launcher Support:** Hurricane works natively out of the box with **[Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)** by `@isaac-btw` — or use Hurricane's built-in **`Hurricane.exe`** launcher below.
 
 ### Option A — Fresh Portable Install (`Hurricane.exe`)
-1. Download **`Hurricane-v93-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a dedicated folder (e.g. `C:\Games\Hurricane\`).
+1. Download **`Hurricane-v94-portable-x86_64-v3.zip`** from [**Releases**](https://github.com/Kham-Dev/Hurricane/releases) and extract it to a dedicated folder (e.g. `C:\Games\Hurricane\`).
 2. Launch **`Hurricane.exe`** (or launch through **[Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)**).
-3. On the **PLAY** tab, select your unpacked game folder containing the unpacked game binary.
-4. *(NVIDIA GPUs — first time only)* Click the top-right **`NV HEAP`** pill in `Hurricane.exe` (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).
-5. Click **`LAUNCH HURRICANE`** — wait for the Studio progress card to hit `100%`, then play!
+3. On the **Play** tab, pick **Series S**, **Series X**, or **Custom**, and select your unpacked game folder (auto-detected when located nearby).
+4. *(NVIDIA GPUs — first time only)* If the top-right status pill prompts you (or under **PC Setup**), click **Fix Now** to raise the NVIDIA driver shader heap (or run `.\bin\larp-hurricane.exe nv-profile --mb 2048` in Admin PowerShell; use `1024` for 8–10 GB VRAM cards).
+5. Click **`PLAY`** — wait for shader preparation to reach `100%`, then jump in!
 
 ### Option B — Updating an Existing Install
-- **1-Click In-App Update:** Open `Hurricane.exe` → click the top **`UPDATES`** pill (or **`UPDATES & SAVES`** tab) → **`UPDATE NOW`**.
-- **Manual Update:** Extract **`Hurricane-v93-update-x86_64-v3.zip`** over your existing Hurricane folder (`saves`, `data\`, caches, `mods\`, `controls.ini`, and custom `bin\truekeys\truekeys.ini` keybinds are preserved).
+- **1-Click In-App Update:** Open `Hurricane.exe` → click **Updates & Saves** → **Check for Updates** / **Update Now**.
+- **Drag-and-Drop / Manual Update:** Drop **`Hurricane-v94-update-x86_64-v3.zip`** (or the portable `.zip`) straight onto `Hurricane.exe`, or extract it over your existing Hurricane folder. Your `saves\`, `data\`, `cache\`, `mods\`, `backups\`, `hurricane.ini`, `controls.ini`, and `bin\truekeys\truekeys.ini` keybinds are preserved automatically.
 
-> **Upgrading from an older `larp` or `Khamcity` build?** Open **`UPDATES & SAVES`** in `Hurricane.exe` — it migrates `khamcity.ini → hurricane.ini` and locates existing saves automatically.
+> **Upgrading from an older `larp` or `Khamcity` build?** Open **Updates & Saves** in `Hurricane.exe` — it migrates `khamcity.ini → hurricane.ini` and locates validated existing save trees automatically.
 
 ---
 
@@ -114,8 +136,8 @@ None of this exists without the people who cracked this open first — **CNF**, 
 
 | Key / Combo | Action | Notes |
 | --- | --- | --- |
-| **`F10`** / **`View + Menu`** | Open / close Hurricane Settings | Full keyboard, OS mouse cursor/wheel, and controller navigation (`Key Bindings`, Display, Upscaling, Frames, Controls) |
-| **`F9`** | Cycle telemetry HUD | Off → Compact mini capsule pill → Full Studio Obsidian-Plum card |
+| **`F10`** / **`View + Menu`** | Open / close Hurricane Settings | Full keyboard (`Q`/`E` tabs), OS mouse cursor/wheel, and controller navigation |
+| **`F9`** | Cycle telemetry HUD | Off (default) → Compact pill → Full telemetry card |
 | **`F7`** | Toggle native First-Person view | Preserves cutscenes & wardrobe cameras |
 | **`F6`** | Manual cursor lock toggle | Frees OS cursor under TrueKeys for mouse-based overlays/trainers |
 | **`F5`** / **`F4`** | Free for ASI mods (e.g. `Kerosene`) | Zero hotkey collision (`bin\larp-hurricane.exe` keeps `larp*` detection) |
@@ -124,13 +146,14 @@ None of this exists without the people who cracked this open first — **CNF**, 
 
 ## Full Release History
 
-### Built-In Launcher Highlights (`Hurricane.exe`)
-- **Clean 5-Tab Everyday UI (`PLAY`, `GRAPHICS`, `PC SETUP`, `UPDATES & SAVES`, `MODS`):** `PLAY` keeps 6 clean rows (5-tier PC Graphics Quality presets, `PC Controls`, `FPS Counter`, `Streaming / Recording Mode`, `Advanced Settings`), and `GRAPHICS` keeps 8 core visual rows. Toggle `Advanced Settings` on whenever you need the opt-in **`ADVANCED`** tab.
-- **Automatic Hardware Detection & Thermal Safety (NVIDIA & AMD):** Hides irrelevant vendor controls, defaults fresh installs to your exact monitor resolution (no accidental 4K supersampling on 1080p/1440p monitors), caps startup shader compilation (`Cool & Balanced`) to avoid 95 °C+ spikes, and throttles minimized windows to ~`20 FPS` (`LARP_BG_THROTTLE=0` to opt out).
-- **Streaming / Recording Mode, `PC SETUP` & Built-In Auto-Updater:** Tunes swap-chain composition & priorities for Discord Clips / OBS Studio, runs 10 hardware/system health checks with 1-click fixes under `PC SETUP`, checks GitHub Releases natively via WinHTTP, and provides 1-click save snapshots & ZIP export.
-
 <details>
-<summary><strong>Expand full release history &amp; core engine architecture (v1 → v92)</strong></summary>
+<summary><strong>Expand full release history &amp; core engine architecture (v1 → v93)</strong></summary>
+
+- **Night Headlight Road Fix, Discord Streaming Overhaul, Ultrawide Pause Map & Fresh PGO (`v93`):**
+  - **Night Headlight Black Road Artifacts Fixed (NVIDIA + AMD + Intel):** Hoists explicit UV fine derivatives (`dx.op.unary.f32` → `dx.op.sampleGrad.f32`) before divergent material-weight branches in road pixel shader `0xd4f7cbbbf181e452` (upstream PR `#1566`), and restores DLSS Preset M default on RTX 40/50 (Preset K on RTX 20/30).
+  - **Discord Streaming & Capture Mode Overhaul (`streamline.rs`, `host.rs`, `lifecycle.rs`, `config.rs`, `manifest.rs`):** Enables Streamline `USE_DXGI_FACTORY_PROXY` (`1 << 5`) & `DISABLE_DEBUG_TEXT` (`1 << 1`), routes **Streaming / Recording Mode** through composed borderless (`LARP_BORDERLESS_COMPOSED=1`) and `LARP_THIN_PRIORITY=normal`, and restores the static `"Hurricane"` window title, `WM_SETICON`, dark title bar, and IME detach.
+  - **`F10` `Q`/`E` Tab Switching & Stretched Ultrawide Pause Map Fix:** Restores `Q`/`E` tab switching in `F10` and fixes horizontally stretched pause-map markers, labels, and cursor ring on ultrawide / 16:10 displays below 4K (`LARP_UW_MAP=plane`, default on; ported from `skuza-oss/vodka` PR `#2510` & `#3500`).
+  - **Fresh PGO Build (`x86-64-v3`, `6.98T` Profile Counts):** Built across `47,424` functions and `400,835` blocks with `0` discarded execution counts.
 
 - **Major Core Upgrade (`vodka v0.7.7` + `vodka-rdna` + Intel XeSS 3.0.2 FG), S1–S5 Shadows, TrueKeys Cursor Fix & Drag-and-Drop Updater (`v92`):**
   - Auto-selects Intel XeSS 3.0.2 Frame Generation + XeLL on AMD Radeon, adds native FidelityFX FSR FG swapchain proxy (`fsrfg::wrap`) + dedicated D3D12 presentation queue (`fgpacing.rs`), restores S1–S5 shadow replacements (`196` files), fixes TrueKeys cursor recentering on loading/`ESC`/`F5`, removes the crashing F10 NVIDIA shader heap UAC row, adds drag-and-drop safe update importing, wires `LARP_MODS_DIR` & ultrawide launch resolution, and restricts the save snatcher to validated `7952987A` save trees.
@@ -295,7 +318,7 @@ cargo +stable test -p larp-gpu --lib
 cargo +stable test -p larp-hle --lib
 
 # 2. Build the native Hurricane launcher (embeds Hurricane icon + VERSIONINFO)
-$env:LARP_BUILD = "Hurricane-v91"
+$env:LARP_BUILD = "Hurricane-v94"
 $env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"
 cargo +stable build --release -p hurricane-launcher --target-dir target-launcher
 
@@ -306,23 +329,23 @@ cargo +stable build --release -p larp
 Copy `target-launcher\release\Hurricane.exe` to your portable folder root and `target\release\larp.exe` into `bin\larp-hurricane.exe` (keeping `bin\D3D12\`, `bin\dlss\`, `bin\fsr\`, `bin\streamline\`, `bin\truekeys\`, and `bin\shader-replace\` intact).
 
 <details>
-<summary><strong>Optional: Two-Stage PGO Build (Profile-Guided Optimization)</strong></summary>
+<summary><strong>Two-Stage PGO Build (Profile-Guided Optimization)</strong></summary>
 
 Because the runtime exits via `TerminateProcess`, Stage-1 instrumented builds **must** pass `--features pgo-flush` so LLVM flushes `.profraw` cleanly before exit, and use `cargo +stable` with a space-free `--target-dir` and `profile-generate` path:
 
 ```powershell
 # Stage 1: Instrumented capture build (pass pgo-flush; keep separate target-dir)
-$env:LARP_BUILD = "Hurricane-v91"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-generate=C:\pgo-v91"
-cargo +stable build --release -p larp --features pgo-flush --target-dir C:\pgo-v91\target
+$env:LARP_BUILD = "Hurricane-v94"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-generate=C:\pgo-v94"
+cargo +stable build --release -p larp --features pgo-flush --target-dir C:\pgo-v94\target
 
 # Stage 2: Capture 2-3 min of gameplay, exit cleanly, then merge with stable's llvm-profdata:
-& "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe" merge -o C:\pgo-v91\merged.profdata <path-to-larp-game-*.profraw>
+& "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe" merge -o C:\pgo-v94\merged.profdata <path-to-larp-game-*.profraw>
 
 # Stage 3: Final PGO-optimized release (WITHOUT pgo-flush, same +stable toolchain)
-$env:LARP_BUILD = "Hurricane-v91"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-use=C:\pgo-v91\merged.profdata -C llvm-args=-pgo-warn-missing-function=false"
-cargo +stable build --release -p larp --target-dir C:\pgo-v91\target-use
+$env:LARP_BUILD = "Hurricane-v94"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-use=C:\pgo-v94\merged.profdata -C llvm-args=-pgo-warn-missing-function=false"
+cargo +stable build --release -p larp --target-dir C:\pgo-v94\target-use
 ```
 
 </details>
@@ -359,8 +382,9 @@ Deep appreciation to everyone across the scene whose PRs, captures, launchers, f
 - **AMD RDNA, Strix Halo UMA, Community Forks & Linux/SteamOS:** `@Naessah` (Strix Halo / UMA D3D12 detection & preload scaling feedback + TrueKeys controller mouse-lock report), `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), **`@skuza-oss` (`VODKA`)**, **`@VGLALALA` (`vodka-rdna`)**, **`@fixafail` (`Legend`)**, **`@funkyraptorzz` (`funk-larp`)**, `@hasmangreg`, `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`), `@cadae`, `@r32601366`.
 - **Controls, Launchers, Input, Ultrawide, UI & Localisation:** `@isaac-btw` ([Americas Launcher](https://github.com/isaac-btw/AmericasLauncher/releases)), `@Stygia`, `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **Community Moderators & Hardware Testers:** **Xinsys**, **NotPecunia**, and our dedicated AMD & NVIDIA playtesters whose real-world `play.log` captures helped squash audio glitches, VRAM edge cases, and AMD/NVIDIA parity issues.
-- **Hurricane Maintainer:** **`-Kham-`**
-- **Engineering Partner:** **Google Gemini** — co-building and profiling `v1 → v91` alongside `-Kham-` to keep the layer fast, clean, and rock-solid.
+- **Community Support:** **[Fluxer (`fluxer.gg/q9FQZZRX`)](https://fluxer.gg/q9FQZZRX)** — please attach a clean `play.log` with mods disabled when reporting issues.
+- **Hurricane Maintainer:** **Khameli0n**
+- **Engineering Partner:** **Google Gemini** — co-building and profiling `v1 → v94` alongside **Khameli0n** to keep the layer fast, clean, and rock-solid.
 
 ### License
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

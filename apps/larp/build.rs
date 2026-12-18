@@ -71,7 +71,7 @@ fn source_commit() {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
         .collect();
     println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
-    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v92".to_owned());
+    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v94".to_owned());
     println!("cargo:rustc-env=LARP_BUILD_BUILT={build}");
 }
 
@@ -118,16 +118,17 @@ fn embed_icon_and_version() {
     println!("cargo:rustc-link-arg-bin=larp-hurricane={}", res_out.display());
 }
 
-/// Embeds `VODKA_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v92`)
+/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v94`)
 /// as `BUILD_ID` in `main.rs`.
 fn build_id() {
-    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
-    let id = std::env::var("VODKA_BUILD_ID")
+    println!("cargo:rerun-if-env-changed=HURRICANE_BUILD_ID");
+    println!("cargo:rerun-if-env-changed=LARP_BUILD");
+    let id = std::env::var("HURRICANE_BUILD_ID")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("LARP_BUILD").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "Hurricane-v92".to_owned());
-    println!("cargo:rustc-env=VODKA_BUILD_ID={id}");
+        .unwrap_or_else(|| "Hurricane-v94".to_owned());
+    println!("cargo:rustc-env=HURRICANE_BUILD_ID={id}");
 }
 
 /// A replacement's stage names and dxc's target profiles.

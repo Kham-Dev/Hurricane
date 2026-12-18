@@ -357,6 +357,12 @@ impl FrameClock {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
         }
+        // In Unlimited mode (`Some(0)`), the title receives `video.frameRateLimit = 1000`
+        // so `fwTimer::min_dt = 1 ms` (no >60 FPS speedup) and asks for `1000 us` here.
+        // Keep `INTERVAL_NS` at `SIXTIETH` so `limit >= interval_hint` poll detection is unchanged.
+        if self.configured_fps == Some(0) {
+            return SIXTIETH;
+        }
         if let Some(fps) = self.configured_fps && fps > 60 {
             let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
             return Duration::from_micros(us);
@@ -825,6 +831,9 @@ mod tests {
             let clock = FrameClock { configured_fps, ..Default::default() };
             assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }
+        // Unlimited (`Some(0)`) keeps `SIXTIETH` hint even when the title asks `1000 us` (1000 FPS clock).
+        let unlimited = FrameClock { configured_fps: Some(0), ..Default::default() };
+        assert_eq!(unlimited.effective_interval_us(1_000, 10), SIXTIETH);
     }
 
     #[test]

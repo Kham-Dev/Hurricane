@@ -27,6 +27,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
+    // Raise the main-thread stack reserve from MSVC's 1 MiB default to 8 MiB
+    // (commit stays 4 KiB on demand, so zero extra RAM unless touched) to prevent
+    // 0xc00000fd stack overflows from deep DXGI/Win32/overlay stacks on startup.
+    println!("cargo:rustc-link-arg-bin=Hurricane=/STACK:8388608");
     let Some(rc_exe) = find_rc_exe() else {
         println!("cargo:warning=Windows SDK rc.exe not found; Hurricane.exe will be built without embedded icon");
         return;

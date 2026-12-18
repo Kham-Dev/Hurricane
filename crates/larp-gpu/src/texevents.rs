@@ -4299,24 +4299,122 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// that has a host copy (the title's own object, and the textures placed
 /// views of its memory show); the copies go ahead of the next submission's
 /// lists ([`take_objects`]). No event is skipped as a repeat.
+/// Lightweight release-mode video write-back telemetry so TV / phone video
+/// stutter reports have concrete upload vs decode evidence in `play.log`.
+mod video_diag {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static FIRST_LOGGED: AtomicBool = AtomicBool::new(false);
+    static WRITEBACKS: AtomicU64 = AtomicU64::new(0);
+    static SET_CHANGES: AtomicU64 = AtomicU64::new(0);
+    static UPLOADED_PLANES: AtomicU64 = AtomicU64::new(0);
+    static NO_TEXTURE: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED_LEFT: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn note_writeback(
+        player: usize,
+        set: u32,
+        changed_set: bool,
+        plane_count: usize,
+        uploaded: usize,
+        no_tex: usize,
+        left: usize,
+        first_wa: usize,
+        first_wb: u64,
+    ) {
+        WRITEBACKS.fetch_add(1, Relaxed);
+        if changed_set {
+            SET_CHANGES.fetch_add(1, Relaxed);
+        }
+        UPLOADED_PLANES.fetch_add(uploaded as u64, Relaxed);
+        NO_TEXTURE.fetch_add(no_tex as u64, Relaxed);
+        SKIPPED_LEFT.fetch_add(left as u64, Relaxed);
+
+        if !FIRST_LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                player = format_args!("{player:#x}"),
+                set,
+                planes = plane_count,
+                uploaded,
+                no_tex,
+                left,
+                window_a = format_args!("{first_wa:#x}"),
+                window_b = format_args!("{first_wb:#x}"),
+                "video: first Bink plane write-back observed (tex_bink_writeback_frame_planes)"
+            );
+        }
+        let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+        let prev = LAST_LOG_MS.load(Relaxed);
+        if prev == 0 {
+            let _ = LAST_LOG_MS.compare_exchange(0, now, Relaxed, Relaxed);
+            return;
+        }
+        let elapsed_ms = now.saturating_sub(prev);
+        if elapsed_ms >= 3000 && LAST_LOG_MS.compare_exchange(prev, now, Relaxed, Relaxed).is_ok() {
+            let wb = WRITEBACKS.swap(0, Relaxed);
+            let sc = SET_CHANGES.swap(0, Relaxed);
+            let up = UPLOADED_PLANES.swap(0, Relaxed);
+            let nt = NO_TEXTURE.swap(0, Relaxed);
+            let lf = SKIPPED_LEFT.swap(0, Relaxed);
+            if wb > 0 {
+                tracing::info!(
+                    elapsed_ms,
+                    writebacks = wb,
+                    set_changes = sc,
+                    uploaded_planes = up,
+                    no_texture = nt,
+                    skipped_left = lf,
+                    "video: Bink plane write-back summary (last 3s)"
+                );
+            }
+        }
+    }
+}
+
 pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
     let _zone = larp_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    let prev_set = with_objects(|o| o.last_set.insert(player, set));
+    let changed_set = prev_set != Some(set);
+    if !changed_set {
         add(VIDEO_SAME_SET, 1);
     }
+    let mut uploaded = 0usize;
+    let mut no_tex = 0usize;
+    let mut left = 0usize;
+    let mut first_wa = 0usize;
+    let mut first_wb = 0u64;
     for &(plane, at) in planes {
         let address = windows.bound(at) as u64;
-        video_plane(address, at, plane, set);
+        if first_wa == 0 {
+            first_wa = at;
+            first_wb = address;
+        }
+        match video_plane(address, at, plane, set) {
+            VideoPlaneResult::Uploaded => uploaded += 1,
+            VideoPlaneResult::NoTexture => no_tex += 1,
+            VideoPlaneResult::Left => left += 1,
+        }
     }
+    video_diag::note_writeback(player, set, changed_set, planes.len(), uploaded, no_tex, left, first_wa, first_wb);
     #[cfg(feature = "diagnostics")]
     add(VIDEO_US, began.elapsed().as_micros() as u64);
 }
 
+enum VideoPlaneResult {
+    Uploaded,
+    NoTexture,
+    Left,
+}
+
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
-fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
+fn video_plane(address: u64, at: usize, plane: u32, set: u32) -> VideoPlaneResult {
     let found = crate::resource::textures_at(address);
     if found.is_empty() {
         add(VIDEO_NO_TEXTURE, 1);
@@ -4331,10 +4429,13 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
                 "texture events: a video plane written back with no texture the title fills at its address"
             );
         }
-        return;
+        return VideoPlaneResult::NoTexture;
     }
     if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
         add(VIDEO_PLANES, 1);
+        VideoPlaneResult::Uploaded
+    } else {
+        VideoPlaneResult::Left
     }
 }
 

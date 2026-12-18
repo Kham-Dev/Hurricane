@@ -1,12 +1,14 @@
-//! `Hurricane.exe`: Native zero-bloat Vice-styled desktop launcher (by -Kham-).
+//! `Hurricane.exe`: Native zero-bloat Vice-styled desktop launcher.
 //! Zero Electron, zero PowerShell console flash, DPI-aware Win32/GDI UI.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod config;
 mod hw;
+mod mods;
 mod render;
 mod setup;
+mod thumbs;
 mod updater;
 mod zipio;
 
@@ -23,25 +25,26 @@ use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW,
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, IDYES, IMAGE_ICON, IsIconic, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MB_ICONINFORMATION,
-    MB_SETFOREGROUND, MB_YESNO, MINMAXINFO, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SIZE_MINIMIZED, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_THICKFRAME,
+    IDC_HAND, IDYES, IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
+    MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO, MINMAXINFO, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
+    SM_CYSMICON, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use config::{BUILD_TAG, LauncherConfig, restore_pgo_binary};
 use hw::{HardwareInfo, HeapStatus, detect_hardware, probe_nvidia_heap};
 use render::{
     Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PickerState, RowId, RowKind, Tab, UiState,
-    apply_picker_index, apply_row_action, picker_meta, rows_for_tab_full,
+    apply_picker_index, apply_row_action, apply_row_id_action, picker_meta, rows_for_tab_all, rows_for_tab_full,
 };
 use updater::{ApplyResult, CheckOutcome, ReleaseInfo, UpdateState};
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
+const TIMER_DL_WATCH: usize = 101;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
@@ -86,6 +89,12 @@ struct AsyncUpdates {
     update_check: Option<(CheckOutcome, bool)>,
     update_progress: Option<String>,
     update_applied: Option<Result<ApplyResult, String>>,
+    mod_catalog: Option<Vec<mods::CatalogMod>>,
+    mod_remote_res: Option<(u64, Result<Vec<mods::BrowseMod>, String>)>,
+    mod_thumbs: Vec<(String, thumbs::ThumbImage)>,
+    mod_progress: Option<String>,
+    mod_done: Option<Result<String, String>>,
+    truekeys_done: Option<(Result<usize, String>, bool)>,
 }
 
 struct App {
@@ -97,6 +106,8 @@ struct App {
     hits: Vec<HitRect>,
     updates: Arc<Mutex<AsyncUpdates>>,
     nv_heap_prompted: bool,
+    mod_fetch_gen: u64,
+    mod_watching: Option<(String, String, std::time::SystemTime)>,
 }
 
 impl App {
@@ -118,7 +129,21 @@ impl App {
         }
     }
 
+    fn ensure_list_visible(&mut self) {
+        let vis = self.canvas.list_visible_rows.max(1);
+        if self.ui.selected < self.ui.list_scroll {
+            self.ui.list_scroll = self.ui.selected;
+        } else if self.ui.selected >= self.ui.list_scroll + vis {
+            self.ui.list_scroll = self.ui.selected + 1 - vis;
+        }
+        self.ui.list_scroll = self.ui.list_scroll.min(self.canvas.list_max_scroll);
+    }
+
     fn start_local_import(&mut self, picked: PathBuf) {
+        if mods::is_mod_drop(&picked) {
+            self.start_local_mod_install(picked);
+            return;
+        }
         if self.ui.running_pid.is_some() {
             self.ui.status_text = "Close the running game before importing an update".to_owned();
             self.ui.status_is_error = true;
@@ -141,9 +166,184 @@ impl App {
         spawn_local_import(self.hwnd, self.cfg.root_dir.clone(), picked, Arc::clone(&self.updates));
     }
 
+    fn start_local_mod_install(&mut self, picked: PathBuf) {
+        if self.ui.running_pid.is_some() {
+            self.ui.status_text = "Close the running game before installing mods".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        if self.ui.mod_busy.is_some() {
+            self.ui.status_text = "A mod install is already in progress — please wait".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        let name = picked.file_name().and_then(|n| n.to_str()).unwrap_or("mod").to_owned();
+        self.ui.update_popup_open = false;
+        self.ui.picker = None;
+        self.ui.tab = Tab::Mods;
+        self.ui.selected = 0;
+        self.ui.list_scroll = 0;
+        let msg = format!("Installing {name}...");
+        self.ui.mod_busy = Some(msg.clone());
+        self.ui.status_text = msg;
+        self.ui.status_is_error = false;
+        self.repaint();
+        spawn_local_mod_install(
+            self.hwnd,
+            self.cfg.root_dir.clone(),
+            picked,
+            self.ui.mod_catalog.clone(),
+            Arc::clone(&self.updates),
+        );
+    }
+
+    fn start_catalog_mod_install(&mut self, cidx: usize) {
+        if self.ui.running_pid.is_some() {
+            self.ui.status_text = "Close the running game before installing mods".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        if self.ui.mod_busy.is_some() {
+            self.ui.status_text = "A mod install is already in progress — please wait".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        let Some(item) = self.ui.mod_catalog.get(cidx).cloned() else {
+            return;
+        };
+        let msg = format!("Installing {}...", item.name);
+        self.ui.mod_busy = Some(msg.clone());
+        self.ui.status_text = msg;
+        self.ui.status_is_error = false;
+        self.repaint();
+        spawn_catalog_mod_install(
+            self.hwnd,
+            self.cfg.root_dir.clone(),
+            self.ui.mod_catalog.clone(),
+            item.id,
+            Arc::clone(&self.updates),
+        );
+    }
+
+    fn start_fix_missing_mod_deps(&mut self) {
+        if self.ui.running_pid.is_some() {
+            self.ui.status_text = "Close the running game before installing mod dependencies".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        if self.ui.mod_busy.is_some() {
+            self.ui.status_text = "A mod install is already in progress — please wait".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        let missing = self.cfg.missing_mod_deps();
+        if missing.is_empty() {
+            self.ui.status_text = "All installed mod dependencies are already present".to_owned();
+            self.ui.status_is_error = false;
+            self.repaint();
+            return;
+        }
+        let msg = "Installing missing mod runtime(s)...".to_owned();
+        self.ui.mod_busy = Some(msg.clone());
+        self.ui.status_text = msg;
+        self.ui.status_is_error = false;
+        self.repaint();
+        spawn_fix_mod_deps(
+            self.hwnd,
+            self.cfg.root_dir.clone(),
+            self.ui.mod_catalog.clone(),
+            missing,
+            Arc::clone(&self.updates),
+        );
+    }
+
+    fn start_truekeys_restore(&mut self, manual: bool) {
+        if manual {
+            if self.ui.running_pid.is_some() {
+                self.ui.status_text = "Close the running game before restoring TrueKeys files".to_owned();
+                self.ui.status_is_error = true;
+                self.repaint();
+                return;
+            }
+            self.ui.status_text = "Restoring bin\\truekeys\\ from GitHub release...".to_owned();
+            self.ui.status_is_error = false;
+            self.repaint();
+        }
+        spawn_truekeys_restore(self.hwnd, self.cfg.root_dir.clone(), manual, Arc::clone(&self.updates));
+    }
+
+    fn start_remote_mods_fetch(&mut self) {
+        self.mod_fetch_gen = self.mod_fetch_gen.wrapping_add(1);
+        let fetch_gen = self.mod_fetch_gen;
+        self.ui.mod_remote_loading = true;
+        self.ui.mod_remote_error = None;
+        self.ui.mod_remote_fetched = true;
+        let search = self.ui.mod_search.clone();
+        let filter = self.ui.mod_filter;
+        let page = self.ui.mod_remote_page;
+        let catalog = self.ui.mod_catalog.clone();
+        let root_dir = self.cfg.root_dir.clone();
+        // Also warm 1-click catalog preview thumbnails in parallel.
+        let cat_urls: Vec<String> = mods::catalog_as_browse_mods(&catalog)
+            .into_iter()
+            .filter(|m| !m.thumb_url.is_empty() && !self.ui.mod_thumbs.contains_key(&m.thumb_url))
+            .map(|m| m.thumb_url)
+            .collect();
+        if !cat_urls.is_empty() {
+            spawn_thumbs_fetch(self.hwnd, root_dir.clone(), cat_urls, Arc::clone(&self.updates));
+        }
+        spawn_remote_mods_fetch(
+            self.hwnd,
+            fetch_gen,
+            search,
+            filter,
+            page,
+            catalog,
+            root_dir,
+            Arc::clone(&self.updates),
+        );
+    }
+
+    fn poll_downloads_watcher(&mut self) {
+        let Some((title, expected, since)) = self.mod_watching.clone() else {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_DL_WATCH);
+            }
+            return;
+        };
+        if since.elapsed().unwrap_or_default() > std::time::Duration::from_secs(180) {
+            self.mod_watching = None;
+            unsafe {
+                KillTimer(self.hwnd, TIMER_DL_WATCH);
+            }
+            return;
+        }
+        if let Some(found) = mods::find_recent_mod_download(&expected, since) {
+            self.mod_watching = None;
+            unsafe {
+                KillTimer(self.hwnd, TIMER_DL_WATCH);
+            }
+            let fname = found
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("mod archive")
+                .to_owned();
+            self.ui.mod_detected_download = Some((title.clone(), found));
+            self.ui.status_text = format!("Detected {fname} in Downloads — scan it, then click Install Now");
+            self.ui.status_is_error = false;
+            self.repaint();
+        }
+    }
+
     fn drain_updates(&mut self) {
         let mut changed = false;
-        let (heap, setup_fix, exit_code, upd_check, upd_prog, upd_done) = {
+        let (heap, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done) = {
             let mut u = self.updates.lock().unwrap_or_else(|e| e.into_inner());
             (
                 u.heap_status.take(),
@@ -152,8 +352,87 @@ impl App {
                 u.update_check.take(),
                 u.update_progress.take(),
                 u.update_applied.take(),
+                u.mod_catalog.take(),
+                u.mod_remote_res.take(),
+                std::mem::take(&mut u.mod_thumbs),
+                u.mod_progress.take(),
+                u.mod_done.take(),
+                u.truekeys_done.take(),
             )
         };
+        if let Some(cat) = mod_cat {
+            self.ui.mod_catalog = cat;
+            changed = true;
+        }
+        if let Some((fetch_gen, res)) = mod_rem
+            && fetch_gen == self.mod_fetch_gen
+        {
+            self.ui.mod_remote_loading = false;
+            match res {
+                Ok(list) => {
+                    let urls: Vec<String> = list
+                        .iter()
+                        .filter(|m| !m.thumb_url.is_empty() && !self.ui.mod_thumbs.contains_key(&m.thumb_url))
+                        .map(|m| m.thumb_url.clone())
+                        .collect();
+                    self.ui.mod_remote = list;
+                    self.ui.mod_remote_error = None;
+                    if !urls.is_empty() {
+                        spawn_thumbs_fetch(self.hwnd, self.cfg.root_dir.clone(), urls, Arc::clone(&self.updates));
+                    }
+                }
+                Err(e) => {
+                    self.ui.mod_remote_error = Some(e);
+                }
+            }
+            changed = true;
+        }
+        if !new_thumbs.is_empty() {
+            for (url, img) in new_thumbs {
+                self.ui.mod_thumbs.insert(url, img);
+            }
+            changed = true;
+        }
+        if let Some(prog) = mod_prog {
+            self.ui.mod_busy = Some(prog.clone());
+            self.ui.status_text = prog;
+            self.ui.status_is_error = false;
+            changed = true;
+        }
+        if let Some(done) = mod_done {
+            self.ui.mod_busy = None;
+            self.cfg.scan_mods();
+            match done {
+                Ok(msg) => {
+                    self.ui.status_text = msg;
+                    self.ui.status_is_error = false;
+                }
+                Err(e) => {
+                    self.ui.status_text = format!("Mod install: {e}");
+                    self.ui.status_is_error = true;
+                }
+            }
+            changed = true;
+        }
+        if let Some((res, manual)) = tk_done {
+            self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+            match res {
+                Ok(n) if n > 0 => {
+                    self.ui.status_text = format!("Restored bin\\truekeys\\ ({n} file(s)) — Native PC Controls ready");
+                    self.ui.status_is_error = false;
+                }
+                Ok(_) if manual => {
+                    self.ui.status_text = "bin\\truekeys\\ is already intact — Native PC Controls ready".to_owned();
+                    self.ui.status_is_error = false;
+                }
+                Err(e) if manual => {
+                    self.ui.status_text = format!("TrueKeys restore failed: {e}");
+                    self.ui.status_is_error = true;
+                }
+                _ => {}
+            }
+            changed = true;
+        }
         if let Some(h) = heap {
             self.ui.heap_status = h;
             changed = true;
@@ -248,9 +527,11 @@ impl App {
         match action {
             Action::SelectTab(tab) => {
                 self.ui.picker = None;
+                self.ui.mod_search_focused = false;
                 if self.ui.tab != tab {
                     self.ui.tab = tab;
                     self.ui.selected = 0;
+                    self.ui.list_scroll = 0;
                     self.ui.hover_row = None;
                     if tab == Tab::Setup {
                         self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
@@ -264,6 +545,18 @@ impl App {
                         self.cfg.scan_saves();
                         self.cfg.scan_save_backups();
                         self.cfg.scan_cache();
+                    } else if matches!(tab, Tab::Play | Tab::Graphics) && !self.ui.status_is_error && self.ui.mod_busy.is_none() {
+                        let prof = match self.cfg.graphics_mode {
+                            config::GraphicsMode::SeriesS => "Series S",
+                            config::GraphicsMode::SeriesX => "Series X",
+                            config::GraphicsMode::Custom => self.cfg.graphics_preset.label(),
+                        };
+                        self.ui.status_text = format!(
+                            "Ready  ·  Hurricane | Vice {}  ·  {}  ·  {}",
+                            BUILD_TAG.strip_prefix("Hurricane-").unwrap_or(BUILD_TAG),
+                            prof,
+                            self.cfg.resolution.replace('x', "×"),
+                        );
                     }
                     self.repaint();
                 }
@@ -651,9 +944,82 @@ impl App {
             }
             Action::RefreshMods => {
                 self.cfg.scan_mods();
-                self.ui.status_text = format!("Found {} .asi mod(s) in mods\\", self.cfg.mods.len());
-                self.ui.status_is_error = false;
+                spawn_catalog_fetch(self.hwnd, Arc::clone(&self.updates));
+                if self.ui.mod_warning_accepted {
+                    self.start_remote_mods_fetch();
+                }
+                let missing = self.cfg.missing_mod_deps();
+                self.ui.status_text = if missing.is_empty() {
+                    format!("Refreshing gta6-mods.fr · {} local .asi mod(s) verified", self.cfg.mods.len())
+                } else {
+                    format!(
+                        "Found {} .asi mod(s) — missing {} (click FIX DEPS)",
+                        self.cfg.mods.len(),
+                        missing.iter().map(|d| mods::runtime_label(d)).collect::<Vec<_>>().join(", ")
+                    )
+                };
+                self.ui.status_is_error = !missing.is_empty();
                 self.repaint();
+            }
+            Action::InstallModFile => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before installing mods".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                let start = self.cfg.root_dir.parent().map(Path::to_path_buf);
+                if let Some(picked) = pick_mod_file(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Select Mod Archive (.zip) or Mod Binary (.asi / .dll)",
+                ) {
+                    self.start_local_mod_install(picked);
+                }
+            }
+            Action::InstallCatalogMod(cidx) => {
+                self.start_catalog_mod_install(cidx);
+            }
+            Action::FixMissingModDeps => {
+                self.start_fix_missing_mod_deps();
+            }
+            Action::UninstallMod(idx) => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before removing mods".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                if let Some(entry) = self.cfg.mods.get(idx) {
+                    let mod_name = entry.name.clone();
+                    match mods::uninstall_mod(&self.cfg.root_dir, &mod_name) {
+                        Ok(msg) => {
+                            self.cfg.scan_mods();
+                            self.ui.status_text = msg;
+                            self.ui.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.ui.status_text = e;
+                            self.ui.status_is_error = true;
+                        }
+                    }
+                    self.repaint();
+                }
+            }
+            Action::RestoreTrueKeys => {
+                self.start_truekeys_restore(true);
+            }
+            Action::ListScroll(delta) => {
+                if delta == 0 || self.canvas.list_max_scroll == 0 {
+                    return;
+                }
+                let max_s = self.canvas.list_max_scroll;
+                let cur = self.ui.list_scroll.min(max_s) as i32;
+                let next = (cur + delta).clamp(0, max_s as i32) as usize;
+                if next != self.ui.list_scroll {
+                    self.ui.list_scroll = next;
+                    self.repaint();
+                }
             }
             Action::RescanPcSetup => {
                 let found_game = self.cfg.auto_detect_game_dir();
@@ -680,6 +1046,7 @@ impl App {
             Action::JumpToSetupRow(target_id) => {
                 self.ui.picker = None;
                 self.ui.tab = Tab::Setup;
+                self.ui.list_scroll = 0;
                 self.ui.hover_row = None;
                 self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
                 let rows = rows_for_tab_full(
@@ -737,6 +1104,7 @@ impl App {
                 self.ui.picker = None;
                 self.ui.tab = Tab::Builds;
                 self.ui.selected = 0;
+                self.ui.list_scroll = 0;
                 self.ui.hover_row = None;
                 if matches!(self.ui.update_state, UpdateState::Available(_)) {
                     self.ui.update_popup_open = true;
@@ -809,6 +1177,12 @@ impl App {
                 self.repaint();
                 spawn_update_install(self.hwnd, self.cfg.root_dir.clone(), rel, Arc::clone(&self.updates));
             }
+            Action::OpenSupport => {
+                shell_open_url(self.hwnd, mods::FLUXER_SUPPORT_URL);
+                self.ui.status_text = format!("Opened Hurricane Support ({})", mods::FLUXER_SUPPORT_URL);
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
             Action::OpenHurricaneGitHub => {
                 let url = format!("https://github.com/{}/{}", updater::GITHUB_OWNER, updater::GITHUB_REPO);
                 shell_open_url(self.hwnd, &url);
@@ -821,6 +1195,182 @@ impl App {
                 shell_open_url(self.hwnd, url);
                 self.ui.status_text = format!("Opened {url}");
                 self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::SetGraphicsMode(mode) => {
+                match self.cfg.apply_graphics_mode(mode) {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::SetCustomTier(preset) => {
+                match self.cfg.apply_graphics_preset(preset) {
+                    Ok(()) => {
+                        self.ui.status_text = format!("Custom graphics preset set to {}", preset.label());
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::CycleSetting(row_id, delta) => {
+                match apply_row_id_action(row_id, delta, &mut self.cfg, &self.hw) {
+                    Ok(Some(msg)) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::AcceptModWarning => {
+                self.ui.mod_warning_accepted = true;
+                self.ui.status_text = "Mods ready — drag & drop any .zip / .asi / .dll onto Hurricane to install".to_owned();
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::DeclineModWarning => {
+                self.ui.tab = Tab::Play;
+                self.ui.selected = 0;
+                self.ui.list_scroll = 0;
+                self.ui.hover_action = None;
+                self.repaint();
+            }
+            Action::DisableAllMods => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before toggling mods".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match mods::disable_all_installed_mods(&self.cfg.root_dir) {
+                    Ok(n) => {
+                        self.cfg.scan_mods();
+                        self.ui.status_text = if n == 0 {
+                            "All mods are already disabled — ready for a clean support play.log".to_owned()
+                        } else {
+                            format!("Disabled {n} mod(s) — launch now for a clean unmodded play.log")
+                        };
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::SetModFilter(filter) => {
+                if self.ui.mod_filter != filter {
+                    self.ui.mod_filter = filter;
+                    self.ui.mod_remote_page = 1;
+                    self.ui.list_scroll = 0;
+                    if !matches!(filter, mods::ModBrowseFilter::OneClick | mods::ModBrowseFilter::Installed) {
+                        self.start_remote_mods_fetch();
+                    }
+                    self.repaint();
+                }
+            }
+            Action::FocusModSearch => {
+                self.ui.mod_search_focused = true;
+                self.repaint();
+            }
+            Action::ClearModSearch => {
+                self.ui.mod_search.clear();
+                self.ui.mod_remote_page = 1;
+                self.ui.list_scroll = 0;
+                if !matches!(self.ui.mod_filter, mods::ModBrowseFilter::OneClick | mods::ModBrowseFilter::Installed) {
+                    self.start_remote_mods_fetch();
+                }
+                self.repaint();
+            }
+            Action::RunModSearch => {
+                self.ui.mod_remote_page = 1;
+                self.ui.list_scroll = 0;
+                if matches!(self.ui.mod_filter, mods::ModBrowseFilter::OneClick | mods::ModBrowseFilter::Installed) {
+                    self.ui.mod_filter = mods::ModBrowseFilter::All;
+                }
+                self.start_remote_mods_fetch();
+                self.repaint();
+            }
+            Action::ModPagePrev => {
+                if self.ui.mod_remote_page > 1 {
+                    self.ui.mod_remote_page -= 1;
+                    self.ui.list_scroll = 0;
+                    self.start_remote_mods_fetch();
+                    self.repaint();
+                }
+            }
+            Action::ModPageNext => {
+                if !self.ui.mod_remote_loading {
+                    self.ui.mod_remote_page = self.ui.mod_remote_page.saturating_add(1);
+                    self.ui.list_scroll = 0;
+                    self.start_remote_mods_fetch();
+                    self.repaint();
+                }
+            }
+            Action::DownloadRemoteMod(idx) => {
+                let Some(item) = self.ui.mod_remote.get(idx).cloned() else {
+                    return;
+                };
+                if let Some(cidx) = item.catalog_idx {
+                    self.start_catalog_mod_install(cidx);
+                    return;
+                }
+                shell_open_url(self.hwnd, &item.page_url);
+                let since = std::time::SystemTime::now();
+                self.mod_watching = Some((item.title.clone(), item.file_name.clone(), since));
+                self.ui.mod_detected_download = None;
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_DL_WATCH, 1500, None);
+                }
+                self.ui.status_text = format!(
+                    "Opened {} on gta6-mods.fr — watching Downloads folder to auto-detect archive",
+                    item.title
+                );
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::ToggleInstalledMod(midx) => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before toggling mods".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match self.cfg.toggle_mod(midx) {
+                    Ok(msg) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::InstallDetectedMod => {
+                if let Some((_, path)) = self.ui.mod_detected_download.take() {
+                    self.start_local_mod_install(path);
+                }
+            }
+            Action::DismissDetectedMod => {
+                self.ui.mod_detected_download = None;
                 self.repaint();
             }
         }
@@ -947,6 +1497,123 @@ impl App {
     }
 }
 
+fn spawn_catalog_fetch(hwnd: HWND, updates: Arc<Mutex<AsyncUpdates>>) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let catalog = mods::fetch_remote_catalog();
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mod_catalog = Some(catalog);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_local_mod_install(
+    hwnd: HWND,
+    root_dir: PathBuf,
+    picked: PathBuf,
+    catalog: Vec<mods::CatalogMod>,
+    updates: Arc<Mutex<AsyncUpdates>>,
+) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = mods::install_local_mod(&root_dir, &picked, &catalog, |msg| {
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.mod_progress = Some(msg);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        })
+        .map(|o| o.message);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mod_progress = None;
+            u.mod_done = Some(res);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_catalog_mod_install(
+    hwnd: HWND,
+    root_dir: PathBuf,
+    catalog: Vec<mods::CatalogMod>,
+    mod_id: String,
+    updates: Arc<Mutex<AsyncUpdates>>,
+) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = mods::install_catalog_mod(&root_dir, &catalog, &mod_id, false, |msg| {
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.mod_progress = Some(msg);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        })
+        .map(|o| o.message);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mod_progress = None;
+            u.mod_done = Some(res);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_fix_mod_deps(
+    hwnd: HWND,
+    root_dir: PathBuf,
+    catalog: Vec<mods::CatalogMod>,
+    missing: Vec<String>,
+    updates: Arc<Mutex<AsyncUpdates>>,
+) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = mods::install_missing_deps(&root_dir, &catalog, &missing, |msg| {
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.mod_progress = Some(msg);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        });
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mod_progress = None;
+            u.mod_done = Some(res);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_truekeys_restore(hwnd: HWND, root_dir: PathBuf, manual: bool, updates: Arc<Mutex<AsyncUpdates>>) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = updater::ensure_truekeys_runtime(&root_dir);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.truekeys_done = Some((res, manual));
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
 fn spawn_update_check(hwnd: HWND, updates: Arc<Mutex<AsyncUpdates>>, manual: bool) {
     let hwnd_raw = hwnd as usize;
     std::thread::spawn(move || {
@@ -1004,6 +1671,52 @@ fn spawn_update_install(hwnd: HWND, root_dir: PathBuf, rel: ReleaseInfo, updates
         unsafe {
             PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
         }
+    });
+}
+
+fn spawn_remote_mods_fetch(
+    hwnd: HWND,
+    fetch_gen: u64,
+    search: String,
+    filter: mods::ModBrowseFilter,
+    page: u32,
+    catalog: Vec<mods::CatalogMod>,
+    _root_dir: PathBuf,
+    updates: Arc<Mutex<AsyncUpdates>>,
+) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = mods::fetch_remote_mods(&search, filter, page, 9, &catalog);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mod_remote_res = Some((fetch_gen, res));
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_thumbs_fetch(hwnd: HWND, root_dir: PathBuf, urls: Vec<String>, updates: Arc<Mutex<AsyncUpdates>>) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        std::thread::scope(|s| {
+            for url in urls.into_iter().take(12) {
+                let root = root_dir.clone();
+                let updates = Arc::clone(&updates);
+                s.spawn(move || {
+                    if let Some(img) = thumbs::fetch_and_decode_thumb(&root, &url, 320, 180) {
+                        {
+                            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                            u.mod_thumbs.push((url, img));
+                        }
+                        unsafe {
+                            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+                        }
+                    }
+                });
+            }
+        });
     });
 }
 
@@ -1146,6 +1859,57 @@ fn pick_build_file(owner: HWND, start: Option<&Path>, title: &str) -> Option<Pat
             dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
             let f_name = wide("Build Packages & Binaries (*.zip; *.exe)");
             let f_spec = wide("*.zip;*.exe");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(f_name.as_ptr()),
+                pszSpec: PCWSTR(f_spec.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            if let Some(st) = start
+                && st.is_dir()
+            {
+                let wpath: Vec<u16> = st.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wpath.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            let parent = (!owner.is_null()).then_some(WinHwnd(owner));
+            dialog.Show(parent)?;
+            let item = dialog.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok(path)
+        })()
+        .ok();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+fn pick_mod_file(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions()?;
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
+            let wtitle = wide(title);
+            dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
+            let f_name = wide("Mod Archives & Binaries (*.zip; *.asi; *.dll)");
+            let f_spec = wide("*.zip;*.asi;*.dll");
             let filters = [COMDLG_FILTERSPEC {
                 pszName: PCWSTR(f_name.as_ptr()),
                 pszSpec: PCWSTR(f_spec.as_ptr()),
@@ -1364,8 +2128,53 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let x = (lparam & 0xFFFF) as i16 as f32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(act) = app.hits.iter().find(|h| h.contains(x, y)).map(|h| h.action) {
+                    if act != Action::FocusModSearch && app.ui.mod_search_focused {
+                        app.ui.mod_search_focused = false;
+                    }
                     app.handle_action(act);
+                } else if app.ui.mod_search_focused {
+                    app.ui.mod_search_focused = false;
+                    app.repaint();
                 }
+            }
+            0
+        }
+        WM_CHAR => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                if app.ui.tab == Tab::Mods && app.ui.mod_warning_accepted && app.ui.mod_search_focused {
+                    let ch = wparam as u32;
+                    match ch {
+                        0x08 => {
+                            // Backspace
+                            app.ui.mod_search.pop();
+                            app.repaint();
+                        }
+                        0x0D => {
+                            // Enter: run search on gta6-mods.fr
+                            app.handle_action(Action::RunModSearch);
+                        }
+                        0x1B => {
+                            // Escape: unfocus search
+                            app.ui.mod_search_focused = false;
+                            app.repaint();
+                        }
+                        _ if (0x20..=0x7E).contains(&ch) && app.ui.mod_search.len() < 48 => {
+                            if let Some(c) = char::from_u32(ch) {
+                                app.ui.mod_search.push(c);
+                                app.repaint();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+            }
+            0
+        }
+        WM_TIMER => {
+            if !app_ptr.is_null() && wparam == TIMER_DL_WATCH {
+                unsafe { (*app_ptr).poll_downloads_watcher() };
             }
             0
         }
@@ -1378,6 +2187,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     app.handle_action(Action::PickerScroll(step));
                 } else if app.ui.update_popup_open {
                     app.handle_action(Action::UpdatePopupScroll(step));
+                } else {
+                    let list_step = if wheel_delta > 0 { -2 } else { 2 };
+                    app.handle_action(Action::ListScroll(list_step));
                 }
             }
             0
@@ -1434,24 +2246,39 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     return 0;
                 }
-                let rows = rows_for_tab_full(
+                if app.ui.tab == Tab::Mods && app.ui.mod_warning_accepted && app.ui.mod_search_focused {
+                    return 0;
+                }
+                if app.ui.tab == Tab::Mods && !app.ui.mod_warning_accepted {
+                    match vk {
+                        0x1B => app.handle_action(Action::DeclineModWarning),
+                        0x0D => app.handle_action(Action::AcceptModWarning),
+                        _ => {}
+                    }
+                    return 0;
+                }
+                let rows = rows_for_tab_all(
                     app.ui.tab,
                     &app.cfg,
                     &app.hw,
                     &app.ui.update_state,
                     app.ui.heap_status,
                     &app.ui.setup_report,
+                    &app.ui.mod_catalog,
+                    app.ui.mod_busy.as_deref(),
                 );
                 let row_count = rows.len().max(1);
                 match vk {
                     0x26 => {
                         // VK_UP
                         app.ui.selected = (app.ui.selected + row_count - 1) % row_count;
+                        app.ensure_list_visible();
                         app.repaint();
                     }
                     0x28 => {
                         // VK_DOWN
                         app.ui.selected = (app.ui.selected + 1) % row_count;
+                        app.ensure_list_visible();
                         app.repaint();
                     }
                     0x25 => app.handle_action(Action::RowClick(app.ui.selected, -1)), // VK_LEFT
@@ -1494,6 +2321,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(app_ptr));
                 }
+                updater::terminate_hurricane_engine_processes();
             }
             unsafe { PostQuitMessage(0) };
             0
@@ -1540,7 +2368,7 @@ fn main() {
     }
 
     let class_name = wide("HurricaneLauncherWindow");
-    let title = wide(&format!("Hurricane  —  {BUILD_TAG}  ·  -Kham-"));
+    let title = wide(&format!("Hurricane | Vice  —  {BUILD_TAG}"));
     let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let icon_big = unsafe {
         LoadImageW(
@@ -1631,7 +2459,7 @@ fn main() {
         // Native dark Hurricane Obsidian-Plum title bar (Windows 11 22H2+).
         let dark: u32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const u32).cast(), size_of::<u32>() as u32);
-        let caption_bgr: u32 = 0x001C_0812; // #12081C (BAR_TOP) in COLORREF (0x00BBGGRR)
+        let caption_bgr: u32 = 0x0011_060B; // #0B0611 (HURRICANE | VICE BAR_TOP) in COLORREF (0x00BBGGRR)
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&caption_bgr as *const u32).cast(), size_of::<u32>() as u32);
     }
 
@@ -1648,6 +2476,9 @@ fn main() {
     let updates = Arc::new(Mutex::new(AsyncUpdates::default()));
     let larp_exe = cfg.bin_larp_exe();
     let xess_root = cfg.root_dir.clone();
+    let tk_root = cfg.root_dir.clone();
+    let (tk_bundled, tk_external) = cfg.truekeys_files_ok();
+    let tk_needs_restore = cfg.truekeys_enabled && !tk_bundled && !tk_external;
     let vendor = hw.vendor;
     let mut app = Box::new(App {
         hwnd,
@@ -1658,6 +2489,8 @@ fn main() {
         hits: Vec::new(),
         updates: Arc::clone(&updates),
         nv_heap_prompted: false,
+        mod_fetch_gen: 0,
+        mod_watching: None,
     });
     app.repaint();
     let ptr = Box::into_raw(app);
@@ -1669,7 +2502,11 @@ fn main() {
     if vendor == hw::GpuVendor::Nvidia {
         spawn_heap_probe(hwnd, larp_exe, vendor, Arc::clone(&updates), 0);
     }
-    spawn_update_check(hwnd, updates, false);
+    spawn_update_check(hwnd, Arc::clone(&updates), false);
+    spawn_catalog_fetch(hwnd, Arc::clone(&updates));
+    if tk_needs_restore {
+        spawn_truekeys_restore(hwnd, tk_root, false, Arc::clone(&updates));
+    }
     if !updater::xess_runtime_ready(&xess_root) {
         let _ = std::thread::Builder::new()
             .name("hurricane-xess-fetch".into())

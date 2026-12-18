@@ -444,6 +444,9 @@ struct Thread<'a> {
     api: Api,
     shared: &'a Shared,
     pads: [Option<Pad>; PADS],
+    /// Whether any pad has previously connected on each slot (to distinguish
+    /// hot-reconnects after a disconnect from initial startup discovery).
+    ever_connected: [bool; PADS],
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
@@ -467,6 +470,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         api,
         shared,
         pads: [const { None }; PADS],
+        ever_connected: [false; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
@@ -511,6 +515,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.rumble)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -534,8 +539,11 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
-            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
+            let reconnected = self.ever_connected[slot];
+            self.ever_connected[slot] = true;
+            tracing::info!(slot, is_playstation, reconnected, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
+            let name_for_notify = name.clone();
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
@@ -543,6 +551,8 @@ impl Thread<'_> {
                 raw,
                 rumble: None,
             });
+            self.rumble_refused = false;
+            lock(&self.shared.rumble)[slot] = None;
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 id,
@@ -551,6 +561,7 @@ impl Thread<'_> {
                 changes: self.changes[slot],
                 is_playstation,
             });
+            super::note_pad_connected(slot, &name_for_notify, reconnected);
         }
     }
 

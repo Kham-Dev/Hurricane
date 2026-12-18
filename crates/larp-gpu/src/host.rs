@@ -2218,11 +2218,11 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref().ok())
 }
 
-/// Build tag baked in by `build.rs` (for example `Hurricane-v92`).
+/// Build tag baked in by `build.rs` (for example `Hurricane-v94`).
 pub fn build_name() -> &'static str {
     option_env!("LARP_BUILD")
-        .or(option_env!("VODKA_BUILD_ID"))
-        .unwrap_or("Hurricane-v92")
+        .or(option_env!("HURRICANE_BUILD_ID"))
+        .unwrap_or("Hurricane-v94")
 }
 
 /// Called before starting title code, after the usual upscaler probes.
@@ -2265,8 +2265,8 @@ impl DeviceFailure {
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
-                "VODKA requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
-            code => format!("VODKA could not initialize Direct3D 12 (0x{code:08X})."),
+                "Hurricane requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
+            code => format!("Hurricane could not initialize Direct3D 12 (0x{code:08X})."),
         }
     }
 }
@@ -2309,15 +2309,15 @@ mod device_startup_tests {
         let slot = OnceLock::<Result<(), String>>::new();
         assert!(initialize_once(&slot, || Err(failure(0x8000_4005))).ok().is_none());
         let required = initialize_once(&slot, || panic!("retried failed device creation"));
-        assert_eq!(required, Err("VODKA could not initialize Direct3D 12 (0x80004005)."));
+        assert_eq!(required, Err("Hurricane could not initialize Direct3D 12 (0x80004005)."));
     }
 
     #[test]
     fn only_the_feature_check_diagnoses_missing_barriers() {
         let mut unsupported = failure(0x887a_0004);
-        assert_eq!(unsupported.startup_message(), "VODKA could not initialize Direct3D 12 (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "Hurricane could not initialize Direct3D 12 (0x887A0004).");
         unsupported.missing_barriers = true;
-        assert_eq!(unsupported.startup_message(), "VODKA requires Direct3D 12 enhanced barriers (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "Hurricane requires Direct3D 12 enhanced barriers (0x887A0004).");
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
@@ -18298,7 +18298,10 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 #[cfg(windows)]
-                leave_dxgi_fullscreen(&p.swap_chain);
+                {
+                    leave_dxgi_fullscreen(&p.swap_chain);
+                    sync_borderless_topmost(p.hwnd);
+                }
                 if xefg {
                     crate::xefg::before_present();
                 }
@@ -19923,6 +19926,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == SYNC_TOPMOST {
+            promote_borderless_topmost(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -19932,7 +19939,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     let watched = matches!(
         message,
-        WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
+        WM_ACTIVATE | WM_SETFOCUS | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
     let borderless = if watched && hwnd as usize == shown {
         WINDOWED
@@ -19951,6 +19958,22 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         // thread; Z-order, visibility and plain queries only.
         unsafe {
             match message {
+                WM_SETFOCUS => {
+                    if topmost && !IsIconic(window).as_bool() && GetForegroundWindow() == window {
+                        let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, z_only);
+                        if letterboxed && let Some(backdrop) = backdrop() {
+                            let _ = SetWindowPos(
+                                backdrop,
+                                Some(window),
+                                0,
+                                0,
+                                0,
+                                0,
+                                z_only | SWP_SHOWWINDOW,
+                            );
+                        }
+                    }
+                }
                 WM_ACTIVATE => {
                     let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
                     let minimized = (wparam >> 16) & 0xFFFF != 0;
@@ -20080,6 +20103,73 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+/// `WM_APP_BORDERLESS` parameter: promote a foreground borderless window to
+/// `HWND_TOPMOST` when startup focus arrived after `switch_borderless`.
+const SYNC_TOPMOST: usize = 4;
+/// True while the active borderless window needs `HWND_TOPMOST` when foreground
+/// (DWM composed flip `height - 1` or letterboxed over backdrop) so the Windows
+/// taskbar never sits on top of the game.
+static BORDERLESS_NEEDS_TOPMOST: AtomicBool = AtomicBool::new(false);
+
+/// Checks periodically from the presenter whether our foreground borderless
+/// window lost or missed `WS_EX_TOPMOST` (for example when `switch_borderless`
+/// ran before Windows granted foreground on startup) and posts `SYNC_TOPMOST`
+/// to the UI thread. Costs one relaxed atomic load when not needed.
+#[cfg(windows)]
+fn sync_borderless_topmost(hwnd: HWND) {
+    if !BORDERLESS_NEEDS_TOPMOST.load(Ordering::Relaxed) || hwnd.0.is_null() {
+        return;
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 250 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    // SAFETY: plain read-only Win32 window state queries + thread-safe PostMessageW.
+    unsafe {
+        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_TOPMOST.0 as isize) == 0 {
+            let _ = PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(SYNC_TOPMOST), LPARAM(0));
+        }
+    }
+}
+
+/// Promotes the foreground borderless window (and its backdrop, if letterboxed)
+/// to `HWND_TOPMOST` on the window's UI thread so the taskbar stays hidden.
+fn promote_borderless_topmost(window: HWND) {
+    let borderless = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|w| w.hwnd == window.0 as usize)
+        .map(|w| (w.topmost, w.letterboxed));
+    let Some((true, letterboxed)) = borderless else {
+        return;
+    };
+    let z_only = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY: runs on the presentation window's UI thread via `alt_enter`.
+    unsafe {
+        if IsIconic(window).as_bool() || GetForegroundWindow() != window {
+            return;
+        }
+        if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0 {
+            let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, z_only);
+            if letterboxed && let Some(backdrop) = backdrop() {
+                let _ = SetWindowPos(backdrop, Some(window), 0, 0, 0, 0, z_only | SWP_SHOWWINDOW);
+            }
+            static PROMOTE_HB: AtomicBool = AtomicBool::new(false);
+            if !PROMOTE_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!("display mode: promoted foreground borderless window over taskbar (first)");
+            }
+        }
+    }
+}
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
@@ -20250,6 +20340,7 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            BORDERLESS_NEEDS_TOPMOST.store(false, Ordering::Release);
             hide_backdrop();
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
@@ -20281,6 +20372,7 @@ fn switch_borderless(hwnd: HWND) {
         // Request foreground cleanly when entering borderless (startup or Alt+Enter)
         // so focus-gated HWND_TOPMOST under LARP_BORDERLESS_COMPOSED=1 hides the taskbar
         // immediately without stealing focus during background refits.
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let Some(fit) = fit_borderless(hwnd) else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
@@ -20288,6 +20380,7 @@ fn switch_borderless(hwnd: HWND) {
             tracing::warn!("display mode: the window's monitor is not known; staying windowed");
             return;
         };
+        BORDERLESS_NEEDS_TOPMOST.store(fit.topmost, Ordering::Release);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
@@ -20314,6 +20407,7 @@ fn refit_borderless(hwnd: HWND) {
         return;
     }
     if let Some(fit) = fit_borderless(hwnd) {
+        BORDERLESS_NEEDS_TOPMOST.store(fit.topmost, Ordering::Release);
         let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
             w.topmost = fit.topmost;

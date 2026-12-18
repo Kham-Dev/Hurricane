@@ -81,6 +81,11 @@ impl HardwareInfo {
         }
     }
 
+    pub fn compact_chip(&self) -> String {
+        let short_gpu = shorten_gpu(&self.gpu_name);
+        format!("{}  ·  {:.0} GB  ·  {}×{}", short_gpu, self.vram_gb().round(), self.monitor_w, self.monitor_h)
+    }
+
     pub fn summary_chip(&self) -> String {
         let short_gpu = shorten_gpu(&self.gpu_name);
         if self.is_amd_strix_halo() {

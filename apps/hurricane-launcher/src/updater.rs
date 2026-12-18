@@ -161,22 +161,36 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host.to_owned(), port, path.to_owned()))
 }
 
-/// Only official GitHub release hosts are permitted for HTTPS requests and downloads.
+/// Only official GitHub release hosts are permitted for executable/update downloads.
 fn is_allowed_github_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
         "github.com"
             | "api.github.com"
+            | "raw.githubusercontent.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "codeload.github.com"
     )
 }
 
-fn open_https_request(url: &str, accept: &str, timeout_ms: i32) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32, u64), String> {
+/// Read-only community Mod Browser hosts permitted ONLY for JSON metadata and
+/// image thumbnails (never for executable/archive downloads).
+fn is_allowed_mod_browser_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(h.as_str(), "gta6-mods.fr" | "www.gta6-mods.fr" | "img.gta6-mods.fr")
+}
+
+fn open_https_request(
+    url: &str,
+    accept: &str,
+    timeout_ms: i32,
+    allow_mod_browser: bool,
+) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32, u64), String> {
     let (host, port, path) = parse_https_url(url)?;
-    if !is_allowed_github_host(&host) {
+    let allowed = is_allowed_github_host(&host) || (allow_mod_browser && is_allowed_mod_browser_host(&host));
+    if !allowed {
         return Err(format!("Blocked non-GitHub update host: {host}"));
     }
     let agent = wide_str(&format!("Hurricane-Launcher/{}", crate::config::BUILD_TAG));
@@ -219,7 +233,11 @@ fn open_https_request(url: &str, accept: &str, timeout_ms: i32) -> Result<(WinHt
         return Err("WinHttpOpenRequest failed".to_owned());
     }
 
-    let hdrs = wide_str(&format!("Accept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n"));
+    let hdrs = if accept == "application/vnd.github+json" {
+        wide_str(&format!("Accept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n"))
+    } else {
+        wide_str(&format!("Accept: {accept}\r\n"))
+    };
     let hdr_len = (hdrs.len().saturating_sub(1)) as u32;
     let sent = unsafe { WinHttpSendRequest(req.0, hdrs.as_ptr(), hdr_len, std::ptr::null(), 0, 0, 0) };
     if sent == 0 {
@@ -261,8 +279,14 @@ fn open_https_request(url: &str, accept: &str, timeout_ms: i32) -> Result<(WinHt
     Ok((session, conn, req, status, content_len))
 }
 
-fn http_get_string(url: &str, timeout_ms: i32) -> Result<(u32, String), String> {
-    let (_sess, _conn, req, status, _) = open_https_request(url, "application/vnd.github+json", timeout_ms)?;
+fn http_get_bytes_inner(
+    url: &str,
+    accept: &str,
+    timeout_ms: i32,
+    max_bytes: usize,
+    allow_mod_browser: bool,
+) -> Result<(u32, Vec<u8>), String> {
+    let (_sess, _conn, req, status, _) = open_https_request(url, accept, timeout_ms, allow_mod_browser)?;
     let mut out = Vec::with_capacity(16 * 1024);
     let mut buf = [0u8; 8192];
     loop {
@@ -274,15 +298,34 @@ fn http_get_string(url: &str, timeout_ms: i32) -> Result<(u32, String), String> 
             break;
         }
         out.extend_from_slice(&buf[..read as usize]);
-        if out.len() > 2 * 1024 * 1024 {
+        if out.len() > max_bytes {
             break;
         }
     }
+    Ok((status, out))
+}
+
+pub(crate) fn http_get_bytes(url: &str, accept: &str, timeout_ms: i32, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
+    http_get_bytes_inner(url, accept, timeout_ms, max_bytes, true)
+}
+
+pub(crate) fn http_get_string(url: &str, timeout_ms: i32) -> Result<(u32, String), String> {
+    let accept = if url.contains("api.github.com") {
+        "application/vnd.github+json"
+    } else {
+        "application/json, text/plain, */*"
+    };
+    let (status, out) = http_get_bytes_inner(url, accept, timeout_ms, 2 * 1024 * 1024, false)?;
     Ok((status, String::from_utf8_lossy(&out).into_owned()))
 }
 
-fn http_download_file<F: FnMut(u64, u64)>(url: &str, dest: &Path, expected_size: u64, mut on_progress: F) -> Result<u64, String> {
-    let (_sess, _conn, req, status, content_len) = open_https_request(url, "application/octet-stream", 30_000)?;
+pub(crate) fn http_get_mod_json(url: &str, timeout_ms: i32) -> Result<(u32, String), String> {
+    let (status, out) = http_get_bytes_inner(url, "application/json, */*", timeout_ms, 2 * 1024 * 1024, true)?;
+    Ok((status, String::from_utf8_lossy(&out).into_owned()))
+}
+
+pub(crate) fn http_download_file<F: FnMut(u64, u64)>(url: &str, dest: &Path, expected_size: u64, mut on_progress: F) -> Result<u64, String> {
+    let (_sess, _conn, req, status, content_len) = open_https_request(url, "application/octet-stream", 30_000, false)?;
     if !(200..300).contains(&status) {
         return Err(format!("Download returned HTTP {status}"));
     }
@@ -355,7 +398,7 @@ pub fn is_newer_tag(current_tag: &str, remote_tag: &str) -> bool {
     }
 }
 
-fn find_json_string_after(src: &str, key: &str, from: usize) -> Option<(String, usize)> {
+pub(crate) fn find_json_string_after(src: &str, key: &str, from: usize) -> Option<(String, usize)> {
     let needle = format!("\"{key}\"");
     let mut pos = from;
     while let Some(rel) = src[pos..].find(&needle) {
@@ -785,6 +828,107 @@ pub fn download_and_apply_update<F: FnMut(String)>(
     res
 }
 
+/// Returns `true` ONLY for Hurricane's own engine executables (never the launcher
+/// itself, generic `larp.exe`, or any unrelated Windows/user application).
+pub(crate) fn is_hurricane_engine_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "larp-hurricane.exe" | "larp.pgo-gen.exe" | "larp-khamcity.exe" | "khamcity-larp.exe"
+    ) || (lower.starts_with("larp-hurricane.") && lower.ends_with(".exe"))
+}
+
+/// Terminates any lingering Hurricane engine processes matched strictly by
+/// [`is_hurricane_engine_exe`], skipping PID 0, PID 4, and the current process.
+/// Returns the number of processes signaled.
+pub(crate) fn terminate_hurricane_engine_processes() -> usize {
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::ffi::c_void;
+
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const INVALID_HANDLE: isize = -1;
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+            fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        let self_pid = std::process::id();
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap as isize == INVALID_HANDLE {
+            return 0;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+        let mut handles: Vec<*mut c_void> = Vec::new();
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let pid = entry.th32_process_id;
+            if pid > 4 && pid != self_pid {
+                let nul = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len());
+                let exe = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+                if is_hurricane_engine_exe(&exe) {
+                    let h = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+                    if !h.is_null() {
+                        if unsafe { TerminateProcess(h, 0) } != 0 {
+                            handles.push(h);
+                        } else {
+                            unsafe { let _ = CloseHandle(h); }
+                        }
+                    }
+                }
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe { let _ = CloseHandle(snap); }
+        let count = handles.len();
+        for h in handles {
+            unsafe {
+                let _ = WaitForSingleObject(h, 1500);
+                let _ = CloseHandle(h);
+            }
+        }
+        count
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        0
+    }
+}
+
 fn sanitize_tag(s: &str) -> String {
     let cleaned: String = s
         .chars()
@@ -818,6 +962,9 @@ fn install_engine_exe(root_dir: &Path, new_larp: &Path, tag: &str) -> Result<(),
         if !bak.is_file() {
             let _ = fs::copy(prev_live, &bak);
         }
+    }
+    if terminate_hurricane_engine_processes() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
     let safe_tag = sanitize_tag(tag);
     let _ = fs::copy(new_larp, bin_dir.join(format!("larp-hurricane.{safe_tag}.exe")));
@@ -940,6 +1087,12 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
         updated_parts += n;
     }
 
+    if let Some(src_bat) = find_file_named(stage, "update-hurricane.bat", 3)
+        && fs::copy(&src_bat, root_dir.join("Update-Hurricane.bat")).is_ok()
+    {
+        updated_parts += 1;
+    }
+
     let mut relaunch_exe = None;
     let new_launcher = find_file_named(stage, "hurricane.exe", 3)
         .or_else(|| find_file_named(stage, "khamcity.exe", 3));
@@ -972,10 +1125,13 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
 /// `bin\larp-hurricane.exe`, runtime DLLs/shaders, `locales\`, and (when present & changed) safely
 /// self-updating `Hurricane.exe` via atomic rename.
 pub fn apply_update_zip(root_dir: &Path, zip_path: &Path, tag: &str) -> Result<ApplyResult, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
     if !is_valid_zip(zip_path) {
         return Err("Selected file is not a valid .zip archive".to_owned());
     }
-    let stage = std::env::temp_dir().join(format!("hurricane-upd-stage-{}", std::process::id()));
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage = std::env::temp_dir().join(format!("hurricane-upd-stage-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("Failed creating staging folder: {e}"))?;
 
@@ -1107,7 +1263,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
     Ok(sha256_hex(&bytes))
 }
@@ -1160,6 +1316,44 @@ pub fn install_xess_from_zip(root_dir: &Path, zip_path: &Path) -> Result<usize, 
 
     let _ = fs::remove_dir_all(&stage);
     result
+}
+
+/// Restores `bin\truekeys\` automatically from the latest Hurricane GitHub release
+/// whenever TrueKeys is enabled but missing on disk (for example after an in-app
+/// update from a pre-v90 launcher that did not copy `bin\truekeys\`).
+pub fn ensure_truekeys_runtime(root_dir: &Path) -> Result<usize, String> {
+    let tk_dir = root_dir.join("bin").join("truekeys");
+    if tk_dir.join("truekeys.dll").is_file()
+        && tk_dir.join("input_icons_truekeys.gfx").is_file()
+        && tk_dir.join("truekeys.ini").is_file()
+    {
+        return Ok(0);
+    }
+    let rel = match check_latest_release("Hurricane-v0") {
+        CheckOutcome::UpdateAvailable(r) => r,
+        CheckOutcome::UpToDate(_) => return Err("No GitHub release asset available to restore TrueKeys".to_owned()),
+        CheckOutcome::Unavailable(e) => return Err(format!("Cannot reach GitHub to restore TrueKeys: {e}")),
+    };
+    let tmp = std::env::temp_dir().join(format!("hurricane-tk-restore-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("Cannot create temp folder: {e}"))?;
+    let zip_path = tmp.join("release.zip");
+    let stage_dir = tmp.join("stage");
+
+    let res = (|| -> Result<usize, String> {
+        http_download_file(&rel.download_url, &zip_path, rel.size_bytes, |_, _| {})?;
+        crate::zipio::extract_zip_to_dir(&zip_path, &stage_dir)?;
+        let Some(src_tk) = find_dir_named(&stage_dir, "truekeys", 4) else {
+            return Err("Release archive did not contain bin\\truekeys\\".to_owned());
+        };
+        let copied = crate::config::sync_truekeys_dir(&src_tk, &tk_dir);
+        if copied == 0 || !tk_dir.join("truekeys.dll").is_file() {
+            return Err("Failed copying TrueKeys files into bin\\truekeys\\".to_owned());
+        }
+        Ok(copied)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    res
 }
 
 /// First-boot seamless migration helper for `v91 -> v92` upgraders: if `bin\xess\` is
@@ -1372,5 +1566,115 @@ mod tests {
         let err = install_xess_from_zip(&base, &bad_zip).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn upgrade_from_older_install_delivers_all_v94_assets_without_touching_saves_or_mods() {
+        let base = std::env::temp_dir().join(format!("hurricane_legacy_upgrade_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("Larp");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("data\\7952987A\\saves\\0009000000000001")).unwrap();
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::create_dir_all(root.join("backups")).unwrap();
+
+        // Simulate legacy v85/v91 user install with real saves, mods, cache & custom ini
+        let make_pe = |tag: u8| {
+            let mut b = vec![b'M', b'Z'];
+            b.extend_from_slice(&[tag; 128]);
+            b
+        };
+        fs::write(root.join("Hurricane.exe"), make_pe(85)).unwrap();
+        fs::write(root.join("bin\\larp-hurricane.exe"), make_pe(85)).unwrap();
+        fs::write(root.join("data\\7952987A\\saves\\0009000000000001\\SGTA60000"), b"REAL_SAVE_BYTES").unwrap();
+        fs::write(root.join("mods\\Kerosene.asi"), b"USER_MOD").unwrap();
+        fs::write(root.join("cache\\pipelines.bin"), b"WARM_CACHE").unwrap();
+        fs::write(root.join("backups\\old_backup.zip"), b"BACKUP").unwrap();
+        fs::write(root.join("hurricane.ini"), b"console = series-x\nskip_intro = 1\n").unwrap();
+        fs::write(root.join("controls.ini"), b"Jump = Space\n").unwrap();
+        fs::create_dir_all(root.join("bin\\truekeys")).unwrap();
+        fs::write(root.join("bin\\truekeys\\truekeys.ini"), b"USER_TK_INI").unwrap();
+
+        // Build a complete Hurricane-v94 release zip (including every runtime dir, truekeys, locales, updater bat)
+        let pkg = base.join("pkg");
+        for sub in ["bin\\D3D12", "bin\\dlss", "bin\\fsr", "bin\\xess", "bin\\streamline", "bin\\shader-replace", "bin\\truekeys", "locales"] {
+            fs::create_dir_all(pkg.join(sub)).unwrap();
+        }
+        fs::write(pkg.join("Hurricane.exe"), make_pe(94)).unwrap();
+        fs::write(pkg.join("bin\\larp-hurricane.exe"), make_pe(94)).unwrap();
+        fs::write(pkg.join("bin\\D3D12\\D3D12Core.dll"), b"D3D12").unwrap();
+        fs::write(pkg.join("bin\\dlss\\nvngx_dlss.dll"), b"DLSS").unwrap();
+        fs::write(pkg.join("bin\\fsr\\amd_fidelityfx_dx12.dll"), b"FSR").unwrap();
+        fs::write(pkg.join("bin\\xess\\libxess.dll"), b"XESS").unwrap();
+        fs::write(pkg.join("bin\\streamline\\sl.interposer.dll"), b"SL").unwrap();
+        fs::write(pkg.join("bin\\shader-replace\\fix.dxil"), b"DXIL").unwrap();
+        fs::write(pkg.join("bin\\truekeys\\truekeys.dll"), b"TK_DLL").unwrap();
+        fs::write(pkg.join("bin\\truekeys\\input_icons_truekeys.gfx"), b"TK_GFX").unwrap();
+        fs::write(pkg.join("bin\\truekeys\\truekeys.ini"), b"DEFAULT_TK_INI").unwrap();
+        fs::write(pkg.join("locales\\en.ini"), b"lang=en\n").unwrap();
+        fs::write(pkg.join("Update-Hurricane.bat"), b"@echo off\r\n").unwrap();
+
+        let zip_path = base.join("Hurricane-v94-portable-x86_64-v3.zip");
+        crate::zipio::create_zip_from_dir(&pkg, &zip_path).expect("pack v94 zip");
+
+        let res = apply_update_zip(&root, &zip_path, "Hurricane-v94").expect("apply v94 update");
+        assert!(res.relaunch_exe.is_some());
+
+        // Every single v94 component must be delivered
+        assert_eq!(fs::read(root.join("Hurricane.exe")).unwrap(), make_pe(94));
+        assert_eq!(fs::read(root.join("bin\\larp-hurricane.exe")).unwrap(), make_pe(94));
+        assert_eq!(fs::read(root.join("bin\\D3D12\\D3D12Core.dll")).unwrap(), b"D3D12");
+        assert_eq!(fs::read(root.join("bin\\dlss\\nvngx_dlss.dll")).unwrap(), b"DLSS");
+        assert_eq!(fs::read(root.join("bin\\fsr\\amd_fidelityfx_dx12.dll")).unwrap(), b"FSR");
+        assert_eq!(fs::read(root.join("bin\\xess\\libxess.dll")).unwrap(), b"XESS");
+        assert_eq!(fs::read(root.join("bin\\streamline\\sl.interposer.dll")).unwrap(), b"SL");
+        assert_eq!(fs::read(root.join("bin\\shader-replace\\fix.dxil")).unwrap(), b"DXIL");
+        assert_eq!(fs::read(root.join("bin\\truekeys\\truekeys.dll")).unwrap(), b"TK_DLL");
+        assert_eq!(fs::read(root.join("bin\\truekeys\\input_icons_truekeys.gfx")).unwrap(), b"TK_GFX");
+        assert_eq!(fs::read(root.join("bin\\truekeys\\truekeys.ini")).unwrap(), b"USER_TK_INI");
+        assert_eq!(fs::read(root.join("locales\\en.ini")).unwrap(), b"lang=en\n");
+        assert_eq!(fs::read(root.join("Update-Hurricane.bat")).unwrap(), b"@echo off\r\n");
+
+        // User saves, mods, cache, backups, hurricane.ini & controls.ini MUST be byte-for-byte untouched!
+        assert_eq!(fs::read(root.join("data\\7952987A\\saves\\0009000000000001\\SGTA60000")).unwrap(), b"REAL_SAVE_BYTES");
+        assert_eq!(fs::read(root.join("mods\\Kerosene.asi")).unwrap(), b"USER_MOD");
+        assert_eq!(fs::read(root.join("cache\\pipelines.bin")).unwrap(), b"WARM_CACHE");
+        assert_eq!(fs::read(root.join("backups\\old_backup.zip")).unwrap(), b"BACKUP");
+        assert_eq!(fs::read(root.join("hurricane.ini")).unwrap(), b"console = series-x\nskip_intro = 1\n");
+        assert_eq!(fs::read(root.join("controls.ini")).unwrap(), b"Jump = Space\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hurricane_engine_exe_allowlist_matches_only_hurricane_binaries() {
+        for allowed in [
+            "larp-hurricane.exe",
+            "LARP-HURRICANE.EXE",
+            "larp.pgo-gen.exe",
+            "larp-khamcity.exe",
+            "khamcity-larp.exe",
+            "larp-hurricane.prev-Hurricane-v93.exe",
+            "larp-hurricane.Hurricane-v94.exe",
+        ] {
+            assert!(is_hurricane_engine_exe(allowed), "{allowed} should match");
+        }
+        for blocked in [
+            "Hurricane.exe",
+            "larp.exe",
+            "vodka.exe",
+            "explorer.exe",
+            "svchost.exe",
+            "discord.exe",
+            "steam.exe",
+            "chrome.exe",
+            "notepad.exe",
+            "hurricane-helper.exe",
+            "larp-hurricane.exe.bak",
+            "",
+        ] {
+            assert!(!is_hurricane_engine_exe(blocked), "{blocked} must NOT match");
+        }
     }
 }

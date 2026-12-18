@@ -3288,6 +3288,61 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             present.push((plane as u32, buffer as usize));
         }
     }
+    // SAFETY: `player` is verified playing (`state == playing`); offsets verified in
+    // `tex_bink_decode_frame` (0x1402ef0e0): +0x1d0 = decoded bink FrameNum, +0x1ec = ext_sync,
+    // +0x1f0 = target_frame, +0x1f4 = frame_divisor.
+    {
+        use std::sync::atomic::AtomicU64;
+        static BINK_DIAG_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static BINK_DIAG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static BINK_DIAG_LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static BINK_DIAG_ADVANCES: AtomicU64 = AtomicU64::new(0);
+        static BINK_DIAG_CALLS: AtomicU64 = AtomicU64::new(0);
+        let (frame_num, ext_sync, target_frame, divisor) = unsafe {
+            (
+                p.add(0x1d0).cast::<u32>().read_unaligned(),
+                p.add(0x1ec).read(),
+                p.add(0x1f0).cast::<u32>().read_unaligned(),
+                p.add(0x1f4).cast::<u32>().read_unaligned(),
+            )
+        };
+        BINK_DIAG_CALLS.fetch_add(1, Ordering::Relaxed);
+        let prev_f = BINK_DIAG_LAST_FRAME.swap(u64::from(frame_num), Ordering::Relaxed);
+        if prev_f != u64::MAX && prev_f != u64::from(frame_num) {
+            BINK_DIAG_ADVANCES.fetch_add(1, Ordering::Relaxed);
+        }
+        let now = BINK_DIAG_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let prev = BINK_DIAG_LAST_MS.load(Ordering::Relaxed);
+        if prev == 0 {
+            let _ = BINK_DIAG_LAST_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            tracing::info!(
+                player = format_args!("{player:#x}"),
+                set,
+                frame_num,
+                ext_sync,
+                target_frame,
+                divisor,
+                planes = present.len(),
+                "hook: tex_bink_writeback_frame_planes first active frame"
+            );
+        } else if now.saturating_sub(prev) >= 3000
+            && BINK_DIAG_LAST_MS.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            let calls = BINK_DIAG_CALLS.swap(0, Ordering::Relaxed);
+            let advances = BINK_DIAG_ADVANCES.swap(0, Ordering::Relaxed);
+            tracing::info!(
+                elapsed_ms = now.saturating_sub(prev),
+                calls,
+                frame_advances = advances,
+                frame_num,
+                set,
+                ext_sync,
+                target_frame,
+                divisor,
+                "hook: tex_bink_writeback_frame_planes decode cadence (last 3s)"
+            );
+        }
+    }
     larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result
 }

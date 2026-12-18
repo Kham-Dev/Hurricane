@@ -41,7 +41,7 @@ fn flavor(build: &str) -> &'static str {
     if name == "dev" {
         "a development build, not a release"
     } else if has("hurricane") {
-        "Hurricane custom performance build by -Kham-"
+        "Hurricane custom performance build"
     } else if has("khamcity") {
         "Khamcity custom performance build"
     } else if has("amd") {

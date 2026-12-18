@@ -533,7 +533,7 @@
     "setting.tree_quality.label": "Tree quality",
     "setting.tree_tessellation_enabled.about": "Tessellation of trees.",
     "setting.tree_tessellation_enabled.label": "Tree tessellation",
-    "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own (off), which renders at two thirds of the output size unless the render scale is set.",
+    "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp-hurricane.exe, or LARP_DITTOSR_PATH), in place of the title's own (off), which renders at two thirds of the output size unless the render scale is set.",
     "setting.upscaler.about_amd": "What upscales the picture: AMD FSR (FSR 4 on supported Radeon cards, else FSR 3.1). Choosing Off uses the game's built-in dynamic-resolution TAA2 (no sharpening, and disables Frame Generation) — for full native resolution with AA, RCAS sharpening, and Frame Gen, keep FSR on and set Upscaler mode to Native.",
     "setting.upscaler.label": "Upscaler",
     "setting.upscaler_mode.about": "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",

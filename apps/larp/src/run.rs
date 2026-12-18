@@ -213,11 +213,25 @@ pub fn run(
     }
 
     if external_truekeys {
+        if let Some((_, img)) = dlls
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll"))
+        {
+            larp_hle::modules::gameinput::truekeys::register_runtime_image(
+                img.base(),
+                img.info().size_of_image as usize,
+            );
+        }
         larp_hle::modules::gameinput::set_native_controls_active(true);
         println!("truekeys       external install active in game folder");
         tracing::info!("truekeys: detected external install in game folder; switching to native controls mode");
     } else if let Some((tk_idx, _tk_path)) = loaded_truekeys {
         if tk_bound_ok {
+            let tk_img = &dlls[tk_idx].1;
+            larp_hle::modules::gameinput::truekeys::register_runtime_image(
+                tk_img.base(),
+                tk_img.info().size_of_image as usize,
+            );
             larp_hle::modules::gameinput::set_native_controls_active(true);
             println!("truekeys       native PC controls active (bin\\truekeys)");
             tracing::info!(

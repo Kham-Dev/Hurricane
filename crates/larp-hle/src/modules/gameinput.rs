@@ -436,14 +436,13 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// press shows or hides the panel. Shares `HELD_BITS` with `WM_KEYDOWN` and
+/// `GetAsyncKeyState` polling so a single F9 press never toggles twice.
+/// The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
-    }
+    larp_gpu::overlay::perf::input_key(held);
     keys.retain(|k| k.virtual_key != F9);
     keys
 }
@@ -779,7 +778,7 @@ fn menu_input(
         pause_open,
         crate::mouselook::ui_mode() == menumouse::UiMode::Map,
     );
-    truekeys::sync_menu_state(taken, pause_open);
+    truekeys::sync_menu_state(taken, pause_open, pad.pressed(), !raw_vks.is_empty());
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
@@ -1797,9 +1796,115 @@ pub struct Hub {
     motor_targets: Mutex<Vec<MotorTarget>>,
     /// Newest pending motor request, packed by [`Feedback::motors`].
     rumble: AtomicU64,
+    stuck_keys: Mutex<StuckKeyFilter>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+}
+
+/// Suppresses phantom/stuck keyboard keys (e.g. a stuck `VK_NUMPAD2` reported held by
+/// `GetAsyncKeyState` continuously with no release) once the player sends deliberate
+/// controller input (`buttons != 0` or axis `> 0.65`) and the key has stayed down for at
+/// least `STUCK_KEY_HOLD_US` with no recent fresh key press. Normal sustained holds like
+/// holding `W` while driving are never touched while the controller is idle, and any
+/// suppressed key re-enables immediately once it physically releases while focused.
+struct StuckKeyFilter {
+    held_since_us: [Option<u64>; 256],
+    suppressed: [bool; 256],
+    last_fresh_key_us: u64,
+}
+
+impl Default for StuckKeyFilter {
+    fn default() -> Self {
+        Self {
+            held_since_us: [None; 256],
+            suppressed: [false; 256],
+            last_fresh_key_us: 0,
+        }
+    }
+}
+
+impl StuckKeyFilter {
+    const STUCK_KEY_HOLD_US: u64 = 800_000;
+    const FRESH_KEY_GRACE_US: u64 = 500_000;
+    const PAD_AXIS_THRESHOLD: f32 = 0.65;
+
+    fn is_protected_vk(vk: u8) -> bool {
+        // Never suppress Esc, F9 (telemetry HUD), or F10 (Hurricane settings).
+        matches!(vk, 0x1B | 0x78 | 0x79)
+    }
+
+    fn filter(
+        &mut self,
+        mut keys: Vec<KeyState>,
+        now_us: u64,
+        focused: bool,
+        deliberate_pad: bool,
+    ) -> (Vec<KeyState>, bool) {
+        if !focused {
+            // Do not clear `suppressed` while unfocused (`host::keys()` returns empty when
+            // unfocused); wait until we observe the key physically up while focused.
+            self.held_since_us = [None; 256];
+            return (keys, false);
+        }
+        let mut down = [false; 256];
+        for k in &keys {
+            down[usize::from(k.virtual_key)] = true;
+        }
+        let mut any_fresh = false;
+        for vk in 0..256usize {
+            if down[vk] {
+                if self.held_since_us[vk].is_none() {
+                    self.held_since_us[vk] = Some(now_us);
+                    if !self.suppressed[vk] {
+                        any_fresh = true;
+                    }
+                }
+            } else {
+                self.held_since_us[vk] = None;
+                if self.suppressed[vk] {
+                    self.suppressed[vk] = false;
+                    tracing::info!(
+                        vk = format_args!("{vk:#04x}"),
+                        "gameinput: previously suppressed stuck key released"
+                    );
+                }
+            }
+        }
+        if any_fresh {
+            self.last_fresh_key_us = now_us;
+        }
+        let mut newly_suppressed = false;
+        if deliberate_pad && now_us.saturating_sub(self.last_fresh_key_us) >= Self::FRESH_KEY_GRACE_US {
+            for vk in 0..256usize {
+                if !down[vk] || self.suppressed[vk] || Self::is_protected_vk(vk as u8) {
+                    continue;
+                }
+                if let Some(since) = self.held_since_us[vk]
+                    && now_us.saturating_sub(since) >= Self::STUCK_KEY_HOLD_US
+                {
+                    self.suppressed[vk] = true;
+                    newly_suppressed = true;
+                    tracing::warn!(
+                        vk = format_args!("{vk:#04x}"),
+                        held_ms = now_us.saturating_sub(since) / 1000,
+                        "gameinput: suppressed stuck/continuously-held key while switching to controller (will re-enable on release)"
+                    );
+                }
+            }
+        }
+        if self.suppressed.iter().any(|&s| s) {
+            keys.retain(|k| !self.suppressed[usize::from(k.virtual_key)]);
+        }
+        (keys, newly_suppressed)
+    }
+}
+
+fn pad_max_axis(p: PadState) -> f32 {
+    [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y]
+        .into_iter()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max)
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1830,6 +1935,7 @@ impl Hub {
             rumbler: Mutex::new(source.rumbler()),
             motor_targets: Mutex::new(Vec::new()),
             rumble: AtomicU64::new(0),
+            stuck_keys: Mutex::new(StuckKeyFilter::default()),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -1963,6 +2069,18 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let deliberate_pad = !f10_open()
+            && !larp_gpu::pipeline::holding_input()
+            && (host_pad.buttons != 0 || pad_max_axis(host_pad) > StuckKeyFilter::PAD_AXIS_THRESHOLD);
+        let (keys, cleared_stuck) = lock(&self.stuck_keys).filter(
+            keys,
+            now(),
+            host::focused(),
+            deliberate_pad,
+        );
+        if cleared_stuck {
+            truekeys::clear_kbm_cooldown_for_stuck_key();
+        }
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
         } else {
@@ -1973,6 +2091,12 @@ impl Hub {
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
         let pad_pressed = pad.is_some_and(|p| p.pressed());
+        let holding = larp_gpu::pipeline::holding_input();
+        let f10 = f10_open();
+        if let Some(p) = pad.filter(|_| pad_pressed && !f10 && !holding) {
+            let host_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+            truekeys::notify_pad_input(p.buttons, pad_max_axis(p), &host_vks);
+        }
         let pad = pad.map(|raw| {
             let pad = sticks::shaped(raw, physical_zero, pads[0], gameplay);
             if larp_gpu::framewarp::active() {
@@ -1982,6 +2106,29 @@ impl Hub {
             pad
         });
         let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
+        if pad_pressed && CONNECT_DIAG_PENDING.swap(false, Ordering::AcqRel) {
+            let (tk_state, tk_pad_active) = truekeys::debug_state();
+            let seq = self.state().slots[PAD].sequence;
+            let delivered = pad.unwrap_or_default();
+            tracing::info!(
+                buttons = format_args!("{:#x}", delivered.buttons),
+                left_x = delivered.left_x,
+                left_y = delivered.left_y,
+                right_x = delivered.right_x,
+                right_y = delivered.right_y,
+                sequence = seq,
+                title_reads_after_connect = TITLE_READS_AFTER_CONNECT.load(Ordering::Acquire),
+                foreground_ours = host::focused(),
+                truekeys_active = truekeys::native_controls(),
+                tk_state,
+                tk_pad_active,
+                tk_patched = truekeys::runtime_patch_active(),
+                tk_runtime = ?truekeys::runtime_debug_state(),
+                f10_open = f10,
+                holding,
+                "gameinput: first controller input after connect delivered to GameInput queue"
+            );
+        }
         stats::polled();
         self.deliver(events);
     }
@@ -2118,6 +2265,26 @@ fn sdl_allowed(value: Option<&str>) -> bool {
     })
 }
 
+static CONNECT_DIAG_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TITLE_READS_AFTER_CONNECT: AtomicU64 = AtomicU64::new(0);
+
+/// Notifies GameInput and the TrueKeys overlay guard that a physical controller
+/// connected (boot, late hot-plug, or reconnect), arming a one-time post-connect
+/// delivery heartbeat so logs prove whether inputs reach the title and TrueKeys.
+pub(super) fn note_pad_connected(slot: usize, name: &str, reconnected: bool) {
+    TITLE_READS_AFTER_CONNECT.store(0, Ordering::Release);
+    CONNECT_DIAG_PENDING.store(true, Ordering::Release);
+    truekeys::note_pad_connected(reconnected);
+    tracing::info!(
+        slot,
+        name,
+        reconnected,
+        truekeys_active = truekeys::native_controls(),
+        tk_patched = truekeys::runtime_patch_active(),
+        "gameinput: controller connected — synced TrueKeys guard and armed delivery check"
+    );
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
@@ -2237,6 +2404,7 @@ extern "system" fn current_reading(
     });
     let result = hand(out, found);
     if result == S_OK && let Some(pad) = seen {
+        TITLE_READS_AFTER_CONNECT.fetch_add(1, Ordering::Relaxed);
         state.taps.read(pad);
     }
     result
@@ -2840,6 +3008,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
+        seen_connected: [bool; PADS],
+        ever_connected: [bool; PADS],
     }
 
     impl Source for Host {
@@ -2858,6 +3028,7 @@ mod host {
                 });
             });
             if !CONNECTED[slot].load(Ordering::Relaxed) {
+                self.seen_connected[slot] = false;
                 return None;
             }
             let mut state = XINPUT_STATE::default();
@@ -2867,8 +3038,15 @@ mod host {
             stats::get_state(asked.elapsed(), !failed);
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
+                self.seen_connected[slot] = false;
                 self.packets.gone(slot);
                 return None;
+            }
+            if !self.seen_connected[slot] {
+                let reconnected = self.ever_connected[slot];
+                self.seen_connected[slot] = true;
+                self.ever_connected[slot] = true;
+                super::note_pad_connected(slot, "XInput Controller", reconnected);
             }
             let down = u32::from(state.Gamepad.wButtons)
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
@@ -2946,7 +3124,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -3024,5 +3202,68 @@ mod sdl_switch_tests {
         for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("auto"), Some("00"), Some("nope")] {
             assert!(sdl_allowed(on), "{on:?} skips SDL");
         }
+    }
+}
+
+#[cfg(test)]
+mod stuck_key_filter_tests {
+    use super::{KeyState, StuckKeyFilter};
+
+    fn key(vk: u8) -> KeyState {
+        KeyState { virtual_key: vk, ..Default::default() }
+    }
+
+    fn vks(keys: &[KeyState]) -> Vec<u8> {
+        keys.iter().map(|k| k.virtual_key).collect()
+    }
+
+    #[test]
+    fn stuck_key_filter_suppresses_held_key_on_deliberate_pad_until_release() {
+        let mut f = StuckKeyFilter::default();
+
+        // Sustained `W` hold without deliberate pad input is never touched.
+        let (out, cleared) = f.filter(vec![key(b'W')], 1_000_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![b'W'], false));
+        let (out, cleared) = f.filter(vec![key(b'W')], 4_000_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![b'W'], false));
+        let (out, cleared) = f.filter(vec![], 4_100_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![], false));
+
+        // `VK_NUMPAD2` (`0x62`) held < 800 ms is NOT suppressed even with deliberate pad.
+        let (out, cleared) = f.filter(vec![key(0x62)], 5_000_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![0x62], false));
+        let (out, cleared) = f.filter(vec![key(0x62)], 5_700_000, true, true);
+        assert_eq!((vks(&out), cleared), (vec![0x62], false));
+
+        // Held >= 800 ms, but a fresh other key was pressed < 500 ms ago -> wait.
+        let (out, cleared) = f.filter(vec![key(0x62), key(b'A')], 5_600_000 + 250_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![0x62, b'A'], false));
+        let (out, cleared) = f.filter(vec![key(0x62)], 6_100_000, true, true);
+        assert_eq!((vks(&out), cleared), (vec![0x62], false));
+
+        // Held >= 800 ms with >= 500 ms since last fresh key + deliberate pad -> suppress 0x62,
+        // while keeping protected Esc (0x1B), F9 (0x78), and F10 (0x79).
+        let (out, cleared) = f.filter(vec![key(0x62), key(0x1B), key(0x78), key(0x79)], 6_400_000, true, false);
+        assert_eq!(cleared, false);
+        assert_eq!(vks(&out), vec![0x62, 0x1B, 0x78, 0x79]);
+        let (out, cleared) = f.filter(vec![key(0x62), key(0x1B), key(0x78), key(0x79)], 7_500_000, true, true);
+        assert!(cleared);
+        assert_eq!(vks(&out), vec![0x1B, 0x78, 0x79]);
+
+        // Stays suppressed on later polls without returning `newly_suppressed = true` again.
+        let (out, cleared) = f.filter(vec![key(0x62)], 7_600_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![], false));
+
+        // Unfocused poll (`host::keys()` empty) does NOT clear suppression.
+        let (out, cleared) = f.filter(vec![], 7_700_000, false, false);
+        assert_eq!((vks(&out), cleared), (vec![], false));
+        let (out, cleared) = f.filter(vec![key(0x62)], 7_800_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![], false));
+
+        // Physical release while focused clears suppression; next press passes through.
+        let (out, cleared) = f.filter(vec![], 7_900_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![], false));
+        let (out, cleared) = f.filter(vec![key(0x62)], 8_000_000, true, false);
+        assert_eq!((vks(&out), cleared), (vec![0x62], false));
     }
 }

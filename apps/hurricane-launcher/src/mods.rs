@@ -1,0 +1,2353 @@
+//! Pure-Rust Mod Manager, PE32+ Import Table Dependency Detector, and Verified
+//! GitHub Release Catalog for Hurricane.
+//!
+//! - Zero external crates, zero `unsafe`, zero web scraping.
+//! - Reads real PE32/PE32+ import tables from `.asi` / `.dll` mods to detect
+//!   required runtime DLLs (`ViceHook.dll`, `ScriptHookVI.dll`).
+//! - Installs mods safely into `mods\` from either verified official GitHub
+//!   releases (SHA-256 checked) or local `.zip` / `.asi` / `.dll` / folder drops.
+//! - Blocks `.rpf` files, path traversal, game binaries, and unsafe proxy DLLs
+//!   (`xinput1_4.dll`, `dxgi.dll`, `dinput8.dll`, `winmm.dll`, `version.dll`, `SDL3.dll`).
+//! - Tracks every installed file in `mods\mods-manifest.json` for clean uninstall
+//!   while protecting shared runtime DLLs still imported by remaining mods.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::updater::{find_json_string_after, http_download_file, http_get_mod_json, http_get_string, sha256_file_hex};
+use crate::zipio;
+
+/// Official Hurricane community Fluxer support invite link.
+pub const FLUXER_SUPPORT_URL: &str = "https://fluxer.gg/q9FQZZRX";
+
+/// Live curated mod catalog hosted in the Hurricane GitHub repository.
+/// Falls back cleanly to [`builtin_catalog`] whenever offline or unavailable.
+pub const MODS_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/Kham-Dev/Hurricane/main/mods-catalog.json";
+
+const MANIFEST_FILE: &str = "mods-manifest.json";
+
+/// Known proxy / injector / graphics-interposer DLLs that MUST NEVER be placed
+/// into `mods\` because Hurricane loads `.asi` / runtime DLLs natively.
+const BLOCKED_PROXY_DLLS: &[&str] = &[
+    "xinput1_4.dll",
+    "xinput1_3.dll",
+    "xinput9_1_0.dll",
+    "dxgi.dll",
+    "dinput8.dll",
+    "winmm.dll",
+    "version.dll",
+    "sdl3.dll",
+    "d3d12.dll",
+    "d3d12core.dll",
+    "nvngx_dlss.dll",
+    "nvngx_dlssg.dll",
+    "nvngx_dlssd.dll",
+    "amd_fidelityfx_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+    "amd_fidelityfx_loader_dx12.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "sl.interposer.dll",
+    "sl.dlss.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "libxess.dll",
+    "libxess_fg.dll",
+    "libxell.dll",
+];
+
+/// Archive subdirectories that belong to SDKs, alternative loaders, or docs
+/// rather than Hurricane's `mods\` folder.
+const SKIP_DIRS: &[&str] = &[
+    "sdk",
+    "docs",
+    "doc",
+    "other-names",
+    "reshade",
+    "vise",
+    "vicerpf",
+    "sdl3",
+    "winmm",
+    "__macosx",
+    ".git",
+    ".github",
+];
+
+/// File extensions that should never be copied into `mods\`.
+const ALWAYS_SKIP_EXTS: &[&str] = &[
+    "bat", "cmd", "ps1", "sh", "pdb", "lib", "exp", "h", "hpp", "c", "cpp", "rs",
+];
+
+/// Root-level clutter files skipped when unpacking archives into `mods\`.
+const ROOT_SKIP_EXTS: &[&str] = &["txt", "md", "url", "lnk", "exe"];
+
+/// Game / launcher executables that must never be overwritten by a mod archive.
+const FORBIDDEN_FILENAMES: &[&str] = &[
+    "game_scarlett_master.exe",
+    "hurricane.exe",
+    "larp-hurricane.exe",
+    "larp-khamcity.exe",
+    "larp.exe",
+    "larp.pgo-gen.exe",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogMod {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub summary: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub homepage_url: String,
+    pub requires: Vec<String>,
+    pub is_runtime: bool,
+    pub runtime_dll: Option<String>,
+    /// Primary filename expected in `mods\` when installed (used to show Installed state).
+    pub primary_file: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledModRecord {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub primary_file: String,
+    pub catalog_id: Option<String>,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModInstallOutcome {
+    pub message: String,
+}
+
+/// Built-in SHA-256-verified catalog of official GitHub releases.
+/// Works 100% offline for metadata and verifies every downloaded archive byte-for-byte.
+pub fn builtin_catalog() -> Vec<CatalogMod> {
+    vec![
+        CatalogMod {
+            id: "vicehook".to_owned(),
+            name: "ViceHook (Runtime + ViceMenu)".to_owned(),
+            version: "v0.14.2".to_owned(),
+            author: "0x000NULL".to_owned(),
+            summary: "Core ASI runtime required by most .asi mods, plus ViceMenu trainer. Installs ViceHook.dll and ViceMenu.asi cleanly without proxy DLLs.".to_owned(),
+            download_url: "https://github.com/0x000NULL/vicehook/releases/download/v0.14.2/ViceHook-0.14.2-windows-x64.zip".to_owned(),
+            sha256: "4f49292fbbd9d245a2abe21ee5958385a3c66d6228f0fe56c822621a4e96fc9e".to_owned(),
+            homepage_url: "https://github.com/0x000NULL/vicehook/releases/tag/v0.14.2".to_owned(),
+            requires: Vec::new(),
+            is_runtime: true,
+            runtime_dll: Some("ViceHook.dll".to_owned()),
+            primary_file: "ViceHook.dll".to_owned(),
+        },
+        CatalogMod {
+            id: "scripthookvi".to_owned(),
+            name: "ScriptHookVI".to_owned(),
+            version: "v0.10.0".to_owned(),
+            author: "nanoeray".to_owned(),
+            summary: "Native script hook runtime + NativeTrainerVI + Lua scripting. Installs cleanly into mods\\ without xinput/winmm proxy DLLs.".to_owned(),
+            download_url: "https://github.com/nanoeray/ScriptHookVI/releases/download/v0.10.0/ScriptHookVI-v0.10.0.zip".to_owned(),
+            sha256: "3cc720477c3968c5d65c5a36f9082c2472827b1078fd0faf832792c86a479f67".to_owned(),
+            homepage_url: "https://github.com/nanoeray/ScriptHookVI/releases/tag/v0.10.0".to_owned(),
+            requires: Vec::new(),
+            is_runtime: true,
+            runtime_dll: Some("ScriptHookVI.dll".to_owned()),
+            primary_file: "ScriptHookVI.dll".to_owned(),
+        },
+        CatalogMod {
+            id: "kerosene".to_owned(),
+            name: "Kerosene Mod Menu".to_owned(),
+            version: "v0.13.1-alpha".to_owned(),
+            author: "ACDevkit".to_owned(),
+            summary: "Full-featured trainer, vehicle spawner, teleport, weather, and world menu. Auto-installs ViceHook.dll if missing.".to_owned(),
+            download_url: "https://github.com/ACDevkit/Kerosene/releases/download/v0.13.1-alpha/Kerosene-0.13.1-alpha-larp.zip".to_owned(),
+            sha256: "c52a9c74a5204abc10d77c9ac7b42534f9a026adea42d8bdcd27c3c6240cf1ba".to_owned(),
+            homepage_url: "https://github.com/ACDevkit/Kerosene/releases/tag/v0.13.1-alpha".to_owned(),
+            requires: vec!["vicehook".to_owned()],
+            is_runtime: false,
+            runtime_dll: None,
+            primary_file: "Kerosene.asi".to_owned(),
+        },
+        CatalogMod {
+            id: "leonida-map-tracker".to_owned(),
+            name: "Leonida Map Tracker".to_owned(),
+            version: "v1.24".to_owned(),
+            author: "dimouch-design".to_owned(),
+            summary: "Live player position tracker & interactive Leonida map companion. Auto-installs ViceHook.dll if missing.".to_owned(),
+            download_url: "https://github.com/dimouch-design/Leonida-Map-Tracker/releases/download/v1.24/Leonida-Map-Tracker-1.24.zip".to_owned(),
+            sha256: "2801588d255daaa4f86ca821b8857348769ac8fa83badd9be4b6695fcd0206ae".to_owned(),
+            homepage_url: "https://github.com/dimouch-design/Leonida-Map-Tracker/releases/tag/v1.24".to_owned(),
+            requires: vec!["vicehook".to_owned()],
+            is_runtime: false,
+            runtime_dll: None,
+            primary_file: "LeonidaMapTracker.asi".to_owned(),
+        },
+        CatalogMod {
+            id: "simple-camera".to_owned(),
+            name: "Simple Camera".to_owned(),
+            version: "v0.5.1".to_owned(),
+            author: "crxhvrd".to_owned(),
+            summary: "Free-cam & cinematic photo camera mod. Automatically picks the ViceHook build, skips VISE/ReShade, and installs ViceHook.dll if missing.".to_owned(),
+            download_url: "https://github.com/crxhvrd/simplecameraVI/releases/download/v0.5.1/SimpleCamera_0.5.1.zip".to_owned(),
+            sha256: "7c4f72c40d23cc600d6afac9d3ad64f3074632f8847c2343d8d1d4bf45b63e91".to_owned(),
+            homepage_url: "https://github.com/crxhvrd/simplecameraVI/releases/tag/v0.5.1".to_owned(),
+            requires: vec!["vicehook".to_owned()],
+            is_runtime: false,
+            runtime_dll: None,
+            primary_file: "SimpleCamera.asi".to_owned(),
+        },
+    ]
+}
+
+/// Fetches the latest `mods-catalog.json` from GitHub, falling back to [`builtin_catalog`]
+/// if offline, blocked, or malformed. Only entries with a valid 64-hex SHA-256 and HTTPS
+/// GitHub URL are accepted.
+pub fn fetch_remote_catalog() -> Vec<CatalogMod> {
+    let Ok((status, body)) = http_get_string(MODS_CATALOG_URL, 6_000) else {
+        return builtin_catalog();
+    };
+    if !(200..300).contains(&status) {
+        return builtin_catalog();
+    }
+    let parsed = parse_catalog_json(&body);
+    if parsed.is_empty() { builtin_catalog() } else { parsed }
+}
+
+/// Maps a runtime dependency id (e.g. `"vicehook"`) to its expected DLL filename in `mods\`.
+pub fn runtime_dll_for_dep(dep_id: &str) -> Option<&'static str> {
+    match dep_id.to_ascii_lowercase().as_str() {
+        "vicehook" | "vicehook.dll" => Some("ViceHook.dll"),
+        "scripthookvi" | "scripthookvi.dll" => Some("ScriptHookVI.dll"),
+        _ => None,
+    }
+}
+
+/// Returns a human-readable label for a runtime dependency id.
+pub fn runtime_label(dep_id: &str) -> &'static str {
+    match dep_id.to_ascii_lowercase().as_str() {
+        "vicehook" | "vicehook.dll" => "ViceHook.dll",
+        "scripthookvi" | "scripthookvi.dll" => "ScriptHookVI.dll",
+        _ => "Runtime DLL",
+    }
+}
+
+/// True when `catalog_mod` is currently detected in `mods\` (enabled, disabled, or tracked in manifest).
+pub fn is_catalog_mod_installed(root_dir: &Path, m: &CatalogMod, manifest: &[InstalledModRecord]) -> bool {
+    let mods_dir = root_dir.join("mods");
+    if let Some(dll) = &m.runtime_dll {
+        if mods_dir.join(dll).is_file() {
+            return true;
+        }
+    }
+    if !m.primary_file.is_empty() {
+        if mods_dir.join(&m.primary_file).is_file()
+            || mods_dir.join(format!("{}.disabled", m.primary_file)).is_file()
+        {
+            return true;
+        }
+    }
+    manifest.iter().any(|rec| {
+        rec.catalog_id
+            .as_deref()
+            .is_some_and(|cid| cid.eq_ignore_ascii_case(&m.id))
+            && rec.files.iter().any(|rel| {
+                let p = mods_dir.join(rel);
+                p.is_file() || mods_dir.join(format!("{rel}.disabled")).is_file()
+            })
+    })
+}
+
+// ============================================================================
+// Pure-Rust PE32 / PE32+ Import Table Parser (Zero unsafe)
+// ============================================================================
+
+fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Parses a Windows PE32 / PE32+ binary in memory and returns its imported DLL names
+/// (e.g. `["ViceHook.dll", "KERNEL32.dll"]`). Returns an empty list for non-PE or
+/// truncated inputs without ever panicking.
+pub fn pe_imported_dlls_from_bytes(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return Vec::new();
+    }
+    let Some(pe_off_u32) = read_u32_le(bytes, 0x3C) else {
+        return Vec::new();
+    };
+    let pe_off = pe_off_u32 as usize;
+    if bytes.get(pe_off..pe_off.saturating_add(4)) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let Some(num_sections) = read_u16_le(bytes, pe_off + 6).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(opt_size) = read_u16_le(bytes, pe_off + 20).map(usize::from) else {
+        return Vec::new();
+    };
+    let opt_off = pe_off + 24;
+    if opt_size < 96 || opt_off.saturating_add(opt_size) > bytes.len() {
+        return Vec::new();
+    }
+    let Some(magic) = read_u16_le(bytes, opt_off) else {
+        return Vec::new();
+    };
+    let (num_rva_off, data_dir_off) = match magic {
+        0x20B => (opt_off + 108, opt_off + 112), // PE32+ (x64)
+        0x10B => (opt_off + 92, opt_off + 96),   // PE32 (x86)
+        _ => return Vec::new(),
+    };
+    let Some(num_rva) = read_u32_le(bytes, num_rva_off) else {
+        return Vec::new();
+    };
+    if num_rva < 2 || data_dir_off + 16 > opt_off + opt_size {
+        return Vec::new();
+    }
+    // Data Directory[1] = Import Table
+    let Some(import_rva) = read_u32_le(bytes, data_dir_off + 8) else {
+        return Vec::new();
+    };
+    if import_rva == 0 {
+        return Vec::new();
+    }
+
+    // Parse section headers (40 bytes each) to translate RVAs to file offsets.
+    let sec_off = opt_off + opt_size;
+    let mut sections: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(num_sections.min(128));
+    for idx in 0..num_sections.min(128) {
+        let base = sec_off + idx * 40;
+        if base + 40 > bytes.len() {
+            break;
+        }
+        let Some(vsize) = read_u32_le(bytes, base + 8) else { break };
+        let Some(vaddr) = read_u32_le(bytes, base + 12) else { break };
+        let Some(rsize) = read_u32_le(bytes, base + 16) else { break };
+        let Some(rptr) = read_u32_le(bytes, base + 20) else { break };
+        sections.push((vaddr, vsize, rptr, rsize));
+    }
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for &(vaddr, vsize, rptr, rsize) in &sections {
+            let span = vsize.max(rsize);
+            if rva >= vaddr && rva < vaddr.saturating_add(span) {
+                let delta = rva - vaddr;
+                if delta < rsize {
+                    let off = rptr.checked_add(delta)? as usize;
+                    if off < bytes.len() {
+                        return Some(off);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let Some(mut desc_off) = rva_to_off(import_rva) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for _ in 0..512 {
+        if desc_off + 20 > bytes.len() {
+            break;
+        }
+        let orig_thunk = read_u32_le(bytes, desc_off).unwrap_or(0);
+        let stamp = read_u32_le(bytes, desc_off + 4).unwrap_or(0);
+        let fwd = read_u32_le(bytes, desc_off + 8).unwrap_or(0);
+        let name_rva = read_u32_le(bytes, desc_off + 12).unwrap_or(0);
+        let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+        if orig_thunk == 0 && stamp == 0 && fwd == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if name_rva != 0
+            && let Some(name_off) = rva_to_off(name_rva)
+        {
+            let slice = &bytes[name_off..bytes.len().min(name_off + 256)];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            if end > 0
+                && let Ok(name) = std::str::from_utf8(&slice[..end])
+            {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        desc_off += 20;
+    }
+    out
+}
+
+/// Reads `path` and extracts its PE imported DLL names.
+pub fn pe_imported_dlls(path: &Path) -> Vec<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    pe_imported_dlls_from_bytes(&bytes)
+}
+
+/// Returns known Hurricane mod runtime dependency IDs (`"vicehook"`, `"scripthookvi"`)
+/// directly imported by the PE binary at `path`.
+pub fn required_runtime_deps(path: &Path) -> Vec<String> {
+    let imports = pe_imported_dlls(path);
+    let mut deps = Vec::new();
+    for dll in imports {
+        let low = dll.to_ascii_lowercase();
+        if low == "vicehook.dll" && !deps.iter().any(|d| d == "vicehook") {
+            deps.push("vicehook".to_owned());
+        } else if low == "scripthookvi.dll" && !deps.iter().any(|d| d == "scripthookvi") {
+            deps.push("scripthookvi".to_owned());
+        }
+    }
+    deps
+}
+
+// ============================================================================
+// Smart Drop Classification (Distinguishes Mods vs Hurricane Update Archives)
+// ============================================================================
+
+/// Returns `true` when `path` looks like a mod drop (`.asi`, mod `.dll`, mod `.zip`,
+/// or mod folder) rather than a Hurricane release/update archive or engine `.exe`.
+pub fn is_mod_drop(path: &Path) -> bool {
+    if path.is_file() {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let low = fname.to_ascii_lowercase();
+        if low.ends_with(".asi") || low.ends_with(".asi.disabled") {
+            return true;
+        }
+        if low.ends_with(".dll") {
+            // Route mod DLLs and proxy DLLs to the mod installer (proxy DLLs get a helpful message).
+            return !low.starts_with("nvngx_")
+                && !low.starts_with("amd_fidelityfx")
+                && !low.starts_with("sl.")
+                && !low.starts_with("libxess")
+                && !low.starts_with("libxell")
+                && low != "d3d12.dll"
+                && low != "d3d12core.dll"
+                && low != "dxcompiler.dll";
+        }
+        if low.ends_with(".zip") {
+            let Ok(entries) = zipio::list_zip_entries(path) else {
+                return false;
+            };
+            let mut has_mod_payload = false;
+            for raw in entries {
+                let norm = raw.replace('\\', "/").to_ascii_lowercase();
+                let base = norm.rsplit('/').next().unwrap_or("");
+                if matches!(
+                    base,
+                    "hurricane.exe"
+                        | "larp-hurricane.exe"
+                        | "larp-khamcity.exe"
+                        | "larp.exe"
+                        | "larp.pgo-gen.exe"
+                ) {
+                    return false;
+                }
+                if base.ends_with(".asi") || base == "vicehook.dll" || base == "scripthookvi.dll" {
+                    has_mod_payload = true;
+                }
+            }
+            return has_mod_payload;
+        }
+        return false;
+    }
+
+    if path.is_dir() {
+        let mut found_mod = false;
+        let mut found_hurricane = false;
+        scan_drop_dir(path, 0, &mut found_mod, &mut found_hurricane);
+        return found_mod && !found_hurricane;
+    }
+    false
+}
+
+fn scan_drop_dir(dir: &Path, depth: usize, found_mod: &mut bool, found_hurricane: &mut bool) {
+    if depth > 3 || *found_hurricane {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_drop_dir(&p, depth + 1, found_mod, found_hurricane);
+        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            let low = name.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "hurricane.exe"
+                    | "larp-hurricane.exe"
+                    | "larp-khamcity.exe"
+                    | "larp.exe"
+                    | "larp.pgo-gen.exe"
+            ) {
+                *found_hurricane = true;
+                return;
+            }
+            if low.ends_with(".asi") || low == "vicehook.dll" || low == "scripthookvi.dll" {
+                *found_mod = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Smart Archive & File Installation + Auto-Dependency Resolution
+// ============================================================================
+
+fn is_blocked_proxy_dll(filename: &str) -> bool {
+    let low = filename.to_ascii_lowercase();
+    BLOCKED_PROXY_DLLS.iter().any(|&p| p == low)
+}
+
+fn is_skip_dir_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    SKIP_DIRS.iter().any(|&d| d == low)
+}
+
+fn is_runtime_dll_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low == "vicehook.dll" || low == "scripthookvi.dll"
+}
+
+fn should_skip_file(filename: &str, is_root_level: bool) -> bool {
+    if is_blocked_proxy_dll(filename) {
+        return true;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ALWAYS_SKIP_EXTS.iter().any(|&e| e == ext) {
+        return true;
+    }
+    if is_root_level && ROOT_SKIP_EXTS.iter().any(|&e| e == ext) {
+        return true;
+    }
+    false
+}
+
+/// Rejects archives containing `.rpf` asset packs or forbidden game/launcher binaries.
+fn validate_stage_safety(dir: &Path, depth: usize) -> Result<(), String> {
+    if depth > 12 {
+        return Ok(());
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            validate_stage_safety(&p, depth + 1)?;
+        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".rpf") {
+                return Err(
+                    "Archive contains .rpf game asset files — Hurricane only installs script/.asi mods into mods\\ and never modifies game\\."
+                        .to_owned(),
+                );
+            }
+            if FORBIDDEN_FILENAMES.iter().any(|&f| f == low) {
+                return Err(format!(
+                    "Refusing mod archive containing protected executable ({name}) — drop Hurricane updates on Updates & Saves instead."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unwraps single top-level wrapper folders (e.g. `Leonida-Map-Tracker-1.24/`).
+fn unwrap_single_root_dir(start: &Path) -> PathBuf {
+    let mut cur = start.to_path_buf();
+    for _ in 0..3 {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            break;
+        };
+        let mut dirs = Vec::new();
+        let mut files = 0usize;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "__macosx" {
+                continue;
+            }
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.is_file() {
+                files += 1;
+            }
+        }
+        if files == 0 && dirs.len() == 1 {
+            let sub = dirs.remove(0);
+            let sub_name = sub
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            // Do not unwrap semantic target folders (`mods`, `ViceHook`, `bin`).
+            if matches!(sub_name.as_str(), "mods" | "vicehook" | "bin") {
+                break;
+            }
+            cur = sub;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn find_child_dir_ci(dir: &Path, target: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_child_file_ci(dir: &Path, target: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn dir_has_mod_binary(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && let Some(name) = p.file_name().and_then(|s| s.to_str())
+        {
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".asi") || low == "vicehook.dll" || low == "scripthookvi.dll" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Copies a single file into `mods_dir/rel_path`, removing any stale `.disabled` counterpart
+/// when installing an `.asi`, and returning its normalized relative path if copied.
+fn copy_file_to_mods(
+    src_file: &Path,
+    mods_dir: &Path,
+    rel: &Path,
+    is_runtime_install: bool,
+    installed: &mut Vec<String>,
+) -> Result<(), String> {
+    let fname = src_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let dst = mods_dir.join(rel);
+
+    // If a non-runtime mod archive bundles ViceHook.dll or ScriptHookVI.dll, never overwrite
+    // an already-installed runtime DLL and never claim ownership of it in the dependent mod's
+    // manifest (so uninstalling the mod will not break other mods).
+    if !is_runtime_install && is_runtime_dll_name(fname) && rel.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        if !dst.is_file() {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+            }
+            fs::copy(src_file, &dst)
+                .map_err(|e| format!("Failed copying {fname}: {e}"))?;
+        }
+        return Ok(());
+    }
+
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    fs::copy(src_file, &dst).map_err(|e| format!("Failed copying {fname}: {e}"))?;
+
+    // If installing `Foo.asi`, clear any old `Foo.asi.disabled` so there are no duplicate rows.
+    if fname.to_ascii_lowercase().ends_with(".asi") {
+        let disabled = dst.with_file_name(format!("{fname}.disabled"));
+        if disabled.is_file() {
+            let _ = fs::remove_file(disabled);
+        }
+    }
+
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if !installed.iter().any(|s| s.eq_ignore_ascii_case(&rel_str)) {
+        installed.push(rel_str);
+    }
+    Ok(())
+}
+
+fn copy_tree_filtered(
+    src_dir: &Path,
+    mods_dir: &Path,
+    rel_prefix: &Path,
+    is_root: bool,
+    is_runtime_install: bool,
+    installed: &mut Vec<String>,
+) -> Result<(), String> {
+    let rd = fs::read_dir(src_dir)
+        .map_err(|e| format!("Cannot read {}: {e}", src_dir.display()))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if p.is_dir() {
+            if is_skip_dir_name(name) {
+                continue;
+            }
+            let next_rel = rel_prefix.join(name);
+            copy_tree_filtered(&p, mods_dir, &next_rel, false, is_runtime_install, installed)?;
+        } else if p.is_file() {
+            if should_skip_file(name, is_root) {
+                continue;
+            }
+            let next_rel = rel_prefix.join(name);
+            copy_file_to_mods(&p, mods_dir, &next_rel, is_runtime_install, installed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies smart mod-archive layout rules to install files from an extracted `stage_dir`
+/// into `root_dir\mods\`.
+pub fn install_stage_dir_to_mods(
+    stage_dir: &Path,
+    root_dir: &Path,
+    is_runtime_install: bool,
+    dependency_only: bool,
+) -> Result<Vec<String>, String> {
+    validate_stage_safety(stage_dir, 0)?;
+    let src = unwrap_single_root_dir(stage_dir);
+    let mods_dir = root_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Cannot create mods\\ folder: {e}"))?;
+
+    let mut installed = Vec::new();
+
+    // Case 1: Official ViceHook archive (`bin/ViceHook.dll` [+ `bin/ViceMenu.asi`]).
+    if let Some(bin_dir) = find_child_dir_ci(&src, "bin")
+        && let Some(vh) = find_child_file_ci(&bin_dir, "ViceHook.dll")
+    {
+        copy_file_to_mods(&vh, &mods_dir, Path::new("ViceHook.dll"), true, &mut installed)?;
+        if !dependency_only {
+            if let Ok(rd) = fs::read_dir(&bin_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                        && name.to_ascii_lowercase().ends_with(".asi")
+                    {
+                        copy_file_to_mods(&p, &mods_dir, Path::new(name), is_runtime_install, &mut installed)?;
+                    }
+                }
+            }
+        }
+        return Ok(installed);
+    }
+
+    // Case 2: Archive has a `mods/` folder (e.g. Kerosene, Leonida Map Tracker, ScriptHookVI).
+    if let Some(sub_mods) = find_child_dir_ci(&src, "mods") {
+        // Also copy any root-level runtime DLL (e.g. ScriptHookVI.dll beside `mods/`).
+        for rt in ["ViceHook.dll", "ScriptHookVI.dll"] {
+            if let Some(rt_file) = find_child_file_ci(&src, rt) {
+                copy_file_to_mods(&rt_file, &mods_dir, Path::new(rt), is_runtime_install, &mut installed)?;
+            }
+        }
+        if !dependency_only {
+            copy_tree_filtered(&sub_mods, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
+        }
+        if !installed.is_empty() {
+            return Ok(installed);
+        }
+    }
+
+    // Case 3: Dual-variant archive with a `ViceHook/` folder (e.g. SimpleCamera `ViceHook/` vs `VISE/`).
+    if let Some(vh_dir) = find_child_dir_ci(&src, "ViceHook") {
+        copy_tree_filtered(&vh_dir, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
+        if !installed.is_empty() {
+            return Ok(installed);
+        }
+    }
+
+    // Case 4: Archive puts `.asi` / `ScriptHookVI.dll` inside `bin/` and not at root.
+    if !dir_has_mod_binary(&src)
+        && let Some(bin_dir) = find_child_dir_ci(&src, "bin")
+        && dir_has_mod_binary(&bin_dir)
+    {
+        copy_tree_filtered(&bin_dir, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
+        if !installed.is_empty() {
+            return Ok(installed);
+        }
+    }
+
+    // Case 5: Flat archive or folder containing `.asi`, non-proxy `.dll`, and companion folders.
+    copy_tree_filtered(&src, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
+
+    if installed.is_empty() {
+        return Err(
+            "No installable .asi or mod files found (proxy DLLs like xinput1_4.dll / dxgi.dll are skipped automatically because Hurricane loads mods natively)."
+                .to_owned(),
+        );
+    }
+    Ok(installed)
+}
+
+/// Scans every newly installed `.asi` / `.dll` under `mods\` via PE32+ import tables and
+/// combines with `declared_requires` to find missing runtime DLL dependencies.
+fn collect_missing_deps(root_dir: &Path, installed_rel: &[String], declared_requires: &[String]) -> Vec<String> {
+    let mods_dir = root_dir.join("mods");
+    let mut needed: Vec<String> = Vec::new();
+    for dep in declared_requires {
+        let low = dep.to_ascii_lowercase();
+        if runtime_dll_for_dep(&low).is_some() && !needed.iter().any(|d| d == &low) {
+            needed.push(low);
+        }
+    }
+    for rel in installed_rel {
+        let low = rel.to_ascii_lowercase();
+        if low.ends_with(".asi") || low.ends_with(".dll") {
+            let full = mods_dir.join(rel);
+            for dep in required_runtime_deps(&full) {
+                if !needed.iter().any(|d| d == &dep) {
+                    needed.push(dep);
+                }
+            }
+        }
+    }
+    needed
+        .into_iter()
+        .filter(|dep| runtime_dll_for_dep(dep).is_some_and(|dll| !mods_dir.join(dll).is_file()))
+        .collect()
+}
+
+/// Installs a mod from the verified catalog (SHA-256 checked), automatically resolving
+/// and installing any missing declared or PE-imported runtime dependencies.
+pub fn install_catalog_mod<F: FnMut(String)>(
+    root_dir: &Path,
+    catalog: &[CatalogMod],
+    mod_id: &str,
+    dependency_only: bool,
+    mut on_progress: F,
+) -> Result<ModInstallOutcome, String> {
+    let mut visited = HashSet::new();
+    install_catalog_mod_inner(root_dir, catalog, mod_id, dependency_only, &mut visited, &mut on_progress)
+}
+
+fn install_catalog_mod_inner<F: FnMut(String)>(
+    root_dir: &Path,
+    catalog: &[CatalogMod],
+    mod_id: &str,
+    dependency_only: bool,
+    visited: &mut HashSet<String>,
+    on_progress: &mut F,
+) -> Result<ModInstallOutcome, String> {
+    let key = mod_id.to_ascii_lowercase();
+    if !visited.insert(key.clone()) {
+        return Err(format!("Cyclic mod dependency detected for {mod_id}"));
+    }
+    let item = catalog
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(mod_id))
+        .ok_or_else(|| format!("Mod '{mod_id}' was not found in the verified catalog"))?;
+
+    if item.sha256.len() != 64 || !item.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Catalog entry '{}' has an invalid SHA-256 checksum", item.name));
+    }
+
+    // 1. Install missing declared runtime dependencies first (dependency_only = true).
+    let mods_dir = root_dir.join("mods");
+    let mut installed_deps = Vec::new();
+    let mut missing_deps = Vec::new();
+    for req in &item.requires {
+        let already_present = runtime_dll_for_dep(req)
+            .is_some_and(|dll| mods_dir.join(dll).is_file());
+        if !already_present {
+            on_progress(format!("Installing required dependency {}...", runtime_label(req)));
+            match install_catalog_mod_inner(root_dir, catalog, req, true, visited, on_progress) {
+                Ok(_) => installed_deps.push(runtime_label(req).to_owned()),
+                Err(_) => missing_deps.push(req.clone()),
+            }
+        }
+    }
+
+    // 2. Download archive to temp dir and verify SHA-256 byte-for-byte.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hurricane-mod-{}-{}",
+        std::process::id(),
+        item.id
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Cannot create temporary staging folder: {e}"))?;
+
+    let zip_path = tmp_dir.join("package.zip");
+    let stage_dir = tmp_dir.join("stage");
+    let item_name = item.name.clone();
+
+    let result = (|| -> Result<ModInstallOutcome, String> {
+        on_progress(format!("Downloading {item_name} ({})...", item.version));
+        http_download_file(&item.download_url, &zip_path, 0, |got, total| {
+            if total > 0 {
+                let pct = ((got * 100) / total).min(100);
+                on_progress(format!("Downloading {item_name}... {pct}%"));
+            } else {
+                let kb = got / 1024;
+                on_progress(format!("Downloading {item_name}... {kb} KB"));
+            }
+        })?;
+
+        on_progress(format!("Verifying SHA-256 for {item_name}..."));
+        let actual_sha = sha256_file_hex(&zip_path)?;
+        if !actual_sha.eq_ignore_ascii_case(&item.sha256) {
+            return Err(format!(
+                "SHA-256 verification failed for {item_name} — archive rejected for your safety"
+            ));
+        }
+
+        on_progress(format!("Extracting {item_name}..."));
+        zipio::extract_zip_to_dir(&zip_path, &stage_dir)?;
+        let files = install_stage_dir_to_mods(&stage_dir, root_dir, item.is_runtime, dependency_only)?;
+
+        // 3. Verify PE imports on newly installed files for any undeclared runtime deps.
+        let extra_missing = collect_missing_deps(root_dir, &files, &[]);
+        for dep in extra_missing {
+            on_progress(format!("Auto-installing detected dependency {}...", runtime_label(&dep)));
+            match install_catalog_mod_inner(root_dir, catalog, &dep, true, visited, on_progress) {
+                Ok(_) => installed_deps.push(runtime_label(&dep).to_owned()),
+                Err(_) => {
+                    if !missing_deps.iter().any(|m| m.eq_ignore_ascii_case(&dep)) {
+                        missing_deps.push(dep);
+                    }
+                }
+            }
+        }
+
+        // 4. Record in mods-manifest.json for clean uninstall.
+        let primary = pick_primary_file(&files, Some(&item.primary_file));
+        let rec = InstalledModRecord {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            version: item.version.clone(),
+            primary_file: primary,
+            catalog_id: Some(item.id.clone()),
+            files: files.clone(),
+        };
+        upsert_manifest_record(root_dir, rec);
+
+        let dep_note = if !installed_deps.is_empty() {
+            format!(" · auto-installed {}", installed_deps.join(", "))
+        } else if !missing_deps.is_empty() {
+            format!(
+                " · missing {}",
+                missing_deps
+                    .iter()
+                    .map(|d| runtime_label(d))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
+        Ok(ModInstallOutcome {
+            message: format!("Installed {} ({}) — {} file(s){dep_note}", item.name, item.version, files.len()),
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+/// Installs a local mod from a dropped or picked `.zip`, `.asi`, `.dll`, or folder,
+/// then inspects PE32+ imports to auto-install missing `ViceHook.dll` / `ScriptHookVI.dll`.
+pub fn install_local_mod<F: FnMut(String)>(
+    root_dir: &Path,
+    picked: &Path,
+    catalog: &[CatalogMod],
+    mut on_progress: F,
+) -> Result<ModInstallOutcome, String> {
+    let mods_dir = root_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Cannot create mods\\ folder: {e}"))?;
+
+    let display_name = picked
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod")
+        .to_owned();
+    let mut installed = Vec::new();
+    let mut is_runtime_install = false;
+
+    if picked.is_dir() {
+        on_progress(format!("Installing folder {display_name}..."));
+        installed = install_stage_dir_to_mods(picked, root_dir, false, false)?;
+    } else if picked.is_file() {
+        let low = display_name.to_ascii_lowercase();
+        if low.ends_with(".rpf") {
+            return Err(
+                "Hurricane's mod installer does not install .rpf archives — game\\ files are kept untouched."
+                    .to_owned(),
+            );
+        }
+        if is_blocked_proxy_dll(&display_name) {
+            return Err(format!(
+                "Skipped {display_name}: Hurricane loads .asi mods and ViceHook.dll directly from mods\\ — proxy DLLs are not needed and can cause crashes."
+            ));
+        }
+        if low.ends_with(".zip") {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "hurricane-local-mod-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("Cannot create temp folder: {e}"))?;
+            on_progress(format!("Extracting {display_name}..."));
+            let res = (|| -> Result<Vec<String>, String> {
+                zipio::extract_zip_to_dir(picked, &tmp_dir)?;
+                install_stage_dir_to_mods(&tmp_dir, root_dir, false, false)
+            })();
+            let _ = fs::remove_dir_all(&tmp_dir);
+            installed = res?;
+        } else if low.ends_with(".asi") || low.ends_with(".dll") {
+            is_runtime_install = is_runtime_dll_name(&display_name);
+            on_progress(format!("Copying {display_name} into mods\\..."));
+            copy_file_to_mods(
+                picked,
+                &mods_dir,
+                Path::new(&display_name),
+                is_runtime_install,
+                &mut installed,
+            )?;
+        } else {
+            return Err(format!(
+                "Unsupported mod file '{display_name}' — pick or drop a .zip, .asi, .dll, or mod folder."
+            ));
+        }
+    } else {
+        return Err("Selected mod path does not exist".to_owned());
+    }
+
+    // Scan installed binaries' PE32+ import tables for missing runtimes and auto-install them.
+    let mut installed_deps = Vec::new();
+    let mut missing_deps = Vec::new();
+    let needed = collect_missing_deps(root_dir, &installed, &[]);
+    for dep in needed {
+        on_progress(format!("Detected missing {} — auto-installing...", runtime_label(&dep)));
+        let mut visited = HashSet::new();
+        match install_catalog_mod_inner(root_dir, catalog, &dep, true, &mut visited, &mut on_progress) {
+            Ok(_) => installed_deps.push(runtime_label(&dep).to_owned()),
+            Err(_) => missing_deps.push(dep),
+        }
+    }
+
+    let primary = pick_primary_file(&installed, None);
+    let stem = Path::new(&primary)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&display_name)
+        .to_owned();
+    let rec = InstalledModRecord {
+        id: stem.to_ascii_lowercase(),
+        name: stem.clone(),
+        version: "local".to_owned(),
+        primary_file: primary.clone(),
+        catalog_id: None,
+        files: installed.clone(),
+    };
+    if !is_runtime_install || !installed.is_empty() {
+        upsert_manifest_record(root_dir, rec);
+    }
+
+    let dep_note = if !installed_deps.is_empty() {
+        format!(" · auto-installed {}", installed_deps.join(", "))
+    } else if !missing_deps.is_empty() {
+        format!(
+            " · offline/missing {} (click FIX DEPS when online)",
+            missing_deps
+                .iter()
+                .map(|d| runtime_label(d))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        String::new()
+    };
+    Ok(ModInstallOutcome {
+        message: format!("Installed {primary} ({} file(s)){dep_note}", installed.len()),
+    })
+}
+
+/// Installs all missing runtime dependencies (e.g. `["vicehook", "scripthookvi"]`) in one click.
+pub fn install_missing_deps<F: FnMut(String)>(
+    root_dir: &Path,
+    catalog: &[CatalogMod],
+    missing_ids: &[String],
+    mut on_progress: F,
+) -> Result<String, String> {
+    let mut installed = Vec::new();
+    let mut failed = Vec::new();
+    let mut unique = Vec::new();
+    for id in missing_ids {
+        let low = id.to_ascii_lowercase();
+        if !unique.iter().any(|u| u == &low) {
+            unique.push(low);
+        }
+    }
+    for id in unique {
+        let mut visited = HashSet::new();
+        match install_catalog_mod_inner(root_dir, catalog, &id, true, &mut visited, &mut on_progress) {
+            Ok(_) => installed.push(runtime_label(&id).to_owned()),
+            Err(e) => failed.push(format!("{}: {e}", runtime_label(&id))),
+        }
+    }
+    if !failed.is_empty() && installed.is_empty() {
+        return Err(failed.join(" · "));
+    }
+    if installed.is_empty() {
+        return Ok("All mod dependencies are already installed".to_owned());
+    }
+    if failed.is_empty() {
+        Ok(format!("Installed missing runtime(s): {}", installed.join(", ")))
+    } else {
+        Ok(format!(
+            "Installed {} (failed: {})",
+            installed.join(", "),
+            failed.join("; ")
+        ))
+    }
+}
+
+/// Cleanly uninstalls a mod by its filename (e.g. `Kerosene.asi`), removing all files
+/// tracked in `mods-manifest.json` while never removing shared runtime DLLs (`ViceHook.dll`,
+/// `ScriptHookVI.dll`) if another mod still depends on them.
+pub fn uninstall_mod(root_dir: &Path, mod_name: &str) -> Result<String, String> {
+    let mods_dir = root_dir.join("mods");
+    let mut records = load_manifest(root_dir);
+    let mut removed_count = 0usize;
+
+    let rec_idx = records.iter().position(|r| {
+        r.primary_file.eq_ignore_ascii_case(mod_name)
+            || r.files.iter().any(|f| {
+                f.eq_ignore_ascii_case(mod_name)
+                    || Path::new(f)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(mod_name))
+            })
+    });
+
+    if let Some(idx) = rec_idx {
+        let rec = records.remove(idx);
+        let mut parent_dirs = Vec::new();
+        for rel in &rec.files {
+            // Never delete a shared runtime DLL from a non-runtime mod record.
+            let base = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if is_runtime_dll_name(base) && !mod_name.eq_ignore_ascii_case(base) {
+                continue;
+            }
+            let p = mods_dir.join(rel);
+            if p.is_file() && fs::remove_file(&p).is_ok() {
+                removed_count += 1;
+                if let Some(parent) = p.parent() {
+                    parent_dirs.push(parent.to_path_buf());
+                }
+            }
+            let dis = mods_dir.join(format!("{rel}.disabled"));
+            if dis.is_file() && fs::remove_file(&dis).is_ok() {
+                removed_count += 1;
+            }
+        }
+        // Clean up any now-empty subfolders under mods\ (deepest first).
+        parent_dirs.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+        for dir in parent_dirs {
+            prune_empty_parents(&dir, &mods_dir);
+        }
+        let _ = save_manifest(root_dir, &records);
+    }
+
+    // Also remove the direct `.asi` / `.asi.disabled` file in case the mod was installed manually.
+    for candidate in [mods_dir.join(mod_name), mods_dir.join(format!("{mod_name}.disabled"))] {
+        if candidate.is_file() {
+            fs::remove_file(&candidate)
+                .map_err(|e| format!("Failed removing {mod_name}: {e}"))?;
+            removed_count += 1;
+        }
+    }
+
+    if removed_count == 0 {
+        return Err(format!("Could not find {mod_name} in mods\\"));
+    }
+    Ok(format!("Removed {mod_name} ({removed_count} file(s) deleted)"))
+}
+
+fn prune_empty_parents(start: &Path, stop_at: &Path) {
+    let mut cur = start.to_path_buf();
+    while cur != stop_at && cur.starts_with(stop_at) {
+        let is_empty = fs::read_dir(&cur)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if !is_empty {
+            break;
+        }
+        if fs::remove_dir(&cur).is_err() {
+            break;
+        }
+        let Some(parent) = cur.parent() else { break };
+        cur = parent.to_path_buf();
+    }
+}
+
+fn pick_primary_file(files: &[String], hint: Option<&str>) -> String {
+    if let Some(h) = hint
+        && !h.is_empty()
+        && let Some(found) = files.iter().find(|f| {
+            Path::new(f)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(h))
+        })
+    {
+        return Path::new(found)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(h)
+            .to_owned();
+    }
+    if let Some(asi) = files.iter().find(|f| f.to_ascii_lowercase().ends_with(".asi")) {
+        return Path::new(asi)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(asi)
+            .to_owned();
+    }
+    if let Some(dll) = files.iter().find(|f| f.to_ascii_lowercase().ends_with(".dll")) {
+        return Path::new(dll)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(dll)
+            .to_owned();
+    }
+    files.first().cloned().unwrap_or_else(|| "mod".to_owned())
+}
+
+// ============================================================================
+// Pure-Rust JSON Persistence (`mods-manifest.json` & `mods-catalog.json`)
+// ============================================================================
+
+pub fn load_manifest(root_dir: &Path) -> Vec<InstalledModRecord> {
+    let path = root_dir.join("mods").join(MANIFEST_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_manifest_json(&text)
+}
+
+pub fn save_manifest(root_dir: &Path, records: &[InstalledModRecord]) -> Result<(), String> {
+    let mods_dir = root_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Cannot create mods\\ folder: {e}"))?;
+    let json = serialize_manifest_json(records);
+    fs::write(mods_dir.join(MANIFEST_FILE), json)
+        .map_err(|e| format!("Failed saving {MANIFEST_FILE}: {e}"))
+}
+
+fn upsert_manifest_record(root_dir: &Path, rec: InstalledModRecord) {
+    let mut records = load_manifest(root_dir);
+    records.retain(|r| {
+        !r.id.eq_ignore_ascii_case(&rec.id)
+            && !r.primary_file.eq_ignore_ascii_case(&rec.primary_file)
+    });
+    records.push(rec);
+    let _ = save_manifest(root_dir, &records);
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn serialize_manifest_json(records: &[InstalledModRecord]) -> String {
+    let mut out = String::from("{\n  \"mods\": [\n");
+    for (idx, r) in records.iter().enumerate() {
+        out.push_str("    {\n");
+        out.push_str(&format!("      \"id\": \"{}\",\n", escape_json_str(&r.id)));
+        out.push_str(&format!("      \"name\": \"{}\",\n", escape_json_str(&r.name)));
+        out.push_str(&format!("      \"version\": \"{}\",\n", escape_json_str(&r.version)));
+        out.push_str(&format!(
+            "      \"primary_file\": \"{}\",\n",
+            escape_json_str(&r.primary_file)
+        ));
+        if let Some(cid) = &r.catalog_id {
+            out.push_str(&format!("      \"catalog_id\": \"{}\",\n", escape_json_str(cid)));
+        }
+        out.push_str("      \"files\": [");
+        for (fi, f) in r.files.iter().enumerate() {
+            if fi > 0 {
+                out.push_str(", ");
+            }
+            out.push('"');
+            out.push_str(&escape_json_str(f));
+            out.push('"');
+        }
+        out.push_str("]\n    }");
+        if idx + 1 < records.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+/// Splits top-level `{ ... }` object slices inside a named JSON array (e.g. `"mods": [ ... ]`).
+fn extract_json_object_array<'a>(src: &'a str, key: &str) -> Vec<&'a str> {
+    let needle = format!("\"{key}\"");
+    let Some(start_key) = src.find(&needle) else {
+        return Vec::new();
+    };
+    let Some(arr_rel) = src[start_key + needle.len()..].find('[') else {
+        return Vec::new();
+    };
+    let bytes = src.as_bytes();
+    let mut i = start_key + needle.len() + arr_rel + 1;
+    let mut out = Vec::new();
+    let mut in_str = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut obj_start = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => {
+                    if depth == 0 {
+                        obj_start = Some(i);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0
+                            && let Some(s) = obj_start.take()
+                        {
+                            out.push(&src[s..=i]);
+                        }
+                    }
+                }
+                b']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_json_string_array(obj: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = obj.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &obj[pos + needle.len()..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let bytes = rest.as_bytes();
+    let mut i = open + 1;
+    let mut items = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b']') || i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let mut s = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    i += 1;
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    match bytes[i] {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        b'/' => s.push('/'),
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        other => s.push(other as char),
+                    }
+                    i += 1;
+                }
+                b'"' => {
+                    i += 1;
+                    break;
+                }
+                _ => {
+                    let Some(ch) = rest[i..].chars().next() else { break };
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        items.push(s);
+    }
+    items
+}
+
+fn find_json_bool(obj: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = &obj[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    if val.starts_with("true") {
+        Some(true)
+    } else if val.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn parse_manifest_json(src: &str) -> Vec<InstalledModRecord> {
+    let mut out = Vec::new();
+    for obj in extract_json_object_array(src, "mods") {
+        let Some((id, _)) = find_json_string_after(obj, "id", 0) else { continue };
+        let name = find_json_string_after(obj, "name", 0)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|| id.clone());
+        let version = find_json_string_after(obj, "version", 0)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|| "local".to_owned());
+        let primary_file = find_json_string_after(obj, "primary_file", 0)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let catalog_id = find_json_string_after(obj, "catalog_id", 0).map(|(s, _)| s);
+        let files = find_json_string_array(obj, "files");
+        out.push(InstalledModRecord {
+            id,
+            name,
+            version,
+            primary_file,
+            catalog_id,
+            files,
+        });
+    }
+    out
+}
+
+pub fn parse_catalog_json(src: &str) -> Vec<CatalogMod> {
+    let mut out = Vec::new();
+    for obj in extract_json_object_array(src, "mods") {
+        let Some((id, _)) = find_json_string_after(obj, "id", 0) else { continue };
+        let Some((name, _)) = find_json_string_after(obj, "name", 0) else { continue };
+        let Some((version, _)) = find_json_string_after(obj, "version", 0) else { continue };
+        let Some((download_url, _)) = find_json_string_after(obj, "download_url", 0) else { continue };
+        let Some((sha256, _)) = find_json_string_after(obj, "sha256", 0) else { continue };
+        if !download_url.starts_with("https://github.com/")
+            || sha256.len() != 64
+            || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let author = find_json_string_after(obj, "author", 0)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|| "Community".to_owned());
+        let summary = find_json_string_after(obj, "summary", 0)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let homepage_url = find_json_string_after(obj, "homepage_url", 0)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|| download_url.clone());
+        let requires = find_json_string_array(obj, "requires");
+        let is_runtime = find_json_bool(obj, "is_runtime").unwrap_or(false);
+        let runtime_dll = find_json_string_after(obj, "runtime_dll", 0)
+            .map(|(s, _)| s)
+            .filter(|s| !s.is_empty());
+        let primary_file = find_json_string_after(obj, "primary_file", 0)
+            .map(|(s, _)| s)
+            .or_else(|| runtime_dll.clone())
+            .unwrap_or_default();
+        out.push(CatalogMod {
+            id,
+            name,
+            version,
+            author,
+            summary,
+            download_url,
+            sha256,
+            homepage_url,
+            requires,
+            is_runtime,
+            runtime_dll,
+            primary_file,
+        });
+    }
+    out
+}
+
+/// Public WordPress REST API endpoint for live community mods on `gta6-mods.fr`.
+pub const GTA6_MODS_API_URL: &str = "https://gta6-mods.fr/en/wp-json/wp/v2/mods";
+/// Public detail endpoint for per-mod version, loader, thumbnail, and archive filename.
+pub const GTA6_MODS_DETAIL_API_URL: &str = "https://gta6-mods.fr/en/wp-json/sixmods/v1/mod";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModBrowseFilter {
+    All,
+    OneClick,
+    Scripts,
+    Player,
+    Tools,
+    Graphics,
+    Installed,
+}
+
+impl ModBrowseFilter {
+    pub const ALL_FILTERS: [ModBrowseFilter; 7] = [
+        Self::All,
+        Self::OneClick,
+        Self::Scripts,
+        Self::Player,
+        Self::Tools,
+        Self::Graphics,
+        Self::Installed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::OneClick => "1-Click",
+            Self::Scripts => "Scripts",
+            Self::Player => "Player",
+            Self::Tools => "Tools",
+            Self::Graphics => "Graphics",
+            Self::Installed => "Installed",
+        }
+    }
+
+    pub fn wp_category_id(self) -> Option<u32> {
+        match self {
+            Self::Scripts => Some(11),
+            Self::Player => Some(10),
+            Self::Tools => Some(9),
+            Self::Graphics => Some(267),
+            _ => None,
+        }
+    }
+}
+
+/// Unified Mod Browser card entry combining verified 1-click GitHub releases
+/// and live `gta6-mods.fr` community listings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowseMod {
+    pub remote_id: u64,
+    pub title: String,
+    pub author: String,
+    pub version: String,
+    pub category: String,
+    pub summary: String,
+    pub loader: String,
+    pub file_name: String,
+    pub thumb_url: String,
+    pub page_url: String,
+    /// When present, installs directly via verified GitHub catalog in 1 click.
+    pub catalog_idx: Option<usize>,
+    pub catalog_id: Option<String>,
+    pub primary_file: String,
+}
+
+pub fn decode_html_entities(input: &str) -> String {
+    let mut s = input
+        .replace("&amp;", "&")
+        .replace("&#038;", "&")
+        .replace("&#38;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+        .replace("&#8217;", "'")
+        .replace("&#8216;", "'")
+        .replace("&#039;", "'")
+        .replace("&#8211;", "–")
+        .replace("&#8212;", "—")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ");
+    // Strip any leftover HTML tags cleanly.
+    if s.contains('<') {
+        let mut clean = String::with_capacity(s.len());
+        let mut in_tag = false;
+        for ch in s.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => clean.push(ch),
+                _ => {}
+            }
+        }
+        s = clean;
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn category_name_for_wp_id(id: u32) -> &'static str {
+    match id {
+        11 => "Scripts",
+        10 => "Player",
+        9 => "Tools",
+        267 => "Graphics",
+        12 => "Maps",
+        13 => "Weapons",
+        8 => "Vehicles",
+        15 => "Misc",
+        _ => "Community",
+    }
+}
+
+/// Splits top-level `{ ... }` objects inside a JSON array `[...]`.
+fn split_json_array_objects(json: &str) -> Vec<&str> {
+    let bytes = json.as_bytes();
+    let Some(arr_start) = bytes.iter().position(|&b| b == b'[') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = arr_start + 1;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut obj_start = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => {
+                    if depth == 0 {
+                        obj_start = Some(i);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some(s) = obj_start.take()
+                    {
+                        out.push(&json[s..=i]);
+                    }
+                }
+                b']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_json_u64_after(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn find_json_first_u32_in_array(json: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let lb = rest.find('[')?;
+    let after = rest[lb + 1..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+#[inline]
+fn json_str(src: &str, key: &str) -> Option<String> {
+    find_json_string_after(src, key, 0).map(|(s, _)| s)
+}
+
+/// Parses a `wp/v2/mods?per_page=N&_embed` JSON array into `BrowseMod` entries.
+pub fn parse_wp_mods_json(json: &str, catalog: &[CatalogMod]) -> Vec<BrowseMod> {
+    let mut out = Vec::new();
+    for obj in split_json_array_objects(json) {
+        let Some(id) = find_json_u64_after(obj, "id") else {
+            continue;
+        };
+        let raw_title = obj
+            .find("\"title\"")
+            .and_then(|p| json_str(&obj[p..], "rendered"))
+            .unwrap_or_default();
+        let title = decode_html_entities(&raw_title);
+        if title.is_empty() {
+            continue;
+        }
+        let page_url = json_str(obj, "link")
+            .unwrap_or_default()
+            .replace("\\/", "/");
+        if !page_url.starts_with("https://gta6-mods.fr/") {
+            continue;
+        }
+        let cat_id = find_json_first_u32_in_array(obj, "mod_category").unwrap_or(0);
+        let category = category_name_for_wp_id(cat_id).to_owned();
+
+        // Extract featured thumbnail + author name from `_embedded` if present.
+        let mut thumb_url = String::new();
+        let mut author = "Community".to_owned();
+        if let Some(emb) = obj.find("\"_embedded\"") {
+            let emb_slice = &obj[emb..];
+            if let Some(fm) = emb_slice.find("\"wp:featuredmedia\"")
+                && let Some(src) = json_str(&emb_slice[fm..], "source_url")
+            {
+                let clean = src.replace("\\/", "/");
+                if clean.starts_with("https://") {
+                    thumb_url = clean;
+                }
+            }
+            if let Some(au) = emb_slice.find("\"author\"")
+                && let Some(nm) = json_str(&emb_slice[au..], "name")
+            {
+                let clean = decode_html_entities(&nm);
+                if !clean.is_empty() {
+                    author = clean;
+                }
+            }
+        }
+
+        // Check if this listing matches one of our verified 1-click GitHub catalog mods.
+        let low = title.to_ascii_lowercase();
+        let matched = catalog.iter().enumerate().find(|(_, c)| {
+            (c.id == "kerosene" && low.contains("kerosene"))
+                || (c.id == "vicehook" && low.starts_with("vicehook"))
+                || (c.id == "scripthookvi" && low.contains("scripthookvi"))
+                || (c.id == "leonida-map-tracker" && low.contains("leonida") && low.contains("map"))
+                || (c.id == "simple-camera" && low.contains("simple camera"))
+        });
+
+        out.push(BrowseMod {
+            remote_id: id,
+            title,
+            author: matched.map_or(author, |(_, c)| c.author.clone()),
+            version: matched.map_or_else(String::new, |(_, c)| c.version.clone()),
+            category,
+            summary: matched.map_or_else(
+                || "Community mod from gta6-mods.fr — click to open download page & auto-detect archive.".to_owned(),
+                |(_, c)| c.summary.clone(),
+            ),
+            loader: matched.map_or_else(|| "Community".to_owned(), |(_, c)| {
+                if c.id == "scripthookvi" { "ScriptHookVI".to_owned() } else { "ViceHook".to_owned() }
+            }),
+            file_name: String::new(),
+            thumb_url,
+            page_url,
+            catalog_idx: matched.map(|(i, _)| i),
+            catalog_id: matched.map(|(_, c)| c.id.clone()),
+            primary_file: matched.map_or_else(String::new, |(_, c)| c.primary_file.clone()),
+        });
+    }
+    out
+}
+
+/// Applies richer metadata from `sixmods/v1/mod/{id}` (author, version, loader,
+/// crisp 480x270 thumbnail, exact zip filename, and install description).
+pub fn apply_sixmods_detail_json(m: &mut BrowseMod, json: &str) {
+    if let Some(v) = json_str(json, "version")
+        && !v.trim().is_empty()
+        && m.version.is_empty()
+    {
+        m.version = if v.starts_with('v') || v.starts_with('V') {
+            v
+        } else {
+            format!("v{v}")
+        };
+    }
+    if let Some(a) = json_str(json, "author")
+        && !a.trim().is_empty()
+    {
+        m.author = decode_html_entities(&a);
+    }
+    if let Some(t) = json_str(json, "thumb") {
+        let clean = t.replace("\\/", "/");
+        if clean.starts_with("https://") {
+            m.thumb_url = clean;
+        }
+    }
+    if let Some(fnm) = json_str(json, "file_name")
+        && !fnm.trim().is_empty()
+    {
+        m.file_name = fnm;
+    }
+    if let Some(ld) = json_str(json, "loader") {
+        let low = ld.trim().to_ascii_lowercase();
+        if low.contains("vicehook") {
+            m.loader = "ViceHook".to_owned();
+        } else if low.contains("scripthook") {
+            m.loader = "ScriptHookVI".to_owned();
+        } else if low.contains("vise") {
+            m.loader = "VISE".to_owned();
+        }
+    }
+    if m.catalog_idx.is_none()
+        && let Some(txt) = json_str(json, "install_text")
+    {
+        let clean = decode_html_entities(&txt.replace("\\n", " ").replace("\\r", " "));
+        if !clean.is_empty() {
+            m.summary = clean.chars().take(180).collect();
+        }
+    }
+}
+
+/// Builds default offline / instant 1-click catalog cards (shown immediately
+/// before network fetch finishes or when filtering by `1-Click`).
+pub fn catalog_as_browse_mods(catalog: &[CatalogMod]) -> Vec<BrowseMod> {
+    catalog
+        .iter()
+        .enumerate()
+        .map(|(i, c)| BrowseMod {
+            remote_id: 100_000 + i as u64,
+            title: c.name.clone(),
+            author: c.author.clone(),
+            version: c.version.clone(),
+            category: if c.is_runtime { "Runtime".to_owned() } else { "Scripts".to_owned() },
+            summary: c.summary.clone(),
+            loader: if c.id == "scripthookvi" {
+                "ScriptHookVI".to_owned()
+            } else {
+                "ViceHook".to_owned()
+            },
+            file_name: c.primary_file.clone(),
+            thumb_url: match c.id.as_str() {
+                "kerosene" => "https://img.gta6-mods.fr/images-mods/2026/user-560/gallery-5f64122609cc474032cf5118c07ea755/photo-4ebfabfa82e5986728e57a5f6f8b3218-480x270.webp".to_owned(),
+                "leonida-map-tracker" => "https://img.gta6-mods.fr/images-mods/2026/user-1726/gallery-80f54c8d37f8019a3d312f984a7854f6/photo-c38db7b02627848ed19c55fa1d9359-480x270.webp".to_owned(),
+                _ => String::new(),
+            },
+            page_url: c.homepage_url.clone(),
+            catalog_idx: Some(i),
+            catalog_id: Some(c.id.clone()),
+            primary_file: c.primary_file.clone(),
+        })
+        .collect()
+}
+
+/// Fetches live community mods from `gta6-mods.fr` with optional search query,
+/// category filter, and pagination, and enriches each entry with `sixmods/v1/mod/{id}`.
+pub fn fetch_remote_mods(
+    search: &str,
+    filter: ModBrowseFilter,
+    page: u32,
+    per_page: u32,
+    catalog: &[CatalogMod],
+) -> Result<Vec<BrowseMod>, String> {
+    let page = page.max(1);
+    let per_page = per_page.clamp(1, 18);
+    let mut url = format!("{GTA6_MODS_API_URL}?per_page={per_page}&page={page}&_embed");
+    let q = search.trim();
+    if !q.is_empty() {
+        url.push_str("&search=");
+        url.push_str(&url_encode_query(q));
+    }
+    if let Some(cat_id) = filter.wp_category_id() {
+        url.push_str(&format!("&mod_category={cat_id}"));
+    }
+    let (status, body) = http_get_mod_json(&url, 10_000)?;
+    if status == 400 && page > 1 {
+        return Ok(Vec::new());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("gta6-mods.fr returned HTTP {status}"));
+    }
+    let mut items = parse_wp_mods_json(&body, catalog);
+    // Enrich each visible page item in parallel with `sixmods/v1/mod/{id}` (loader, version, 480x270 thumb, zip name).
+    let enriched: Vec<BrowseMod> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .drain(..)
+            .map(|mut item| {
+                s.spawn(move || {
+                    let detail_url = format!("{GTA6_MODS_DETAIL_API_URL}/{}", item.remote_id);
+                    if let Ok((st, detail_body)) = http_get_mod_json(&detail_url, 6_000)
+                        && (200..300).contains(&st)
+                    {
+                        apply_sixmods_detail_json(&mut item, &detail_body);
+                    }
+                    item
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    Ok(enriched)
+}
+
+/// Returns the current user's Windows `Downloads` directory if present.
+pub fn user_downloads_dir() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    let p = PathBuf::from(profile).join("Downloads");
+    p.is_dir().then_some(p)
+}
+
+/// Checks `Downloads` for either the exact `expected_file` (if non-empty) or
+/// a newly created `.zip` / `.asi` mod archive modified after `since`.
+pub fn find_recent_mod_download(expected_file: &str, since: std::time::SystemTime) -> Option<PathBuf> {
+    let dl = user_downloads_dir()?;
+    let expected_low = expected_file.trim().to_ascii_lowercase();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let rd = fs::read_dir(&dl).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if low.ends_with(".crdownload") || low.ends_with(".part") || low.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if mtime < since {
+            continue;
+        }
+        let exact = !expected_low.is_empty() && low == expected_low;
+        let mod_ext = low.ends_with(".zip") || low.ends_with(".asi");
+        if !exact && !mod_ext {
+            continue;
+        }
+        if !exact && !is_mod_drop(&path) {
+            continue;
+        }
+        if exact {
+            return Some(path);
+        }
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Disables every active `.asi` mod inside `<root>\mods\` (renaming to `.asi.disabled`)
+/// so the user can launch cleanly and capture an unmodded `play.log` for Fluxer Support.
+pub fn disable_all_installed_mods(root_dir: &Path) -> Result<usize, String> {
+    let mods_dir = root_dir.join("mods");
+    if !mods_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut disabled = 0usize;
+    let rd = fs::read_dir(&mods_dir).map_err(|e| format!("Cannot read mods\\: {e}"))?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.to_ascii_lowercase().ends_with(".asi") {
+            let target = mods_dir.join(format!("{name}.disabled"));
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+            fs::rename(&path, &target).map_err(|e| format!("Failed disabling {name}: {e}"))?;
+            disabled += 1;
+        }
+    }
+    Ok(disabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Constructs a minimal valid PE32+ binary in memory importing the given DLL names.
+    fn build_synthetic_pe64(dll_names: &[&str]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600];
+        // DOS header
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+        // PE signature + COFF header at 0x80
+        let pe = 0x80usize;
+        buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        buf[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        buf[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        let opt_size: u16 = 240;
+        buf[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
+
+        // Optional header (PE32+) at pe + 24
+        let opt = pe + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[1] = Import table at RVA 0x2000
+        let import_rva: u32 = 0x2000;
+        buf[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&import_rva.to_le_bytes());
+        buf[opt + 112 + 12..opt + 112 + 16].copy_from_slice(&0x100u32.to_le_bytes());
+
+        // Section header `.rdata` at opt + 240: RVA 0x2000 -> file offset 0x200, size 0x400
+        let sec = opt + opt_size as usize;
+        buf[sec..sec + 6].copy_from_slice(b".rdata");
+        buf[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes()); // VirtualSize
+        buf[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualAddress
+        buf[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfRawData
+        buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+
+        // Import descriptors at file offset 0x200 (RVA 0x2000), strings at file offset 0x300 (RVA 0x2100)
+        let mut str_off = 0x300usize;
+        for (i, name) in dll_names.iter().enumerate() {
+            let desc = 0x200 + i * 20;
+            let name_rva = 0x2000 + (str_off - 0x200) as u32;
+            buf[desc + 12..desc + 16].copy_from_slice(&name_rva.to_le_bytes());
+            buf[desc + 16..desc + 20].copy_from_slice(&0x20F0u32.to_le_bytes()); // non-zero FirstThunk
+            let nb = name.as_bytes();
+            buf[str_off..str_off + nb.len()].copy_from_slice(nb);
+            buf[str_off + nb.len()] = 0;
+            str_off += nb.len() + 1;
+        }
+        buf
+    }
+
+    #[test]
+    fn pe64_import_parser_detects_vicehook_and_scripthookvi() {
+        let pe = build_synthetic_pe64(&["ViceHook.dll", "KERNEL32.dll", "USER32.dll"]);
+        let imports = pe_imported_dlls_from_bytes(&pe);
+        assert_eq!(imports, vec!["ViceHook.dll", "KERNEL32.dll", "USER32.dll"]);
+
+        let tmp = std::env::temp_dir().join(format!("hurricane_pe_test_{}.asi", std::process::id()));
+        fs::write(&tmp, &pe).unwrap();
+        assert_eq!(required_runtime_deps(&tmp), vec!["vicehook"]);
+        let _ = fs::remove_file(&tmp);
+
+        let pe2 = build_synthetic_pe64(&["ScriptHookVI.dll", "KERNEL32.dll"]);
+        assert_eq!(pe_imported_dlls_from_bytes(&pe2), vec!["ScriptHookVI.dll", "KERNEL32.dll"]);
+
+        // Invalid / truncated inputs return empty cleanly without panicking.
+        assert!(pe_imported_dlls_from_bytes(&[]).is_empty());
+        assert!(pe_imported_dlls_from_bytes(b"MZshort").is_empty());
+        assert!(pe_imported_dlls_from_bytes(&[0x4D, 0x5A, 0xFF, 0xFF]).is_empty());
+    }
+
+    #[test]
+    fn smart_installer_handles_vicehook_simplecamera_leonida_and_strips_proxies() {
+        let base = std::env::temp_dir().join(format!("hurricane_mods_layout_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+
+        // 1. ViceHook archive (`bin/ViceHook.dll` + `bin/ViceMenu.asi` + `SDK/` + `install.bat`)
+        let vh_stage = base.join("stage_vh");
+        fs::create_dir_all(vh_stage.join("bin")).unwrap();
+        fs::create_dir_all(vh_stage.join("SDK")).unwrap();
+        fs::write(vh_stage.join("bin").join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(vh_stage.join("bin").join("ViceMenu.asi"), b"vm").unwrap();
+        fs::write(vh_stage.join("SDK").join("vicehook.h"), b"hdr").unwrap();
+        fs::write(vh_stage.join("install.bat"), b"echo hi").unwrap();
+
+        // dependency_only = true installs ONLY ViceHook.dll
+        let files_dep = install_stage_dir_to_mods(&vh_stage, &root, true, true).unwrap();
+        assert_eq!(files_dep, vec!["ViceHook.dll"]);
+        assert!(root.join("mods").join("ViceHook.dll").is_file());
+        assert!(!root.join("mods").join("ViceMenu.asi").is_file());
+
+        // dependency_only = false installs ViceHook.dll + ViceMenu.asi, skips SDK & .bat
+        let files_full = install_stage_dir_to_mods(&vh_stage, &root, true, false).unwrap();
+        assert!(files_full.iter().any(|f| f == "ViceHook.dll"));
+        assert!(files_full.iter().any(|f| f == "ViceMenu.asi"));
+        assert!(!root.join("mods").join("SDK").exists());
+        assert!(!root.join("mods").join("install.bat").exists());
+
+        // 2. Dual-variant SimpleCamera (`ViceHook/` vs `VISE/` + `ReShade/`)
+        let cam_stage = base.join("stage_cam");
+        fs::create_dir_all(cam_stage.join("ViceHook")).unwrap();
+        fs::create_dir_all(cam_stage.join("VISE")).unwrap();
+        fs::create_dir_all(cam_stage.join("ReShade")).unwrap();
+        fs::write(cam_stage.join("ViceHook").join("SimpleCamera.asi"), b"vh-cam").unwrap();
+        fs::write(cam_stage.join("VISE").join("SimpleCamera.asi"), b"vise-cam").unwrap();
+        fs::write(cam_stage.join("ReShade").join("preset.ini"), b"rs").unwrap();
+        let cam_files = install_stage_dir_to_mods(&cam_stage, &root, false, false).unwrap();
+        assert_eq!(cam_files, vec!["SimpleCamera.asi"]);
+        assert_eq!(fs::read(root.join("mods").join("SimpleCamera.asi")).unwrap(), b"vh-cam");
+        assert!(!root.join("mods").join("VISE").exists());
+        assert!(!root.join("mods").join("ReShade").exists());
+
+        // 3. Wrapper folder + `mods/` + proxy DLLs (Leonida / Kerosene / ScriptHookVI pattern)
+        let wrap_stage = base.join("stage_wrap").join("CoolMod-1.0");
+        fs::create_dir_all(wrap_stage.join("mods").join("CoolMod")).unwrap();
+        fs::create_dir_all(wrap_stage.join("bin")).unwrap();
+        fs::write(wrap_stage.join("mods").join("CoolMod.asi"), b"cm").unwrap();
+        fs::write(wrap_stage.join("mods").join("CoolMod").join("config.json"), b"{}").unwrap();
+        fs::write(wrap_stage.join("mods").join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(wrap_stage.join("mods").join("ViceHook.dll"), b"old-vh").unwrap();
+        fs::write(wrap_stage.join("bin").join("xinput1_4.dll"), b"proxy").unwrap();
+
+        let wrap_files = install_stage_dir_to_mods(&base.join("stage_wrap"), &root, false, false).unwrap();
+        assert!(wrap_files.iter().any(|f| f == "CoolMod.asi"));
+        assert!(wrap_files.iter().any(|f| f == "CoolMod/config.json"));
+        // Proxy DLL stripped, and existing ViceHook.dll was NOT overwritten or claimed!
+        assert!(!root.join("mods").join("xinput1_4.dll").exists());
+        assert_eq!(fs::read(root.join("mods").join("ViceHook.dll")).unwrap(), b"vh");
+        assert!(!wrap_files.iter().any(|f| f.eq_ignore_ascii_case("ViceHook.dll")));
+
+        // 4. Rejects `.rpf` archives cleanly
+        let rpf_stage = base.join("stage_rpf");
+        fs::create_dir_all(&rpf_stage).unwrap();
+        fs::write(rpf_stage.join("update.rpf"), b"rpf").unwrap();
+        assert!(install_stage_dir_to_mods(&rpf_stage, &root, false, false).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_round_trip_and_clean_uninstall_preserves_shared_runtime() {
+        let root = std::env::temp_dir().join(format!("hurricane_manifest_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(mods_dir.join("Kerosene")).unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(mods_dir.join("Kerosene.asi"), b"k").unwrap();
+        fs::write(mods_dir.join("Kerosene").join("settings.json"), b"{}").unwrap();
+
+        let rec = InstalledModRecord {
+            id: "kerosene".to_owned(),
+            name: "Kerosene Mod Menu".to_owned(),
+            version: "v0.13.1-alpha".to_owned(),
+            primary_file: "Kerosene.asi".to_owned(),
+            catalog_id: Some("kerosene".to_owned()),
+            files: vec!["Kerosene.asi".to_owned(), "Kerosene/settings.json".to_owned()],
+        };
+        save_manifest(&root, &[rec.clone()]).unwrap();
+        let loaded = load_manifest(&root);
+        assert_eq!(loaded, vec![rec]);
+
+        let msg = uninstall_mod(&root, "Kerosene.asi").unwrap();
+        assert!(msg.contains("Removed Kerosene.asi"));
+        assert!(!mods_dir.join("Kerosene.asi").exists());
+        assert!(!mods_dir.join("Kerosene").exists());
+        assert!(mods_dir.join("ViceHook.dll").is_file(), "shared ViceHook.dll must stay intact");
+        assert!(load_manifest(&root).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_mod_drop_distinguishes_mods_from_hurricane_updates() {
+        let base = std::env::temp_dir().join(format!("hurricane_drop_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mod_src = base.join("mod_src");
+        fs::create_dir_all(mod_src.join("mods")).unwrap();
+        fs::write(mod_src.join("mods").join("Demo.asi"), b"asi").unwrap();
+        let mod_zip = base.join("DemoMod.zip");
+        zipio::create_zip_from_dir(&mod_src, &mod_zip).unwrap();
+        assert!(is_mod_drop(&mod_zip));
+        assert!(is_mod_drop(&mod_src));
+        assert!(is_mod_drop(&mod_src.join("mods").join("Demo.asi")));
+
+        let upd_src = base.join("upd_src");
+        fs::create_dir_all(upd_src.join("bin")).unwrap();
+        fs::write(upd_src.join("Hurricane.exe"), b"exe").unwrap();
+        fs::write(upd_src.join("bin").join("larp-hurricane.exe"), b"eng").unwrap();
+        let upd_zip = base.join("Hurricane-v94-update.zip");
+        zipio::create_zip_from_dir(&upd_src, &upd_zip).unwrap();
+        assert!(!is_mod_drop(&upd_zip));
+        assert!(!is_mod_drop(&upd_src));
+        assert!(!is_mod_drop(&upd_src.join("Hurricane.exe")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_json_parses_verified_entries_and_rejects_unverified() {
+        let sample = r#"{
+  "schema_version": 1,
+  "mods": [
+    {
+      "id": "vicehook",
+      "name": "ViceHook",
+      "version": "v0.14.2",
+      "author": "0x000NULL",
+      "summary": "Core runtime",
+      "download_url": "https://github.com/0x000NULL/vicehook/releases/download/v0.14.2/ViceHook-0.14.2-windows-x64.zip",
+      "sha256": "4f49292fbbd9d245a2abe21ee5958385a3c66d6228f0fe56c822621a4e96fc9e",
+      "homepage_url": "https://github.com/0x000NULL/vicehook/releases/tag/v0.14.2",
+      "requires": [],
+      "is_runtime": true,
+      "runtime_dll": "ViceHook.dll",
+      "primary_file": "ViceHook.dll"
+    },
+    {
+      "id": "bad-no-hash",
+      "name": "Bad",
+      "version": "v1",
+      "download_url": "https://github.com/evil/mod/releases/download/v1/a.zip",
+      "sha256": "not-a-sha"
+    },
+    {
+      "id": "bad-host",
+      "name": "BadHost",
+      "version": "v1",
+      "download_url": "https://example.com/mod.zip",
+      "sha256": "4f49292fbbd9d245a2abe21ee5958385a3c66d6228f0fe56c822621a4e96fc9e"
+    }
+  ]
+}"#;
+        let parsed = parse_catalog_json(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "vicehook");
+        assert!(parsed[0].is_runtime);
+        assert_eq!(parsed[0].runtime_dll.as_deref(), Some("ViceHook.dll"));
+
+        // Verify built-in catalog entries all have valid 64-hex SHA-256 and official GitHub URLs.
+        let builtin = builtin_catalog();
+        assert_eq!(builtin.len(), 5);
+        for m in &builtin {
+            assert_eq!(m.sha256.len(), 64, "bad sha len for {}", m.id);
+            assert!(m.download_url.starts_with("https://github.com/"), "bad url for {}", m.id);
+        }
+    }
+
+    #[test]
+    fn wp_mods_json_and_sixmods_detail_parse_cleanly() {
+        let wp = r#"[{
+            "id": 9251,
+            "link": "https:\/\/gta6-mods.fr\/en\/quick-arsenal-weapon-menu\/",
+            "title": { "rendered": "Quick Arsenal &#8211; weapon &amp; loadout menu" },
+            "mod_category": [11],
+            "_embedded": {
+                "author": [{ "name": "Hax0r" }],
+                "wp:featuredmedia": [{ "source_url": "https:\/\/img.gta6-mods.fr\/test\/a.webp" }]
+            }
+        }]"#;
+        let cat = builtin_catalog();
+        let mut parsed = parse_wp_mods_json(wp, &cat);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].remote_id, 9251);
+        assert_eq!(parsed[0].title, "Quick Arsenal – weapon & loadout menu");
+        assert_eq!(parsed[0].category, "Scripts");
+        assert_eq!(parsed[0].author, "Hax0r");
+        assert_eq!(parsed[0].thumb_url, "https://img.gta6-mods.fr/test/a.webp");
+
+        let detail = r#"{"id":9251,"version":"1.1","author":"Hax0r","loader":"vicehook","file_name":"QuickArsenal-1-1.zip","thumb":"https:\/\/img.gta6-mods.fr\/test\/a-480x270.webp","install_text":"Press U on foot."}"#;
+        apply_sixmods_detail_json(&mut parsed[0], detail);
+        assert_eq!(parsed[0].version, "v1.1");
+        assert_eq!(parsed[0].loader, "ViceHook");
+        assert_eq!(parsed[0].file_name, "QuickArsenal-1-1.zip");
+        assert_eq!(parsed[0].thumb_url, "https://img.gta6-mods.fr/test/a-480x270.webp");
+        assert_eq!(url_encode_query("quick arsenal"), "quick%20arsenal");
+    }
+
+    #[test]
+    fn disable_all_installed_mods_renames_only_active_asi_files() {
+        let root = std::env::temp_dir().join(format!("hurricane_disall_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("Kerosene.asi"), b"k").unwrap();
+        fs::write(mods_dir.join("ViceMenu.asi"), b"v").unwrap();
+        fs::write(mods_dir.join("AlreadyOff.asi.disabled"), b"o").unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"dll").unwrap();
+
+        let n = disable_all_installed_mods(&root).unwrap();
+        assert_eq!(n, 2);
+        assert!(!mods_dir.join("Kerosene.asi").exists());
+        assert!(mods_dir.join("Kerosene.asi.disabled").is_file());
+        assert!(mods_dir.join("ViceMenu.asi.disabled").is_file());
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

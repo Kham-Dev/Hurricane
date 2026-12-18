@@ -79,9 +79,9 @@ fn tune_allocator() {
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `HURRICANE-BUILD-ID:<id>;` for release verification and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("HURRICANE-BUILD-ID:", env!("HURRICANE_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
@@ -320,7 +320,7 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    std::hint::black_box("HURRICANE-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),

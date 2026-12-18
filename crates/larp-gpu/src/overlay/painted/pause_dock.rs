@@ -8,17 +8,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::canvas::{Canvas, Face};
 
-const CARD_TOP: [u8; 3] = [84, 42, 94];
-const CARD_BOT: [u8; 3] = [56, 26, 68];
-const HOVER_LEFT: [u8; 3] = [255, 255, 255];
-const HOVER_RIGHT: [u8; 3] = [198, 148, 200];
-const HOVER_INK: [u8; 3] = [29, 5, 42];
-const BORDER: [u8; 3] = [255, 255, 255];
-const PINK: [u8; 3] = [253, 116, 175];
-const WHITE: [u8; 3] = [255, 255, 255];
-const LILAC: [u8; 3] = [228, 194, 232];
-const BADGE_BG: [u8; 3] = [38, 16, 48];
-const BADGE_HOVER_BG: [u8; 3] = [48, 18, 62];
+const CARD_TOP: [u8; 3] = [0x1C, 0x11, 0x2B];
+const CARD_BOT: [u8; 3] = [0x12, 0x0A, 0x1D];
+const HOVER_LEFT: [u8; 3] = [0xF8, 0xF4, 0xFC];
+const HOVER_RIGHT: [u8; 3] = [0xCF, 0x9C, 0xD2];
+const HOVER_INK: [u8; 3] = [0x10, 0x06, 0x18];
+const BORDER: [u8; 3] = [0x4C, 0x2C, 0x66];
+const PINK: [u8; 3] = [0xEC, 0x4B, 0x99];
+const WHITE: [u8; 3] = [0xF8, 0xF4, 0xFC];
+const LILAC: [u8; 3] = [0xB3, 0xA1, 0xC7];
+const BADGE_BG: [u8; 3] = [0x1E, 0x13, 0x2D];
+const BADGE_HOVER_BG: [u8; 3] = [0x27, 0x16, 0x39];
 
 static LOGGED_FIRST_PAINT: AtomicBool = AtomicBool::new(false);
 
@@ -73,10 +73,10 @@ pub(crate) fn paint(hovered: bool, pad: bool, out_w: u32, out_h: u32) -> Option<
         c.stroke_rect(0.0, 0.0, fw, fh, one, WHITE, 0.85);
         c.fill_rect(0.0, 0.0, accent_w, fh, PINK, 1.0);
     } else {
-        c.fill_rect_grad_y(0.0, 0.0, fw, fh, CARD_TOP, CARD_BOT, 0.90);
-        c.stroke_rect(0.0, 0.0, fw, fh, one, BORDER, 0.28);
-        c.fill_rect(accent_w, one, fw - one, one + (1.0 * k).max(1.0), BORDER, 0.08);
-        c.fill_rect(0.0, 0.0, accent_w, fh, PINK, 0.96);
+        c.fill_rect_grad_y(0.0, 0.0, fw, fh, CARD_TOP, CARD_BOT, 0.94);
+        c.stroke_rect(0.0, 0.0, fw, fh, one, BORDER, 0.88);
+        c.fill_rect(accent_w, one, fw - one, one + (1.0 * k).max(1.0), WHITE, 0.06);
+        c.fill_rect(0.0, 0.0, accent_w, fh, PINK, 0.98);
     }
 
     let label = "HURRICANE SETTINGS";

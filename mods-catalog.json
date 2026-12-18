@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "mods": [
+    {
+      "id": "vicehook",
+      "name": "ViceHook (Runtime + ViceMenu)",
+      "version": "v0.14.2",
+      "author": "0x000NULL",
+      "summary": "Core ASI runtime required by most .asi mods, plus ViceMenu trainer. Installs ViceHook.dll and ViceMenu.asi cleanly without proxy DLLs.",
+      "download_url": "https://github.com/0x000NULL/vicehook/releases/download/v0.14.2/ViceHook-0.14.2-windows-x64.zip",
+      "sha256": "4f49292fbbd9d245a2abe21ee5958385a3c66d6228f0fe56c822621a4e96fc9e",
+      "homepage_url": "https://github.com/0x000NULL/vicehook/releases/tag/v0.14.2",
+      "requires": [],
+      "is_runtime": true,
+      "runtime_dll": "ViceHook.dll",
+      "primary_file": "ViceHook.dll"
+    },
+    {
+      "id": "scripthookvi",
+      "name": "ScriptHookVI",
+      "version": "v0.10.0",
+      "author": "nanoeray",
+      "summary": "Native script hook runtime + NativeTrainerVI + Lua scripting. Installs cleanly into mods\\ without xinput/winmm proxy DLLs.",
+      "download_url": "https://github.com/nanoeray/ScriptHookVI/releases/download/v0.10.0/ScriptHookVI-v0.10.0.zip",
+      "sha256": "3cc720477c3968c5d65c5a36f9082c2472827b1078fd0faf832792c86a479f67",
+      "homepage_url": "https://github.com/nanoeray/ScriptHookVI/releases/tag/v0.10.0",
+      "requires": [],
+      "is_runtime": true,
+      "runtime_dll": "ScriptHookVI.dll",
+      "primary_file": "ScriptHookVI.dll"
+    },
+    {
+      "id": "kerosene",
+      "name": "Kerosene Mod Menu",
+      "version": "v0.13.1-alpha",
+      "author": "ACDevkit",
+      "summary": "Full-featured trainer, vehicle spawner, teleport, weather, and world menu. Auto-installs ViceHook.dll if missing.",
+      "download_url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.13.1-alpha/Kerosene-0.13.1-alpha-larp.zip",
+      "sha256": "c52a9c74a5204abc10d77c9ac7b42534f9a026adea42d8bdcd27c3c6240cf1ba",
+      "homepage_url": "https://github.com/ACDevkit/Kerosene/releases/tag/v0.13.1-alpha",
+      "requires": ["vicehook"],
+      "is_runtime": false,
+      "runtime_dll": "",
+      "primary_file": "Kerosene.asi"
+    },
+    {
+      "id": "leonida-map-tracker",
+      "name": "Leonida Map Tracker",
+      "version": "v1.24",
+      "author": "dimouch-design",
+      "summary": "Live player position tracker & interactive Leonida map companion. Auto-installs ViceHook.dll if missing.",
+      "download_url": "https://github.com/dimouch-design/Leonida-Map-Tracker/releases/download/v1.24/Leonida-Map-Tracker-1.24.zip",
+      "sha256": "2801588d255daaa4f86ca821b8857348769ac8fa83badd9be4b6695fcd0206ae",
+      "homepage_url": "https://github.com/dimouch-design/Leonida-Map-Tracker/releases/tag/v1.24",
+      "requires": ["vicehook"],
+      "is_runtime": false,
+      "runtime_dll": "",
+      "primary_file": "LeonidaMapTracker.asi"
+    },
+    {
+      "id": "simple-camera",
+      "name": "Simple Camera",
+      "version": "v0.5.1",
+      "author": "crxhvrd",
+      "summary": "Free-cam & cinematic photo camera mod. Automatically picks the ViceHook build, skips VISE/ReShade, and installs ViceHook.dll if missing.",
+      "download_url": "https://github.com/crxhvrd/simplecameraVI/releases/download/v0.5.1/SimpleCamera_0.5.1.zip",
+      "sha256": "7c4f72c40d23cc600d6afac9d3ad64f3074632f8847c2343d8d1d4bf45b63e91",
+      "homepage_url": "https://github.com/crxhvrd/simplecameraVI/releases/tag/v0.5.1",
+      "requires": ["vicehook"],
+      "is_runtime": false,
+      "runtime_dll": "",
+      "primary_file": "SimpleCamera.asi"
+    }
+  ]
+}

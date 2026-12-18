@@ -1,6 +1,6 @@
 [package]
 name = "hurricane-launcher"
-description = "Native zero-bloat Vice-styled desktop launcher for Hurricane (by -Kham-)."
+description = "Native zero-bloat Vice-styled desktop launcher for Hurricane."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_UI_Shell",

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use crate::config::{BUILD_TAG, GraphicsPreset, LauncherConfig};
+use crate::config::{BUILD_TAG, GraphicsMode, GraphicsPreset, LauncherConfig};
 use crate::hw::{HardwareInfo, HeapStatus, ProfileChoice, compute_tuning};
 
 pub const BASE_W: u32 = 1160;
@@ -17,52 +17,53 @@ pub const PICKER_VISIBLE_ROWS: usize = 9;
 
 pub type Rgb = (u8, u8, u8);
 
-// Unified Hurricane Studio Obsidian-Plum palette (matched pixel-for-pixel with F10 Settings & F9 HUD).
-const BG_TL: Rgb = (0x1B, 0x0C, 0x26);
-const BG_BL: Rgb = (0x10, 0x07, 0x17);
-const BG_TR: Rgb = (0x2D, 0x14, 0x3C);
-const BG_BR: Rgb = (0x1C, 0x0C, 0x28);
+// Unified HURRICANE | VICE Deep-Plum & Vice-Rose palette (matched pixel-for-pixel with F10 & F9).
+const BAR_TOP: Rgb = (0x0B, 0x06, 0x11);
+const BAR_BOT: Rgb = (0x0E, 0x08, 0x16);
+const RAIL_BG: Rgb = (0x10, 0x0A, 0x19);
+const FOOT_BG: Rgb = (0x0B, 0x06, 0x11);
 
-const BAR_TOP: Rgb = (22, 11, 30);
-const BAR_BOT: Rgb = (28, 14, 38);
-const FOOT_BG: Rgb = (15, 8, 22);
+const CARD_TOP: Rgb = (0x17, 0x0F, 0x23);
+const CARD_BOT: Rgb = (0x14, 0x0C, 0x1E);
+const ELEV_BG: Rgb = (0x20, 0x15, 0x30);
+const RECESS_BG: Rgb = (0x0E, 0x08, 0x17);
+const BORDER_SUBTLE: Rgb = (0x2B, 0x1D, 0x3E);
+const BORDER_HOVER: Rgb = (0x4C, 0x2C, 0x66);
+const TRACK_BG: Rgb = (0x24, 0x17, 0x36);
+const PILL_BG: Rgb = (0x1E, 0x13, 0x2D);
+const TAB_ACTIVE: Rgb = (0x27, 0x16, 0x39);
 
-const CARD_TOP: Rgb = (26, 13, 34);
-const CARD_BOT: Rgb = (14, 8, 20);
-const RECESS_BG: Rgb = (12, 7, 18);
-const TRACK_BG: Rgb = (38, 22, 50);
-const PILL_BG: Rgb = (44, 22, 58);
-const TAB_ACTIVE: Rgb = (48, 24, 68);
-const TAB_HOVER: Rgb = (36, 18, 52);
+const FLUXER_L: Rgb = (0x21, 0x15, 0x3A);
+const FLUXER_R: Rgb = (0x2C, 0x15, 0x36);
+const FLUXER_RIM: Rgb = (0x68, 0x44, 0x8F);
 
-const PALM_DARK: Rgb = (0x0A, 0x04, 0x10);
-const MODAL_BG: Rgb = (24, 12, 32);
-const MODAL_FOOT: Rgb = (14, 7, 20);
-const CALLOUT_BG: Rgb = (20, 10, 28);
+const MODAL_BG: Rgb = (0x17, 0x0F, 0x23);
+const MODAL_FOOT: Rgb = (0x0E, 0x08, 0x17);
+const CALLOUT_BG: Rgb = (0x14, 0x0C, 0x20);
 
-const ROW_SEL_L: Rgb = (58, 28, 80);
-const ROW_SEL_R: Rgb = (36, 17, 52);
-const ROW_HOV: Rgb = (36, 18, 52);
+const ROW_SEL_L: Rgb = (0x34, 0x18, 0x44);
+const ROW_SEL_R: Rgb = (0x20, 0x14, 0x30);
+const ROW_HOV: Rgb = (0x1E, 0x13, 0x2D);
 const SWITCH_OFF: Rgb = TRACK_BG;
-const SELECT_INK: Rgb = (0x12, 0x05, 0x1B);
+const SELECT_INK: Rgb = (0x10, 0x06, 0x18);
 
-const WHITE: Rgb = (252, 252, 255);
-const BODY_TEXT: Rgb = (0xEF, 0xE6, 0xF5);
-const LILAC: Rgb = (212, 184, 222);
-const DIM: Rgb = (148, 126, 160);
-const PINK: Rgb = (253, 116, 175);
-const PINK_HOVER: Rgb = (255, 148, 196);
-const PEACH: Rgb = (255, 178, 212);
-const PEACH_HI: Rgb = (255, 206, 228);
+const WHITE: Rgb = (0xF8, 0xF4, 0xFC);
+const BODY_TEXT: Rgb = (0xE3, 0xD8, 0xEE);
+const LILAC: Rgb = (0xB3, 0xA1, 0xC7);
+const DIM: Rgb = (0x7E, 0x6B, 0x94);
+const PINK: Rgb = (0xEC, 0x4B, 0x99);
+const PINK_HOVER: Rgb = (0xFF, 0x6E, 0xB5);
+const PEACH: Rgb = (0xFF, 0x8C, 0xC5);
+const PEACH_HI: Rgb = (0xFF, 0xAF, 0xD7);
 const PINK_LIGHT: Rgb = PEACH;
-const MINT: Rgb = (138, 236, 184);
-const MINT_HI: Rgb = (182, 248, 214);
-const MINT_BG: Rgb = (0x14, 0x30, 0x26);
-const AMBER: Rgb = (255, 198, 108);
-const AMBER_BG: Rgb = (0x35, 0x22, 0x13);
-const WARN_RED: Rgb = (0xFF, 0x7A, 0x8A);
-const WARN_BG: Rgb = (0x38, 0x15, 0x2C);
-const NEUTRAL_BG: Rgb = (0x28, 0x19, 0x3C);
+const MINT: Rgb = (0x34, 0xD3, 0x99);
+const MINT_HI: Rgb = (0x6E, 0xE7, 0xB7);
+const MINT_BG: Rgb = (0x11, 0x26, 0x1F);
+const AMBER: Rgb = (0xF5, 0xB0, 0x41);
+const AMBER_BG: Rgb = (0x24, 0x18, 0x1F);
+const WARN_RED: Rgb = (0xF8, 0x71, 0x85);
+const WARN_BG: Rgb = (0x2D, 0x13, 0x22);
+const NEUTRAL_BG: Rgb = (0x1F, 0x15, 0x30);
 
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Segoe UI";
@@ -79,27 +80,29 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const SIMPLE_TABS: [Tab; 5] = [Tab::Play, Tab::Graphics, Tab::Setup, Tab::Builds, Tab::Mods];
-    pub const ADVANCED_TABS: [Tab; 6] = [Tab::Play, Tab::Graphics, Tab::Setup, Tab::Builds, Tab::Mods, Tab::Advanced];
+    pub const SIDEBAR_TABS: [Tab; 6] = [
+        Tab::Play,
+        Tab::Graphics,
+        Tab::Mods,
+        Tab::Builds,
+        Tab::Setup,
+        Tab::Advanced,
+    ];
     pub const ALL: [Tab; 7] = [Tab::Play, Tab::Graphics, Tab::Setup, Tab::Builds, Tab::Mods, Tab::Advanced, Tab::Credits];
 
-    pub fn visible_tabs(advanced: bool) -> &'static [Tab] {
-        if advanced {
-            &Self::ADVANCED_TABS
-        } else {
-            &Self::SIMPLE_TABS
-        }
+    pub fn visible_tabs(_advanced: bool) -> &'static [Tab] {
+        &Self::SIDEBAR_TABS
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Play => "PLAY",
-            Tab::Graphics => "GRAPHICS",
-            Tab::Setup => "PC SETUP",
-            Tab::Builds => "UPDATES & SAVES",
-            Tab::Mods => "MODS",
-            Tab::Advanced => "ADVANCED",
-            Tab::Credits => "CREDITS",
+            Tab::Play => "Play",
+            Tab::Graphics => "Graphics",
+            Tab::Setup => "PC Setup",
+            Tab::Builds => "Updates & Saves",
+            Tab::Mods => "Mods",
+            Tab::Advanced => "Advanced",
+            Tab::Credits => "Credits",
         }
     }
 }
@@ -135,14 +138,38 @@ pub enum Action {
     CleanShaderDefines,
     JumpToSetupRow(RowId),
     RefreshMods,
+    InstallModFile,
+    InstallCatalogMod(usize),
+    FixMissingModDeps,
+    UninstallMod(usize),
+    RestoreTrueKeys,
+    ListScroll(i32),
     CheckUpdates,
     InstallUpdate,
     OpenUpdateTab,
     CloseUpdatePopup,
     UpdatePopupScroll(i32),
     OpenReleasePage,
+    OpenSupport,
     OpenHurricaneGitHub,
     OpenUpstreamGitHub,
+    // HURRICANE | VICE unified redesign actions
+    SetGraphicsMode(GraphicsMode),
+    SetCustomTier(GraphicsPreset),
+    CycleSetting(RowId, i32),
+    AcceptModWarning,
+    DeclineModWarning,
+    DisableAllMods,
+    SetModFilter(crate::mods::ModBrowseFilter),
+    FocusModSearch,
+    ClearModSearch,
+    RunModSearch,
+    ModPagePrev,
+    ModPageNext,
+    DownloadRemoteMod(usize),
+    ToggleInstalledMod(usize),
+    InstallDetectedMod,
+    DismissDetectedMod,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,7 +195,7 @@ pub enum RowKind {
     Path { value: String, valid: bool },
     ActionButton { value: String, button: String, action: Action, ok: bool },
     HealthCheck { status: crate::setup::CheckLevel, badge: String, value: String, action: Option<(String, Action)> },
-    ModToggle { enabled: bool },
+    ModToggle { enabled: bool, missing_dep: Option<String>, uninstall_idx: usize },
     Info(String),
 }
 
@@ -216,6 +243,7 @@ pub enum RowId {
     ClearCache,
     // Mods & Credits
     ModItem(usize),
+    CatalogMod(usize),
     EmptyMods,
     CreditHurricane,
     CreditFoundations,
@@ -223,6 +251,7 @@ pub enum RowId {
     CreditAmdLinux,
     CreditInputUi,
     CreditTesters,
+    CreditSupportLink,
     CreditRepoLink,
     CreditUpstreamLink,
     // PC Setup
@@ -324,6 +353,7 @@ impl PickerState {
 pub struct UiState {
     pub tab: Tab,
     pub selected: usize,
+    pub list_scroll: usize,
     pub hover_action: Option<Action>,
     pub hover_row: Option<usize>,
     pub picker: Option<PickerState>,
@@ -332,6 +362,19 @@ pub struct UiState {
     pub heap_status: HeapStatus,
     pub setup_report: crate::setup::PcSetupReport,
     pub update_state: crate::updater::UpdateState,
+    pub mod_catalog: Vec<crate::mods::CatalogMod>,
+    pub mod_busy: Option<String>,
+    pub mod_warning_accepted: bool,
+    pub mod_filter: crate::mods::ModBrowseFilter,
+    pub mod_search: String,
+    pub mod_search_focused: bool,
+    pub mod_remote: Vec<crate::mods::BrowseMod>,
+    pub mod_remote_loading: bool,
+    pub mod_remote_fetched: bool,
+    pub mod_remote_error: Option<String>,
+    pub mod_remote_page: u32,
+    pub mod_thumbs: HashMap<String, crate::thumbs::ThumbImage>,
+    pub mod_detected_download: Option<(String, std::path::PathBuf)>,
     pub running_pid: Option<u32>,
     pub status_text: String,
     pub status_is_error: bool,
@@ -346,11 +389,11 @@ impl UiState {
         } else if !cfg.game_dir_valid() {
             ("Select your game folder (game_scarlett_master.exe) to play".to_owned(), true)
         } else if hw.vendor == crate::hw::GpuVendor::Nvidia {
-            (format!("Ready — {BUILD_TAG} (-Kham-) · NVIDIA DLSS + Cool Thermal Defaults active"), false)
+            (format!("Ready — {BUILD_TAG} · NVIDIA DLSS + Cool Thermal Defaults active"), false)
         } else if hw.vendor == crate::hw::GpuVendor::Amd {
-            (format!("Ready — {BUILD_TAG} (-Kham-) · AMD FSR 4 / 3.1 + Anti-Lag 2 active"), false)
+            (format!("Ready — {BUILD_TAG} · AMD FSR 4 / 3.1 + Anti-Lag 2 active"), false)
         } else {
-            (format!("Ready — {BUILD_TAG} (-Kham-) · Universal Safe & Cool Defaults active"), false)
+            (format!("Ready — {BUILD_TAG} · Universal Safe & Cool Defaults active"), false)
         };
         let heap_status = if hw.vendor == crate::hw::GpuVendor::Nvidia {
             HeapStatus::Checking
@@ -364,6 +407,7 @@ impl UiState {
         Self {
             tab: Tab::Play,
             selected: 0,
+            list_scroll: 0,
             hover_action: None,
             hover_row: None,
             picker: None,
@@ -372,6 +416,19 @@ impl UiState {
             heap_status,
             setup_report,
             update_state: crate::updater::UpdateState::Idle,
+            mod_catalog: crate::mods::builtin_catalog(),
+            mod_busy: None,
+            mod_warning_accepted: false,
+            mod_filter: crate::mods::ModBrowseFilter::All,
+            mod_search: String::new(),
+            mod_search_focused: false,
+            mod_remote: Vec::new(),
+            mod_remote_loading: false,
+            mod_remote_fetched: false,
+            mod_remote_error: None,
+            mod_remote_page: 1,
+            mod_thumbs: HashMap::new(),
+            mod_detected_download: None,
             running_pid: None,
             status_text,
             status_is_error,
@@ -410,6 +467,20 @@ pub fn rows_for_tab_full(
     update_state: &crate::updater::UpdateState,
     heap_status: HeapStatus,
     setup: &crate::setup::PcSetupReport,
+) -> Vec<UiRow> {
+    let builtin = crate::mods::builtin_catalog();
+    rows_for_tab_all(tab, cfg, hw, update_state, heap_status, setup, &builtin, None)
+}
+
+pub fn rows_for_tab_all(
+    tab: Tab,
+    cfg: &LauncherConfig,
+    hw: &HardwareInfo,
+    update_state: &crate::updater::UpdateState,
+    heap_status: HeapStatus,
+    setup: &crate::setup::PcSetupReport,
+    mod_catalog: &[crate::mods::CatalogMod],
+    mod_busy: Option<&str>,
 ) -> Vec<UiRow> {
     let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
     let is_amd = hw.vendor == crate::hw::GpuVendor::Amd;
@@ -1107,42 +1178,131 @@ pub fn rows_for_tab_full(
             ]
         }
         Tab::Mods => {
+            let mut list = Vec::new();
+            let manifest = crate::mods::load_manifest(&cfg.root_dir);
             if cfg.mods.is_empty() {
-                vec![UiRow {
+                list.push(UiRow {
                     id: RowId::EmptyMods,
-                    label: "No .asi mods found in mods\\".into(),
-                    desc_title: "ASI MOD LOADER".into(),
-                    desc_body: "Drop .asi mods (like Kerosene.asi) and ViceHook.dll into the mods\\ folder beside Hurricane.exe, then click Refresh Mods.".into(),
-                    impact: None,
-                    kind: RowKind::Info("Empty".into()),
-                }]
+                    label: "No .asi mods installed yet".into(),
+                    desc_title: "SMART ASI MOD MANAGER".into(),
+                    desc_body: "Click INSTALL MOD below, drag & drop any .zip / .asi / .dll mod onto Hurricane, or 1-click install a verified GitHub mod below. Missing ViceHook.dll / ScriptHookVI.dll runtimes are detected automatically from PE imports.".into(),
+                    impact: Some(("DRAG & DROP .ZIP / .ASI OR PICK BELOW".into(), ImpactLevel::Cool)),
+                    kind: RowKind::Info("Drop .zip/.asi or pick below".into()),
+                });
             } else {
-                cfg.mods
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, m)| UiRow {
+                for (idx, m) in cfg.mods.iter().enumerate() {
+                    let missing_badge = m
+                        .missing_deps
+                        .first()
+                        .map(|d| format!("NEEDS {}", crate::mods::runtime_label(d).trim_end_matches(".dll").to_ascii_uppercase()));
+                    let dep_line = if !m.missing_deps.is_empty() {
+                        let names = m
+                            .missing_deps
+                            .iter()
+                            .map(|d| crate::mods::runtime_label(d))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("Missing required runtime: {names}. Click FIX DEPS below to auto-install the verified official runtime.")
+                    } else if !m.required_deps.is_empty() {
+                        let names = m
+                            .required_deps
+                            .iter()
+                            .map(|d| crate::mods::runtime_label(d))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("Verified PE dependency: {names} present in mods\\.")
+                    } else {
+                        "Standalone .asi plugin (no external runtime DLL required).".to_owned()
+                    };
+                    let state_line = if m.enabled {
+                        "Enabled — loads automatically on launch. Click row to disable or REMOVE to uninstall cleanly."
+                    } else {
+                        "Disabled — skipped on launch. Click row to re-enable or REMOVE to uninstall cleanly."
+                    };
+                    let label = match &m.version {
+                        Some(v) => format!("{}  ({v})", m.name),
+                        None => m.name.clone(),
+                    };
+                    list.push(UiRow {
                         id: RowId::ModItem(idx),
-                        label: m.name.clone(),
-                        desc_title: m.name.to_ascii_uppercase(),
-                        desc_body: if m.enabled {
-                            "Enabled — loads automatically when the game starts. Click to disable without deleting the file.".into()
+                        label,
+                        desc_title: format!("INSTALLED · {}", m.name.to_ascii_uppercase()),
+                        desc_body: format!("{state_line} {dep_line}"),
+                        impact: if !m.missing_deps.is_empty() {
+                            Some(("MISSING DEPENDENCY — CLICK FIX DEPS".into(), ImpactLevel::Warm))
+                        } else if m.enabled {
+                            Some(("INSTALLED & ACTIVE IN MODS\\".into(), ImpactLevel::Cool))
                         } else {
-                            "Disabled — skipped on launch. Click to turn back on.".into()
+                            Some(("INSTALLED · DISABLED".into(), ImpactLevel::Neutral))
                         },
-                        impact: None,
-                        kind: RowKind::ModToggle { enabled: m.enabled },
-                    })
-                    .collect()
+                        kind: RowKind::ModToggle {
+                            enabled: m.enabled,
+                            missing_dep: missing_badge,
+                            uninstall_idx: idx,
+                        },
+                    });
+                }
             }
+
+            let is_busy = mod_busy.is_some();
+            for (cidx, cm) in mod_catalog.iter().enumerate() {
+                let installed = crate::mods::is_catalog_mod_installed(&cfg.root_dir, cm, &manifest);
+                let req_note = if cm.requires.is_empty() {
+                    String::new()
+                } else {
+                    let names = cm
+                        .requires
+                        .iter()
+                        .map(|r| crate::mods::runtime_label(r))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" Auto-installs {names} if missing.")
+                };
+                let value = if installed {
+                    format!("Installed · {}", cm.version)
+                } else {
+                    format!("{} · by {}", cm.version, cm.author)
+                };
+                let button = if is_busy {
+                    "BUSY...".to_owned()
+                } else if installed {
+                    "REINSTALL".to_owned()
+                } else {
+                    "INSTALL".to_owned()
+                };
+                list.push(UiRow {
+                    id: RowId::CatalogMod(cidx),
+                    label: cm.name.clone(),
+                    desc_title: format!("VERIFIED CATALOG · {}", cm.name.to_ascii_uppercase()),
+                    desc_body: format!("{} ({} by {}).{req_note} Official GitHub release verified by SHA-256.", cm.summary, cm.version, cm.author),
+                    impact: Some((
+                        if installed {
+                            "SHA-256 VERIFIED · INSTALLED IN MODS\\".into()
+                        } else {
+                            "1-CLICK SHA-256 VERIFIED GITHUB INSTALL".into()
+                        },
+                        if installed { ImpactLevel::Cool } else { ImpactLevel::Neutral },
+                    )),
+                    kind: RowKind::ActionButton {
+                        value,
+                        button,
+                        action: Action::InstallCatalogMod(cidx),
+                        ok: installed,
+                    },
+                });
+            }
+            list
         }
-        Tab::Credits => vec![
+        Tab::Credits => {
+            let short_ver = short_version_tag(BUILD_TAG);
+            vec![
             UiRow {
                 id: RowId::CreditHurricane,
                 label: "Hurricane — Flower in a Hurricane".into(),
-                desc_title: "HURRICANE · COMMUNITY BUILD BY -KHAM-".into(),
-                desc_body: "Maintained by -Kham- alongside Google Gemini (v1 to v73) with one goal: giving the community the most stable, clean, and playable PC build possible — backed by real telemetry, fresh PGO, and safe defaults out of the box. Hurricane accepts zero donations for both legal and moral reasons: modding should stay free.".into(),
+                desc_title: "HURRICANE · BY KHAMELI0N".into(),
+                desc_body: format!("Maintained by Khameli0n alongside Google Gemini (v1 → {short_ver}) to keep the PC version simple, smooth, and reliable out of the box — backed by real play.log telemetry, profiling, and fresh PGO. Hurricane never accepts donations, subscriptions, or payments: modding stays free."),
                 impact: Some(("100% FREE · NO DONATIONS · GPL-3.0-OR-LATER".into(), ImpactLevel::Cool)),
-                kind: RowKind::Info("-Kham- · Community Build".into()),
+                kind: RowKind::Info("Khameli0n · Community Build".into()),
             },
             UiRow {
                 id: RowId::CreditFoundations,
@@ -1185,6 +1345,19 @@ pub fn rows_for_tab_full(
                 kind: RowKind::Info("AMD & NVIDIA Community".into()),
             },
             UiRow {
+                id: RowId::CreditSupportLink,
+                label: "Community Support (Fluxer)".into(),
+                desc_title: "HURRICANE COMMUNITY SUPPORT · FLUXER".into(),
+                desc_body: "Join the official Hurricane Fluxer channel for live troubleshooting, hardware settings help, mod support, and release announcements.".into(),
+                impact: Some(("LIVE COMMUNITY HELP & UPDATES".into(), ImpactLevel::Cool)),
+                kind: RowKind::ActionButton {
+                    value: "fluxer.gg/q9FQZZRX".into(),
+                    button: "JOIN".into(),
+                    action: Action::OpenSupport,
+                    ok: true,
+                },
+            },
+            UiRow {
                 id: RowId::CreditRepoLink,
                 label: "Hurricane GitHub & Releases".into(),
                 desc_title: "HURRICANE SOURCE CODE & RELEASES".into(),
@@ -1210,7 +1383,8 @@ pub fn rows_for_tab_full(
                     ok: true,
                 },
             },
-        ],
+        ]
+        }
     }
 }
 
@@ -1600,14 +1774,14 @@ fn build_setup_rows(
             } else if setup.truekeys_external_ok {
                 "External TrueKeys installation detected in the game folder and active at launch.".into()
             } else {
-                "Native TrueKeys mode is selected, but bin\\truekeys\\ files are incomplete. Re-extract the Hurricane archive or Hurricane falls back cleanly to built-in KB+M emulation.".into()
+                "Native TrueKeys mode is selected, but bin\\truekeys\\ files are missing (often after updating from a pre-v90 launcher). Click RESTORE to fetch bin\\truekeys\\ automatically from GitHub.".into()
             },
-            impact: impact_for(ctrl_lvl, "PC CONTROLS READY", "TRUEKEYS FILES MISSING — FALLBACK", "RESTORE TRUEKEYS"),
+            impact: impact_for(ctrl_lvl, "PC CONTROLS READY", "MISSING TRUEKEYS — CLICK RESTORE", "RESTORE TRUEKEYS"),
             kind: RowKind::HealthCheck {
                 status: ctrl_lvl,
                 badge: ctrl_lvl.badge().into(),
                 value: ctrl_val,
-                action: None,
+                action: (ctrl_lvl != CheckLevel::Ok).then(|| ("RESTORE".into(), Action::RestoreTrueKeys)),
             },
         },
     ]
@@ -2169,9 +2343,13 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
     let Some(item) = rows.get(row) else {
         return Ok(None);
     };
+    apply_row_id_action(item.id, delta, cfg, hw)
+}
+
+pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, hw: &HardwareInfo) -> Result<Option<String>, String> {
     let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
     let dir = if delta < 0 { -1isize } else { 1isize };
-    match item.id {
+    match row_id {
         RowId::GameDir
         | RowId::SnatchSavesAuto
         | RowId::ImportSavesFolder
@@ -2181,12 +2359,14 @@ pub fn apply_row_action(tab: Tab, row: usize, delta: i32, cfg: &mut LauncherConf
         | RowId::ExportSaves
         | RowId::ClearCache
         | RowId::EmptyMods
+        | RowId::CatalogMod(_)
         | RowId::CreditHurricane
         | RowId::CreditFoundations
         | RowId::CreditCoreGpu
         | RowId::CreditAmdLinux
         | RowId::CreditInputUi
         | RowId::CreditTesters
+        | RowId::CreditSupportLink
         | RowId::CreditRepoLink
         | RowId::CreditUpstreamLink
         | RowId::SetupDriver
@@ -2432,6 +2612,8 @@ pub struct Canvas {
     metrics: HashMap<Font, (i32, i32)>,
     cached_bg: Vec<u8>,
     pub update_popup_max_scroll: usize,
+    pub list_max_scroll: usize,
+    pub list_visible_rows: usize,
 }
 
 impl Canvas {
@@ -2476,6 +2658,8 @@ impl Canvas {
                 metrics: HashMap::new(),
                 cached_bg: Vec::new(),
                 update_popup_max_scroll: 0,
+                list_max_scroll: 0,
+                list_visible_rows: 10,
             };
             c.bake_background();
             Some(c)
@@ -2641,6 +2825,7 @@ impl Canvas {
         }
     }
 
+    #[allow(dead_code)]
     fn fill_grad_y(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, top: Rgb, bot: Rgb, a: f32) {
         let (w, h) = (self.w, self.h);
         let ix0 = (x0.round() as i32).max(0);
@@ -3007,6 +3192,152 @@ impl Canvas {
         self.circle(cx, cy, r * 0.21, WHITE, 0.98);
     }
 
+    /// Blits a WIC-decoded BGRA thumbnail image cleanly clipped inside the top corners
+    /// of a Mod Browser card (`x0..x1, y0..y1`, top corner radius `r`).
+    fn draw_bgra_thumb(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, img: &crate::thumbs::ThumbImage) {
+        if img.w == 0 || img.h == 0 || img.bgra.len() < (img.w * img.h * 4) as usize {
+            return;
+        }
+        let dst_w = (x1 - x0).max(1.0);
+        let dst_h = (y1 - y0).max(1.0);
+        let (w, h) = (self.w, self.h);
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = (x1.ceil() as i32).min(w);
+        let iy1 = (y1.ceil() as i32).min(h);
+        let px = self.px();
+        let sw = img.w as f32;
+        let sh = img.h as f32;
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let sy = (((py - y0) / dst_h) * sh).clamp(0.0, sh - 1.0) as u32;
+            let drow = (y * w) as usize;
+            let srow = (sy * img.w) as usize;
+            for x in ix0..ix1 {
+                let pxc = x as f32 + 0.5;
+                // Clip only the top-left and top-right rounded corners of the card.
+                let mask = if py < y0 + r {
+                    (0.5 - rounded_rect_sdf(pxc, py, x0, y0, x1, y1 + r, r)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if mask <= 0.001 {
+                    continue;
+                }
+                let sx = (((pxc - x0) / dst_w) * sw).clamp(0.0, sw - 1.0) as u32;
+                let si = (srow + sx as usize) * 4;
+                let rgb = (img.bgra[si + 2], img.bgra[si + 1], img.bgra[si]);
+                let di = (drow + x as usize) * 4;
+                if mask >= 0.999 {
+                    px[di] = rgb.2;
+                    px[di + 1] = rgb.1;
+                    px[di + 2] = rgb.0;
+                    px[di + 3] = 255;
+                } else {
+                    blend_px(&mut px[di..], rgb, mask);
+                }
+            }
+        }
+    }
+
+    /// Clean procedural Vice-skyline 16:9 preview card when a mod has no external
+    /// screenshot or while its live WIC thumbnail is still downloading.
+    fn draw_placeholder_thumb(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, seed: u64, accent: Rgb, tag: &str) {
+        let top = match seed % 4 {
+            0 => (0x35, 0x14, 0x3D),
+            1 => (0x1F, 0x18, 0x3F),
+            2 => (0x13, 0x28, 0x30),
+            _ => (0x3D, 0x15, 0x2C),
+        };
+        let bot = (0x11, 0x09, 0x1C);
+        self.fill_grad_y_clipped(x0, y0, x1, y1, (x0, y0, x1, y1 + r, r), top, bot, 1.0);
+        let w = (x1 - x0).max(1.0);
+        let h = (y1 - y0).max(1.0);
+        let horizon = y0 + h * 0.70;
+        // Crisp stylized Vice skyline silhouette along the horizon
+        let towers: &[(f32, f32, f32)] = &[
+            (0.06, 0.14, 0.16),
+            (0.18, 0.28, 0.28),
+            (0.32, 0.40, 0.14),
+            (0.49, 0.60, 0.22),
+            (0.65, 0.74, 0.30),
+            (0.79, 0.89, 0.18),
+        ];
+        for &(tx0, tx1, th) in towers {
+            let bx0 = x0 + w * tx0;
+            let bx1 = x0 + w * tx1;
+            let by0 = (horizon - h * th).max(y0 + 4.0);
+            self.fill(bx0, by0, bx1, horizon, (0x11, 0x0A, 0x1A), 0.90);
+        }
+        self.fill(x0, horizon, x1, y1, (0x0A, 0x06, 0x10), 0.80);
+        self.fill(x0, horizon, x1, horizon + 1.4, accent, 0.72);
+        if !tag.is_empty() {
+            let f = (HEAD_FACE, (h * 0.13).clamp(9.0, 12.0) as u32, 700);
+            let fit = self.fitted(tag, f, (w - 20.0).max(32.0));
+            let tw = self.width(&fit, f) + 14.0;
+            let th = (h * 0.22).clamp(16.0, 22.0);
+            let cx = (x0 + x1) * 0.5;
+            let cy = y0 + (horizon - y0) * 0.52;
+            self.rounded_rect(cx - tw * 0.5, cy - th * 0.5, cx + tw * 0.5, cy + th * 0.5, 3.0, (0x12, 0x0A, 0x1E), 0.88);
+            self.rounded_outline(cx - tw * 0.5, cy - th * 0.5, cx + tw * 0.5, cy + th * 0.5, 3.0, 1.0, accent, 0.75);
+            self.text_center(cx, cy, &fit, f, WHITE);
+        }
+    }
+
+    /// Crisp 14px vector icon drawn for each left-sidebar navigation tab.
+    fn draw_nav_icon(&mut self, tab: Tab, cx: f32, cy: f32, sz: f32, col: Rgb) {
+        let t = (sz * 0.11).max(1.0);
+        let r = sz * 0.44;
+        match tab {
+            Tab::Play => {
+                // Crisp play triangle
+                let a = (cx - r * 0.55, cy - r * 0.80);
+                let b = (cx - r * 0.55, cy + r * 0.80);
+                let c = (cx + r * 0.85, cy);
+                self.aa_seg(a, b, t, col, 0.96);
+                self.aa_seg(b, c, t, col, 0.96);
+                self.aa_seg(c, a, t, col, 0.96);
+            }
+            Tab::Graphics => {
+                // Monitor frame + stand
+                self.rounded_outline(cx - r, cy - r * 0.78, cx + r, cy + r * 0.42, sz * 0.10, t * 1.4, col, 0.92);
+                self.aa_seg((cx - r * 0.45, cy + r * 0.78), (cx + r * 0.45, cy + r * 0.78), t, col, 0.92);
+                self.aa_seg((cx, cy + r * 0.42), (cx, cy + r * 0.78), t, col, 0.92);
+            }
+            Tab::Mods => {
+                // 2x2 mod blocks with '+' bottom-right
+                let g = r * 0.18;
+                self.rounded_outline(cx - r, cy - r, cx - g, cy - g, sz * 0.08, t * 1.2, col, 0.92);
+                self.rounded_outline(cx + g, cy - r, cx + r, cy - g, sz * 0.08, t * 1.2, col, 0.92);
+                self.rounded_outline(cx - r, cy + g, cx - g, cy + r, sz * 0.08, t * 1.2, col, 0.92);
+                let px = cx + (g + r) * 0.5;
+                let py = cy + (g + r) * 0.5;
+                let pr = (r - g) * 0.45;
+                self.aa_seg((px - pr, py), (px + pr, py), t, col, 0.96);
+                self.aa_seg((px, py - pr), (px, py + pr), t, col, 0.96);
+            }
+            Tab::Builds => {
+                // Sync / update arrow
+                self.rounded_outline(cx - r * 0.82, cy - r * 0.82, cx + r * 0.82, cy + r * 0.82, r * 0.82, t * 1.3, col, 0.88);
+                self.aa_seg((cx + r * 0.45, cy - r * 0.92), (cx + r * 0.88, cy - r * 0.45), t, col, 0.96);
+            }
+            Tab::Setup => {
+                // Checkmark
+                self.aa_seg((cx - r * 0.72, cy + r * 0.05), (cx - r * 0.15, cy + r * 0.62), t * 1.2, col, 0.96);
+                self.aa_seg((cx - r * 0.15, cy + r * 0.62), (cx + r * 0.82, cy - r * 0.55), t * 1.2, col, 0.96);
+            }
+            Tab::Advanced | Tab::Credits => {
+                // Three slider rails
+                for dy in [-r * 0.62, 0.0, r * 0.62] {
+                    self.aa_seg((cx - r * 0.85, cy + dy), (cx + r * 0.85, cy + dy), t * 0.9, col, 0.88);
+                }
+                self.circle(cx - r * 0.25, cy - r * 0.62, t * 1.9, col, 0.96);
+                self.circle(cx + r * 0.30, cy, t * 1.9, col, 0.96);
+                self.circle(cx - r * 0.10, cy + r * 0.62, t * 1.9, col, 0.96);
+            }
+        }
+    }
+
     fn chevron(&mut self, cx: f32, cy: f32, size: f32, dir: f32, rgb: Rgb, a: f32) {
         let half = size * 0.5;
         let tip = (cx + dir * size * 0.34, cy);
@@ -3051,18 +3382,33 @@ impl Canvas {
     }
 
     fn bake_background(&mut self) {
+        // Unified HURRICANE | VICE deep-plum vertical gradient (#130C1E -> #0C0713)
+        // with a soft Vice-rose top-right ambient radial glow (matching approved design).
         let (w, h) = (self.w as usize, self.h as usize);
         let fw = (w as f32 - 1.0).max(1.0);
         let fh = (h as f32 - 1.0).max(1.0);
         let px = self.px();
+        let top_col: Rgb = (0x13, 0x0C, 0x1E);
+        let bot_col: Rgb = (0x0C, 0x07, 0x13);
+        let glow_cx = fw * 0.92;
+        let glow_cy = 0.0f32;
+        let glow_rx = (fw * 0.52).max(1.0);
+        let glow_ry = (fh * 0.56).max(1.0);
         for y in 0..h {
             let ty = y as f32 / fh;
-            let left = lerp_rgb(BG_TL, BG_BL, ty);
-            let right = lerp_rgb(BG_TR, BG_BR, ty);
+            let base = lerp_rgb(top_col, bot_col, ty);
+            let dy = (y as f32 - glow_cy) / glow_ry;
+            let dy2 = dy * dy;
             let row = y * w;
             for x in 0..w {
-                let tx = x as f32 / fw;
-                let (r, g, b) = lerp_rgb(left, right, tx);
+                let dx = (x as f32 - glow_cx) / glow_rx;
+                let dist = (dx * dx + dy2).sqrt();
+                let glow = ((1.0 - dist).max(0.0)).powi(2) * 0.14;
+                let (r, g, b) = if glow > 0.001 {
+                    lerp_rgb(base, PINK, glow)
+                } else {
+                    base
+                };
                 let i = (row + x) * 4;
                 px[i] = b;
                 px[i + 1] = g;
@@ -3070,26 +3416,10 @@ impl Canvas {
                 px[i + 3] = 255;
             }
         }
-        // Subtle atmospheric tropical palm silhouettes in bottom-right (matching F10 Studio backdrop).
-        let k = (self.w as f32 / BASE_W as f32).min(self.h as f32 / BASE_H as f32);
-        let ox = (self.w as f32 * 0.44).floor();
-        let oy = (self.h as f32 * 0.40).floor();
-        let mw = (self.w as f32 - ox).max(1.0) as usize;
-        let mh = (self.h as f32 - oy).max(1.0) as usize;
-
-        let mut far = vec![0u8; mw * mh];
-        stamp_palm(&mut far, mw, mh, ox, oy, k, (685.0, 718.0), (664.0, 600.0), (632.0, 528.0), 8.5, 4.8, 98.0, 1.2);
-        stamp_palm(&mut far, mw, mh, ox, oy, k, (924.0, 718.0), (936.0, 578.0), (956.0, 500.0), 9.0, 5.0, 104.0, 2.7);
-        self.apply_mask(&far, mw, mh, ox as i32, oy as i32, PALM_DARK, 0.16);
-
-        let mut hero = vec![0u8; mw * mh];
-        stamp_palm(&mut hero, mw, mh, ox, oy, k, (842.0, 720.0), (832.0, 542.0), (822.0, 428.0), 13.0, 7.0, 144.0, 0.4);
-        stamp_palm(&mut hero, mw, mh, ox, oy, k, (1076.0, 720.0), (1065.0, 566.0), (1048.0, 474.0), 12.0, 6.4, 130.0, 3.8);
-        self.apply_mask(&hero, mw, mh, ox as i32, oy as i32, PALM_DARK, 0.34);
-
         self.cached_bg = self.px().to_vec();
     }
 
+    #[allow(dead_code)]
     fn apply_mask(&mut self, mask: &[u8], mw: usize, mh: usize, ox: i32, oy: i32, rgb: Rgb, alpha: f32) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
@@ -3115,7 +3445,7 @@ impl Canvas {
     }
 
     pub fn paint(&mut self, cfg: &LauncherConfig, hw: &HardwareInfo, ui: &UiState) -> Vec<HitRect> {
-        let mut hits = Vec::with_capacity(64);
+        let mut hits = Vec::with_capacity(96);
         let bg = self.cached_bg.clone();
         self.px().copy_from_slice(&bg);
 
@@ -3125,264 +3455,413 @@ impl Canvas {
         let s = |v: f32| v * k;
         let px = |v: f32| (v * k).round().max(9.0) as u32;
         let one = s(1.0).max(1.0);
-        let margin = s(28.0);
         let modal_open = ui.picker.is_some()
             || (ui.update_popup_open && matches!(ui.update_state, crate::updater::UpdateState::Available(_)));
+        let mod_warn_open = !modal_open && ui.tab == Tab::Mods && !ui.mod_warning_accepted;
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
 
-        // ============================================== 1. Unified Studio Obsidian Header + Tab Rail
-        let top_bar_h = s(52.0);
-        let tab_strip_h = s(42.0);
-        let chrome_bot = top_bar_h + tab_strip_h;
-        self.fill_grad_y(0.0, 0.0, fw, chrome_bot, BAR_TOP, BAR_BOT, 0.97);
-        // Signature 3px Hurricane coral-to-peach neon top accent stripe (matched with F9 & F10).
-        self.fill_grad_h(0.0, 0.0, fw, s(3.0).max(2.0), (PINK, 1.0), (PEACH, 1.0));
-        self.fill(0.0, chrome_bot - one, fw, chrome_bot, WHITE, 0.14);
+        // ============================================== 1. Top Brand Bar (`HURRICANE | VICE`)
+        let top_bar_h = s(44.0);
+        let accent_top = s(2.2).max(2.0);
+        self.fill(0.0, 0.0, fw, top_bar_h, BAR_TOP, 0.99);
+        self.fill_grad_h(0.0, 0.0, fw, accent_top, (PINK, 1.0), (PEACH, 1.0));
+        self.fill(0.0, top_bar_h - one, fw, top_bar_h, BORDER_SUBTLE, 1.0);
 
-        let head_mid = s(3.0) + (top_bar_h - s(3.0)) * 0.5;
-        let icon_r = s(10.5);
-        self.draw_swirl_icon(margin + icon_r, head_mid, icon_r);
+        let head_mid = accent_top + (top_bar_h - accent_top) * 0.5;
+        let icon_r = s(8.5);
+        let brand_pad = s(16.0);
+        self.draw_swirl_icon(brand_pad + icon_r, head_mid, icon_r);
 
-        let title_x = margin + icon_r * 2.0 + s(9.0);
-        let title_font = (HEAD_FACE, px(26.0), 700);
+        let title_x = brand_pad + icon_r * 2.0 + s(9.0);
+        let title_font = (HEAD_FACE, px(19.5), 700);
         self.text(title_x, head_mid, "HURRICANE", title_font, WHITE);
-        let title_w = self.width("HURRICANE", title_font);
+        let h_w = self.width("HURRICANE", title_font);
 
-        // Rounded obsidian version pill ([v91]) + subtle vertical divider + LAUNCHER subtitle.
-        let pill_h = s(22.0);
-        let pill_r = s(5.0);
-        let by0 = head_mid - pill_h * 0.5;
+        let div_x = title_x + h_w + s(8.0);
+        self.fill(div_x, head_mid - s(7.0), div_x + s(1.8).max(1.0), head_mid + s(7.0), PINK, 0.95);
+        let vice_x = div_x + s(10.0);
+        self.text(vice_x, head_mid, "VICE", title_font, WHITE);
+        let v_w = self.width("VICE", title_font);
+
+        // Crisp 3px version tag (`v94`)
         let ver_txt = short_version_tag(BUILD_TAG);
-        let ver_font = (HEAD_FACE, px(13.0), 700);
+        let ver_font = (HEAD_FACE, px(12.0), 700);
         let ver_tw = self.width(&ver_txt, ver_font);
-        let vx0 = title_x + title_w + s(10.0);
-        let vx1 = vx0 + ver_tw + s(16.0);
-        self.rounded_rect(vx0, by0, vx1, by0 + pill_h, pill_r, PILL_BG, 0.96);
-        self.rounded_outline(vx0, by0, vx1, by0 + pill_h, pill_r, one, PINK, 0.48);
+        let vx0 = vice_x + v_w + s(10.0);
+        let vx1 = vx0 + ver_tw + s(14.0);
+        let vh = s(19.0);
+        let vy0 = head_mid - vh * 0.5;
+        self.rounded_rect(vx0, vy0, vx1, vy0 + vh, tag_r, PILL_BG, 0.98);
+        self.rounded_outline(vx0, vy0, vx1, vy0 + vh, tag_r, one, BORDER_HOVER, 0.95);
         self.text_center((vx0 + vx1) * 0.5, head_mid, &ver_txt, ver_font, PEACH);
 
-        let sep_x = vx1 + s(12.0);
-        let sep_w = s(1.4).max(1.0);
-        self.fill(sep_x, head_mid - s(7.5), sep_x + sep_w, head_mid + s(7.5), WHITE, 0.24);
-        let sub_x = sep_x + sep_w + s(11.5);
-        let sub_title_font = (HEAD_FACE, px(19.5), 400);
-        self.text(sub_x, head_mid + s(0.5), "LAUNCHER", sub_title_font, LILAC);
-        let sub_w = self.width("LAUNCHER", sub_title_font);
+        let left_end = vx1 + s(12.0);
 
-        // Always-visible clickable UPDATES pill right beside the header lockup.
-        let badge_font = (HEAD_FACE, px(12.5), 700);
-        let bx1 = sub_x + sub_w + s(6.0);
-        let (upd_txt, upd_bg, upd_rim, upd_dot, upd_fg, upd_rim_a) = match ui.update_state {
-            crate::updater::UpdateState::Available(ref rel) => (
-                format!("UPDATE READY: {}", rel.tag.to_ascii_uppercase()),
-                MINT_BG,
-                MINT,
-                MINT,
-                MINT,
-                0.68,
-            ),
-            crate::updater::UpdateState::Downloading(_) => (
-                "UPDATING...".to_owned(),
-                AMBER_BG,
-                AMBER,
-                AMBER,
-                AMBER,
-                0.68,
-            ),
-            crate::updater::UpdateState::Checking => (
-                "CHECKING UPDATES...".to_owned(),
-                PILL_BG,
-                LILAC,
-                LILAC,
-                LILAC,
-                0.38,
-            ),
-            crate::updater::UpdateState::UpToDate(_) | crate::updater::UpdateState::Installed(_) => (
-                "UPDATES".to_owned(),
-                PILL_BG,
-                MINT,
-                MINT,
-                BODY_TEXT,
-                0.45,
-            ),
-            crate::updater::UpdateState::Error(_) => (
-                "UPDATES".to_owned(),
-                WARN_BG,
-                AMBER,
-                AMBER,
-                AMBER,
-                0.55,
-            ),
-            crate::updater::UpdateState::Idle => (
-                "UPDATES".to_owned(),
-                PILL_BG,
-                PINK,
-                PINK,
-                BODY_TEXT,
-                0.42,
-            ),
+        // Right-aligned status / NVIDIA heap / update indicator + concise hardware readout
+        let right_pad = s(18.0);
+        let pill_font = (BODY_FACE, px(11.5), 600);
+        let upd_avail = matches!(ui.update_state, crate::updater::UpdateState::Available(_));
+        let (st_txt, st_bg, st_rim, st_dot, st_fg, st_act, st_boxed) = match ui.heap_status {
+            HeapStatus::Low(_) => {
+                let hov = !modal_open && ui.hover_action == Some(Action::FixNvidiaHeap);
+                (
+                    ui.heap_status.pill_text(hw.vendor),
+                    WARN_BG,
+                    PINK,
+                    PINK,
+                    if hov { WHITE } else { PEACH },
+                    Some(Action::FixNvidiaHeap),
+                    true,
+                )
+            }
+            _ if upd_avail => {
+                let hov = !modal_open && ui.hover_action == Some(Action::OpenUpdateTab);
+                (
+                    "Update Ready".to_owned(),
+                    MINT_BG,
+                    MINT,
+                    MINT,
+                    if hov { WHITE } else { MINT },
+                    Some(Action::OpenUpdateTab),
+                    true,
+                )
+            }
+            _ => ("Ready".to_owned(), MINT_BG, MINT, MINT, MINT, None, false),
         };
-        let upd_tw = self.width(&upd_txt, badge_font);
-        let ux0 = bx1 + s(8.0);
-        let ux1 = ux0 + upd_tw + s(28.0);
-        let upd_hover = !modal_open && ui.hover_action == Some(Action::OpenUpdateTab);
-        self.rounded_rect(ux0, by0, ux1, by0 + pill_h, pill_r, if upd_hover { TAB_ACTIVE } else { upd_bg }, if upd_hover { 1.0 } else { 0.94 });
-        self.rounded_outline(ux0, by0, ux1, by0 + pill_h, pill_r, one, upd_rim, if upd_hover { 0.95 } else { upd_rim_a });
-        self.circle(ux0 + s(10.5), head_mid, s(3.0), upd_dot, 0.98);
-        self.text(ux0 + s(18.5), head_mid, &upd_txt, badge_font, if upd_hover { WHITE } else { upd_fg });
-        if !modal_open {
-            hits.push(HitRect {
-                x0: ux0,
-                y0: by0 - s(2.0),
-                x1: ux1,
-                y1: by0 + pill_h + s(2.0),
-                action: Action::OpenUpdateTab,
-                row_idx: None,
-            });
+        let st_hov = st_act.is_some() && !modal_open && ui.hover_action == st_act;
+        let st_tw = self.width(&st_txt, pill_font);
+        let st_x1 = fw - right_pad;
+        let st_x0 = if st_boxed { st_x1 - st_tw - s(24.0) } else { st_x1 - st_tw - s(14.0) };
+        let st_h = s(22.0);
+        let st_y0 = head_mid - st_h * 0.5;
+        if st_boxed {
+            self.rounded_rect(st_x0, st_y0, st_x1, st_y0 + st_h, tag_r, st_bg, 0.96);
+            self.rounded_outline(st_x0, st_y0, st_x1, st_y0 + st_h, tag_r, one, st_rim, if st_hov { 0.95 } else { 0.65 });
+            self.circle(st_x0 + s(9.5), head_mid, s(2.8), st_dot, 0.98);
+            self.text(st_x0 + s(16.5), head_mid, &st_txt, pill_font, st_fg);
+        } else {
+            self.circle(st_x0 + s(3.5), head_mid, s(3.0), st_dot, 0.98);
+            self.text(st_x0 + s(11.0), head_mid, &st_txt, pill_font, st_fg);
         }
-        let left_end = ux1;
-
-        // Right-aligned dark-glass vendor/heap pill + width-budgeted hardware readout.
-        let heap_txt = ui.heap_status.pill_text(hw.vendor);
-        let pill_font = (HEAD_FACE, px(12.5), 700);
-        let heap_tw = self.width(&heap_txt, pill_font);
-        let heap_w = heap_tw + s(28.0);
-        let heap_x1 = fw - margin;
-        let heap_x0 = heap_x1 - heap_w;
-        let heap_hov = !modal_open && ui.hover_action == Some(Action::FixNvidiaHeap);
-        let (heap_bg, heap_rim, heap_dot, heap_fg, heap_clickable) = match ui.heap_status {
-            HeapStatus::Ok(_) => (MINT_BG, MINT, MINT, MINT, false),
-            HeapStatus::Low(_) => (WARN_BG, PINK, PINK, if heap_hov { WHITE } else { PINK_LIGHT }, true),
-            _ => (PILL_BG, WHITE, LILAC, BODY_TEXT, false),
-        };
-        let heap_rim_a = match ui.heap_status {
-            HeapStatus::Ok(_) => 0.55,
-            HeapStatus::Low(_) => if heap_hov { 0.95 } else { 0.65 },
-            _ => 0.20,
-        };
-        self.rounded_rect(heap_x0, by0, heap_x1, by0 + pill_h, pill_r, heap_bg, 0.96);
-        self.rounded_outline(heap_x0, by0, heap_x1, by0 + pill_h, pill_r, one, heap_rim, heap_rim_a);
-        self.circle(heap_x0 + s(10.5), head_mid, s(3.0), heap_dot, 0.98);
-        self.text(heap_x0 + s(18.5), head_mid, &heap_txt, pill_font, heap_fg);
-        if heap_clickable && !modal_open {
+        if let Some(act) = st_act
+            && !modal_open
+        {
             hits.push(HitRect {
-                x0: heap_x0,
-                y0: by0 - s(2.0),
-                x1: heap_x1,
-                y1: by0 + pill_h + s(2.0),
-                action: Action::FixNvidiaHeap,
+                x0: st_x0,
+                y0: st_y0 - s(2.0),
+                x1: st_x1,
+                y1: st_y0 + st_h + s(2.0),
+                action: act,
                 row_idx: None,
             });
         }
 
-        let hw_font = (BODY_FACE, px(12.0), 400);
-        let hw_room = (heap_x0 - s(16.0) - (left_end + s(16.0))).max(s(80.0));
-        let hw_fit = self.fitted(&hw.summary_chip(), hw_font, hw_room);
-        self.text_right(heap_x0 - s(14.0), head_mid, &hw_fit, hw_font, LILAC);
+        let hw_short = hw.compact_chip();
+        let hw_font = (BODY_FACE, px(11.5), 400);
+        let hw_room = st_x0 - s(16.0) - left_end;
+        if hw_room >= s(72.0) {
+            let hw_fit = self.fitted(&hw_short, hw_font, hw_room);
+            self.text_right(st_x0 - s(16.0), head_mid, &hw_fit, hw_font, LILAC);
+        }
 
-        // Delicate hairline separating title row from the integrated Studio tab strip.
-        self.fill(margin, top_bar_h, fw - margin, top_bar_h + one, WHITE, 0.08);
+        // ============================================== 2. Left Sidebar Navigation Rail
+        let rail_w = s(220.0).clamp(s(182.0), fw * 0.25);
+        self.fill(0.0, top_bar_h, rail_w, fh, RAIL_BG, 0.99);
+        self.fill(rail_w - one, top_bar_h, rail_w, fh, BORDER_SUBTLE, 1.0);
 
-        // ================================================== 2. Integrated Studio Tab Strip
+        let nav_lbl_font = (BODY_FACE, px(10.5), 700);
+        self.text(s(16.0), top_bar_h + s(20.0), "MENU", nav_lbl_font, DIM);
+
+        let nav_y0 = top_bar_h + s(34.0);
+        let nav_h = s(38.0);
+        let nav_gap = s(2.0);
+        let nav_font = (BODY_FACE, px(13.0), 600);
+        let tag_font = (BODY_FACE, px(10.5), 700);
         let visible_tabs = Tab::visible_tabs(cfg.advanced_info);
-        let tab_y0 = top_bar_h + s(6.0);
-        let tab_h = s(30.0);
-        let tab_y1 = tab_y0 + tab_h;
-        let tab_mid = (tab_y0 + tab_y1) * 0.5;
-        let tab_font = (HEAD_FACE, px(15.5), 700);
-        let content_w = (fw - 2.0 * margin).max(s(640.0));
-        let tab_gap = s(6.0);
-        let tab_w = (content_w - tab_gap * (visible_tabs.len() as f32 - 1.0)) / visible_tabs.len() as f32;
-        let tab_r = s(6.0);
 
         for (idx, tab) in visible_tabs.iter().copied().enumerate() {
-            let tx0 = margin + idx as f32 * (tab_w + tab_gap);
-            let tx1 = tx0 + tab_w;
+            let ty0 = nav_y0 + idx as f32 * (nav_h + nav_gap);
+            let ty1 = ty0 + nav_h;
+            let tmid = (ty0 + ty1) * 0.5;
             let active = ui.tab == tab;
             let hovered = !modal_open && ui.hover_action == Some(Action::SelectTab(tab));
+
             if active {
-                self.rounded_rect(tx0, tab_y0, tx1, tab_y1, tab_r, TAB_ACTIVE, 0.98);
-                self.rounded_outline(tx0, tab_y0, tx1, tab_y1, tab_r, one, PINK, 0.46);
-                // Signature coral-to-peach bottom indicator clipped smoothly inside tab corners.
-                self.fill_grad_x_clipped(
-                    tx0,
-                    tab_y1 - s(2.8).max(2.0),
-                    tx1,
-                    tab_y1,
-                    (tx0, tab_y0, tx1, tab_y1, tab_r),
-                    PINK,
-                    PEACH,
-                    1.0,
-                    1.0,
-                );
+                self.fill_grad_h(0.0, ty0, rail_w - one, ty1, (PINK, 0.18), (PINK, 0.02));
+                self.fill(0.0, ty0, s(2.8).max(2.0), ty1, PINK_HOVER, 1.0);
             } else if hovered {
-                self.rounded_rect(tx0, tab_y0, tx1, tab_y1, tab_r, TAB_HOVER, 0.90);
-                self.rounded_outline(tx0, tab_y0, tx1, tab_y1, tab_r, one, WHITE, 0.18);
-            } else if idx + 1 < visible_tabs.len() && visible_tabs[idx + 1] != ui.tab {
-                let sep = tx1 + tab_gap * 0.5;
-                self.fill(sep, tab_mid - s(7.0), sep + one, tab_mid + s(7.0), WHITE, 0.09);
+                self.fill(0.0, ty0, rail_w - one, ty1, WHITE, 0.04);
             }
-            let fg_col = if active || hovered { WHITE } else { LILAC };
-            if tab == Tab::Setup {
-                let (setup_lvl, _, _) = ui.setup_report.overall_summary(cfg, hw, ui.heap_status);
-                let dot_col = match setup_lvl {
-                    crate::setup::CheckLevel::Ok => MINT,
-                    crate::setup::CheckLevel::Warn => AMBER,
-                    crate::setup::CheckLevel::Fix => WARN_RED,
-                    crate::setup::CheckLevel::Checking => LILAC,
-                };
-                let tw = self.width(tab.label(), tab_font);
-                let total_w = tw + s(11.0);
-                let start_x = (tx0 + tx1 - total_w) * 0.5;
-                self.circle(start_x + s(3.2), tab_mid, s(3.0), dot_col, 0.98);
-                self.text(start_x + s(10.5), tab_mid, tab.label(), tab_font, fg_col);
-            } else {
-                self.text_center((tx0 + tx1) * 0.5, tab_mid, tab.label(), tab_font, fg_col);
+
+            let fg_col = if active { WHITE } else if hovered { BODY_TEXT } else { LILAC };
+            self.draw_nav_icon(tab, s(23.0), tmid, s(13.0), if active { PINK_HOVER } else { fg_col });
+            self.text(s(39.0), tmid, tab.label(), nav_font, fg_col);
+
+            // Right-side contextual tag on key sidebar tabs
+            match tab {
+                Tab::Graphics => {
+                    let g_tag = match cfg.graphics_mode {
+                        GraphicsMode::SeriesS => "SS",
+                        GraphicsMode::SeriesX => "SX",
+                        GraphicsMode::Custom => match cfg.graphics_preset {
+                            GraphicsPreset::Potato => "POT",
+                            GraphicsPreset::Low => "LOW",
+                            GraphicsPreset::Medium => "MED",
+                            GraphicsPreset::High => "HI",
+                            GraphicsPreset::Ultra => "ULT",
+                            GraphicsPreset::Custom => "PC",
+                        },
+                    };
+                    let tw = self.width(g_tag, tag_font) + s(12.0);
+                    let bx1 = rail_w - s(12.0);
+                    let bx0 = bx1 - tw;
+                    let bh = s(18.0);
+                    self.rounded_rect(bx0, tmid - bh * 0.5, bx1, tmid + bh * 0.5, tag_r, PILL_BG, 0.98);
+                    self.rounded_outline(bx0, tmid - bh * 0.5, bx1, tmid + bh * 0.5, tag_r, one, BORDER_HOVER, 0.9);
+                    self.text_center((bx0 + bx1) * 0.5, tmid, g_tag, tag_font, PEACH);
+                }
+                Tab::Mods => {
+                    let enabled_n = cfg.mods.iter().filter(|m| m.enabled).count();
+                    let m_tag = format!("{}", enabled_n);
+                    let tw = self.width(&m_tag, tag_font) + s(12.0);
+                    let bx1 = rail_w - s(12.0);
+                    let bx0 = bx1 - tw;
+                    let bh = s(18.0);
+                    let (bg, rim, fg) = if enabled_n > 0 {
+                        (MINT_BG, (0x21, 0x5E, 0x48), MINT)
+                    } else {
+                        (PILL_BG, BORDER_SUBTLE, DIM)
+                    };
+                    self.rounded_rect(bx0, tmid - bh * 0.5, bx1, tmid + bh * 0.5, tag_r, bg, 0.98);
+                    self.rounded_outline(bx0, tmid - bh * 0.5, bx1, tmid + bh * 0.5, tag_r, one, rim, 0.95);
+                    self.text_center((bx0 + bx1) * 0.5, tmid, &m_tag, tag_font, fg);
+                }
+                Tab::Builds if matches!(ui.update_state, crate::updater::UpdateState::Available(_)) => {
+                    let u_tag = "NEW";
+                    let tw = self.width(u_tag, tag_font) + s(12.0);
+                    let bx1 = rail_w - s(12.0);
+                    let bx0 = bx1 - tw;
+                    let bh = s(18.0);
+                    self.rounded_rect(bx0, tmid - bh * 0.5, bx1, tmid + bh * 0.5, tag_r, MINT_BG, 0.98);
+                    self.rounded_outline(bx0, tmid - bh * 0.5, bx1, tmid + bh * 0.5, tag_r, one, MINT, 0.7);
+                    self.text_center((bx0 + bx1) * 0.5, tmid, u_tag, tag_font, MINT);
+                }
+                Tab::Setup => {
+                    let (setup_lvl, _, _) = ui.setup_report.overall_summary(cfg, hw, ui.heap_status);
+                    let dot_col = match setup_lvl {
+                        crate::setup::CheckLevel::Ok => MINT,
+                        crate::setup::CheckLevel::Warn => AMBER,
+                        crate::setup::CheckLevel::Fix => WARN_RED,
+                        crate::setup::CheckLevel::Checking => LILAC,
+                    };
+                    self.circle(rail_w - s(18.0), tmid, s(3.4), dot_col, 0.98);
+                }
+                _ => {}
             }
+
             if !modal_open {
                 hits.push(HitRect {
-                    x0: tx0,
-                    y0: tab_y0,
-                    x1: tx1,
-                    y1: tab_y1,
+                    x0: 0.0,
+                    y0: ty0,
+                    x1: rail_w - one,
+                    y1: ty1,
                     action: Action::SelectTab(tab),
                     row_idx: None,
                 });
             }
         }
 
-        // ============================================== 3. Two-Column Framed Obsidian Cards
-        let body_y0 = chrome_bot + s(12.0);
-        let foot_h = s(58.0);
-        let foot_y0 = fh - foot_h;
-        let body_y1 = foot_y0 - s(12.0);
-        let gutter = s(14.0);
-        let card_r = s(10.0);
-        let accent_h = s(3.0).max(2.0);
+        // Pinned bottom of Left Sidebar: Harmonized Fluxer Support Card + Folder / Play.log / Credits
+        let pad_s = s(12.0);
+        let cred_h = s(24.0);
+        let cred_y1 = fh - s(10.0);
+        let cred_y0 = cred_y1 - cred_h;
+        let util_h = s(28.0);
+        let util_y1 = cred_y0 - s(6.0);
+        let util_y0 = util_y1 - util_h;
+        let flux_h = s(52.0);
+        let flux_y1 = util_y0 - s(8.0);
+        let flux_y0 = flux_y1 - flux_h;
 
-        let left_x0 = margin;
-        let left_w = ((content_w - gutter) * 0.575).max(s(420.0));
+        // 2a. Harmonized FLUXER SUPPORT card (impossible to miss, matches Hurricane palette!)
+        let fx0 = pad_s;
+        let fx1 = rail_w - pad_s;
+        let sup_hov = !modal_open && ui.hover_action == Some(Action::OpenSupport);
+        self.rounded_rect_grad_h(
+            fx0,
+            flux_y0,
+            fx1,
+            flux_y1,
+            card_r,
+            if sup_hov { TAB_ACTIVE } else { FLUXER_L },
+            if sup_hov { ROW_SEL_L } else { FLUXER_R },
+            0.98,
+        );
+        self.rounded_outline(
+            fx0,
+            flux_y0,
+            fx1,
+            flux_y1,
+            card_r,
+            one,
+            if sup_hov { PINK_HOVER } else { FLUXER_RIM },
+            0.95,
+        );
+        self.fill_grad_y_clipped(
+            fx0,
+            flux_y0,
+            fx0 + s(3.2).max(2.0),
+            flux_y1,
+            (fx0, flux_y0, fx1, flux_y1, card_r),
+            PINK_HOVER,
+            PINK,
+            1.0,
+        );
+        let f_box = s(26.0);
+        let f_bx0 = fx0 + s(11.0);
+        let f_by0 = (flux_y0 + flux_y1 - f_box) * 0.5;
+        self.rounded_rect(f_bx0, f_by0, f_bx0 + f_box, f_by0 + f_box, tag_r, PILL_BG, 0.96);
+        self.rounded_outline(f_bx0, f_by0, f_bx0 + f_box, f_by0 + f_box, tag_r, one, PINK, 0.72);
+        self.text_center(f_bx0 + f_box * 0.5, f_by0 + f_box * 0.5, "F", (HEAD_FACE, px(15.0), 700), PEACH);
+
+        let f_tx = f_bx0 + f_box + s(9.0);
+        let f_mid = (flux_y0 + flux_y1) * 0.5;
+        self.text(f_tx, f_mid - s(7.5), "Fluxer Support", (BODY_FACE, px(12.5), 700), WHITE);
+        let url_fit = self.fitted("fluxer.gg/q9FQZZRX", (BODY_FACE, px(10.5), 400), (fx1 - f_tx - s(18.0)).max(s(40.0)));
+        self.text(f_tx, f_mid + s(8.0), &url_fit, (BODY_FACE, px(10.5), 400), LILAC);
+        self.chevron(fx1 - s(11.0), f_mid, s(8.0), 1.0, PINK_HOVER, 0.96);
+        if !modal_open {
+            hits.push(HitRect {
+                x0: fx0,
+                y0: flux_y0,
+                x1: fx1,
+                y1: flux_y1,
+                action: Action::OpenSupport,
+                row_idx: None,
+            });
+        }
+
+        // 2b. Compact 2-column Folder & Play.log utility buttons
+        let ugap = s(6.0);
+        let uw = (fx1 - fx0 - ugap) * 0.5;
+        for (i, (lbl, act)) in [("Folder", Action::OpenRoot), ("Play.log", Action::ViewPlayLog)]
+            .into_iter()
+            .enumerate()
+        {
+            let ux0 = fx0 + i as f32 * (uw + ugap);
+            let ux1 = ux0 + uw;
+            let hov = !modal_open && ui.hover_action == Some(act);
+            self.rounded_rect(ux0, util_y0, ux1, util_y1, card_r, if hov { ELEV_BG } else { CARD_TOP }, 0.96);
+            self.rounded_outline(ux0, util_y0, ux1, util_y1, card_r, one, if hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+            self.text_center((ux0 + ux1) * 0.5, (util_y0 + util_y1) * 0.5, lbl, (BODY_FACE, px(11.5), 600), if hov { WHITE } else { BODY_TEXT });
+            if !modal_open {
+                hits.push(HitRect {
+                    x0: ux0,
+                    y0: util_y0,
+                    x1: ux1,
+                    y1: util_y1,
+                    action: act,
+                    row_idx: None,
+                });
+            }
+        }
+
+        // 2c. Quiet Credits & License link at bottom of rail
+        let is_credits_tab = ui.tab == Tab::Credits;
+        let cred_hov = !modal_open && ui.hover_action == Some(Action::SelectTab(Tab::Credits));
+        if is_credits_tab || cred_hov {
+            self.rounded_rect(fx0, cred_y0, fx1, cred_y1, tag_r, ELEV_BG, 0.92);
+        }
+        self.text_center(
+            (fx0 + fx1) * 0.5,
+            (cred_y0 + cred_y1) * 0.5,
+            "Credits & License",
+            (BODY_FACE, px(11.0), 400),
+            if is_credits_tab || cred_hov { PEACH } else { DIM },
+        );
+        if !modal_open {
+            hits.push(HitRect {
+                x0: fx0,
+                y0: cred_y0,
+                x1: fx1,
+                y1: cred_y1,
+                action: Action::SelectTab(Tab::Credits),
+                row_idx: None,
+            });
+        }
+
+        // ============================================== 3. Workspace + Bottom Launch Bar bounds
+        let foot_h = s(56.0);
+        let foot_y0 = fh - foot_h;
+        let ws_pad = s(20.0);
+        let ws_x0 = rail_w + ws_pad;
+        let ws_x1 = fw - ws_pad;
+        let ws_w = (ws_x1 - ws_x0).max(s(360.0));
+        let ws_y0 = top_bar_h + s(18.0);
+        let ws_y1 = foot_y0 - s(14.0);
+        let accent_h = s(2.2).max(2.0);
+
+        match ui.tab {
+            Tab::Play => {
+                self.paint_play_tab(ws_x0, ws_y0, ws_x1, ws_y1, cfg, hw, ui, k, modal_open, &mut hits);
+            }
+            Tab::Graphics => {
+                self.paint_graphics_tab(ws_x0, ws_y0, ws_x1, ws_y1, cfg, hw, ui, k, modal_open, &mut hits);
+            }
+            Tab::Mods => {
+                self.paint_mod_browser(ws_x0, ws_y0, ws_x1, ws_y1, cfg, ui, k, modal_open || mod_warn_open, &mut hits);
+                if mod_warn_open {
+                    self.paint_mod_warning_modal(rail_w, top_bar_h, fw, foot_y0, ui, k, &mut hits);
+                }
+            }
+            Tab::Builds => {
+                self.paint_updates_tab(ws_x0, ws_y0, ws_x1, ws_y1, cfg, ui, k, modal_open, &mut hits);
+            }
+            Tab::Setup => {
+                self.paint_setup_tab(ws_x0, ws_y0, ws_x1, ws_y1, cfg, hw, ui, k, modal_open, &mut hits);
+            }
+            Tab::Credits => {
+                self.paint_credits_tab(ws_x0, ws_y0, ws_x1, ws_y1, ui, k, modal_open, &mut hits);
+            }
+            Tab::Advanced => {
+        let body_y0 = ws_y0;
+        let body_y1 = ws_y1;
+        let gutter = s(14.0);
+
+        let left_x0 = ws_x0;
+        let left_w = ((ws_w - gutter) * 0.58).max(s(260.0));
         let left_x1 = left_x0 + left_w;
         let right_x0 = left_x1 + gutter;
-        let right_x1 = fw - margin;
-        let right_w = (right_x1 - right_x0).max(s(240.0));
+        let right_x1 = ws_x1;
+        let right_w = (right_x1 - right_x0).max(s(180.0));
 
-        // Left Obsidian Glass Card (`CARD_TOP -> CARD_BOT`, 10px SDF radius, 3px coral->peach top cap).
-        let list_hdr_h = s(34.0);
-        self.rounded_rect_grad_y(left_x0, body_y0, left_x1, body_y1, card_r, CARD_TOP, CARD_BOT, 0.95);
-        self.rounded_outline(left_x0, body_y0, left_x1, body_y1, card_r, one, WHITE, 0.16);
-        self.fill_top_accent_clipped(left_x0, body_y0, left_x1, body_y1, card_r, accent_h, PINK, PEACH, 0.98);
+        // Left Card (`4px` precision corners, subtle hairline border, thin rose top cap).
+        let list_hdr_h = s(32.0);
+        self.rounded_rect_grad_y(left_x0, body_y0, left_x1, body_y1, card_r, CARD_TOP, CARD_BOT, 0.97);
+        self.rounded_outline(left_x0, body_y0, left_x1, body_y1, card_r, one, BORDER_SUBTLE, 1.0);
+        self.fill_top_accent_clipped(left_x0, body_y0, left_x1, body_y1, card_r, accent_h, PINK, PEACH, 0.95);
 
-        let sec_font = (HEAD_FACE, px(15.0), 700);
+        let sec_font = (HEAD_FACE, px(14.0), 700);
         let sec_title = match ui.tab {
-            Tab::Play => "QUICK LAUNCH",
+            Tab::Play => "QUICK SETTINGS",
             Tab::Graphics => "DISPLAY, UPSCALING & FRAME GENERATION",
             Tab::Setup => "PC SETUP & SYSTEM HEALTH CHECKS",
             Tab::Builds => "UPDATES, SAVES & SHADER CACHE",
-            Tab::Mods => "INSTALLED ASI MODS (MODS\\)",
+            Tab::Mods => "MOD BROWSER",
             Tab::Advanced => "ADVANCED ENGINE, AUDIO & BUILD TOOLS",
             Tab::Credits => "COMMUNITY CREDITS & ATTRIBUTION",
         };
-        let rows = rows_for_tab_full(ui.tab, cfg, hw, &ui.update_state, ui.heap_status, &ui.setup_report);
+        let rows = rows_for_tab_all(
+            ui.tab,
+            cfg,
+            hw,
+            &ui.update_state,
+            ui.heap_status,
+            &ui.setup_report,
+            &ui.mod_catalog,
+            ui.mod_busy.as_deref(),
+        );
         let selected_idx = ui.selected.min(rows.len().saturating_sub(1));
 
         let hdr_mid = body_y0 + accent_h + (list_hdr_h - accent_h) * 0.52;
@@ -3405,15 +3884,23 @@ impl Canvas {
         self.text_right(cx_right, hdr_mid, &tot_num, counter_font, DIM);
         self.text_right(cx_right - tot_w, hdr_mid, &cur_num, counter_font, WHITE);
 
-        // Inset rows inside the Left Obsidian Card
+        // Inset rows inside the Left Obsidian Card (scrollable when row count exceeds visible budget)
         let list_y0 = body_y0 + list_hdr_h + s(2.0);
         let card_foot_h = if matches!(ui.tab, Tab::Mods | Tab::Setup) { s(42.0) } else { s(30.0) };
         let list_avail_h = (body_y1 - list_y0 - card_foot_h - s(4.0)).max(s(120.0));
+        let min_row_h = s(34.0);
+        let max_visible = ((list_avail_h / min_row_h).floor() as usize).max(1);
+        let needs_scroll = rows.len() > max_visible;
+        let visible_count = if needs_scroll { max_visible } else { rows.len().max(1) };
         let row_h = if rows.is_empty() {
             s(44.0)
         } else {
-            s(44.0).min(list_avail_h / rows.len() as f32).max(s(28.0))
+            s(44.0).min(list_avail_h / visible_count as f32).max(min_row_h)
         };
+        let max_scroll = rows.len().saturating_sub(visible_count);
+        let scroll = ui.list_scroll.min(max_scroll);
+        self.list_max_scroll = max_scroll;
+        self.list_visible_rows = visible_count;
 
         let lbl_font = (BODY_FACE, px(14.0), 400);
         let lbl_bold = (BODY_FACE, px(14.0), 600);
@@ -3422,10 +3909,10 @@ impl Canvas {
         let small_font = (HEAD_FACE, px(12.5), 700);
 
         let rx_in0 = left_x0 + s(12.0);
-        let rx_in1 = left_x1 - s(12.0);
+        let rx_in1 = left_x1 - if needs_scroll { s(19.0) } else { s(12.0) };
         let row_r = s(6.5);
         let mut ry = list_y0;
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate().skip(scroll).take(visible_count) {
             if ry + row_h > body_y1 - card_foot_h + 1.0 {
                 break;
             }
@@ -3463,7 +3950,7 @@ impl Canvas {
             let lbl_x = rx_in0 + s(14.0);
 
             match &row.kind {
-                RowKind::Toggle(on) | RowKind::ModToggle { enabled: on } => {
+                RowKind::Toggle(on) => {
                     let pill_w = s(38.0);
                     let pill_h = s(19.0);
                     let px1 = rx_in1 - s(12.0);
@@ -3495,6 +3982,90 @@ impl Canvas {
                     self.text(lbl_x, rmid, &lbl_fit, rfont, ink);
 
                     if !modal_open {
+                        hits.push(HitRect {
+                            x0: rx_in0,
+                            y0: ry,
+                            x1: rx_in1,
+                            y1: ry + row_h,
+                            action: Action::RowClick(i, 1),
+                            row_idx: Some(i),
+                        });
+                    }
+                }
+                RowKind::ModToggle { enabled: on, missing_dep, uninstall_idx } => {
+                    let pill_w = s(38.0);
+                    let pill_h = s(19.0);
+                    let px1 = rx_in1 - s(12.0);
+                    let px0 = px1 - pill_w;
+                    let py0 = rmid - pill_h * 0.5;
+                    if *on {
+                        self.rounded_rect_grad_h(px0, py0, px1, py0 + pill_h, pill_h * 0.5, PINK, PEACH, 1.0);
+                    } else {
+                        self.round_pill(px0, py0, px1, py0 + pill_h, SWITCH_OFF, 0.96);
+                        self.rounded_outline(px0, py0, px1, py0 + pill_h, pill_h * 0.5, one, WHITE, if active { 0.36 } else { 0.18 });
+                    }
+                    let kr = pill_h * 0.36;
+                    let kx = if *on { px1 - pill_h * 0.5 } else { px0 + pill_h * 0.5 };
+                    self.circle(kx, rmid, kr, WHITE, 0.98);
+                    let state_str = if *on { "On" } else { "Off" };
+                    let state_ink = if *on {
+                        if active { WHITE } else { MINT }
+                    } else if active {
+                        LILAC
+                    } else {
+                        DIM
+                    };
+                    let state_w = self.width(state_str, val_font);
+                    let state_right = px0 - s(9.0);
+                    self.text_right(state_right, rmid, state_str, val_font, state_ink);
+
+                    // Subtle compact REMOVE button to the left of On/Off state.
+                    let rm_act = Action::UninstallMod(*uninstall_idx);
+                    let rm_font = (HEAD_FACE, px(11.0), 700);
+                    let rm_w = (self.width("REMOVE", rm_font) + s(14.0)).max(s(54.0));
+                    let rm_h = s(20.0).min(row_h - s(10.0));
+                    let rm_x1 = state_right - state_w - s(10.0);
+                    let rm_x0 = rm_x1 - rm_w;
+                    let rm_y0 = rmid - rm_h * 0.5;
+                    let rm_hov = !modal_open && ui.hover_action == Some(rm_act);
+                    self.rounded_rect(rm_x0, rm_y0, rm_x1, rm_y0 + rm_h, s(4.5), if rm_hov { WARN_BG } else { RECESS_BG }, 0.96);
+                    self.rounded_outline(rm_x0, rm_y0, rm_x1, rm_y0 + rm_h, s(4.5), one, if rm_hov { WARN_RED } else { WHITE }, if rm_hov { 0.85 } else { 0.18 });
+                    self.text_center((rm_x0 + rm_x1) * 0.5, rmid, "REMOVE", rm_font, if rm_hov { WARN_RED } else { LILAC });
+
+                    // Optional amber MISSING DEP badge inline beside mod name.
+                    let bdg_font = (HEAD_FACE, px(10.5), 700);
+                    let bdg_extra = missing_dep
+                        .as_deref()
+                        .map(|b| self.width(b, bdg_font) + s(20.0))
+                        .unwrap_or(0.0);
+                    let lbl_max = (rm_x0 - lbl_x - bdg_extra - s(12.0)).max(s(70.0));
+                    let lbl_fit = self.fitted(&row.label, rfont, lbl_max);
+                    let lbl_draw_w = self.width(&lbl_fit, rfont);
+                    self.text(lbl_x, rmid, &lbl_fit, rfont, ink);
+                    if let Some(bdg) = missing_dep.as_deref() {
+                        let bw = self.width(bdg, bdg_font) + s(12.0);
+                        let bh = s(17.0).min(row_h - s(10.0));
+                        let bx0 = lbl_x + lbl_draw_w + s(8.0);
+                        let bx1 = (bx0 + bw).min(rm_x0 - s(6.0));
+                        if bx1 > bx0 + s(24.0) {
+                            let by0 = rmid - bh * 0.5;
+                            self.rounded_rect(bx0, by0, bx1, by0 + bh, s(4.0), AMBER_BG, 0.98);
+                            self.rounded_outline(bx0, by0, bx1, by0 + bh, s(4.0), one, AMBER, 0.65);
+                            let bfit = self.fitted(bdg, bdg_font, (bx1 - bx0 - s(6.0)).max(s(16.0)));
+                            self.text_center((bx0 + bx1) * 0.5, rmid, &bfit, bdg_font, AMBER);
+                        }
+                    }
+
+                    if !modal_open {
+                        // Push REMOVE hit FIRST so click/hover resolves to REMOVE before row toggle.
+                        hits.push(HitRect {
+                            x0: rm_x0,
+                            y0: rm_y0 - s(2.0),
+                            x1: rm_x1,
+                            y1: rm_y0 + rm_h + s(2.0),
+                            action: rm_act,
+                            row_idx: Some(i),
+                        });
                         hits.push(HitRect {
                             x0: rx_in0,
                             y0: ry,
@@ -3774,19 +4345,58 @@ impl Canvas {
             ry += row_h;
         }
 
-        // Left Card bottom strip (quiet Studio navigation footer, or Refresh Mods bar on Mods tab).
+        if needs_scroll && max_scroll > 0 {
+            let sb_x0 = left_x1 - s(10.0);
+            let sb_x1 = left_x1 - s(6.5);
+            let sb_y0 = list_y0 + s(4.0);
+            let sb_y1 = body_y1 - card_foot_h - s(6.0);
+            let sb_h = (sb_y1 - sb_y0).max(s(24.0));
+            self.round_pill(sb_x0, sb_y0, sb_x1, sb_y1, WHITE, 0.10);
+            let thumb_h = (sb_h * (visible_count as f32 / rows.len() as f32)).clamp(s(22.0), sb_h);
+            let frac = scroll as f32 / max_scroll as f32;
+            let ty0 = sb_y0 + (sb_h - thumb_h) * frac;
+            self.round_pill(sb_x0, ty0, sb_x1, ty0 + thumb_h, PINK, 0.78);
+        }
+
+        // Left Card bottom strip (quiet Studio navigation footer, or Mod Manager bar on Mods tab).
         let lfoot_y0 = body_y1 - card_foot_h;
         self.fill(left_x0 + s(12.0), lfoot_y0, left_x1 - s(12.0), lfoot_y0 + one, WHITE, 0.09);
         let lfoot_mid = (lfoot_y0 + body_y1) * 0.5;
         if ui.tab == Tab::Mods {
-            let rx0 = left_x0 + s(14.0);
             let ry0 = lfoot_y0 + s(7.0);
-            let rx1 = rx0 + s(112.0);
             let ry1 = body_y1 - s(7.0);
+            let gap = s(6.0);
+
+            // 1. INSTALL MOD (.zip / .asi / .dll picker)
+            let ix0 = left_x0 + s(12.0);
+            let ix1 = ix0 + s(96.0);
+            let ihov = !modal_open && ui.hover_action == Some(Action::InstallModFile);
+            if ihov {
+                self.rounded_rect_grad_h(ix0, ry0, ix1, ry1, s(5.5), PINK, PEACH, 0.98);
+                self.text_center((ix0 + ix1) * 0.5, (ry0 + ry1) * 0.5, "INSTALL MOD", small_font, SELECT_INK);
+            } else {
+                self.rounded_rect(ix0, ry0, ix1, ry1, s(5.5), PILL_BG, 0.96);
+                self.rounded_outline(ix0, ry0, ix1, ry1, s(5.5), one, PINK, 0.68);
+                self.text_center((ix0 + ix1) * 0.5, (ry0 + ry1) * 0.5, "INSTALL MOD", small_font, PINK_LIGHT);
+            }
+            if !modal_open {
+                hits.push(HitRect {
+                    x0: ix0,
+                    y0: ry0,
+                    x1: ix1,
+                    y1: ry1,
+                    action: Action::InstallModFile,
+                    row_idx: None,
+                });
+            }
+
+            // 2. REFRESH
+            let rx0 = ix1 + gap;
+            let rx1 = rx0 + s(74.0);
             let hov = !modal_open && ui.hover_action == Some(Action::RefreshMods);
             self.rounded_rect(rx0, ry0, rx1, ry1, s(5.5), if hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
             self.rounded_outline(rx0, ry0, rx1, ry1, s(5.5), one, if hov { PINK } else { WHITE }, if hov { 0.85 } else { 0.22 });
-            self.text_center((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5, "REFRESH MODS", small_font, if hov { PINK } else { WHITE });
+            self.text_center((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5, "REFRESH", small_font, if hov { PINK } else { WHITE });
             if !modal_open {
                 hits.push(HitRect {
                     x0: rx0,
@@ -3797,8 +4407,10 @@ impl Canvas {
                     row_idx: None,
                 });
             }
-            let ox0 = rx1 + s(8.0);
-            let ox1 = ox0 + s(96.0);
+
+            // 3. OPEN MODS
+            let ox0 = rx1 + gap;
+            let ox1 = ox0 + s(84.0);
             let ohov = !modal_open && ui.hover_action == Some(Action::OpenMods);
             self.rounded_rect(ox0, ry0, ox1, ry1, s(5.5), if ohov { TAB_ACTIVE } else { PILL_BG }, 0.96);
             self.rounded_outline(ox0, ry0, ox1, ry1, s(5.5), one, if ohov { PINK } else { WHITE }, if ohov { 0.85 } else { 0.22 });
@@ -3813,9 +4425,57 @@ impl Canvas {
                     row_idx: None,
                 });
             }
-            let vh_txt = if cfg.has_vice_hook { "ViceHook.dll: Detected" } else { "ViceHook.dll: Not found" };
-            let vh_fit = self.fitted(vh_txt, val_sub_font, (left_x1 - ox1 - s(24.0)).max(s(80.0)));
-            self.text(ox1 + s(14.0), lfoot_mid, &vh_fit, val_sub_font, if cfg.has_vice_hook { MINT } else { LILAC });
+
+            // 4. Optional FIX DEPS button whenever any installed .asi mod is missing a PE-imported runtime
+            let missing_deps = cfg.missing_mod_deps();
+            let mut status_x = ox1 + s(12.0);
+            if !missing_deps.is_empty() {
+                let fx0 = ox1 + gap;
+                let fx1 = fx0 + s(76.0);
+                let fhov = !modal_open && ui.hover_action == Some(Action::FixMissingModDeps);
+                self.rounded_rect(fx0, ry0, fx1, ry1, s(5.5), if fhov { AMBER } else { AMBER_BG }, 0.96);
+                self.rounded_outline(fx0, ry0, fx1, ry1, s(5.5), one, AMBER, 0.85);
+                self.text_center((fx0 + fx1) * 0.5, (ry0 + ry1) * 0.5, "FIX DEPS", small_font, if fhov { SELECT_INK } else { AMBER });
+                if !modal_open {
+                    hits.push(HitRect {
+                        x0: fx0,
+                        y0: ry0,
+                        x1: fx1,
+                        y1: ry1,
+                        action: Action::FixMissingModDeps,
+                        row_idx: None,
+                    });
+                }
+                status_x = fx1 + s(10.0);
+            }
+
+            let status_budget = left_x1 - status_x - s(12.0);
+            if status_budget >= s(64.0) {
+                let (st_txt, st_col) = if let Some(ref busy) = ui.mod_busy {
+                    (busy.clone(), AMBER)
+                } else if !missing_deps.is_empty() {
+                    (
+                        format!(
+                            "Missing {}",
+                            missing_deps
+                                .iter()
+                                .map(|d| crate::mods::runtime_label(d))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        AMBER,
+                    )
+                } else {
+                    let vh = if cfg.has_vice_hook { "ViceHook ✓" } else { "ViceHook —" };
+                    let sh = if cfg.has_script_hook_vi { "ScriptHookVI ✓" } else { "ScriptHookVI —" };
+                    (
+                        format!("{vh} · {sh}"),
+                        if cfg.has_vice_hook || cfg.has_script_hook_vi { MINT } else { LILAC },
+                    )
+                };
+                let st_fit = self.fitted(&st_txt, val_sub_font, status_budget);
+                self.text(status_x, lfoot_mid, &st_fit, val_sub_font, st_col);
+            }
         } else if ui.tab == Tab::Setup {
             let rx0 = left_x0 + s(14.0);
             let ry0 = lfoot_y0 + s(7.0);
@@ -3850,22 +4510,19 @@ impl Canvas {
             self.text_right(left_x1 - s(16.0), lfoot_mid, nav_hint, (BODY_FACE, px(11.5), 400), DIM);
         }
 
-        // ========================================== 4. Right Column (Studio Inspector + Summary)
-        let cpad = s(16.0);
-        let q_h = s(32.0);
-        let q_y1 = body_y1;
-        let q_y0 = q_y1 - q_h;
+        // ========================================== 4. Right Column (Inspector + Summary)
+        let cpad = s(14.0);
+        let q_y0 = body_y1 + s(10.0);
 
-        // Card 1: Setting Inspector (SDF Obsidian Glass + Clipped Hint Bar + 3px Coral->Peach Top Cap)
-        let is_credits_tab = ui.tab == Tab::Credits;
+        // Card 1: Setting Inspector (`4px` corners, hairline border)
         let ins_y0 = body_y0;
         let ins_h = if is_credits_tab {
-            ((q_y0 - body_y0 - s(10.0)) * 0.59).max(s(220.0))
+            ((body_y1 - body_y0 - s(10.0)) * 0.56).max(s(190.0))
         } else {
-            s(216.0).min((q_y0 - body_y0) * 0.47)
+            s(196.0).min((body_y1 - body_y0) * 0.46)
         };
         let ins_y1 = ins_y0 + ins_h;
-        self.rounded_rect_grad_y(right_x0, ins_y0, right_x1, ins_y1, card_r, CARD_TOP, CARD_BOT, 0.95);
+        self.rounded_rect_grad_y(right_x0, ins_y0, right_x1, ins_y1, card_r, CARD_TOP, CARD_BOT, 0.97);
 
         if let Some(cur) = rows.get(selected_idx) {
             let title_mid = ins_y0 + s(24.0);
@@ -3966,28 +4623,29 @@ impl Canvas {
                     format!("▾ Click row or press Enter to open list ({count} options)  ·  ←/→ step")
                 }
                 RowKind::Picker { .. } => "No snapshots or entries available yet".to_owned(),
-                RowKind::Toggle(_) | RowKind::ModToggle { .. } => "Click row or press Enter to toggle On / Off".to_owned(),
+                RowKind::Toggle(_) => "Click row or press Enter to toggle On / Off".to_owned(),
+                RowKind::ModToggle { .. } => "Click row to toggle On / Off  ·  Click REMOVE to uninstall cleanly".to_owned(),
                 RowKind::Path { .. } => "Click row or BROWSE to pick your game directory".to_owned(),
                 RowKind::ActionButton { button, .. } => format!("Click row or {button} button to run action"),
                 RowKind::Info(_) if is_credits_tab => {
-                    "Click or use ↑/↓ to browse community credits · Click OPEN for GitHub links".to_owned()
+                    "Click or use ↑/↓ to browse community credits · Click JOIN / OPEN for links".to_owned()
                 }
-                RowKind::Info(_) => "Drop .asi files into mods\\ and click Refresh Mods".to_owned(),
+                RowKind::Info(_) => "Click INSTALL MOD, drop a .zip/.asi anywhere, or install a verified mod below".to_owned(),
                 RowKind::HealthCheck { action: Some((btn, _)), .. } => format!("Press Enter or click {btn} to resolve, or click RE-SCAN PC"),
                 RowKind::HealthCheck { action: None, .. } => "Use ↑ / ↓ to inspect each system check · Click RE-SCAN PC anytime".to_owned(),
             };
             let hint_fit = self.fitted(&hint_txt, (BODY_FACE, px(11.5), 400), right_w - cpad * 2.0);
             self.text(right_x0 + cpad, (hint_y0 + ins_y1) * 0.5, &hint_fit, (BODY_FACE, px(11.5), 400), PINK_LIGHT);
         }
-        self.rounded_outline(right_x0, ins_y0, right_x1, ins_y1, card_r, one, WHITE, 0.16);
-        self.fill_top_accent_clipped(right_x0, ins_y0, right_x1, ins_y1, card_r, accent_h, PINK, PEACH, 0.98);
+        self.rounded_outline(right_x0, ins_y0, right_x1, ins_y1, card_r, one, BORDER_SUBTLE, 1.0);
+        self.fill_top_accent_clipped(right_x0, ins_y0, right_x1, ins_y1, card_r, accent_h, PINK, PEACH, 0.95);
 
-        // Card 2: System & Graphics Summary (Framed Obsidian Glass + Recessed Spec Panel)
-        let card_y0 = ins_y1 + s(12.0);
-        let card_y1 = q_y0 - s(10.0);
-        self.rounded_rect_grad_y(right_x0, card_y0, right_x1, card_y1, card_r, CARD_TOP, CARD_BOT, 0.95);
-        self.rounded_outline(right_x0, card_y0, right_x1, card_y1, card_r, one, WHITE, 0.16);
-        self.fill_top_accent_clipped(right_x0, card_y0, right_x1, card_y1, card_r, s(2.6).max(2.0), PINK, PEACH, 0.88);
+        // Card 2: System & Graphics Summary
+        let card_y0 = ins_y1 + s(10.0);
+        let card_y1 = (q_y0 - s(10.0)).max(card_y0 + s(70.0));
+        self.rounded_rect_grad_y(right_x0, card_y0, right_x1, card_y1, card_r, CARD_TOP, CARD_BOT, 0.97);
+        self.rounded_outline(right_x0, card_y0, right_x1, card_y1, card_r, one, BORDER_SUBTLE, 1.0);
+        self.fill_top_accent_clipped(right_x0, card_y0, right_x1, card_y1, card_r, accent_h, PINK, PEACH, 0.85);
 
         let tier = cfg.profile.resolved(hw);
         let plan = compute_tuning(tier, hw);
@@ -4078,7 +4736,7 @@ impl Canvas {
         let specs: Vec<(&str, String, Rgb, Option<Action>)> = if is_credits_tab {
             let short_ver = BUILD_TAG.strip_prefix("Hurricane-").unwrap_or(BUILD_TAG);
             vec![
-                ("Maintainer", "-Kham-".into(), WHITE, None),
+                ("Maintainer", "Khameli0n".into(), WHITE, None),
                 ("Engineering", format!("Google Gemini (Community Build · v1 → {short_ver})"), BODY_TEXT, None),
                 ("Legal Safety", "Zero Game Files · Zero Copyrighted Art · No Donations".into(), MINT, None),
                 ("Open License", "GPL-3.0-or-later · Full Upstream Attribution".into(), LILAC, None),
@@ -4197,48 +4855,19 @@ impl Canvas {
             }
             sy += spec_step;
         }
+            } // end Tab::Advanced | Tab::Credits
+        } // end match ui.tab
 
-        // Sleek 2-button dark-glass utility bar aligned to bottom of right column.
-        let qgap = s(8.0);
-        let qw = (right_w - qgap) / 2.0;
-        for (idx, (lbl, act, active_btn)) in [
-            ("OPEN FOLDER", Action::OpenRoot, false),
-            ("CREDITS", Action::SelectTab(Tab::Credits), is_credits_tab),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let qx0 = right_x0 + idx as f32 * (qw + qgap);
-            let qx1 = qx0 + qw;
-            let hov = !modal_open && ui.hover_action == Some(act);
-            self.rounded_rect(qx0, q_y0, qx1, q_y1, s(6.5), if active_btn || hov { TAB_ACTIVE } else { CARD_TOP }, 0.95);
-            self.rounded_outline(qx0, q_y0, qx1, q_y1, s(6.5), one, if active_btn || hov { PINK } else { WHITE }, if active_btn || hov { 0.85 } else { 0.16 });
-            self.text_center((qx0 + qx1) * 0.5, (q_y0 + q_y1) * 0.5, lbl, small_font, if active_btn || hov { PINK } else { BODY_TEXT });
-            if !modal_open {
-                hits.push(HitRect {
-                    x0: qx0,
-                    y0: q_y0,
-                    x1: qx1,
-                    y1: q_y1,
-                    action: act,
-                    row_idx: None,
-                });
-            }
-        }
-
-        // ================================================== 5. Solid Obsidian Footer Bar
-        self.fill(0.0, foot_y0, fw, fh, FOOT_BG, 0.98);
-        self.fill(0.0, foot_y0, fw, foot_y0 + one, WHITE, 0.12);
+        // ================================================== 5. Bottom Launch Bar (`PLAY`)
+        self.fill(rail_w, foot_y0, fw, fh, FOOT_BG, 0.99);
+        self.fill(rail_w, foot_y0, fw, foot_y0 + one, BORDER_SUBTLE, 1.0);
 
         let fmid = (foot_y0 + fh) * 0.5;
-        let log_w = s(106.0);
-        let launch_w = s(212.0);
-        let launch_x1 = fw - margin;
+        let launch_w = s(172.0);
+        let launch_x1 = fw - ws_pad;
         let launch_x0 = launch_x1 - launch_w;
-        let log_x1 = launch_x0 - s(10.0);
-        let log_x0 = log_x1 - log_w;
-        let btn_y0 = foot_y0 + s(11.0);
-        let btn_y1 = fh - s(11.0);
+        let btn_y0 = foot_y0 + s(9.0);
+        let btn_y1 = fh - s(9.0);
 
         let dot_col = if ui.running_pid.is_some() {
             PINK
@@ -4247,25 +4876,11 @@ impl Canvas {
         } else {
             MINT
         };
-        self.circle(margin + s(5.0), fmid, s(4.0), dot_col, 0.98);
-        let status_room = (log_x0 - margin - s(32.0)).max(s(140.0));
-        let status_fit = self.fitted(&ui.status_text, (BODY_FACE, px(13.0), 400), status_room);
-        self.text(margin + s(17.0), fmid, &status_fit, (BODY_FACE, px(13.0), 400), BODY_TEXT);
-
-        let log_hov = !modal_open && ui.hover_action == Some(Action::ViewPlayLog);
-        self.rounded_rect(log_x0, btn_y0, log_x1, btn_y1, s(6.5), if log_hov { TAB_ACTIVE } else { PILL_BG }, if log_hov { 0.98 } else { 0.78 });
-        self.rounded_outline(log_x0, btn_y0, log_x1, btn_y1, s(6.5), one, if log_hov { PINK } else { WHITE }, if log_hov { 0.85 } else { 0.20 });
-        self.text_center((log_x0 + log_x1) * 0.5, fmid, "PLAY.LOG", small_font, if log_hov { PINK } else { BODY_TEXT });
-        if !modal_open {
-            hits.push(HitRect {
-                x0: log_x0,
-                y0: btn_y0,
-                x1: log_x1,
-                y1: btn_y1,
-                action: Action::ViewPlayLog,
-                row_idx: None,
-            });
-        }
+        let st_left = rail_w + ws_pad;
+        self.circle(st_left + s(4.0), fmid, s(3.6), dot_col, 0.98);
+        let status_room = (launch_x0 - st_left - s(26.0)).max(s(120.0));
+        let status_fit = self.fitted(&ui.status_text, (BODY_FACE, px(12.5), 400), status_room);
+        self.text(st_left + s(15.0), fmid, &status_fit, (BODY_FACE, px(12.5), 400), BODY_TEXT);
 
         #[cfg(test)]
         let can_launch = ui.running_pid.is_none()
@@ -4273,21 +4888,24 @@ impl Canvas {
         #[cfg(not(test))]
         let can_launch = ui.running_pid.is_none() && cfg.larp_exe_valid() && cfg.game_dir_valid();
         let launch_hov = !modal_open && can_launch && ui.hover_action == Some(Action::Launch);
-        let cta_font = (HEAD_FACE, px(17.5), 700);
-        let cta_r = s(7.0);
+        let cta_font = (HEAD_FACE, px(18.0), 700);
+        let cta_r = card_r;
         if ui.running_pid.is_some() {
-            self.rounded_rect(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, TAB_ACTIVE, 0.96);
-            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, PINK, 0.65);
-            self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "GAME RUNNING…", cta_font, WHITE);
+            self.rounded_rect(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, TAB_ACTIVE, 0.98);
+            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, PINK, 0.72);
+            self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "RUNNING…", cta_font, WHITE);
         } else if !can_launch {
-            self.rounded_rect(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, PILL_BG, 0.92);
-            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, AMBER, 0.52);
-            self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "SET GAME FOLDER", cta_font, AMBER);
+            self.rounded_rect(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, PILL_BG, 0.96);
+            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, AMBER, 0.65);
+            self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "SET GAME FOLDER", (HEAD_FACE, px(14.5), 700), AMBER);
         } else {
-            let (gl, gr) = if launch_hov { (PINK_HOVER, PEACH_HI) } else { (PINK, PEACH) };
-            self.rounded_rect_grad_h(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, gl, gr, 1.0);
-            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, WHITE, if launch_hov { 0.80 } else { 0.48 });
-            self.text_center((launch_x0 + launch_x1) * 0.5, fmid, "LAUNCH HURRICANE", cta_font, SELECT_INK);
+            let (gl, gr) = if launch_hov { (PINK_HOVER, PEACH) } else { (PINK, (0xCC, 0x2B, 0x7A)) };
+            self.rounded_rect_grad_y(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, gl, gr, 1.0);
+            self.rounded_outline(launch_x0, btn_y0, launch_x1, btn_y1, cta_r, one, PEACH_HI, if launch_hov { 0.92 } else { 0.62 });
+            let p_tw = self.width("PLAY", cta_font);
+            let tri_x = (launch_x0 + launch_x1) * 0.5 - p_tw * 0.5 - s(11.0);
+            self.draw_nav_icon(Tab::Play, tri_x, fmid, s(11.5), WHITE);
+            self.text(tri_x + s(11.0), fmid, "PLAY", cta_font, WHITE);
         }
         if can_launch && !modal_open {
             hits.push(HitRect {
@@ -4316,6 +4934,1460 @@ impl Canvas {
         hits
     }
 
+    /// Clean, spacious Play home view matching the approved `HURRICANE | VICE` design:
+    /// Hero header card -> `Series S / Series X / Custom` (+ Potato..Ultra) -> 2x2 Quick Controls.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_play_tab(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cfg: &LauncherConfig,
+        hw: &HardwareInfo,
+        ui: &UiState,
+        k: f32,
+        blocked: bool,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let micro_font = (BODY_FACE, px(10.5), 700);
+        let hero_title_font = (BODY_FACE, px(18.5), 700);
+        let body_font = (BODY_FACE, px(12.0), 400);
+        let bold_font = (BODY_FACE, px(12.5), 700);
+        let btn_font = (BODY_FACE, px(11.5), 700);
+
+        let mut cy = y0;
+
+        // 1. Unified Hero Header Card (`Ready to Play` + Active Profile summary)
+        let pf_fix = ui.setup_report.pagefile_level(hw) == crate::setup::CheckLevel::Fix;
+        let hero_h = if pf_fix { s(106.0) } else { s(88.0) };
+        let hy1 = cy + hero_h;
+        self.rounded_rect_grad_h(x0, cy, x1, hy1, card_r, (0x29, 0x13, 0x33), CARD_TOP, 0.98);
+        self.rounded_outline(x0, cy, x1, hy1, card_r, one, BORDER_SUBTLE, 1.0);
+
+        let pad = s(18.0);
+        let ver_short = short_version_tag(BUILD_TAG);
+        let eyebrow = format!("HURRICANE | VICE  ·  {}", ver_short.to_ascii_uppercase());
+        self.text(x0 + pad, cy + s(20.0), &eyebrow, micro_font, PINK_HOVER);
+        self.text(x0 + pad, cy + s(42.0), "Ready to Play", hero_title_font, WHITE);
+
+        let profile_lbl = match cfg.graphics_mode {
+            GraphicsMode::SeriesS => "Series S".to_owned(),
+            GraphicsMode::SeriesX => "Series X".to_owned(),
+            GraphicsMode::Custom => format!("Custom ({})", match cfg.graphics_preset {
+                GraphicsPreset::Potato => "Potato",
+                GraphicsPreset::Low => "Low",
+                GraphicsPreset::Medium => "Medium",
+                GraphicsPreset::High => "High",
+                GraphicsPreset::Ultra => "Ultra",
+                GraphicsPreset::Custom => "PC",
+            }),
+        };
+        let res_disp = cfg.resolution.replace('x', "×");
+        let active_prof = format!("{profile_lbl}  ·  {res_disp}");
+        let active_mods = cfg.mods.iter().filter(|m| m.enabled).count();
+        let mods_saves = format!("{} saves  ·  {} mod{} active", cfg.save_file_count, active_mods, if active_mods == 1 { "" } else { "s" });
+
+        if !cfg.game_dir_valid() {
+            let bw = s(142.0);
+            let bh = s(30.0);
+            let bx1 = x1 - pad;
+            let bx0 = bx1 - bw;
+            let by0 = cy + (hero_h - bh) * 0.5;
+            let hov = !blocked && ui.hover_action == Some(Action::BrowseGameDir);
+            self.rounded_rect(bx0, by0, bx1, by0 + bh, tag_r, if hov { AMBER } else { AMBER_BG }, 0.98);
+            self.rounded_outline(bx0, by0, bx1, by0 + bh, tag_r, one, AMBER, 0.90);
+            self.text_center((bx0 + bx1) * 0.5, by0 + bh * 0.5, "Set Game Folder", btn_font, if hov { SELECT_INK } else { AMBER });
+            if !blocked {
+                hits.push(HitRect { x0: bx0, y0: by0, x1: bx1, y1: by0 + bh, action: Action::BrowseGameDir, row_idx: None });
+            }
+        } else {
+            self.text_right(x1 - pad, cy + s(23.0), "ACTIVE PROFILE", micro_font, DIM);
+            self.text_right(x1 - pad, cy + s(43.0), &active_prof, (BODY_FACE, px(13.5), 700), WHITE);
+            self.text_right(x1 - pad, cy + s(64.0), &mods_saves, body_font, LILAC);
+        }
+
+        let right_reserve = s(225.0);
+        let sub_txt = "Pick your graphics profile below and launch. Press F10 in-game for live settings · F9 for FPS.";
+        let sub_fit = self.fitted(sub_txt, body_font, (x1 - x0 - pad * 2.0 - right_reserve).max(s(140.0)));
+        self.text(x0 + pad, cy + s(66.0), &sub_fit, body_font, LILAC);
+
+        if pf_fix {
+            let wy0 = hy1 - s(28.0);
+            let wy1 = hy1 - s(7.0);
+            let wx0 = x0 + pad;
+            let wx1 = x1 - pad;
+            let hov = !blocked && ui.hover_action == Some(Action::JumpToSetupRow(RowId::SetupPagefile));
+            self.rounded_rect(wx0, wy0, wx1, wy1, tag_r, if hov { (0x3A, 0x22, 0x24) } else { AMBER_BG }, 0.98);
+            self.rounded_outline(wx0, wy0, wx1, wy1, tag_r, one, AMBER, if hov { 0.95 } else { 0.65 });
+            let msg = format!("Windows Pagefile is capped at {} GB — click to auto-fix in PC Setup →", hw.commit_gb);
+            let mfit = self.fitted(&msg, (BODY_FACE, px(11.0), 600), (wx1 - wx0 - s(18.0)).max(s(80.0)));
+            self.text(wx0 + s(9.0), (wy0 + wy1) * 0.5, &mfit, (BODY_FACE, px(11.0), 600), AMBER);
+            if !blocked {
+                hits.push(HitRect {
+                    x0: wx0,
+                    y0: wy0,
+                    x1: wx1,
+                    y1: wy1,
+                    action: Action::JumpToSetupRow(RowId::SetupPagefile),
+                    row_idx: None,
+                });
+            }
+        }
+        cy = hy1 + s(18.0);
+
+        // 2. Section 1: GRAPHICS PROFILE + `Display & Upscaling →` link
+        self.text(x0, cy + s(6.0), "GRAPHICS PROFILE", micro_font, LILAC);
+        let link_txt = "Display & Upscaling →";
+        let link_font = (BODY_FACE, px(11.5), 600);
+        let lw = self.width(link_txt, link_font);
+        let lhov = !blocked && ui.hover_action == Some(Action::SelectTab(Tab::Graphics));
+        self.text_right(x1, cy + s(6.0), link_txt, link_font, if lhov { WHITE } else { PINK_HOVER });
+        if !blocked {
+            hits.push(HitRect {
+                x0: x1 - lw - s(8.0),
+                y0: cy - s(4.0),
+                x1,
+                y1: cy + s(18.0),
+                action: Action::SelectTab(Tab::Graphics),
+                row_idx: None,
+            });
+        }
+        cy += s(20.0);
+
+        cy = self.paint_graphics_mode_strip(x0, cy, x1, cfg, ui, k, blocked, hits) + s(20.0);
+
+        // 3. Section 2: QUICK CONTROLS (clean 2×2 card grid)
+        if cy + s(80.0) > y1 {
+            return;
+        }
+        self.text(x0, cy + s(6.0), "QUICK CONTROLS", micro_font, LILAC);
+        cy += s(20.0);
+
+        let gap = s(10.0);
+        let cw = (x1 - x0 - gap) * 0.5;
+        let ch = ((y1 - cy - gap) * 0.5).clamp(s(54.0), s(68.0));
+        let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
+
+        let fg_val = if cfg.frame_generation == "off" {
+            "OFF".to_owned()
+        } else if is_nvidia {
+            format!("{} ON", cfg.frame_generation.to_ascii_uppercase())
+        } else {
+            "2× ON".to_owned()
+        };
+        let fg_sub = if is_nvidia { "DLSS Frame Gen smoothness boost" } else { "AMD FSR Frame Gen smoothness boost" };
+        let fps_val = if cfg.frame_rate.is_empty()
+            || cfg.frame_rate == "0"
+            || cfg.frame_rate.eq_ignore_ascii_case("default")
+            || cfg.frame_rate.eq_ignore_ascii_case("unlimited")
+        {
+            "UNLIMITED".to_owned()
+        } else {
+            format!("{} FPS", cfg.frame_rate)
+        };
+        let tk_ok = ui.setup_report.truekeys_bundled_ok || ui.setup_report.truekeys_external_ok;
+
+        let cards: [(&str, &str, String, bool, bool, Action); 4] = [
+            (
+                "Frame Generation",
+                fg_sub,
+                fg_val,
+                cfg.frame_generation != "off",
+                false,
+                Action::CycleSetting(RowId::FrameGeneration, 1),
+            ),
+            (
+                "FPS Limit",
+                "1.0× simulation speed past 60 FPS",
+                fps_val,
+                false,
+                false,
+                Action::OpenPicker(RowId::FrameRate, 0),
+            ),
+            (
+                "PC Controls (TrueKeys)",
+                if tk_ok { "Auto-hides mouse on controller" } else { "TrueKeys files missing — click to restore" },
+                if tk_ok { "ACTIVE".to_owned() } else { "RESTORE".to_owned() },
+                false,
+                tk_ok,
+                if tk_ok { Action::SelectTab(Tab::Setup) } else { Action::RestoreTrueKeys },
+            ),
+            (
+                "Mods",
+                "Drag & drop .zip / .asi installer & manager",
+                "Open →".to_owned(),
+                true,
+                false,
+                Action::SelectTab(Tab::Mods),
+            ),
+        ];
+
+        for (i, (title, sub, val, rose_hi, mint_badge, act)) in cards.into_iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let cx0 = x0 + col as f32 * (cw + gap);
+            let cy0 = cy + row as f32 * (ch + gap);
+            let cx1 = cx0 + cw;
+            let cy1 = cy0 + ch;
+            if cy1 > y1 + 2.0 {
+                continue;
+            }
+            let cmid = (cy0 + cy1) * 0.5;
+            let hov = !blocked && ui.hover_action == Some(act);
+            self.rounded_rect(cx0, cy0, cx1, cy1, card_r, if hov { ELEV_BG } else { CARD_TOP }, 0.98);
+            self.rounded_outline(cx0, cy0, cx1, cy1, card_r, one, if hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+
+            let cpad = s(14.0);
+            if i == 3 {
+                // Mod Browser link card
+                let rw = self.width(&val, btn_font);
+                self.text_right(cx1 - cpad, cmid, &val, btn_font, if hov { WHITE } else { PINK_HOVER });
+                let troom = (cw - cpad * 2.0 - rw - s(14.0)).max(s(80.0));
+                let tfit = self.fitted(title, bold_font, troom);
+                let sfit = self.fitted(sub, (BODY_FACE, px(11.5), 400), troom);
+                self.text(cx0 + cpad, cmid - s(8.5), &tfit, bold_font, WHITE);
+                self.text(cx0 + cpad, cmid + s(9.5), &sfit, (BODY_FACE, px(11.5), 400), LILAC);
+            } else {
+                let pw = (self.width(&val, btn_font) + s(20.0)).max(s(66.0));
+                let ph = s(25.0);
+                let px1 = cx1 - cpad;
+                let px0 = px1 - pw;
+                let py0 = cmid - ph * 0.5;
+                if mint_badge {
+                    self.rounded_rect(px0, py0, px1, py0 + ph, tag_r, MINT_BG, 0.98);
+                    self.rounded_outline(px0, py0, px1, py0 + ph, tag_r, one, (0x21, 0x5E, 0x48), 1.0);
+                    self.text_center((px0 + px1) * 0.5, cmid, &val, btn_font, MINT);
+                } else if i == 2 && !tk_ok {
+                    self.rounded_rect(px0, py0, px1, py0 + ph, tag_r, if hov { AMBER } else { AMBER_BG }, 0.98);
+                    self.rounded_outline(px0, py0, px1, py0 + ph, tag_r, one, AMBER, 0.90);
+                    self.text_center((px0 + px1) * 0.5, cmid, &val, btn_font, if hov { SELECT_INK } else { AMBER });
+                } else {
+                    self.rounded_rect(px0, py0, px1, py0 + ph, tag_r, if hov { TAB_ACTIVE } else { RECESS_BG }, 0.98);
+                    self.rounded_outline(
+                        px0,
+                        py0,
+                        px1,
+                        py0 + ph,
+                        tag_r,
+                        one,
+                        if rose_hi { (0x6A, 0x35, 0x69) } else if hov { BORDER_HOVER } else { BORDER_SUBTLE },
+                        1.0,
+                    );
+                    self.text_center((px0 + px1) * 0.5, cmid, &val, btn_font, if rose_hi { PEACH } else { WHITE });
+                }
+                let troom = (px0 - cx0 - cpad - s(12.0)).max(s(80.0));
+                let tfit = self.fitted(title, bold_font, troom);
+                let sfit = self.fitted(sub, (BODY_FACE, px(11.5), 400), troom);
+                self.text(cx0 + cpad, cmid - s(8.5), &tfit, bold_font, WHITE);
+                self.text(cx0 + cpad, cmid + s(9.5), &sfit, (BODY_FACE, px(11.5), 400), LILAC);
+            }
+
+            if !blocked {
+                hits.push(HitRect { x0: cx0, y0: cy0, x1: cx1, y1: cy1, action: act, row_idx: None });
+            }
+        }
+    }
+
+    /// Clean Graphics view matching the approved `HURRICANE | VICE` design:
+    /// Page header -> `Series S / Series X / Custom` (+ Potato..Ultra) -> 2 side-by-side cards
+    /// (`Display` & `Upscaling & Smoothness`) with crisp clickable value buttons.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_graphics_tab(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cfg: &LauncherConfig,
+        hw: &HardwareInfo,
+        ui: &UiState,
+        k: f32,
+        blocked: bool,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let h_font = (BODY_FACE, px(16.5), 700);
+        let sub_font = (BODY_FACE, px(11.5), 400);
+        let micro_font = (BODY_FACE, px(10.5), 700);
+        let lbl_font = (BODY_FACE, px(12.0), 400);
+        let val_font = (BODY_FACE, px(11.5), 600);
+
+        let mut cy = y0;
+
+        // 1. Page Header + Active Profile Pill
+        let hdr_h = s(42.0);
+        self.text(x0, cy + s(11.0), "Graphics", h_font, WHITE);
+        let gsub = "Choose Series S, Series X, or Custom (Potato → Ultra). Live tweaks also available in-game via F10.";
+        let active_tag = match cfg.graphics_mode {
+            GraphicsMode::SeriesS => "SERIES S".to_owned(),
+            GraphicsMode::SeriesX => "SERIES X".to_owned(),
+            GraphicsMode::Custom => format!("CUSTOM · {}", match cfg.graphics_preset {
+                GraphicsPreset::Potato => "POTATO",
+                GraphicsPreset::Low => "LOW",
+                GraphicsPreset::Medium => "MEDIUM",
+                GraphicsPreset::High => "HIGH",
+                GraphicsPreset::Ultra => "ULTRA",
+                GraphicsPreset::Custom => "PC",
+            }),
+        };
+        let p_w = self.width(&active_tag, micro_font) + s(18.0);
+        let p_h = s(22.0);
+        let px1 = x1;
+        let px0 = px1 - p_w;
+        let py0 = cy + s(6.0);
+        self.rounded_rect(px0, py0, px1, py0 + p_h, tag_r, PILL_BG, 0.98);
+        self.rounded_outline(px0, py0, px1, py0 + p_h, tag_r, one, PINK, 0.95);
+        self.text_center((px0 + px1) * 0.5, py0 + p_h * 0.5, &active_tag, micro_font, PEACH);
+
+        let gsub_fit = self.fitted(gsub, sub_font, (px0 - x0 - s(16.0)).max(s(120.0)));
+        self.text(x0, cy + s(30.0), &gsub_fit, sub_font, LILAC);
+        self.fill(x0, cy + hdr_h, x1, cy + hdr_h + one, BORDER_SUBTLE, 1.0);
+        cy += hdr_h + s(14.0);
+
+        // 2. Series S / Series X / Custom (+ Potato..Ultra)
+        cy = self.paint_graphics_mode_strip(x0, cy, x1, cfg, ui, k, blocked, hits) + s(16.0);
+
+        // 3. Two clean side-by-side cards (`DISPLAY` & `UPSCALING & SMOOTHNESS`)
+        let gap = s(12.0);
+        let cw = (x1 - x0 - gap) * 0.5;
+        let ch = (y1 - cy).clamp(s(164.0), s(232.0));
+        let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
+
+        let res_txt = cfg.resolution.replace('x', " × ");
+        let win_txt = match cfg.display_mode.as_str() {
+            "windowed" => "Windowed",
+            "fullscreen" => "Fullscreen",
+            _ => "Borderless Fullscreen",
+        };
+        let fps_txt = if cfg.frame_rate.is_empty()
+            || cfg.frame_rate == "0"
+            || cfg.frame_rate.eq_ignore_ascii_case("default")
+            || cfg.frame_rate.eq_ignore_ascii_case("unlimited")
+        {
+            "UNLIMITED".to_owned()
+        } else {
+            format!("{} FPS", cfg.frame_rate)
+        };
+        let up_txt = match cfg.upscaler.as_str() {
+            "dlss" if is_nvidia => format!("NVIDIA DLSS · {}", title_case(&cfg.upscaler_mode)),
+            "fsr" | "dlss" => format!("AMD FSR · {}", title_case(&cfg.upscaler_mode)),
+            _ => "Off (Native 1:1)".to_owned(),
+        };
+        let fg_txt = if cfg.frame_generation == "off" {
+            "OFF".to_owned()
+        } else if is_nvidia {
+            format!("{} ON", cfg.frame_generation.to_ascii_uppercase())
+        } else {
+            "2× ON".to_owned()
+        };
+
+        let left_rows: [(&str, String, bool, Action); 4] = [
+            ("Resolution", res_txt, false, Action::OpenPicker(RowId::Resolution, 0)),
+            ("Window Mode", win_txt.to_owned(), false, Action::OpenPicker(RowId::DisplayMode, 0)),
+            ("FPS Limit", fps_txt, true, Action::OpenPicker(RowId::FrameRate, 0)),
+            ("HDR10", if cfg.hdr { "On".to_owned() } else { "Off".to_owned() }, cfg.hdr, Action::CycleSetting(RowId::Hdr, 1)),
+        ];
+        let right_rows: [(&str, String, bool, Action); 4] = [
+            ("Upscaler", up_txt, false, Action::OpenPicker(RowId::Upscaler, 0)),
+            ("Upscaler Quality", title_case(&cfg.upscaler_mode), false, Action::OpenPicker(RowId::UpscalerMode, 0)),
+            ("Frame Generation", fg_txt, cfg.frame_generation != "off", Action::OpenPicker(RowId::FrameGeneration, 0)),
+            ("Depth of Field", if cfg.depth_of_field { "On".to_owned() } else { "Off".to_owned() }, false, Action::CycleSetting(RowId::DepthOfField, 1)),
+        ];
+
+        for (col, (card_title, rows)) in [("DISPLAY", left_rows), ("UPSCALING & SMOOTHNESS", right_rows)].into_iter().enumerate() {
+            let cx0 = x0 + col as f32 * (cw + gap);
+            let cx1 = cx0 + cw;
+            let cy1 = cy + ch;
+            self.rounded_rect(cx0, cy, cx1, cy1, card_r, CARD_TOP, 0.98);
+            self.rounded_outline(cx0, cy, cx1, cy1, card_r, one, BORDER_SUBTLE, 1.0);
+
+            let cpad = s(15.0);
+            self.text(cx0 + cpad, cy + s(19.0), card_title, micro_font, LILAC);
+            self.fill(cx0 + cpad, cy + s(32.0), cx1 - cpad, cy + s(32.0) + one, BORDER_SUBTLE, 1.0);
+
+            let body_y0 = cy + s(38.0);
+            let row_h = ((cy1 - body_y0 - s(8.0)) / 4.0).max(s(28.0));
+            for (r, (lbl, val, accent, act)) in rows.into_iter().enumerate() {
+                let ry0 = body_y0 + r as f32 * row_h;
+                let rmid = ry0 + row_h * 0.5;
+                let hov = !blocked && ui.hover_action == Some(act);
+                let bw = (self.width(&val, val_font) + s(20.0)).min(cw * 0.58).max(s(58.0));
+                let bh = (row_h - s(8.0)).clamp(s(22.0), s(28.0));
+                let bx1 = cx1 - cpad;
+                let bx0 = bx1 - bw;
+                let by0 = rmid - bh * 0.5;
+                self.rounded_rect(bx0, by0, bx1, by0 + bh, tag_r, if hov { ELEV_BG } else { RECESS_BG }, 0.98);
+                self.rounded_outline(
+                    bx0,
+                    by0,
+                    bx1,
+                    by0 + bh,
+                    tag_r,
+                    one,
+                    if hov { PINK } else if accent { (0x6A, 0x35, 0x69) } else { BORDER_SUBTLE },
+                    1.0,
+                );
+                let vfit = self.fitted(&val, val_font, (bw - s(10.0)).max(s(30.0)));
+                self.text_center((bx0 + bx1) * 0.5, rmid, &vfit, val_font, if accent { PEACH } else { WHITE });
+                let lfit = self.fitted(lbl, lbl_font, (bx0 - cx0 - cpad - s(10.0)).max(s(60.0)));
+                self.text(cx0 + cpad, rmid, &lfit, lbl_font, if hov { WHITE } else { BODY_TEXT });
+                if !blocked {
+                    hits.push(HitRect { x0: cx0 + s(6.0), y0: ry0, x1: cx1 - s(6.0), y1: ry0 + row_h, action: act, row_idx: None });
+                }
+            }
+        }
+    }
+
+    /// Clean Updates & Saves view matching the approved `HURRICANE | VICE` design.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_credits_tab(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        ui: &UiState,
+        k: f32,
+        blocked: bool,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let accent_h = s(2.2).max(2.0);
+        let short_ver = short_version_tag(BUILD_TAG);
+
+        let h_font = (BODY_FACE, px(16.5), 700);
+        let sub_font = (BODY_FACE, px(11.5), 400);
+        let title_font = (BODY_FACE, px(14.0), 700);
+        let card_title_font = (BODY_FACE, px(12.2), 700);
+        let meta_font = (BODY_FACE, px(11.3), 600);
+        let body_font = (BODY_FACE, px(11.0), 400);
+        let names_font = (BODY_FACE, px(10.5), 400);
+        let pill_font = (HEAD_FACE, px(10.5), 700);
+        let btn_font = (BODY_FACE, px(11.2), 700);
+        let foot_font = (BODY_FACE, px(10.2), 400);
+
+        let mut cy = y0;
+        let hdr_h = s(42.0);
+
+        // Right-aligned quick links (keeps Action::OpenSupport hit count >= 2 with sidebar).
+        let mut rx = x1;
+        let bh = s(28.0);
+        let by0 = cy + s(6.0);
+        let bmid = by0 + bh * 0.5;
+        for (lbl, act, primary) in [
+            ("LarpCity", Action::OpenUpstreamGitHub, false),
+            ("GitHub", Action::OpenHurricaneGitHub, false),
+            ("Fluxer Support", Action::OpenSupport, true),
+        ] {
+            let bw = self.width(lbl, btn_font) + s(20.0);
+            let bx0 = rx - bw;
+            let hov = !blocked && ui.hover_action == Some(act);
+            if primary {
+                let (gt, gb) = if hov { (PINK_HOVER, PINK) } else { ((0xF4, 0x55, 0xA2), (0xCC, 0x2B, 0x7A)) };
+                self.rounded_rect_grad_y(bx0, by0, rx, by0 + bh, tag_r, gt, gb, 1.0);
+                self.rounded_outline(bx0, by0, rx, by0 + bh, tag_r, one, PEACH_HI, 0.72);
+                self.text_center((bx0 + rx) * 0.5, bmid, lbl, btn_font, WHITE);
+            } else {
+                self.rounded_rect(bx0, by0, rx, by0 + bh, tag_r, if hov { ELEV_BG } else { RECESS_BG }, 0.98);
+                self.rounded_outline(bx0, by0, rx, by0 + bh, tag_r, one, if hov { PINK } else { BORDER_HOVER }, 1.0);
+                self.text_center((bx0 + rx) * 0.5, bmid, lbl, btn_font, if hov { WHITE } else { BODY_TEXT });
+            }
+            if !blocked {
+                hits.push(HitRect { x0: bx0, y0: by0, x1: rx, y1: by0 + bh, action: act, row_idx: None });
+            }
+            rx = bx0 - s(6.0);
+        }
+
+        let hdr_room = (rx - x0 - s(10.0)).max(s(140.0));
+        self.text(x0, cy + s(11.0), "Credits & Community", h_font, WHITE);
+        let sub_fit = self.fitted(
+            "Flower in a Hurricane — free, open-source, and built alongside the community.",
+            sub_font,
+            hdr_room,
+        );
+        self.text(x0, cy + s(30.0), &sub_fit, sub_font, LILAC);
+        self.fill(x0, cy + hdr_h, x1, cy + hdr_h + one, BORDER_SUBTLE, 1.0);
+        cy += hdr_h + s(12.0);
+
+        // Hero card: Hurricane | Vice & Khameli0n
+        let ws_w = (x1 - x0).max(s(300.0));
+        let hero_h = s(102.0);
+        self.rounded_rect_grad_y(x0, cy, x1, cy + hero_h, card_r, CARD_TOP, CARD_BOT, 0.98);
+        self.rounded_outline(x0, cy, x1, cy + hero_h, card_r, one, BORDER_SUBTLE, 1.0);
+        self.fill_top_accent_clipped(x0, cy, x1, cy + hero_h, card_r, accent_h, PINK, PEACH, 0.95);
+
+        self.draw_swirl_icon(x0 + s(30.0), cy + hero_h * 0.5, s(15.0));
+        let hx = x0 + s(58.0);
+        let badge_txt = "FREE · NO DONATIONS · GPL-3.0";
+        let badge_w = self.width(badge_txt, pill_font) + s(16.0);
+        let badge_h = s(20.0);
+        let badge_x1 = x1 - s(16.0);
+        let badge_x0 = badge_x1 - badge_w;
+        let badge_y0 = cy + s(13.0);
+        self.rounded_rect(badge_x0, badge_y0, badge_x1, badge_y0 + badge_h, tag_r, MINT_BG, 0.98);
+        self.rounded_outline(badge_x0, badge_y0, badge_x1, badge_y0 + badge_h, tag_r, one, MINT, 0.45);
+        self.text_center((badge_x0 + badge_x1) * 0.5, badge_y0 + badge_h * 0.5, badge_txt, pill_font, MINT_HI);
+
+        let hero_title = format!("Hurricane  |  Vice  ·  {short_ver}");
+        let ht_fit = self.fitted(&hero_title, title_font, (badge_x0 - hx - s(12.0)).max(s(120.0)));
+        self.text(hx, cy + s(21.0), &ht_fit, title_font, WHITE);
+
+        let hero_meta = format!("Maintained by Khameli0n  ·  Co-engineered with Google Gemini (v1 → {short_ver})");
+        let hm_fit = self.fitted(&hero_meta, meta_font, (x1 - hx - s(16.0)).max(s(120.0)));
+        self.text(hx, cy + s(40.0), &hm_fit, meta_font, PEACH_HI);
+
+        let hero_body = "Built to keep the PC version simple, smooth, and reliable right out of the box — guided by real play.log telemetry, hardware profiling, and fresh PGO. Hurricane never accepts donations, subscriptions, or payments: modding belongs to the community and stays free.";
+        let hero_lines = self.wrap(hero_body, body_font, (x1 - hx - s(18.0)).max(s(160.0)));
+        let mut ly = cy + s(60.0);
+        for line in hero_lines.iter().take(2) {
+            self.text(hx, ly, line, body_font, BODY_TEXT);
+            ly += s(16.0);
+        }
+        cy += hero_h + s(10.0);
+
+        // Helper closure-style macro to paint a clean contributor card without overflow.
+        let mut draw_group = |cx0: f32, cy0: f32, cx1: f32, cy1: f32, title: &str, tag: &str, body: &str| {
+            self.rounded_rect(cx0, cy0, cx1, cy1, card_r, CARD_TOP, 0.98);
+            self.rounded_outline(cx0, cy0, cx1, cy1, card_r, one, BORDER_SUBTLE, 1.0);
+            let pad = s(13.0);
+            let tw = self.width(tag, pill_font) + s(12.0);
+            let th = s(17.0);
+            let tx1 = cx1 - pad;
+            let tx0 = tx1 - tw;
+            let ty0 = cy0 + s(10.0);
+            self.rounded_rect(tx0, ty0, tx1, ty0 + th, tag_r, PILL_BG, 0.95);
+            self.rounded_outline(tx0, ty0, tx1, ty0 + th, tag_r, one, BORDER_SUBTLE, 0.9);
+            self.text_center((tx0 + tx1) * 0.5, ty0 + th * 0.5, tag, pill_font, LILAC);
+
+            let tfit = self.fitted(title, card_title_font, (tx0 - cx0 - pad - s(8.0)).max(s(60.0)));
+            self.text(cx0 + pad, cy0 + s(18.5), &tfit, card_title_font, WHITE);
+            self.fill(cx0 + pad, cy0 + s(32.0), cx1 - pad, cy0 + s(32.0) + one, BORDER_SUBTLE, 0.7);
+
+            let line_h = s(14.5);
+            let start_y = cy0 + s(46.0);
+            let max_y = cy1 - s(8.0);
+            let lines = self.wrap(body, names_font, (cx1 - cx0 - pad * 2.0).max(s(80.0)));
+            let mut yy = start_y;
+            for line in lines {
+                if yy + s(5.0) > max_y {
+                    break;
+                }
+                self.text(cx0 + pad, yy, &line, names_font, BODY_TEXT);
+                yy += line_h;
+            }
+        };
+
+        let gutter = s(10.0);
+        let foot_reserve = s(22.0);
+        let rem_h = (y1 - cy - foot_reserve).max(s(220.0));
+        let r1_h = (rem_h * 0.52).floor();
+        let r2_h = (rem_h - r1_h - gutter).max(s(100.0));
+
+        // Top row (2 cards): Upstream Foundations (44%) | Core Engine & Shaders (56%)
+        let c1_w = ((ws_w - gutter) * 0.44).floor();
+        draw_group(
+            x0,
+            cy,
+            x0 + c1_w,
+            cy + r1_h,
+            "Upstream Foundations",
+            "PIONEERS",
+            "Standing on the shoulders of the people who made this possible: LarpCity (larpcity/larp), CNF (original runtime), Marvisak (VIctory), Darner (TrustNo1), FiveNine (TrueKeys), VODKA (skuza-oss), vodka-rdna (VGLALALA), Legend (fixafail), funk-larp (funkyraptorzz), and XCL (ivall, GPL-2.0 reference).",
+        );
+        draw_group(
+            x0 + c1_w + gutter,
+            cy,
+            x1,
+            cy + r1_h,
+            "Core Engine, Shaders & Stability",
+            "32 CONTRIBUTORS",
+            "@vanya890, @ZerefDragnee1l, @Kal0s-design, @weidana678-star, @snakeed, @erdtreefaithful, @yyc160, @kadiratesdev, @ambrosia-works, @Lakanya, @smacket-dev, @prikhi, @SteamEngineAmur, @ExzoTikStyle, @unluckiestly, @mikakod, @az1111mb, @HolyRoses, @DriifterSelf, @Logan1h, @iws322112, @rtho782, @kirksw, @talfour, @Sans0001010, @owsware, @Bud-Open, @SousaTrashBin, @s3lverd, @startRED, @byburak3525, and Mitto.",
+        );
+
+        // Bottom row (3 equal cards): AMD & Forks | Controls & UI | Moderators & Testers
+        let r2_y0 = cy + r1_h + gutter;
+        let col3_w = ((ws_w - gutter * 2.0) / 3.0).floor();
+        draw_group(
+            x0,
+            r2_y0,
+            x0 + col3_w,
+            r2_y0 + r2_h,
+            "AMD, Forks & Linux",
+            "16",
+            "@Naessah, @Dyll-Dot, @Skilletz-ttv, @Spo7ty, @iceboerg00 (larp-amd), @Bov3rs (larp-amd), @Zelbrad (VIda-LARP), @skuza-oss (VODKA), @VGLALALA (vodka-rdna), @fixafail, @funkyraptorzz, @hasmangreg, @StormicK, @MrStuffnStuff, @cadae, and @r32601366.",
+        );
+        draw_group(
+            x0 + col3_w + gutter,
+            r2_y0,
+            x0 + col3_w * 2.0 + gutter,
+            r2_y0 + r2_h,
+            "Controls, UI & Launchers",
+            "14",
+            "@isaac-btw (Americas Launcher), @Stygia, @greedtv92, @IndianStalker, @Kassadd, @860776819, @Logard0, @Lynat1k, @Wraithstalker90, @H-Bole, @Magn-coder, @SheppardX, @Omnicrash, and @compl3xity1337.",
+        );
+        draw_group(
+            x0 + (col3_w + gutter) * 2.0,
+            r2_y0,
+            x1,
+            r2_y0 + r2_h,
+            "Moderators & Testers",
+            "THANK YOU",
+            "Massive thanks to Xinsys, NotPecunia, and every AMD & NVIDIA playtester whose real-world logs, shader captures, and honest feedback kept crashes, audio glitches, VRAM limits, and pacing issues in check.",
+        );
+
+        let foot_fit = self.fitted(
+            "Zero game files, keys, or copyrighted artwork  ·  Licensed under GPL-3.0-or-later  ·  github.com/Kham-Dev/Hurricane",
+            foot_font,
+            ws_w,
+        );
+        self.text(x0, y1 - s(8.0), &foot_fit, foot_font, DIM);
+    }
+
+    fn paint_updates_tab(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cfg: &LauncherConfig,
+        ui: &UiState,
+        k: f32,
+        blocked: bool,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let h_font = (BODY_FACE, px(16.5), 700);
+        let bold_font = (BODY_FACE, px(13.0), 700);
+        let sub_font = (BODY_FACE, px(11.5), 400);
+        let btn_font = (BODY_FACE, px(11.5), 700);
+
+        let mut cy = y0;
+        let hdr_h = s(42.0);
+        self.text(x0, cy + s(11.0), "Updates & Saves", h_font, WHITE);
+        let sub_fit = self.fitted(
+            "1-click GitHub updates or drag a Hurricane .zip onto the window. Saves, mods & cache are never wiped.",
+            sub_font,
+            (x1 - x0).max(s(140.0)),
+        );
+        self.text(x0, cy + s(30.0), &sub_fit, sub_font, LILAC);
+        self.fill(x0, cy + hdr_h, x1, cy + hdr_h + one, BORDER_SUBTLE, 1.0);
+        cy += hdr_h + s(14.0);
+
+        // Card 1: Current Version + Check / Install Update
+        let c1_h = s(68.0);
+        self.rounded_rect(x0, cy, x1, cy + c1_h, card_r, CARD_TOP, 0.98);
+        self.rounded_outline(x0, cy, x1, cy + c1_h, card_r, one, BORDER_SUBTLE, 1.0);
+        let c1_mid = cy + c1_h * 0.5;
+        let (u_title, u_sub, u_btn, u_act, u_mint) = match &ui.update_state {
+            crate::updater::UpdateState::Available(rel) => (
+                format!("Update Ready: {}", rel.tag),
+                "Saves, mods, shader cache & settings stay untouched.".to_owned(),
+                "Update Now",
+                Action::InstallUpdate,
+                true,
+            ),
+            crate::updater::UpdateState::Checking => (
+                format!("Hurricane | Vice {} Installed", short_version_tag(BUILD_TAG)),
+                "Checking Kham-Dev/Hurricane releases on GitHub...".to_owned(),
+                "Checking...",
+                Action::CheckUpdates,
+                false,
+            ),
+            crate::updater::UpdateState::Downloading(msg) => (
+                "Installing Hurricane Update...".to_owned(),
+                msg.clone(),
+                "Installing...",
+                Action::CheckUpdates,
+                false,
+            ),
+            _ => (
+                format!("Hurricane | Vice {} Installed", short_version_tag(BUILD_TAG)),
+                "Checks Kham-Dev/Hurricane releases cleanly.".to_owned(),
+                "Check for Updates",
+                Action::CheckUpdates,
+                false,
+            ),
+        };
+        let bw = self.width(u_btn, btn_font) + s(28.0);
+        let bh = s(30.0);
+        let bx1 = x1 - s(16.0);
+        let bx0 = bx1 - bw;
+        let by0 = c1_mid - bh * 0.5;
+        let uhov = !blocked && ui.hover_action == Some(u_act);
+        if u_mint {
+            self.rounded_rect(bx0, by0, bx1, by0 + bh, tag_r, if uhov { MINT_HI } else { MINT }, 0.98);
+            self.text_center((bx0 + bx1) * 0.5, c1_mid, u_btn, btn_font, SELECT_INK);
+        } else {
+            let (gt, gb) = if uhov { (PINK_HOVER, PINK) } else { ((0xF4, 0x55, 0xA2), (0xCC, 0x2B, 0x7A)) };
+            self.rounded_rect_grad_y(bx0, by0, bx1, by0 + bh, tag_r, gt, gb, 1.0);
+            self.rounded_outline(bx0, by0, bx1, by0 + bh, tag_r, one, PEACH_HI, 0.72);
+            self.text_center((bx0 + bx1) * 0.5, c1_mid, u_btn, btn_font, WHITE);
+        }
+        if !blocked {
+            hits.push(HitRect { x0: bx0, y0: by0, x1: bx1, y1: by0 + bh, action: u_act, row_idx: None });
+        }
+        let troom = (bx0 - x0 - s(28.0)).max(s(120.0));
+        let ut_fit = self.fitted(&u_title, bold_font, troom);
+        let us_fit = self.fitted(&u_sub, sub_font, troom);
+        self.text(x0 + s(16.0), c1_mid - s(9.0), &ut_fit, bold_font, WHITE);
+        self.text(x0 + s(16.0), c1_mid + s(10.0), &us_fit, sub_font, LILAC);
+        cy += c1_h + s(12.0);
+
+        // Card 2: Drag & Drop a Hurricane Update .ZIP Here (clickable too!)
+        let c2_h = s(80.0);
+        let dhov = !blocked && ui.hover_action == Some(Action::ImportBuildFile);
+        self.rounded_rect(x0, cy, x1, cy + c2_h, card_r, if dhov { ELEV_BG } else { CARD_TOP }, 0.96);
+        self.rounded_outline(x0, cy, x1, cy + c2_h, card_r, one, if dhov { PINK } else { (0x5B, 0x35, 0x7A) }, 1.0);
+        let c2_mid = cy + c2_h * 0.5;
+        self.text_center((x0 + x1) * 0.5, c2_mid - s(9.0), "Drag & Drop a Hurricane Update .ZIP Here", bold_font, PEACH_HI);
+        self.text_center(
+            (x0 + x1) * 0.5,
+            c2_mid + s(10.0),
+            "Auto-detects whether you dropped a Hurricane update or a game mod — or click to browse.",
+            sub_font,
+            LILAC,
+        );
+        if !blocked {
+            hits.push(HitRect { x0, y0: cy, x1, y1: cy + c2_h, action: Action::ImportBuildFile, row_idx: None });
+        }
+        cy += c2_h + s(12.0);
+
+        // Card 3: Save Backups
+        let c3_h = s(72.0);
+        if cy + c3_h <= y1 {
+            self.rounded_rect(x0, cy, x1, cy + c3_h, card_r, CARD_TOP, 0.98);
+            self.rounded_outline(x0, cy, x1, cy + c3_h, card_r, one, BORDER_SUBTLE, 1.0);
+            let mid = cy + c3_h * 0.5;
+            let mut rx = x1 - s(14.0);
+            for (lbl, act) in [
+                ("Export .ZIP", Action::ExportSavesZip),
+                ("Snatch Saves", Action::SnatchSavesAuto),
+                ("Restore", Action::RestoreSaveBackup),
+                ("Backup Saves", Action::BackupSavesNow),
+            ] {
+                let w = self.width(lbl, btn_font) + s(20.0);
+                let h = s(27.0);
+                let x_start = rx - w;
+                let y_start = mid - h * 0.5;
+                let hov = !blocked && ui.hover_action == Some(act);
+                self.rounded_rect(x_start, y_start, rx, y_start + h, tag_r, if hov { ELEV_BG } else { RECESS_BG }, 0.98);
+                self.rounded_outline(x_start, y_start, rx, y_start + h, tag_r, one, if hov { PINK } else { BORDER_HOVER }, 1.0);
+                self.text_center((x_start + rx) * 0.5, mid, lbl, btn_font, if hov { WHITE } else { BODY_TEXT });
+                if !blocked {
+                    hits.push(HitRect { x0: x_start, y0: y_start, x1: rx, y1: y_start + h, action: act, row_idx: None });
+                }
+                rx = x_start - s(6.0);
+            }
+            let stitle = format!("Save Backups ({} saves protected)", cfg.save_file_count);
+            let sroom = (rx - x0 - s(24.0)).max(s(100.0));
+            let st_fit = self.fitted(&stitle, bold_font, sroom);
+            let ss_fit = self.fitted("Saved inside Larp\\backups\\ — never overwritten by updates.", sub_font, sroom);
+            self.text(x0 + s(16.0), mid - s(9.0), &st_fit, bold_font, WHITE);
+            self.text(x0 + s(16.0), mid + s(10.0), &ss_fit, sub_font, LILAC);
+            cy += c3_h + s(12.0);
+        }
+
+        // Card 4: Archived Builds & Maintenance
+        let c4_h = s(72.0);
+        if cy + c4_h <= y1 {
+            self.rounded_rect(x0, cy, x1, cy + c4_h, card_r, CARD_TOP, 0.98);
+            self.rounded_outline(x0, cy, x1, cy + c4_h, card_r, one, BORDER_SUBTLE, 1.0);
+            let mid = cy + c4_h * 0.5;
+            let mut rx = x1 - s(14.0);
+            for (lbl, act) in [
+                ("Reset Graphics", Action::ResetConsoleDefaults),
+                ("Clear Cache", Action::ClearShaderCache),
+                ("Switch Build", Action::OpenPicker(RowId::SelectArchivedBuild, 0)),
+            ] {
+                let w = self.width(lbl, btn_font) + s(20.0);
+                let h = s(27.0);
+                let x_start = rx - w;
+                let y_start = mid - h * 0.5;
+                let hov = !blocked && ui.hover_action == Some(act);
+                self.rounded_rect(x_start, y_start, rx, y_start + h, tag_r, if hov { ELEV_BG } else { RECESS_BG }, 0.98);
+                self.rounded_outline(x_start, y_start, rx, y_start + h, tag_r, one, if hov { PINK } else { BORDER_HOVER }, 1.0);
+                self.text_center((x_start + rx) * 0.5, mid, lbl, btn_font, if hov { WHITE } else { BODY_TEXT });
+                if !blocked {
+                    hits.push(HitRect { x0: x_start, y0: y_start, x1: rx, y1: y_start + h, action: act, row_idx: None });
+                }
+                rx = x_start - s(6.0);
+            }
+            let btitle = format!("Builds & Shader Cache ({} archived · {} MB cache)", cfg.archived_builds.len(), cfg.cache_pipelines_mb);
+            let broom = (rx - x0 - s(24.0)).max(s(100.0));
+            let bt_fit = self.fitted(&btitle, bold_font, broom);
+            let bs_fit = self.fitted("Roll back to any archived engine build or clear compiled pipeline cache.", sub_font, broom);
+            self.text(x0 + s(16.0), mid - s(9.0), &bt_fit, bold_font, WHITE);
+            self.text(x0 + s(16.0), mid + s(10.0), &bs_fit, sub_font, LILAC);
+        }
+    }
+
+    /// Clean PC Setup health cards view matching the approved `HURRICANE | VICE` design.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_setup_tab(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cfg: &LauncherConfig,
+        hw: &HardwareInfo,
+        ui: &UiState,
+        k: f32,
+        blocked: bool,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let h_font = (BODY_FACE, px(16.5), 700);
+        let bold_font = (BODY_FACE, px(12.5), 700);
+        let sub_font = (BODY_FACE, px(11.5), 400);
+        let btn_font = (BODY_FACE, px(11.0), 700);
+
+        let mut cy = y0;
+        let hdr_h = s(42.0);
+        self.text(x0, cy + s(11.0), "PC Setup", h_font, WHITE);
+        let r_w = self.width("Rescan", btn_font) + s(24.0);
+        let r_h = s(26.0);
+        let rx0 = x1 - r_w;
+        let ry0 = cy + s(5.0);
+        let rhov = !blocked && ui.hover_action == Some(Action::RescanPcSetup);
+        self.rounded_rect(rx0, ry0, x1, ry0 + r_h, tag_r, if rhov { ELEV_BG } else { CARD_TOP }, 0.98);
+        self.rounded_outline(rx0, ry0, x1, ry0 + r_h, tag_r, one, if rhov { PINK } else { BORDER_HOVER }, 1.0);
+        self.text_center((rx0 + x1) * 0.5, ry0 + r_h * 0.5, "Rescan", btn_font, WHITE);
+        if !blocked {
+            hits.push(HitRect { x0: rx0, y0: ry0, x1, y1: ry0 + r_h, action: Action::RescanPcSetup, row_idx: None });
+        }
+        let sfit = self.fitted(
+            "Quick health check. Anything needing attention shows a 1-click Fix button.",
+            sub_font,
+            (rx0 - x0 - s(16.0)).max(s(120.0)),
+        );
+        self.text(x0, cy + s(30.0), &sfit, sub_font, LILAC);
+        self.fill(x0, cy + hdr_h, x1, cy + hdr_h + one, BORDER_SUBTLE, 1.0);
+        cy += hdr_h + s(12.0);
+
+        let mut rows = rows_for_tab_full(Tab::Setup, cfg, hw, &ui.update_state, ui.heap_status, &ui.setup_report);
+        // Surface actionable Fix / Warn health checks at the very top so users never miss a 1-click Fix.
+        rows.sort_by_key(|r| match &r.kind {
+            RowKind::HealthCheck { status: crate::setup::CheckLevel::Fix, .. } => 0u8,
+            RowKind::HealthCheck { status: crate::setup::CheckLevel::Warn, .. } => 1u8,
+            _ => 2u8,
+        });
+        let avail_h = (y1 - cy).max(s(120.0));
+        let gap = s(5.0);
+        let n_fit = rows.len().clamp(1, 10) as f32;
+        let item_h = ((avail_h - gap * (n_fit - 1.0)) / n_fit).clamp(s(40.0), s(48.0));
+        let vis = (((avail_h + gap) / (item_h + gap)).floor() as usize).max(1);
+        let max_scroll = rows.len().saturating_sub(vis);
+        self.list_visible_rows = vis;
+        self.list_max_scroll = max_scroll;
+        let scroll = ui.list_scroll.min(max_scroll);
+
+        for row in rows.iter().skip(scroll).take(vis) {
+            if cy + item_h > y1 + 2.0 {
+                break;
+            }
+            let rmid = cy + item_h * 0.5;
+            self.rounded_rect(x0, cy, x1, cy + item_h, card_r, CARD_TOP, 0.98);
+            self.rounded_outline(x0, cy, x1, cy + item_h, card_r, one, BORDER_SUBTLE, 1.0);
+
+            let mut right_limit = x1 - s(14.0);
+            if let RowKind::HealthCheck { status, badge, value, action } = &row.kind {
+                if let Some((btn_lbl, act)) = action {
+                    let bw = (self.width(btn_lbl, btn_font) + s(20.0)).max(s(66.0));
+                    let bh = s(25.0);
+                    let bx0 = right_limit - bw;
+                    let by0 = rmid - bh * 0.5;
+                    let hov = !blocked && ui.hover_action == Some(*act);
+                    let is_fix = matches!(status, crate::setup::CheckLevel::Fix);
+                    if is_fix {
+                        self.rounded_rect(bx0, by0, right_limit, by0 + bh, tag_r, if hov { PINK_HOVER } else { PINK }, 0.98);
+                        self.text_center((bx0 + right_limit) * 0.5, rmid, btn_lbl, btn_font, WHITE);
+                    } else {
+                        self.rounded_rect(bx0, by0, right_limit, by0 + bh, tag_r, if hov { AMBER } else { AMBER_BG }, 0.98);
+                        self.rounded_outline(bx0, by0, right_limit, by0 + bh, tag_r, one, AMBER, 0.85);
+                        self.text_center((bx0 + right_limit) * 0.5, rmid, btn_lbl, btn_font, if hov { SELECT_INK } else { AMBER });
+                    }
+                    if !blocked {
+                        hits.push(HitRect { x0: bx0, y0: by0, x1: right_limit, y1: by0 + bh, action: *act, row_idx: None });
+                    }
+                    right_limit = bx0 - s(10.0);
+                } else {
+                    let (bg, rim, fg) = match status {
+                        crate::setup::CheckLevel::Ok => (MINT_BG, (0x21, 0x5E, 0x48), MINT),
+                        crate::setup::CheckLevel::Warn => (AMBER_BG, (0x6B, 0x4A, 0x34), AMBER),
+                        crate::setup::CheckLevel::Fix => (WARN_BG, PINK, WARN_RED),
+                        crate::setup::CheckLevel::Checking => (PILL_BG, BORDER_HOVER, LILAC),
+                    };
+                    let bw = (self.width(badge, btn_font) + s(18.0)).max(s(44.0));
+                    let bh = s(22.0);
+                    let bx0 = right_limit - bw;
+                    let by0 = rmid - bh * 0.5;
+                    self.rounded_rect(bx0, by0, right_limit, by0 + bh, tag_r, bg, 0.98);
+                    self.rounded_outline(bx0, by0, right_limit, by0 + bh, tag_r, one, rim, 1.0);
+                    self.text_center((bx0 + right_limit) * 0.5, rmid, badge, btn_font, fg);
+                    right_limit = bx0 - s(10.0);
+                }
+                let troom = (right_limit - x0 - s(24.0)).max(s(100.0));
+                let l_fit = self.fitted(&row.label, bold_font, troom);
+                let v_fit = self.fitted(value, sub_font, troom);
+                self.text(x0 + s(14.0), rmid - s(8.5), &l_fit, bold_font, WHITE);
+                self.text(x0 + s(14.0), rmid + s(9.5), &v_fit, sub_font, LILAC);
+            }
+            cy += item_h + gap;
+        }
+    }
+
+    /// Unified `Series S` / `Series X` / `Custom` 3-card selector on Play & Graphics tabs.
+    /// Selecting `Custom` expands the 5-step `Potato · Low · Medium · High · Ultra` strip.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_graphics_mode_strip(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        cfg: &LauncherConfig,
+        ui: &UiState,
+        k: f32,
+        modal_open: bool,
+        hits: &mut Vec<HitRect>,
+    ) -> f32 {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let gap = s(12.0);
+        let w = (x1 - x0 - gap * 2.0) / 3.0;
+        let card_h = s(78.0);
+        let y1 = y0 + card_h;
+
+        let title_font = (BODY_FACE, px(13.0), 700);
+        let tag_font = (BODY_FACE, px(10.5), 700);
+        let sub_font = (BODY_FACE, px(11.5), 400);
+
+        for (i, mode) in GraphicsMode::ALL.into_iter().enumerate() {
+            let cx0 = x0 + i as f32 * (w + gap);
+            let cx1 = cx0 + w;
+            let active = cfg.graphics_mode == mode;
+            let hov = !modal_open && ui.hover_action == Some(Action::SetGraphicsMode(mode));
+
+            if active {
+                self.rounded_rect_grad_y(cx0, y0, cx1, y1, card_r, ROW_SEL_L, ELEV_BG, 0.98);
+                self.rounded_outline(cx0, y0, cx1, y1, card_r, one, PINK, 0.98);
+            } else {
+                self.rounded_rect(cx0, y0, cx1, y1, card_r, if hov { ELEV_BG } else { CARD_TOP }, 0.98);
+                self.rounded_outline(cx0, y0, cx1, y1, card_r, one, if hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+            }
+
+            let pad = s(13.0);
+            let top_mid = y0 + s(21.0);
+            self.text(cx0 + pad, top_mid, mode.title(), title_font, WHITE);
+
+            let tag_txt = mode.short_tag();
+            let tw = self.width(tag_txt, tag_font) + s(14.0);
+            let tx1 = cx1 - pad;
+            let tx0 = tx1 - tw;
+            let th = s(18.0);
+            self.rounded_rect(tx0, top_mid - th * 0.5, tx1, top_mid + th * 0.5, tag_r, if active { PINK } else { RAIL_BG }, 0.98);
+            if !active {
+                self.rounded_outline(tx0, top_mid - th * 0.5, tx1, top_mid + th * 0.5, tag_r, one, BORDER_SUBTLE, 1.0);
+            }
+            self.text_center((tx0 + tx1) * 0.5, top_mid, tag_txt, tag_font, if active { WHITE } else { LILAC });
+
+            let lines = self.wrap(mode.description(), sub_font, (w - pad * 2.0).max(s(40.0)));
+            for (li, line) in lines.iter().take(2).enumerate() {
+                self.text(cx0 + pad, y0 + s(43.0) + li as f32 * s(15.5), line, sub_font, if active { BODY_TEXT } else { LILAC });
+            }
+
+            if !modal_open {
+                hits.push(HitRect {
+                    x0: cx0,
+                    y0,
+                    x1: cx1,
+                    y1,
+                    action: Action::SetGraphicsMode(mode),
+                    row_idx: None,
+                });
+            }
+        }
+
+        if cfg.graphics_mode != GraphicsMode::Custom {
+            return y1;
+        }
+
+        // Expandable 5-step Custom PC Quality Strip: Potato · Low · Medium · High · Ultra
+        let box_y0 = y1 + s(10.0);
+        let box_h = s(72.0);
+        let box_y1 = box_y0 + box_h;
+        self.rounded_rect(x0, box_y0, x1, box_y1, card_r, CARD_TOP, 0.98);
+        self.rounded_outline(x0, box_y0, x1, box_y1, card_r, one, BORDER_SUBTLE, 1.0);
+
+        let hdr_mid = box_y0 + s(18.0);
+        let lbl_font = (BODY_FACE, px(10.5), 700);
+        self.text(x0 + s(14.0), hdr_mid, "CUSTOM QUALITY PRESET", lbl_font, PINK_HOVER);
+        let tier_desc = match cfg.graphics_preset {
+            GraphicsPreset::Potato => "Maximum FPS — minimal shadows, reduced draw distance & 50% crowd/traffic.",
+            GraphicsPreset::Low => "Light Series S budget tuning — strong FPS for 8 GB cards.",
+            GraphicsPreset::Medium => "Balanced Series X baseline — crisp visuals and steady frame times.",
+            GraphicsPreset::High => "Enhanced PC shadows, reflections, draw distance & 125% world density.",
+            GraphicsPreset::Ultra => "Uncompromised max draw distance, RT fidelity & 150% density (16–24 GB VRAM).",
+            GraphicsPreset::Custom => "Custom F10 overrides active — click any tier below to reset cleanly.",
+        };
+        let d_room = (x1 - x0 - s(190.0)).max(s(80.0));
+        let d_fit = self.fitted(tier_desc, sub_font, d_room);
+        self.text_right(x1 - s(14.0), hdr_mid, &d_fit, sub_font, LILAC);
+
+        let btn_y0 = box_y0 + s(32.0);
+        let btn_y1 = box_y1 - s(10.0);
+        let bgap = s(8.0);
+        let bw = (x1 - x0 - s(28.0) - bgap * 4.0) / 5.0;
+        let btn_font = (BODY_FACE, px(12.0), 700);
+        for (i, preset) in GraphicsPreset::SELECTABLE.into_iter().enumerate() {
+            let bx0 = x0 + s(14.0) + i as f32 * (bw + bgap);
+            let bx1 = bx0 + bw;
+            let active = cfg.graphics_preset == preset;
+            let hov = !modal_open && ui.hover_action == Some(Action::SetCustomTier(preset));
+            let short = match preset {
+                GraphicsPreset::Potato => "Potato",
+                GraphicsPreset::Low => "Low",
+                GraphicsPreset::Medium => "Medium",
+                GraphicsPreset::High => "High",
+                GraphicsPreset::Ultra => "Ultra",
+                GraphicsPreset::Custom => "Custom",
+            };
+            if active {
+                self.rounded_rect(bx0, btn_y0, bx1, btn_y1, tag_r, PINK, 0.98);
+                self.rounded_outline(bx0, btn_y0, bx1, btn_y1, tag_r, one, PEACH_HI, 0.85);
+            } else {
+                self.rounded_rect(bx0, btn_y0, bx1, btn_y1, tag_r, if hov { ELEV_BG } else { RECESS_BG }, 0.96);
+                self.rounded_outline(bx0, btn_y0, bx1, btn_y1, tag_r, one, if hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+            }
+            self.text_center((bx0 + bx1) * 0.5, (btn_y0 + btn_y1) * 0.5, short, btn_font, if active || hov { WHITE } else { LILAC });
+            if !modal_open {
+                hits.push(HitRect {
+                    x0: bx0,
+                    y0: btn_y0,
+                    x1: bx1,
+                    y1: btn_y1,
+                    action: Action::SetCustomTier(preset),
+                    row_idx: None,
+                });
+            }
+        }
+        box_y1
+    }
+
+    /// Clean, Vortex-style Drag & Drop Mod Detector & Installer (zero stretched thumbnails;
+    /// scales cleanly at any window size or maximized).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_mod_browser(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        cfg: &LauncherConfig,
+        ui: &UiState,
+        k: f32,
+        blocked: bool,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+        let head_font = (BODY_FACE, px(16.5), 700);
+        let btn_font = (BODY_FACE, px(11.0), 700);
+        let body_font = (BODY_FACE, px(11.5), 400);
+        let bold_font = (BODY_FACE, px(12.5), 700);
+        let micro_font = (BODY_FACE, px(10.5), 700);
+
+        let mut cy = y0;
+
+        // 1. Header row: Title + Install / Open Mods / Refresh / Fix Deps
+        let hdr_h = s(38.0);
+        let hmid = cy + hdr_h * 0.5;
+        self.text(x0, cy + s(10.0), "Mods", head_font, WHITE);
+
+        let missing_deps = cfg.missing_mod_deps();
+        let mut rx = x1;
+        let bh = s(26.0);
+        let by0 = hmid - bh * 0.5;
+        let mut push_hdr_btn = |this: &mut Self, lbl: &str, act: Action, primary: bool, warn: bool| {
+            let bw = this.width(lbl, btn_font) + s(20.0);
+            let bx1 = rx;
+            let bx0 = bx1 - bw;
+            let hov = !blocked && ui.hover_action == Some(act);
+            if primary {
+                let (gt, gb) = if hov { (PINK_HOVER, PINK) } else { ((0xF4, 0x55, 0xA2), (0xCC, 0x2B, 0x7A)) };
+                this.rounded_rect_grad_y(bx0, by0, bx1, by0 + bh, card_r, gt, gb, 1.0);
+                this.rounded_outline(bx0, by0, bx1, by0 + bh, card_r, one, PEACH_HI, 0.72);
+                this.text_center((bx0 + bx1) * 0.5, hmid, lbl, btn_font, WHITE);
+            } else if warn {
+                this.rounded_rect(bx0, by0, bx1, by0 + bh, card_r, if hov { AMBER } else { AMBER_BG }, 0.98);
+                this.rounded_outline(bx0, by0, bx1, by0 + bh, card_r, one, AMBER, 0.85);
+                this.text_center((bx0 + bx1) * 0.5, hmid, lbl, btn_font, if hov { SELECT_INK } else { AMBER });
+            } else {
+                this.rounded_rect(bx0, by0, bx1, by0 + bh, card_r, if hov { ELEV_BG } else { CARD_TOP }, 0.98);
+                this.rounded_outline(bx0, by0, bx1, by0 + bh, card_r, one, if hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+                this.text_center((bx0 + bx1) * 0.5, hmid, lbl, btn_font, if hov { WHITE } else { BODY_TEXT });
+            }
+            if !blocked {
+                hits.push(HitRect { x0: bx0, y0: by0, x1: bx1, y1: by0 + bh, action: act, row_idx: None });
+            }
+            rx = bx0 - s(6.0);
+        };
+        push_hdr_btn(self, "+ Install .ZIP / .ASI", Action::InstallModFile, true, false);
+        push_hdr_btn(self, "Open Mods", Action::OpenMods, false, false);
+        push_hdr_btn(self, "Refresh", Action::RefreshMods, false, false);
+        if !missing_deps.is_empty() {
+            push_hdr_btn(self, "Fix Missing Deps", Action::FixMissingModDeps, false, true);
+        }
+
+        let sub_fit = self.fitted(
+            "Drag & drop .zip / .asi / .dll mods here to install safely. Missing runtimes are detected automatically.",
+            body_font,
+            (rx - x0 - s(12.0)).max(s(120.0)),
+        );
+        self.text(x0, cy + s(29.0), &sub_fit, body_font, LILAC);
+        self.fill(x0, cy + hdr_h + s(3.0), x1, cy + hdr_h + s(3.0) + one, BORDER_SUBTLE, 1.0);
+        cy += hdr_h + s(12.0);
+
+        // 2. Harmonized Amber Safety & Clean-Log Reminder Bar + `Disable All Mods`
+        let warn_h = s(32.0);
+        let wy1 = cy + warn_h;
+        self.rounded_rect(x0, cy, x1, wy1, card_r, AMBER_BG, 0.98);
+        self.rounded_outline(x0, cy, x1, wy1, card_r, one, (0x6B, 0x4A, 0x34), 1.0);
+        self.fill_grad_y_clipped(x0, cy, x0 + s(3.0).max(2.0), wy1, (x0, cy, x1, wy1, card_r), AMBER, AMBER, 1.0);
+
+        let dis_lbl = "Disable All Mods";
+        let dis_w = self.width(dis_lbl, btn_font) + s(20.0);
+        let dis_x1 = x1 - s(8.0);
+        let dis_x0 = dis_x1 - dis_w;
+        let dis_y0 = cy + s(4.0);
+        let dis_y1 = wy1 - s(4.0);
+        let dis_hov = !blocked && ui.hover_action == Some(Action::DisableAllMods);
+        self.rounded_rect(dis_x0, dis_y0, dis_x1, dis_y1, tag_r, if dis_hov { (0x44, 0x2A, 0x24) } else { (0x2D, 0x1D, 0x21) }, 0.98);
+        self.rounded_outline(dis_x0, dis_y0, dis_x1, dis_y1, tag_r, one, AMBER, if dis_hov { 0.95 } else { 0.65 });
+        self.text_center((dis_x0 + dis_x1) * 0.5, (dis_y0 + dis_y1) * 0.5, dis_lbl, btn_font, AMBER);
+        if !blocked {
+            hits.push(HitRect { x0: dis_x0, y0: dis_y0, x1: dis_x1, y1: dis_y1, action: Action::DisableAllMods, row_idx: None });
+        }
+
+        let notice_txt = "Notice: Always virus-scan third-party mods. Fluxer Support requires a clean play.log with ALL mods disabled.";
+        let notice_fit = self.fitted(notice_txt, body_font, (dis_x0 - x0 - s(20.0)).max(s(80.0)));
+        self.text(x0 + s(12.0), (cy + wy1) * 0.5, &notice_fit, body_font, (0xEC, 0xD7, 0xBC));
+        cy = wy1 + s(10.0);
+
+        // 3. Drag & Drop Mod Installer Zone (clickable to pick a local .zip / .asi / .dll!)
+        let drop_h = s(64.0);
+        let dy1 = cy + drop_h;
+        let dhov = !blocked && ui.hover_action == Some(Action::InstallModFile);
+        self.rounded_rect(x0, cy, x1, dy1, card_r, if dhov { ELEV_BG } else { CARD_TOP }, 0.98);
+        self.rounded_outline(x0, cy, x1, dy1, card_r, one, if dhov { PINK } else { (0x5B, 0x35, 0x7A) }, 1.0);
+        let dmid = (cy + dy1) * 0.5;
+
+        let rt_txt = format!(
+            "ViceHook {}  ·  ScriptHookVI {}",
+            if cfg.has_vice_hook { "✓" } else { "—" },
+            if cfg.has_script_hook_vi { "✓" } else { "—" }
+        );
+        let rt_w = self.width(&rt_txt, btn_font) + s(20.0);
+        let rt_x1 = x1 - s(14.0);
+        let rt_x0 = rt_x1 - rt_w;
+        let rt_h = s(24.0);
+        self.rounded_rect(rt_x0, dmid - rt_h * 0.5, rt_x1, dmid + rt_h * 0.5, tag_r, RECESS_BG, 0.98);
+        self.rounded_outline(rt_x0, dmid - rt_h * 0.5, rt_x1, dmid + rt_h * 0.5, tag_r, one, BORDER_SUBTLE, 1.0);
+        self.text_center((rt_x0 + rt_x1) * 0.5, dmid, &rt_txt, btn_font, if cfg.has_vice_hook || cfg.has_script_hook_vi { MINT } else { LILAC });
+
+        let droom = (rt_x0 - x0 - s(28.0)).max(s(120.0));
+        let dt_fit = self.fitted("Drag & Drop Any Mod (.ZIP / .ASI / .DLL) Here — or Click to Browse", bold_font, droom);
+        let ds_fit = self.fitted(
+            "Unpacks safely into mods\\ · Strips proxy DLLs · Auto-checks ViceHook & ScriptHookVI PE imports",
+            body_font,
+            droom,
+        );
+        self.text(x0 + s(16.0), dmid - s(9.0), &dt_fit, bold_font, PEACH_HI);
+        self.text(x0 + s(16.0), dmid + s(10.0), &ds_fit, body_font, LILAC);
+        if !blocked {
+            hits.push(HitRect { x0, y0: cy, x1, y1: dy1, action: Action::InstallModFile, row_idx: None });
+        }
+        cy = dy1 + s(10.0);
+
+        // 4. Bottom Core Runtimes Strip (1-click ViceHook / ScriptHookVI installer)
+        let rt_bar_h = s(42.0);
+        let rt_bar_y0 = (y1 - rt_bar_h).max(cy + s(120.0));
+
+        // 5. Installed Mods Detector & Manager Table (Vortex-style clean rows, zero images)
+        let list_y1 = (rt_bar_y0 - s(10.0)).max(cy + s(90.0));
+        self.rounded_rect(x0, cy, x1, list_y1, card_r, CARD_TOP, 0.98);
+        self.rounded_outline(x0, cy, x1, list_y1, card_r, one, BORDER_SUBTLE, 1.0);
+
+        let lhdr_h = s(32.0);
+        let lhdr_mid = cy + lhdr_h * 0.5;
+        let enabled_cnt = cfg.mods.iter().filter(|m| m.enabled).count();
+        self.text(x0 + s(14.0), lhdr_mid, "INSTALLED MODS", micro_font, LILAC);
+        let count_txt = format!("{enabled_cnt} active  ·  {} total", cfg.mods.len());
+        self.text_right(x1 - s(14.0), lhdr_mid, &count_txt, micro_font, if enabled_cnt > 0 { MINT } else { DIM });
+        self.fill(x0 + one, cy + lhdr_h, x1 - one, cy + lhdr_h + one, BORDER_SUBTLE, 1.0);
+
+        let rows_y0 = cy + lhdr_h + s(6.0);
+        let rows_y1 = list_y1 - s(6.0);
+        let row_h = s(46.0);
+        let avail_h = (rows_y1 - rows_y0).max(row_h);
+        let vis = ((avail_h / row_h).floor() as usize).max(1);
+        let max_scroll = cfg.mods.len().saturating_sub(vis);
+        self.list_visible_rows = vis;
+        self.list_max_scroll = max_scroll;
+        let scroll = ui.list_scroll.min(max_scroll);
+
+        if cfg.mods.is_empty() {
+            let emid = (rows_y0 + rows_y1) * 0.5;
+            self.text_center((x0 + x1) * 0.5, emid - s(8.0), "No mods detected in mods\\ yet", bold_font, BODY_TEXT);
+            self.text_center(
+                (x0 + x1) * 0.5,
+                emid + s(10.0),
+                "Drag a .zip, .asi, or .dll mod anywhere onto Hurricane to install it cleanly.",
+                body_font,
+                DIM,
+            );
+        } else {
+            let mut ry = rows_y0;
+            for (midx, m) in cfg.mods.iter().enumerate().skip(scroll).take(vis) {
+                if ry + row_h > rows_y1 + 2.0 {
+                    break;
+                }
+                let rmid = ry + row_h * 0.5;
+                let rx0 = x0 + s(10.0);
+                let rx1 = x1 - s(10.0);
+                let tg_act = Action::ToggleInstalledMod(midx);
+                let rm_act = Action::UninstallMod(midx);
+                let tg_hov = !blocked && ui.hover_action == Some(tg_act);
+                let rm_hov = !blocked && ui.hover_action == Some(rm_act);
+
+                if tg_hov || rm_hov {
+                    self.rounded_rect(rx0, ry + s(2.0), rx1, ry + row_h - s(2.0), tag_r, ELEV_BG, 0.72);
+                }
+                if midx + 1 < cfg.mods.len() {
+                    self.fill(rx0 + s(4.0), ry + row_h - one, rx1 - s(4.0), ry + row_h, BORDER_SUBTLE, 0.65);
+                }
+
+                // Right controls: Enabled/Disabled toggle + Remove
+                let btn_h = s(25.0);
+                let by0 = rmid - btn_h * 0.5;
+                let by1 = by0 + btn_h;
+                let rm_w = s(68.0);
+                let rm_x1 = rx1 - s(6.0);
+                let rm_x0 = rm_x1 - rm_w;
+                let tg_w = s(86.0);
+                let tg_x1 = rm_x0 - s(6.0);
+                let tg_x0 = tg_x1 - tg_w;
+
+                self.rounded_rect(tg_x0, by0, tg_x1, by1, tag_r, if m.enabled { MINT_BG } else if tg_hov { TAB_ACTIVE } else { RECESS_BG }, 0.98);
+                self.rounded_outline(tg_x0, by0, tg_x1, by1, tag_r, one, if m.enabled { MINT } else { BORDER_HOVER }, 0.85);
+                self.text_center((tg_x0 + tg_x1) * 0.5, rmid, if m.enabled { "Enabled ✓" } else { "Disabled" }, btn_font, if m.enabled { MINT } else { BODY_TEXT });
+
+                self.rounded_rect(rm_x0, by0, rm_x1, by1, tag_r, if rm_hov { WARN_BG } else { RECESS_BG }, 0.98);
+                self.rounded_outline(rm_x0, by0, rm_x1, by1, tag_r, one, if rm_hov { WARN_RED } else { BORDER_SUBTLE }, 0.95);
+                self.text_center((rm_x0 + rm_x1) * 0.5, rmid, "Remove", btn_font, if rm_hov { WARN_RED } else { LILAC });
+
+                if !blocked {
+                    hits.push(HitRect { x0: tg_x0, y0: by0, x1: tg_x1, y1: by1, action: tg_act, row_idx: None });
+                    hits.push(HitRect { x0: rm_x0, y0: by0, x1: rm_x1, y1: by1, action: rm_act, row_idx: None });
+                }
+
+                // Left status dot + mod name + PE dependency check
+                let dot_col = if !m.missing_deps.is_empty() { AMBER } else if m.enabled { MINT } else { DIM };
+                self.circle(rx0 + s(12.0), rmid, s(3.8), dot_col, 0.98);
+
+                let tx = rx0 + s(24.0);
+                let troom = (tg_x0 - tx - s(14.0)).max(s(80.0));
+                let name_fit = self.fitted(&m.name, bold_font, troom);
+                self.text(tx, rmid - s(8.0), &name_fit, bold_font, if m.enabled { WHITE } else { LILAC });
+
+                let dep_line = if !m.missing_deps.is_empty() {
+                    format!("Missing runtime: {} — click Fix Missing Deps above", m.missing_deps.join(", "))
+                } else if !m.required_deps.is_empty() {
+                    let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
+                    format!("{ver}Verified PE import: {} present in mods\\", m.required_deps.join(", "))
+                } else if let Some(ref v) = m.version {
+                    format!("{v} · Standalone .asi in mods\\")
+                } else {
+                    "Standalone .asi detected in mods\\".to_owned()
+                };
+                let dfit = self.fitted(&dep_line, body_font, troom);
+                self.text(tx, rmid + s(9.5), &dfit, body_font, if !m.missing_deps.is_empty() { AMBER } else { DIM });
+
+                ry += row_h;
+            }
+        }
+
+        // Paint Bottom Core Runtimes Strip (1-click ViceHook & ScriptHookVI install/reinstall)
+        if rt_bar_y0 + rt_bar_h <= y1 + 2.0 {
+            let manifest = crate::mods::load_manifest(&cfg.root_dir);
+            self.rounded_rect(x0, rt_bar_y0, x1, rt_bar_y0 + rt_bar_h, card_r, CARD_TOP, 0.98);
+            self.rounded_outline(x0, rt_bar_y0, x1, rt_bar_y0 + rt_bar_h, card_r, one, BORDER_SUBTLE, 1.0);
+            let bmid = rt_bar_y0 + rt_bar_h * 0.5;
+            let mut bx = x1 - s(10.0);
+            for (cidx, cm) in ui.mod_catalog.iter().enumerate().take(2).rev() {
+                let installed = crate::mods::is_catalog_mod_installed(&cfg.root_dir, cm, &manifest);
+                let short_name = if cm.id == "vicehook" { "ViceHook" } else { "ScriptHookVI" };
+                let lbl = if installed { format!("{short_name} ✓") } else { format!("Install {short_name}") };
+                let bw = self.width(&lbl, btn_font) + s(20.0);
+                let bh = s(25.0);
+                let bx0 = bx - bw;
+                let by0 = bmid - bh * 0.5;
+                let act = Action::InstallCatalogMod(cidx);
+                let hov = !blocked && ui.hover_action == Some(act);
+                if installed {
+                    self.rounded_rect(bx0, by0, bx, by0 + bh, tag_r, if hov { ELEV_BG } else { MINT_BG }, 0.98);
+                    self.rounded_outline(bx0, by0, bx, by0 + bh, tag_r, one, (0x21, 0x5E, 0x48), 1.0);
+                    self.text_center((bx0 + bx) * 0.5, bmid, &lbl, btn_font, MINT);
+                } else {
+                    self.rounded_rect(bx0, by0, bx, by0 + bh, tag_r, if hov { ELEV_BG } else { RECESS_BG }, 0.98);
+                    self.rounded_outline(bx0, by0, bx, by0 + bh, tag_r, one, if hov { PINK } else { BORDER_HOVER }, 1.0);
+                    self.text_center((bx0 + bx) * 0.5, bmid, &lbl, btn_font, if hov { WHITE } else { PEACH });
+                }
+                if !blocked {
+                    hits.push(HitRect { x0: bx0, y0: by0, x1: bx, y1: by0 + bh, action: act, row_idx: None });
+                }
+                bx = bx0 - s(6.0);
+            }
+            let rfit = self.fitted("Core Runtimes (1-Click Install / Repair)", body_font, (bx - x0 - s(24.0)).max(s(80.0)));
+            self.text(x0 + s(14.0), bmid, &rfit, body_font, LILAC);
+        }
+    }
+
+    /// Required Mod Browser safety & clean-log support warning modal shown before browsing mods.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_mod_warning_modal(
+        &mut self,
+        area_x0: f32,
+        area_y0: f32,
+        area_x1: f32,
+        area_y1: f32,
+        ui: &UiState,
+        k: f32,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+
+        // Dim only the workspace so the user can still navigate sidebar tabs freely
+        self.fill(area_x0, area_y0, area_x1, area_y1, (0x08, 0x04, 0x0D), 0.86);
+
+        let mw = s(520.0).min(area_x1 - area_x0 - s(36.0));
+        let mh = s(310.0).min(area_y1 - area_y0 - s(28.0));
+        let mx0 = ((area_x0 + area_x1 - mw) * 0.5).max(area_x0 + s(12.0));
+        let my0 = ((area_y0 + area_y1 - mh) * 0.5).max(area_y0 + s(12.0));
+        let mx1 = mx0 + mw;
+        let my1 = my0 + mh;
+
+        self.rounded_rect(mx0, my0, mx1, my1, card_r, MODAL_BG, 0.99);
+        self.rounded_outline(mx0, my0, mx1, my1, card_r, one, (0x7D, 0x55, 0x3B), 1.0);
+        self.fill_top_accent_clipped(mx0, my0, mx1, my1, card_r, s(2.5).max(2.0), AMBER, AMBER, 1.0);
+
+        let pad = s(20.0);
+        let badge_sz = s(30.0);
+        self.rounded_rect(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, AMBER_BG, 0.98);
+        self.rounded_outline(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, one, AMBER, 0.8);
+        self.text_center(mx0 + pad + badge_sz * 0.5, my0 + s(18.0) + badge_sz * 0.5, "!", (HEAD_FACE, px(18.0), 700), AMBER);
+
+        let tx = mx0 + pad + badge_sz + s(12.0);
+        self.text(tx, my0 + s(25.0), "BEFORE YOU CONTINUE", (HEAD_FACE, px(11.5), 700), AMBER);
+        self.text(tx, my0 + s(41.0), "Mod Safety & Support Policy", (HEAD_FACE, px(18.0), 700), WHITE);
+        self.fill(mx0 + pad, my0 + s(58.0), mx1 - pad, my0 + s(58.0) + one, BORDER_SUBTLE, 1.0);
+
+        let box_w = mw - pad * 2.0;
+        let body_font = (BODY_FACE, px(11.8), 400);
+        let sub_h_font = (HEAD_FACE, px(13.0), 700);
+
+        // Box 1: Clean play.log without mods for support
+        let b1_y0 = my0 + s(70.0);
+        let b1_y1 = b1_y0 + s(80.0);
+        self.rounded_rect(mx0 + pad, b1_y0, mx1 - pad, b1_y1, card_r, (0x1E, 0x14, 0x24), 0.98);
+        self.rounded_outline(mx0 + pad, b1_y0, mx1 - pad, b1_y1, card_r, one, (0x49, 0x32, 0x44), 1.0);
+        self.fill_grad_y_clipped(mx0 + pad, b1_y0, mx0 + pad + s(3.0).max(2.0), b1_y1, (mx0 + pad, b1_y0, mx1 - pad, b1_y1, card_r), AMBER, AMBER, 1.0);
+        self.text(mx0 + pad + s(12.0), b1_y0 + s(16.0), "1. SUPPORT REQUIRES A CLEAN .LOG WITHOUT MODS", sub_h_font, AMBER);
+        let l1 = self.wrap(
+            "If you experience crashes or bugs and ask for help in Fluxer Support, disable all mods first and send a fresh play.log from an unmodded launch.",
+            body_font,
+            box_w - s(24.0),
+        );
+        for (i, line) in l1.iter().take(3).enumerate() {
+            self.text(mx0 + pad + s(12.0), b1_y0 + s(35.0) + i as f32 * s(16.0), line, body_font, BODY_TEXT);
+        }
+
+        // Box 2: Caution & Virus Scan
+        let b2_y0 = b1_y1 + s(10.0);
+        let b2_y1 = b2_y0 + s(80.0);
+        self.rounded_rect(mx0 + pad, b2_y0, mx1 - pad, b2_y1, card_r, (0x1E, 0x12, 0x24), 0.98);
+        self.rounded_outline(mx0 + pad, b2_y0, mx1 - pad, b2_y1, card_r, one, (0x57, 0x2B, 0x49), 1.0);
+        self.fill_grad_y_clipped(mx0 + pad, b2_y0, mx0 + pad + s(3.0).max(2.0), b2_y1, (mx0 + pad, b2_y0, mx1 - pad, b2_y1, card_r), PINK, PINK, 1.0);
+        self.text(mx0 + pad + s(12.0), b2_y0 + s(16.0), "2. INSTALL WITH CAUTION & VIRUS-SCAN EVERY MOD", sub_h_font, PEACH);
+        let l2 = self.wrap(
+            "Community mods are built by third-party authors outside Hurricane. Always install at your own risk and run a virus scan (Windows Defender / VirusTotal) before installing.",
+            body_font,
+            box_w - s(24.0),
+        );
+        for (i, line) in l2.iter().take(3).enumerate() {
+            self.text(mx0 + pad + s(12.0), b2_y0 + s(35.0) + i as f32 * s(16.0), line, body_font, BODY_TEXT);
+        }
+
+        // Footer buttons: Back to Play + I Understand — Open Mod Browser
+        let btn_h = s(32.0);
+        let by1 = my1 - s(16.0);
+        let by0 = by1 - btn_h;
+        let btn_font = (BODY_FACE, px(12.0), 700);
+        let ok_lbl = "I Understand — Open Mods";
+        let ok_w = self.width(ok_lbl, btn_font) + s(26.0);
+        let ok_x1 = mx1 - pad;
+        let ok_x0 = ok_x1 - ok_w;
+        let bk_lbl = "Back to Play";
+        let bk_w = self.width(bk_lbl, btn_font) + s(24.0);
+        let bk_x1 = ok_x0 - s(8.0);
+        let bk_x0 = bk_x1 - bk_w;
+
+        let ok_hov = ui.hover_action == Some(Action::AcceptModWarning);
+        let bk_hov = ui.hover_action == Some(Action::DeclineModWarning);
+        self.rounded_rect(bk_x0, by0, bk_x1, by1, card_r, if bk_hov { ELEV_BG } else { CARD_TOP }, 0.98);
+        self.rounded_outline(bk_x0, by0, bk_x1, by1, card_r, one, if bk_hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+        self.text_center((bk_x0 + bk_x1) * 0.5, (by0 + by1) * 0.5, bk_lbl, btn_font, BODY_TEXT);
+
+        self.rounded_rect(ok_x0, by0, ok_x1, by1, card_r, if ok_hov { PINK_HOVER } else { PINK }, 0.99);
+        self.rounded_outline(ok_x0, by0, ok_x1, by1, card_r, one, PEACH_HI, 0.85);
+        self.text_center((ok_x0 + ok_x1) * 0.5, (by0 + by1) * 0.5, ok_lbl, btn_font, WHITE);
+
+        hits.push(HitRect { x0: bk_x0, y0: by0, x1: bk_x1, y1: by1, action: Action::DeclineModWarning, row_idx: None });
+        hits.push(HitRect { x0: ok_x0, y0: by0, x1: ok_x1, y1: by1, action: Action::AcceptModWarning, row_idx: None });
+    }
+
     fn paint_picker_modal(&mut self, picker: PickerState, meta: &PickerMeta, ui: &UiState, k: f32, hits: &mut Vec<HitRect>) {
         let fw = self.w as f32;
         let fh = self.h as f32;
@@ -4340,15 +6412,15 @@ impl Canvas {
         let mx1 = mx0 + mw;
         let my1 = my0 + mh;
 
-        // Soft rounded drop shadow + Obsidian Studio modal shell
-        let mr = s(10.0);
+        // Precision 4px drop shadow + unified deep-plum modal shell
+        let mr = s(4.5);
         let mclip = (mx0, my0, mx1, my1, mr);
-        self.rounded_rect(mx0 + s(7.0), my0 + s(9.0), mx1 + s(7.0), my1 + s(9.0), s(11.0), (0x05, 0x01, 0x0A), 0.65);
+        self.rounded_rect(mx0 + s(7.0), my0 + s(9.0), mx1 + s(7.0), my1 + s(9.0), s(5.0), (0x05, 0x01, 0x0A), 0.65);
         self.rounded_rect_grad_y(mx0, my0, mx1, my1, mr, MODAL_BG, CARD_BOT, 0.98);
 
-        // Modal Header (clipped cleanly inside top rounded corners)
+        // Modal Header (clipped cleanly inside top corners)
         self.fill_grad_y_clipped(mx0, my0, mx1, my0 + mhdr_h, mclip, BAR_TOP, BAR_BOT, 0.98);
-        self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, WHITE, 0.12);
+        self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, BORDER_SUBTLE, 1.0);
 
         let close_w = s(66.0);
         let close_h = s(24.0);
@@ -4357,8 +6429,8 @@ impl Canvas {
         let close_y0 = my0 + s(16.0);
         let close_y1 = close_y0 + close_h;
         let close_hov = ui.hover_action == Some(Action::ClosePicker);
-        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(5.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
-        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(5.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
+        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(3.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
+        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(3.5), one, if close_hov { PINK } else { BORDER_HOVER }, 1.0);
         self.text_center((close_x0 + close_x1) * 0.5, (close_y0 + close_y1) * 0.5, "ESC · ×", (HEAD_FACE, px(12.0), 700), if close_hov { PINK } else { WHITE });
         hits.push(HitRect {
             x0: close_x0,
@@ -4397,7 +6469,7 @@ impl Canvas {
         let bdg_font = (HEAD_FACE, px(11.5), 700);
 
         let end_idx = (picker.scroll + vis_count).min(total);
-        let row_r = s(5.5);
+        let row_r = s(3.5);
         for (slot, idx) in (picker.scroll..end_idx).enumerate() {
             let opt = &meta.options[idx];
             let iy0 = vp_y0 + slot as f32 * eff_item_h;
@@ -4544,8 +6616,8 @@ impl Canvas {
             let cy0 = fmid - ch * 0.5;
             let chov = ui.hover_action == Some(Action::PickerConfirm);
             let (cl, cr) = if chov { (PINK_HOVER, PEACH_HI) } else { (PINK, PEACH) };
-            self.rounded_rect_grad_h(cx0, cy0, right_btn_x, cy0 + ch, s(6.0), cl, cr, 1.0);
-            self.rounded_outline(cx0, cy0, right_btn_x, cy0 + ch, s(6.0), one, WHITE, if chov { 0.80 } else { 0.45 });
+            self.rounded_rect_grad_h(cx0, cy0, right_btn_x, cy0 + ch, s(3.5), cl, cr, 1.0);
+            self.rounded_outline(cx0, cy0, right_btn_x, cy0 + ch, s(3.5), one, PEACH_HI, if chov { 0.85 } else { 0.55 });
             self.text_center((cx0 + right_btn_x) * 0.5, fmid, confirm_lbl, (HEAD_FACE, px(13.5), 700), SELECT_INK);
             hits.push(HitRect {
                 x0: cx0,
@@ -4608,15 +6680,15 @@ impl Canvas {
         let mhdr_h = s(64.0);
         let mfoot_h = s(56.0);
 
-        // Soft rounded shadow + Obsidian-Plum modal body
-        let mr = s(10.0);
+        // Precision 4px shadow + unified deep-plum modal body
+        let mr = s(4.5);
         let mclip = (mx0, my0, mx1, my1, mr);
-        self.rounded_rect(mx0 + s(8.0), my0 + s(10.0), mx1 + s(8.0), my1 + s(10.0), s(11.0), (0x05, 0x01, 0x0A), 0.68);
+        self.rounded_rect(mx0 + s(8.0), my0 + s(10.0), mx1 + s(8.0), my1 + s(10.0), s(5.0), (0x05, 0x01, 0x0A), 0.68);
         self.rounded_rect_grad_y(mx0, my0, mx1, my1, mr, MODAL_BG, CARD_BOT, 0.99);
 
-        // Header (clipped cleanly inside top rounded corners)
+        // Header (clipped cleanly inside top corners)
         self.fill_grad_y_clipped(mx0, my0, mx1, my0 + mhdr_h, mclip, BAR_TOP, BAR_BOT, 0.98);
-        self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, WHITE, 0.14);
+        self.fill(mx0 + one, my0 + mhdr_h - one, mx1 - one, my0 + mhdr_h, BORDER_SUBTLE, 1.0);
 
         let close_w = s(66.0);
         let close_h = s(24.0);
@@ -4625,8 +6697,8 @@ impl Canvas {
         let close_y0 = my0 + s(16.0);
         let close_y1 = close_y0 + close_h;
         let close_hov = ui.hover_action == Some(Action::CloseUpdatePopup);
-        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(5.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
-        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(5.5), one, if close_hov { PINK } else { WHITE }, if close_hov { 0.85 } else { 0.30 });
+        self.rounded_rect(close_x0, close_y0, close_x1, close_y1, s(3.5), if close_hov { TAB_ACTIVE } else { PILL_BG }, 0.98);
+        self.rounded_outline(close_x0, close_y0, close_x1, close_y1, s(3.5), one, if close_hov { PINK } else { BORDER_HOVER }, 1.0);
         self.text_center((close_x0 + close_x1) * 0.5, (close_y0 + close_y1) * 0.5, "ESC · ×", (HEAD_FACE, px(12.0), 700), if close_hov { PINK } else { WHITE });
         hits.push(HitRect {
             x0: close_x0,
@@ -4676,8 +6748,8 @@ impl Canvas {
         let box_y0 = my0 + mhdr_h + pad_y;
         let box_x1 = mx1 - pad_x;
         let box_y1 = my1 - mfoot_h - pad_y;
-        self.rounded_rect(box_x0, box_y0, box_x1, box_y1, s(8.0), RECESS_BG, 0.95);
-        self.rounded_outline(box_x0, box_y0, box_x1, box_y1, s(8.0), one, WHITE, 0.12);
+        self.rounded_rect(box_x0, box_y0, box_x1, box_y1, s(4.0), RECESS_BG, 0.95);
+        self.rounded_outline(box_x0, box_y0, box_x1, box_y1, s(4.0), one, BORDER_SUBTLE, 1.0);
 
         // Pre-wrap patch notes into renderable visual lines
         let head_f = (HEAD_FACE, px(15.0), 700);
@@ -4831,8 +6903,8 @@ impl Canvas {
         let upd_x0 = rx - upd_w;
         let upd_hov = ui.hover_action == Some(Action::InstallUpdate);
         let (ml, mr_col) = if upd_hov { (MINT_HI, WHITE) } else { (MINT, MINT_HI) };
-        self.rounded_rect_grad_h(upd_x0, btn_y0, rx, btn_y1, s(6.0), ml, mr_col, 1.0);
-        self.rounded_outline(upd_x0, btn_y0, rx, btn_y1, s(6.0), one, WHITE, if upd_hov { 0.72 } else { 0.42 });
+        self.rounded_rect_grad_h(upd_x0, btn_y0, rx, btn_y1, s(3.5), ml, mr_col, 1.0);
+        self.rounded_outline(upd_x0, btn_y0, rx, btn_y1, s(3.5), one, WHITE, if upd_hov { 0.72 } else { 0.42 });
         self.text_center((upd_x0 + rx) * 0.5, fmid, "UPDATE NOW", btn_font, SELECT_INK);
         hits.push(HitRect {
             x0: upd_x0,
@@ -4848,8 +6920,8 @@ impl Canvas {
         let gh_w = s(92.0);
         let gh_x0 = rx - gh_w;
         let gh_hov = ui.hover_action == Some(Action::OpenReleasePage);
-        self.rounded_rect(gh_x0, btn_y0, rx, btn_y1, s(6.0), if gh_hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
-        self.rounded_outline(gh_x0, btn_y0, rx, btn_y1, s(6.0), one, if gh_hov { PINK } else { WHITE }, if gh_hov { 0.80 } else { 0.28 });
+        self.rounded_rect(gh_x0, btn_y0, rx, btn_y1, s(3.5), if gh_hov { TAB_ACTIVE } else { PILL_BG }, 0.96);
+        self.rounded_outline(gh_x0, btn_y0, rx, btn_y1, s(3.5), one, if gh_hov { PINK } else { BORDER_HOVER }, 1.0);
         self.text_center((gh_x0 + rx) * 0.5, fmid, "GITHUB", btn_font, if gh_hov { WHITE } else { BODY_TEXT });
         hits.push(HitRect {
             x0: gh_x0,
@@ -4865,8 +6937,8 @@ impl Canvas {
         let lat_w = s(84.0);
         let lat_x0 = rx - lat_w;
         let lat_hov = ui.hover_action == Some(Action::CloseUpdatePopup);
-        self.rounded_rect(lat_x0, btn_y0, rx, btn_y1, s(6.0), if lat_hov { TAB_ACTIVE } else { PILL_BG }, 0.94);
-        self.rounded_outline(lat_x0, btn_y0, rx, btn_y1, s(6.0), one, if lat_hov { PINK } else { WHITE }, if lat_hov { 0.75 } else { 0.24 });
+        self.rounded_rect(lat_x0, btn_y0, rx, btn_y1, s(3.5), if lat_hov { TAB_ACTIVE } else { PILL_BG }, 0.94);
+        self.rounded_outline(lat_x0, btn_y0, rx, btn_y1, s(3.5), one, if lat_hov { PINK } else { BORDER_SUBTLE }, 1.0);
         self.text_center((lat_x0 + rx) * 0.5, fmid, "LATER", btn_font, if lat_hov { WHITE } else { LILAC });
         hits.push(HitRect {
             x0: lat_x0,
@@ -4962,12 +7034,13 @@ fn blend_px(dst: &mut [u8], (r, g, b): Rgb, a: f32) {
     dst[3] = 255;
 }
 
+#[allow(dead_code)]
 fn quad_bezier((x0, y0): (f32, f32), (cx, cy): (f32, f32), (x1, y1): (f32, f32), t: f32) -> (f32, f32) {
     let u = 1.0 - t;
     (u * u * x0 + 2.0 * u * t * cx + t * t * x1, u * u * y0 + 2.0 * u * t * cy + t * t * y1)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn stamp_segment(mask: &mut [u8], mw: usize, mh: usize, ox: f32, oy: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32), r0: f32, r1: f32) {
     let (ax, ay, bx, by) = (ax - ox, ay - oy, bx - ox, by - oy);
     let (dx, dy) = (bx - ax, by - ay);
@@ -4993,7 +7066,7 @@ fn stamp_segment(mask: &mut [u8], mw: usize, mh: usize, ox: f32, oy: f32, (ax, a
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn stamp_palm(
     mask: &mut [u8],
     mw: usize,
@@ -5102,6 +7175,9 @@ mod tests {
                 name: "ExampleMod.asi".into(),
                 path: PathBuf::from("mods/ExampleMod.asi"),
                 enabled: true,
+                required_deps: vec!["vicehook".into()],
+                missing_deps: Vec::new(),
+                version: Some("v1.0".into()),
             });
             cfg.has_vice_hook = true;
         }
@@ -5128,12 +7204,12 @@ mod tests {
             notes: "§What's New in Hurricane-v77\n• Heavy-Action Smoke & Fire Plume Pop-in Fix (CS_Visibility Wave32 LanePairs).\n  · Eliminates giant black smoke pop-ins during 3+ vehicle explosions on NVIDIA.\n• Native Full-Resolution Crispness when Upscaler = Off (#5288 + Auto 1/1).\n• AMD First-Mission Driver-Crash & GPU-Hang Stability Suite (10 fixes).".into(),
         });
         ui.selected = 1;
-        ui.status_text = format!("Ready — {BUILD_TAG} (-Kham-) · NVIDIA DLSS + Cool Thermal Defaults active");
+        ui.status_text = format!("Ready — {BUILD_TAG} · NVIDIA DLSS + Cool Thermal Defaults active");
         ui.status_is_error = false;
 
-        // Verify simplified default UI: 5 tabs by default (6 with Advanced), clean low row counts
-        // on Play (6, including 5-tier Graphics Quality & PC Controls) & Graphics (8), and strict vendor isolation on AMD.
-        assert_eq!(Tab::visible_tabs(false).len(), 5);
+        // Verify unified HURRICANE | VICE sidebar navigation: all 6 sidebar tabs visible,
+        // clean low row counts on Play & Graphics, and strict vendor isolation on AMD.
+        assert_eq!(Tab::visible_tabs(false).len(), 6);
         assert_eq!(Tab::visible_tabs(true).len(), 6);
         assert_eq!(rows_for_tab(Tab::Play, &cfg, &hw).len(), 6);
         assert_eq!(rows_for_tab(Tab::Graphics, &cfg, &hw).len(), 8);
@@ -5214,15 +7290,23 @@ mod tests {
             ui.selected = 1;
             ui.picker = None;
             cfg.advanced_info = false;
+            cfg.graphics_mode = crate::config::GraphicsMode::SeriesX;
             canvas.paint(&cfg, &hw, &ui);
             canvas.write_ppm(&dir.join("launcher_play_v71.ppm"));
+
+            cfg.graphics_mode = crate::config::GraphicsMode::Custom;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_play_custom_v94.ppm"));
+            cfg.graphics_mode = crate::config::GraphicsMode::SeriesX;
 
             ui.tab = Tab::Graphics;
             ui.selected = 2; // Frame-Rate Cap with thermal impact bar
             ui.picker = None;
             cfg.advanced_info = false;
+            cfg.graphics_mode = crate::config::GraphicsMode::Custom;
             canvas.paint(&cfg, &hw, &ui);
-            canvas.write_ppm(&dir.join("launcher_graphics_v71.ppm"));
+            canvas.write_ppm(&dir.join("launcher_graphics_custom_v94.ppm"));
+            cfg.graphics_mode = crate::config::GraphicsMode::SeriesX;
 
             ui.tab = Tab::Graphics;
             ui.selected = 4; // Upscaler Quality (Native AA warning)
@@ -5244,11 +7328,67 @@ mod tests {
             canvas.paint(&cfg, &hw, &ui);
             canvas.write_ppm(&dir.join("launcher_builds_v71.ppm"));
 
+            ui.tab = Tab::Mods;
+            ui.selected = 0;
+            ui.list_scroll = 0;
+            ui.mod_warning_accepted = false;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_mods_warn_v94.ppm"));
+
+            ui.mod_warning_accepted = true;
+            ui.mod_filter = crate::mods::ModBrowseFilter::OneClick;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_mods_grid_v94.ppm"));
+
+            if std::env::var_os("LARP_UI_PREVIEW_LIVE_MODS").is_some() {
+                if let Ok(live) = crate::mods::fetch_remote_mods("", crate::mods::ModBrowseFilter::All, 1, 6, &ui.mod_catalog) {
+                    for m in live.iter().take(6) {
+                        if !m.thumb_url.is_empty()
+                            && let Some(img) = crate::thumbs::fetch_and_decode_thumb(&cfg.root_dir, &m.thumb_url, 320, 180)
+                        {
+                            ui.mod_thumbs.insert(m.thumb_url.clone(), img);
+                        }
+                    }
+                    ui.mod_remote = live;
+                    ui.mod_filter = crate::mods::ModBrowseFilter::All;
+                    canvas.paint(&cfg, &hw, &ui);
+                    canvas.write_ppm(&dir.join("launcher_mods_live_v94.ppm"));
+                }
+            }
+
             ui.tab = Tab::Credits;
-            ui.selected = 2; // Core GPU, Shaders & Stability (largest 28-name list)
+            ui.selected = 0;
             ui.picker = None;
             canvas.paint(&cfg, &hw, &ui);
             canvas.write_ppm(&dir.join("launcher_credits_v71.ppm"));
+
+            ui.tab = Tab::Mods;
+            ui.selected = 0;
+            ui.list_scroll = 0;
+            ui.mod_warning_accepted = false;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_mods_warn_v94.ppm"));
+
+            ui.mod_warning_accepted = true;
+            ui.mod_filter = crate::mods::ModBrowseFilter::OneClick;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_mods_grid_v94.ppm"));
+
+            if std::env::var_os("LARP_UI_PREVIEW_LIVE_MODS").is_some() {
+                if let Ok(live) = crate::mods::fetch_remote_mods("", crate::mods::ModBrowseFilter::All, 1, 6, &ui.mod_catalog) {
+                    for m in live.iter().take(6) {
+                        if !m.thumb_url.is_empty()
+                            && let Some(img) = crate::thumbs::fetch_and_decode_thumb(&cfg.root_dir, &m.thumb_url, 320, 180)
+                        {
+                            ui.mod_thumbs.insert(m.thumb_url.clone(), img);
+                        }
+                    }
+                    ui.mod_remote = live;
+                    ui.mod_filter = crate::mods::ModBrowseFilter::All;
+                    canvas.paint(&cfg, &hw, &ui);
+                    canvas.write_ppm(&dir.join("launcher_mods_live_v94.ppm"));
+                }
+            }
 
             ui.tab = Tab::Credits;
             ui.selected = 1; // Upstream Foundations
@@ -5281,6 +7421,24 @@ mod tests {
             canvas.paint(&cfg, &hw, &ui);
             canvas.write_ppm(&dir.join("launcher_update_modal_v71.ppm"));
             ui.update_popup_open = false;
+
+            // Clean Idle-state previews (no pending-update badge) for Credits check & README showcase.
+            let saved_update = std::mem::replace(&mut ui.update_state, crate::updater::UpdateState::Idle);
+            ui.picker = None;
+            ui.selected = 0;
+            cfg.advanced_info = false;
+            cfg.graphics_mode = crate::config::GraphicsMode::Custom;
+            ui.tab = Tab::Play;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_readme_play_v94.ppm"));
+            ui.tab = Tab::Graphics;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_readme_graphics_v94.ppm"));
+            ui.tab = Tab::Credits;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_credits_v94.ppm"));
+            cfg.graphics_mode = crate::config::GraphicsMode::SeriesX;
+            ui.update_state = saved_update;
         }
 
         // Verify resizing across DPI scales and aspect ratios stays in bounds.
@@ -5435,5 +7593,83 @@ mod tests {
         assert_eq!(short_version_tag("Hurricane-v91-test1"), "v91-test1");
         assert_eq!(short_version_tag("HURRICANE-V91"), "v91");
         assert_eq!(short_version_tag("dev"), "dev");
+    }
+
+    #[test]
+    fn support_button_mods_manager_and_truekeys_restore_are_wired() {
+        let hw = HardwareInfo {
+            gpu_name: "AMD Radeon RX 9060 XT".into(),
+            vendor: GpuVendor::Amd,
+            device_id: 0,
+            vram_mb: 16_384,
+            shared_vram_mb: 0,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 64,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        let root = std::env::temp_dir().join(format!("hurricane_mods_ui_test_{}", std::process::id()));
+        let mut cfg = LauncherConfig::load(root, &hw);
+        cfg.mods.push(ModEntry {
+            name: "Kerosene.asi".into(),
+            path: PathBuf::from("mods/Kerosene.asi"),
+            enabled: true,
+            required_deps: vec!["vicehook".into()],
+            missing_deps: vec!["vicehook".into()],
+            version: Some("v0.13.1-alpha".into()),
+        });
+        let mut ui = UiState::new(&cfg, &hw);
+        ui.tab = Tab::Mods;
+        let mut canvas = Canvas::new(BASE_W, BASE_H).expect("canvas");
+
+        // Opening Mod Browser before acknowledgement must present the required safety & clean-log modal.
+        let warn_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(warn_hits.iter().any(|h| h.action == Action::OpenSupport), "sidebar Fluxer Support button missing");
+        assert!(warn_hits.iter().any(|h| h.action == Action::AcceptModWarning), "Mod Safety Accept button missing");
+        assert!(warn_hits.iter().any(|h| h.action == Action::DeclineModWarning), "Mod Safety Back button missing");
+
+        // Once accepted, Mod Browser exposes local install, Fix Deps, Disable All Mods, and 1-click catalog cards.
+        ui.mod_warning_accepted = true;
+        let hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(hits.iter().any(|h| h.action == Action::OpenSupport), "sidebar Fluxer Support button missing");
+        assert!(hits.iter().any(|h| h.action == Action::InstallModFile), "INSTALL .ZIP/.ASI button missing");
+        assert!(hits.iter().any(|h| h.action == Action::FixMissingModDeps), "FIX DEPS button missing");
+        assert!(hits.iter().any(|h| h.action == Action::DisableAllMods), "DISABLE ALL MODS button missing");
+        assert!(hits.iter().any(|h| h.action == Action::InstallCatalogMod(0)), "1-click catalog INSTALL button missing");
+
+        ui.mod_filter = crate::mods::ModBrowseFilter::Installed;
+        let inst_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(inst_hits.iter().any(|h| h.action == Action::ToggleInstalledMod(0)), "installed mod toggle missing");
+        assert!(inst_hits.iter().any(|h| h.action == Action::UninstallMod(0)), "installed mod REMOVE missing");
+
+        // Series S / Series X / Custom -> Potato..Ultra graphics selector
+        ui.tab = Tab::Graphics;
+        cfg.graphics_mode = GraphicsMode::SeriesX;
+        let gfx_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(gfx_hits.iter().any(|h| h.action == Action::SetGraphicsMode(GraphicsMode::SeriesS)));
+        assert!(gfx_hits.iter().any(|h| h.action == Action::SetGraphicsMode(GraphicsMode::SeriesX)));
+        assert!(gfx_hits.iter().any(|h| h.action == Action::SetGraphicsMode(GraphicsMode::Custom)));
+        assert!(!gfx_hits.iter().any(|h| matches!(h.action, Action::SetCustomTier(_))));
+
+        cfg.graphics_mode = GraphicsMode::Custom;
+        let custom_hits = canvas.paint(&cfg, &hw, &ui);
+        for preset in GraphicsPreset::SELECTABLE {
+            assert!(
+                custom_hits.iter().any(|h| h.action == Action::SetCustomTier(preset)),
+                "missing custom tier button for {preset:?}"
+            );
+        }
+
+        ui.tab = Tab::Setup;
+        ui.setup_report = crate::setup::PcSetupReport::mock_clean();
+        ui.setup_report.truekeys_bundled_ok = false;
+        ui.setup_report.truekeys_external_ok = false;
+        let setup_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(setup_hits.iter().any(|h| h.action == Action::RestoreTrueKeys), "TrueKeys RESTORE button missing");
+
+        ui.tab = Tab::Credits;
+        let cred_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(cred_hits.iter().filter(|h| h.action == Action::OpenSupport).count() >= 2, "sidebar + credits Fluxer links");
     }
 }

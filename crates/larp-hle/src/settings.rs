@@ -460,11 +460,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
-/// Value written into the Xbox title's `video.frameRateLimit` (`0x660`) field:
-/// `uncapped` (`0`) and caps above `60` keep the title's internal clock step
-/// clean at `60` while `larp_gpu::frame` enforces the PC uncapped / high-Hz rate.
+/// Value written into the Xbox title's `video.frameRateLimit` (`0x660`) field.
+/// `frame_settings_apply_display_q` clamps `0x660` at `1000` (`0x3e8`) and computes
+/// `fwTimer`'s minimum delta-time floor `g_min_dt = 1.0 / video.frameRateLimit`.
+/// Leaving `0x660` at `60` while gameplay runs >60 native FPS causes `fwTimer` to clamp
+/// every frame's `dt` up to `16.67 ms` (speeding up animations/world indoors). Writing
+/// `1000` for Unlimited (`<= 0`) and `v.clamp(20.0, 1000.0)` for explicit caps keeps
+/// simulation speed 1.0x up to 1000 native FPS.
 fn title_frame_rate_value(v: f64) -> f64 {
-    if v <= 0.0 || v >= 60.0 { 60.0 } else { v }
+    if v <= 0.0 { 1000.0 } else { v.clamp(20.0, 1000.0) }
 }
 
 /// The frame cap the title runs at, for the performance advisor's
@@ -1210,11 +1214,18 @@ pub unsafe fn applying(block: *mut u8) {
                 }
                 if o.def.key == "frame_rate" {
                     // Xbox defaults 0x660 to 30, locking the title's internal game clock.
-                    // Write 60.0 for Default (Unlimited) so gameplay stays unlocked while
-                    // larp_gpu::frame caps menus to 30 FPS and leaves gameplay uncapped.
+                    // Write 1000.0 for Default (Unlimited) so fwTimer's min_dt floor is 1 ms
+                    // (1.0x speed above 60 native FPS) while larp_gpu::frame caps menus to 30 FPS.
                     let block_v = title_frame_rate_value(0.0);
                     // SAFETY: as above, and writable (the caller).
                     unsafe { put(block, o.def.target, block_v) };
+                    static HIGH_FPS_CLOCK_HB: AtomicBool = AtomicBool::new(false);
+                    if !HIGH_FPS_CLOCK_HB.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            title_frame_rate_limit = block_v as u32,
+                            "frame_rate (v94): set title video.frameRateLimit (0x660) so fwTimer min_dt scales past 60 native FPS"
+                        );
+                    }
                     if first {
                         ours.push(format!(
                             "frame_rate unlimited (the title's {})",
@@ -1230,6 +1241,15 @@ pub unsafe fn applying(block: *mut u8) {
                 let block_v = if o.def.key == "frame_rate" { title_frame_rate_value(v) } else { v };
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, block_v) };
+                if o.def.key == "frame_rate" && block_v > 60.0 {
+                    static HIGH_FPS_EXPLICIT_HB: AtomicBool = AtomicBool::new(false);
+                    if !HIGH_FPS_EXPLICIT_HB.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            title_frame_rate_limit = block_v as u32,
+                            "frame_rate (v94): set title video.frameRateLimit (0x660) so fwTimer min_dt scales past 60 native FPS"
+                        );
+                    }
+                }
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1381,8 +1401,16 @@ static ON_OUTPUT: std::sync::OnceLock<Box<OutputCallback>> = std::sync::OnceLock
 
 /// Whether Series S should keep the UI in the scene on a confirmed ultrawide
 /// output instead of stretching a separate 3840x2160 plane (PR #3500).
-fn use_scene_ui(wide: Option<(u32, u32)>, console: crate::console::Console) -> bool {
+/// Skipped whenever an explicit matched-aspect UI plane (`LARP_UW_MAP=plane`)
+/// was already granted, so frame generation (FSR/XeSS/DLSS) keeps receiving a
+/// HUD-less scene buffer and does not warp or ghost the minimap or subtitles.
+fn use_scene_ui(
+    wide: Option<(u32, u32)>,
+    asked_plane: Option<(u32, u32)>,
+    console: crate::console::Console,
+) -> bool {
     console == crate::console::Console::SeriesS
+        && asked_plane.is_none()
         && wide.is_some_and(|(w, h)| h > 0 && u64::from(w) * 9 > u64::from(h) * 16)
 }
 
@@ -1479,7 +1507,11 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x640, Kind::U32)
             );
             if let Some(layout) = ON_OUTPUT.get().map(|f| f(run.0, run.1)) {
-                guard.scene_ui = use_scene_ui(layout.confirmed_wide, crate::console::current());
+                guard.scene_ui = use_scene_ui(
+                    layout.confirmed_wide,
+                    layout.ui_plane,
+                    crate::console::current(),
+                );
                 if let Some((w, h)) = layout.confirmed_wide.filter(|_| guard.scene_ui) {
                     println!("ui layout      Series S map and UI in the {w}x{h} scene");
                 } else {
@@ -1972,7 +2004,11 @@ mod tests {
         assert_eq!(rate.written(), None);
         assert_eq!(rate.title, Some(40.0));
         assert_eq!(rate.display_text(None), "Unlimited");
-        assert_eq!(title_frame_rate_value(0.0), 60.0);
+        assert_eq!(title_frame_rate_value(0.0), 1000.0);
+        assert_eq!(title_frame_rate_value(60.0), 60.0);
+        assert_eq!(title_frame_rate_value(120.0), 120.0);
+        assert_eq!(title_frame_rate_value(240.0), 240.0);
+        assert_eq!(title_frame_rate_value(1500.0), 1000.0);
     }
 
     #[test]
@@ -2294,12 +2330,13 @@ mod tests {
             ui_plane_for((3440, 1440), Some((5160, 2160)), true),
             Some((false, (0, 0)))
         );
-        assert!(use_scene_ui(Some((5120, 2160)), SeriesS));
-        assert!(use_scene_ui(Some((3440, 1440)), SeriesS));
-        assert!(!use_scene_ui(Some((5120, 2160)), SeriesX));
-        assert!(!use_scene_ui(None, SeriesS));
-        assert!(!use_scene_ui(Some((1920, 1080)), SeriesS));
-        assert!(!use_scene_ui(Some((2560, 1600)), SeriesS));
+        assert!(use_scene_ui(Some((5120, 2160)), None, SeriesS));
+        assert!(use_scene_ui(Some((3440, 1440)), None, SeriesS));
+        assert!(!use_scene_ui(Some((3440, 1440)), Some((5160, 2160)), SeriesS));
+        assert!(!use_scene_ui(Some((5120, 2160)), None, SeriesX));
+        assert!(!use_scene_ui(None, None, SeriesS));
+        assert!(!use_scene_ui(Some((1920, 1080)), None, SeriesS));
+        assert!(!use_scene_ui(Some((2560, 1600)), None, SeriesS));
     }
 
     #[test]

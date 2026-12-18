@@ -91,10 +91,12 @@ pub fn set_size(mode: Size) {
     super::painted::sized(mode);
 }
 
-/// Mask bits tracking `GetAsyncKeyState` vs `WM_KEYDOWN` F9 presses so neither double-toggles.
+/// Mask bits tracking `GetAsyncKeyState`, `WM_KEYDOWN`, and GameInput F9 presses
+/// so simultaneous detection paths never double-toggle.
 static HELD_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const HELD_POLL: u8 = 1 << 0;
 const HELD_WM: u8 = 1 << 1;
+const HELD_INPUT: u8 = 1 << 2;
 
 fn update_held_bits(bits: &std::sync::atomic::AtomicU8, mask: u8, held: bool) -> bool {
     let prev = if held {
@@ -108,6 +110,17 @@ fn update_held_bits(bits: &std::sync::atomic::AtomicU8, mask: u8, held: bool) ->
 /// F9 seen held or not by `GetAsyncKeyState`.
 pub fn key(held: bool) {
     if update_held_bits(&HELD_BITS, HELD_POLL, held) {
+        toggle();
+    }
+}
+
+/// F9 seen held or not by `larp-hle::modules::gameinput`.
+pub fn input_key(held: bool) {
+    if update_held_bits(&HELD_BITS, HELD_INPUT, held) {
+        static LOGGED_INPUT_F9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_INPUT_F9.swap(true, Ordering::Relaxed) {
+            tracing::info!("overlay: F9 handled via shared HELD_BITS dedup (first)");
+        }
         toggle();
     }
 }
@@ -1139,6 +1152,25 @@ mod sampler {
                     assert_eq!(rows[0].1, "Reflex 2 ready");
                 }
             }
+        }
+
+        #[test]
+        fn f9_dedup_across_poll_wm_and_gameinput_triggers_once_per_press() {
+            use std::sync::atomic::AtomicU8;
+            let bits = AtomicU8::new(0);
+            // Single physical F9 press seen by all three paths only triggers once.
+            assert!(super::super::update_held_bits(&bits, super::super::HELD_INPUT, true));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_WM, true));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_POLL, true));
+            // Partial releases do not re-arm until all three paths see key-up.
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_INPUT, false));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_INPUT, true));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_INPUT, false));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_WM, false));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_POLL, false));
+            // Next physical F9 press triggers cleanly once.
+            assert!(super::super::update_held_bits(&bits, super::super::HELD_POLL, true));
+            assert!(!super::super::update_held_bits(&bits, super::super::HELD_INPUT, true));
         }
     }
 }

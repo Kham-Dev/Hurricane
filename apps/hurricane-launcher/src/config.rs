@@ -14,8 +14,62 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v93",
+    _ => "Hurricane-v94",
 };
+
+/// Top-level graphics mode selector shown in the launcher (`Series S` / `Series X` / `Custom`).
+/// Selecting `Custom` reveals the 5-tier PC quality strip (`Potato` .. `Ultra`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GraphicsMode {
+    SeriesS,
+    SeriesX,
+    Custom,
+}
+
+impl GraphicsMode {
+    pub const ALL: [GraphicsMode; 3] = [Self::SeriesS, Self::SeriesX, Self::Custom];
+
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            Self::SeriesS => "series-s",
+            Self::SeriesX => "series-x",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "series-s" | "seriess" => Some(Self::SeriesS),
+            "series-x" | "seriesx" => Some(Self::SeriesX),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::SeriesS => "Series S",
+            Self::SeriesX => "Series X",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::SeriesS => "SS",
+            Self::SeriesX => "SX",
+            Self::Custom => "PC",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SeriesS => "Lighter console baseline — highest native FPS on 8 GB & mid-range GPUs.",
+            Self::SeriesX => "Full console visual baseline — clean, balanced starting point.",
+            Self::Custom => "Unlock Potato to Ultra PC quality presets and custom graphics tuning.",
+        }
+    }
+}
 
 /// Launcher-managed 5-tier PC graphics quality presets (+ auto-detected `Custom` when
 /// the user tweaks individual engine settings in `F10`).
@@ -268,6 +322,9 @@ pub struct ModEntry {
     pub name: String,
     pub path: PathBuf,
     pub enabled: bool,
+    pub required_deps: Vec<String>,
+    pub missing_deps: Vec<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +349,7 @@ pub struct LauncherConfig {
     pub game_dir: String,
     // Play
     pub console: String,        // "series-x" | "series-s"
+    pub graphics_mode: GraphicsMode,
     pub graphics_preset: GraphicsPreset,
     pub truekeys_enabled: bool,
     pub profile: ProfileChoice, // Auto / Enthusiast / Balanced / LowVram
@@ -336,9 +394,13 @@ pub struct LauncherConfig {
     /// One-time v89 migration flag so any pre-v89 non-Unlimited FPS cap migrates once to
     /// `default` (Unlimited) while keeping the FPS cap picker selectable afterward.
     pub fps_cap_migrated_v89: bool,
+    /// One-time v94 migration flag so any saved `perf_overlay` auto-show resets once to `"0"`
+    /// (hidden unless the user presses F9 or explicitly re-enables it in Settings).
+    pub perf_overlay_migrated_v94: bool,
     // Mods, Saves, Builds & Cache
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
+    pub has_script_hook_vi: bool,
     pub save_file_count: usize,
     pub save_backups: Vec<SaveBackupEntry>,
     pub selected_backup: usize,
@@ -514,7 +576,13 @@ impl LauncherConfig {
         let display_mode = pick_one(ini_get(&menu_text, "display_mode"), &["borderless", "windowed"], "borderless");
         let default_fg_backend = if vendor == GpuVendor::Nvidia { "streamline" } else { "ngx" };
         let mfg_unlocker = ini_bool(&menu_text, "mfg_unlocker", false);
-        let perf_overlay = pick_one(ini_get(&menu_text, "perf_overlay"), &["0", "mini", "1"], "0");
+        let mut perf_overlay = pick_one(ini_get(&menu_text, "perf_overlay"), &["0", "mini", "1"], "0");
+        let mut perf_overlay_migrated_v94 = ini_bool(&kham_text, "perf_overlay_migrated_v94", false);
+        let migrated_perf_v94 = !perf_overlay_migrated_v94 && perf_overlay != "0";
+        if migrated_perf_v94 {
+            perf_overlay = "0".to_owned();
+        }
+        perf_overlay_migrated_v94 = true;
 
         // On fresh installs on any sub-4K monitor (1080p, 1440p, 21:9) OR any ultrawide
         // monitor (including 3840x1600, 5120x1440, 5120x2160), default to the user's native
@@ -575,6 +643,15 @@ impl LauncherConfig {
         let graphics_preset = ini_get(&kham_text, "graphics_preset")
             .and_then(|s| GraphicsPreset::from_ini(&s))
             .unwrap_or_else(|| if console == "series-s" { GraphicsPreset::Low } else { GraphicsPreset::Medium });
+        let graphics_mode = ini_get(&kham_text, "graphics_mode")
+            .and_then(|s| GraphicsMode::from_ini(&s))
+            .unwrap_or_else(|| match graphics_preset {
+                GraphicsPreset::Potato | GraphicsPreset::High | GraphicsPreset::Ultra | GraphicsPreset::Custom => {
+                    GraphicsMode::Custom
+                }
+                _ if console == "series-s" => GraphicsMode::SeriesS,
+                _ => GraphicsMode::SeriesX,
+            });
         let truekeys_enabled = ini_bool(&kham_text, "truekeys", true);
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
@@ -604,6 +681,7 @@ impl LauncherConfig {
             root_dir,
             game_dir,
             console,
+            graphics_mode,
             graphics_preset,
             truekeys_enabled,
             profile,
@@ -642,8 +720,10 @@ impl LauncherConfig {
             pgo_gen_mode,
             fps_cap_migrated_v88,
             fps_cap_migrated_v89,
+            perf_overlay_migrated_v94,
             mods: Vec::new(),
             has_vice_hook: false,
+            has_script_hook_vi: false,
             save_file_count: 0,
             save_backups: Vec::new(),
             selected_backup: 0,
@@ -660,9 +740,9 @@ impl LauncherConfig {
         cfg.scan_builds();
         cfg.scan_cache();
         cfg.scan_console_overrides();
-        if migrated_legacy_60 || migrated_v89 {
-            // Persist migrated `frame_rate = default` (Unlimited) + migration flags
-            // immediately so clicking PLAY right after upgrading unlocks full PC frame rate.
+        if migrated_legacy_60 || migrated_v89 || migrated_perf_v94 {
+            // Persist migrated `frame_rate = default` (Unlimited), hidden-by-default F9 overlay,
+            // and migration flags immediately so clicking PLAY right after upgrading applies them.
             let _ = cfg.save_all();
         }
         cfg
@@ -795,10 +875,35 @@ impl LauncherConfig {
         (bundled, external)
     }
 
+    pub fn apply_graphics_mode(&mut self, mode: GraphicsMode) -> Result<String, String> {
+        self.graphics_mode = mode;
+        match mode {
+            GraphicsMode::SeriesS => {
+                self.console = "series-s".to_owned();
+                self.reset_graphics_to_console_standard()?;
+                self.graphics_mode = GraphicsMode::SeriesS;
+                self.save_all()?;
+                Ok("Graphics set to Series S baseline".to_owned())
+            }
+            GraphicsMode::SeriesX => {
+                self.console = "series-x".to_owned();
+                self.reset_graphics_to_console_standard()?;
+                self.graphics_mode = GraphicsMode::SeriesX;
+                self.save_all()?;
+                Ok("Graphics set to Series X baseline".to_owned())
+            }
+            GraphicsMode::Custom => {
+                self.save_all()?;
+                Ok(format!("Custom graphics mode active ({})", self.graphics_preset.label()))
+            }
+        }
+    }
+
     pub fn apply_graphics_preset(&mut self, preset: GraphicsPreset) -> Result<(), String> {
         if preset == GraphicsPreset::Custom {
             return Ok(());
         }
+        self.graphics_mode = GraphicsMode::Custom;
         self.graphics_preset = preset;
         self.console = preset.console_for().to_owned();
         let (ped, veh) = preset.densities();
@@ -1450,6 +1555,8 @@ impl LauncherConfig {
         self.mods.clear();
         let dir = self.mods_dir();
         self.has_vice_hook = dir.join("ViceHook.dll").is_file();
+        self.has_script_hook_vi = dir.join("ScriptHookVI.dll").is_file();
+        let manifest = crate::mods::load_manifest(&self.root_dir);
         let Ok(rd) = fs::read_dir(&dir) else {
             return;
         };
@@ -1462,14 +1569,51 @@ impl LauncherConfig {
                 continue;
             };
             let lower = fname.to_ascii_lowercase();
-            if lower.ends_with(".asi") {
-                self.mods.push(ModEntry { name: fname.to_owned(), path, enabled: true });
+            let (name, enabled) = if lower.ends_with(".asi") {
+                (fname.to_owned(), true)
             } else if lower.ends_with(".asi.disabled") {
-                let stem = fname[..fname.len() - ".disabled".len()].to_owned();
-                self.mods.push(ModEntry { name: stem, path, enabled: false });
-            }
+                (fname[..fname.len() - ".disabled".len()].to_owned(), false)
+            } else {
+                continue;
+            };
+            let required_deps = crate::mods::required_runtime_deps(&path);
+            let missing_deps = required_deps
+                .iter()
+                .filter(|dep| {
+                    crate::mods::runtime_dll_for_dep(dep)
+                        .is_some_and(|dll| !dir.join(dll).is_file())
+                })
+                .cloned()
+                .collect();
+            let version = manifest
+                .iter()
+                .find(|r| r.primary_file.eq_ignore_ascii_case(&name))
+                .map(|r| r.version.clone())
+                .filter(|v| !v.is_empty() && v != "local");
+            self.mods.push(ModEntry {
+                name,
+                path,
+                enabled,
+                required_deps,
+                missing_deps,
+                version,
+            });
         }
         self.mods.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    }
+
+    /// Deduplicated list of missing runtime dependency IDs (`"vicehook"`, `"scripthookvi"`)
+    /// detected across all installed `.asi` mods via PE32+ import table inspection.
+    pub fn missing_mod_deps(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for m in &self.mods {
+            for dep in &m.missing_deps {
+                if !out.iter().any(|d: &String| d.eq_ignore_ascii_case(dep)) {
+                    out.push(dep.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn toggle_mod(&mut self, index: usize) -> Result<String, String> {
@@ -1570,8 +1714,9 @@ impl LauncherConfig {
 
         // hurricane.ini (launcher-managed engine flags)
         let kham_text = format!(
-            "; Hurricane Launcher settings (by -Kham-)\r\n\
+            "; Hurricane Launcher settings\r\n\
              profile = {}\r\n\
+             graphics_mode = {}\r\n\
              graphics_preset = {}\r\n\
              truekeys = {}\r\n\
              skip_intro = {}\r\n\
@@ -1589,8 +1734,10 @@ impl LauncherConfig {
              dred_mode = {}\r\n\
              pgo_gen_mode = {}\r\n\
              fps_cap_migrated_v88 = {}\r\n\
-             fps_cap_migrated_v89 = {}\r\n",
+             fps_cap_migrated_v89 = {}\r\n\
+             perf_overlay_migrated_v94 = {}\r\n",
             self.profile.as_ini(),
+            self.graphics_mode.as_ini(),
             self.graphics_preset.as_ini(),
             b01(self.truekeys_enabled),
             b01(self.skip_intro),
@@ -1609,6 +1756,7 @@ impl LauncherConfig {
             b01(self.pgo_gen_mode),
             b01(self.fps_cap_migrated_v88),
             b01(self.fps_cap_migrated_v89),
+            b01(self.perf_overlay_migrated_v94),
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
@@ -2204,21 +2352,36 @@ pub fn resolve_saves_source(picked: &Path) -> Option<(PathBuf, Option<&'static s
     None
 }
 
+const MAX_SAVE_DIR_DEPTH: usize = 32;
+
 fn count_files_and_newest(dir: &Path) -> (usize, SystemTime) {
+    count_files_and_newest_inner(dir, 0)
+}
+
+fn count_files_and_newest_inner(dir: &Path, depth: usize) -> (usize, SystemTime) {
+    if depth > MAX_SAVE_DIR_DEPTH {
+        return (0, UNIX_EPOCH);
+    }
     let mut count = 0usize;
     let mut newest = UNIX_EPOCH;
     let Ok(rd) = fs::read_dir(dir) else {
         return (0, UNIX_EPOCH);
     };
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            let (c, t) = count_files_and_newest(&path);
+        if ft.is_dir() {
+            let (c, t) = count_files_and_newest_inner(&path, depth + 1);
             count += c;
             if t > newest {
                 newest = t;
             }
-        } else if path.is_file() {
+        } else if ft.is_file() {
             count += 1;
             if let Ok(meta) = entry.metadata()
                 && let Ok(m) = meta.modified()
@@ -2232,15 +2395,26 @@ fn count_files_and_newest(dir: &Path) -> (usize, SystemTime) {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    copy_dir_recursive_inner(src, dst, 0)
+}
+
+fn copy_dir_recursive_inner(src: &Path, dst: &Path, depth: usize) -> std::io::Result<usize> {
+    if depth > MAX_SAVE_DIR_DEPTH {
+        return Ok(0);
+    }
     fs::create_dir_all(dst)?;
     let mut copied = 0usize;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            copied += copy_dir_recursive(&sp, &dp)?;
-        } else if sp.is_file() {
+        if ft.is_dir() {
+            copied += copy_dir_recursive_inner(&sp, &dp, depth + 1)?;
+        } else if ft.is_file() {
             fs::copy(&sp, &dp)?;
             copied += 1;
         }
@@ -2388,7 +2562,7 @@ fn file_fingerprint(path: &Path) -> Option<(u64, u64)> {
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut hash: u64 = 0xcbf29ce484222325;
-    let mut buf = [0u8; 65_536];
+    let mut buf = vec![0u8; 65_536];
     loop {
         let n = f.read(&mut buf).ok()?;
         if n == 0 {
@@ -3338,6 +3512,33 @@ mod tests {
     }
 
     #[test]
+    fn v94_migrates_saved_perf_overlay_to_hidden_once_and_respects_explicit_choice() {
+        let base = std::env::temp_dir().join(format!("hurricane_v94_perf_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("menu_style.ini"), "perf_overlay = 1\r\n").unwrap();
+        fs::write(
+            base.join("hurricane.ini"),
+            "profile = auto\r\nfps_cap_migrated_v88 = 1\r\nfps_cap_migrated_v89 = 1\r\n",
+        )
+        .unwrap();
+
+        let hw = test_hw(GpuVendor::Nvidia, 16_384, 2560, 1440);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(cfg.perf_overlay, "0", "pre-v94 perf_overlay must reset once to hidden (F9 on demand)");
+        assert!(cfg.perf_overlay_migrated_v94);
+
+        // Explicit post-v94 choice must persist across reloads.
+        cfg.perf_overlay = "mini".to_owned();
+        cfg.save_all().expect("save explicit mini overlay");
+        let reloaded = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(reloaded.perf_overlay, "mini");
+        assert!(reloaded.perf_overlay_migrated_v94);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn build_import_rollback_save_backup_and_safe_cache_clear_preserve_saves() {
         let base = std::env::temp_dir().join(format!("khamcity-builds-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -3738,6 +3939,9 @@ mod tests {
             name: "VI-Ultrawide.asi".to_owned(),
             path: base.join("mods").join("VI-Ultrawide.asi"),
             enabled: true,
+            required_deps: Vec::new(),
+            missing_deps: Vec::new(),
+            version: None,
         });
         assert_eq!(cfg_3440.ultrawide_launch_env(&hw_3440), None);
 

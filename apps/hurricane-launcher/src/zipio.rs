@@ -226,6 +226,47 @@ fn parse_zip64_extra(extra: &[u8], uncomp: &mut u64, comp: &mut u64, local_off: 
     }
 }
 
+/// Lists all entry names from `zip_path`'s central directory without extracting files.
+pub fn list_zip_entries(zip_path: &Path) -> Result<Vec<String>, String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("Cannot open {}: {e}", zip_path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot stat {}: {e}", zip_path.display()))?
+        .len();
+    let (entry_count, cd_size, cd_offset) = find_eocd(&mut file, file_len)?;
+    if cd_offset.saturating_add(cd_size) > file_len {
+        return Err("ZIP central directory extends past end of file".to_owned());
+    }
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("ZIP central directory seek failed: {e}"))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)
+        .map_err(|e| format!("ZIP central directory read failed: {e}"))?;
+
+    let mut names = Vec::with_capacity((entry_count as usize).min(4096));
+    let mut pos = 0usize;
+    for _ in 0..entry_count {
+        if pos + 46 > cd.len() {
+            return Err("Truncated ZIP central directory entry".to_owned());
+        }
+        if u32_le(&cd, pos) != SIG_CENTRAL_HEADER {
+            return Err("Invalid ZIP central directory signature".to_owned());
+        }
+        let name_len = u16_le(&cd, pos + 28) as usize;
+        let extra_len = u16_le(&cd, pos + 30) as usize;
+        let comment_len = u16_le(&cd, pos + 32) as usize;
+        let name_start = pos + 46;
+        let extra_start = name_start + name_len;
+        let next_pos = extra_start + extra_len + comment_len;
+        if next_pos > cd.len() {
+            return Err("ZIP central directory entry out of bounds".to_owned());
+        }
+        names.push(String::from_utf8_lossy(&cd[name_start..extra_start]).into_owned());
+        pos = next_pos;
+    }
+    Ok(names)
+}
+
 /// Extracts all entries from `zip_path` into `dest_dir`, verifying CRC-32 checksums
 /// and rejecting any path traversal entries.
 pub fn extract_zip_to_dir(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
