@@ -188,7 +188,7 @@ fn paint_inner(s: &Snapshot, height: u32, show_detail: bool, build_raw: &str) ->
         x += sep_gap;
         draw_vsep(&mut c, x, mid_y, sep_h, sep_w, 0.18);
         x += sep_w + sep_gap;
-        x += draw_text_ink(&mut c, x, mid_y, Face::Names, val_size, 700, PEACH, 0.98, ms);
+        x += draw_text_ink(&mut c, x, mid_y, Face::Names, val_size, 700, WHITE, 0.98, ms);
         x += 3.5 * k;
         x += draw_text_ink(&mut c, x, mid_y + 1.5 * k, Face::Ui, ms_lbl_size, 600, DIM, 0.94, "ms");
 
@@ -201,14 +201,13 @@ fn paint_inner(s: &Snapshot, height: u32, show_detail: bool, build_raw: &str) ->
             x += draw_text_ink(&mut c, x, mid_y, Face::Names, val_size, 700, WHITE, 0.98, low);
         }
 
-        if let (Some(busy), Some(gpu_t)) = (s.gpu_busy, gpu_str.as_ref()) {
+        if let Some(gpu_t) = gpu_str.as_ref() {
             x += sep_gap;
             draw_vsep(&mut c, x, mid_y, sep_h, sep_w, 0.18);
             x += sep_w + sep_gap;
             x += draw_text_ink(&mut c, x, mid_y + 1.0 * k, Face::Ui, unit_size, 600, DIM, 0.94, "GPU");
             x += 4.5 * k;
-            let gpu_col = if busy >= 95.0 { PINK } else { MINT };
-            draw_text_ink(&mut c, x, mid_y, Face::Names, val_size, 700, gpu_col, 0.98, gpu_t);
+            draw_text_ink(&mut c, x, mid_y, Face::Names, val_size, 700, WHITE, 0.98, gpu_t);
         }
     }
 

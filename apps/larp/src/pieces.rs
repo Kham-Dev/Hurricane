@@ -289,28 +289,13 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
 /// index buffer; +0x40 the packed index object, if any, whose +0 is a
 /// buffer and +0xA its dword index count in the low 23 bits, in
 /// triangles).
-/// Extracts a BVH geometry index count while avoiding a null read when both `packed` and `ib` are zero.
-fn bvh_index_count(packed: usize, ib: usize, read_u32: impl FnOnce(usize) -> u32) -> u32 {
-    if packed != 0 {
-        return (read_u32(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3);
-    }
-    if ib != 0 {
-        return read_u32(ib + 8);
-    }
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::info!("bvh_geometry: skipped index metadata when both packed and ib are null");
-    });
-    0
-}
-
 extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_format: u64) -> u64 {
     // SAFETY: the title's objects, alive for this call.
     unsafe {
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = bvh_index_count(packed, ib, |addr| get::<u32>(addr));
+        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
@@ -546,35 +531,4 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     larp_hle::rootsize::hooked();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::bvh_index_count;
-
-    #[test]
-    fn bvh_skips_index_metadata_without_a_buffer() {
-        let got = bvh_index_count(0, 0, |addr| {
-            panic!("should not read null buffer metadata at {addr:#x}");
-        });
-        assert_eq!(got, 0);
-    }
-
-    #[test]
-    fn bvh_prefers_packed_triangles_to_plain_indices() {
-        let packed_base = 0x1000usize;
-        let ib_base = 0x2000usize;
-        let got = bvh_index_count(packed_base, ib_base, |addr| match addr {
-            a if a == packed_base + 0xA => 0xFF80_0007,
-            a if a == ib_base + 8 => 999,
-            other => panic!("unexpected read address {other:#x}"),
-        });
-        assert_eq!(got, 21);
-
-        let plain = bvh_index_count(0, ib_base, |addr| match addr {
-            a if a == ib_base + 8 => 42,
-            other => panic!("unexpected read address {other:#x}"),
-        });
-        assert_eq!(plain, 42);
-    }
 }

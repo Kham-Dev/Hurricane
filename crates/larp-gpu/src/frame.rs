@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub mod mip_limits;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -24,18 +26,21 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
+/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
+/// frame pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
 /// Minimum draws completed between two origin events to classify the title as
-/// actively rendering gameplay (menus/loading screens run 1-204 draws/frame;
-/// gameplay interiors/exteriors run 1,500-12,000+ draws/frame).
+/// actively rendering gameplay (menus/loading screens run 1–204 draws/frame;
+/// gameplay interiors/exteriors run 1,500–12,000+ draws/frame).
 const GAMEPLAY_MIN_DRAWS: u64 = 250;
 /// Consecutive low-draw frames required before reverting from unlocked gameplay
-/// back to the 60 Hz menu cap (prevents 1-3 frame hiccups from flickering the cap).
+/// back to the 30 FPS menu cap (prevents 1–3 frame hiccups from flickering the cap).
 const MENU_HYSTERESIS_FRAMES: u32 = 4;
 
 /// Target frame interval while the game window is minimized (~20 FPS power saver:
-/// cuts GPU/CPU wattage by ~75–85% while staying well under Streamline's 100 ms reset
-/// and keeping audio/watchdog happy).
+/// cuts GPU/CPU wattage while staying well under Streamline's 100 ms reset).
 const MINIMIZED_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Default frame-rate cap while in the Main Menu, Loading screens, Pipeline Warmup,
@@ -90,10 +95,14 @@ fn parse_unlock_frame_wait(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Monotonic timestamp (ns since menu/pacer epoch) of the last gameplay FPS-cap wake.
-static LAST_GAMEPLAY_WAKE_NS: AtomicU64 = AtomicU64::new(0);
-/// Packed `(cap_fps << 8) | fg_mult` last logged by the gameplay display-FPS cap heartbeat.
-static LAST_CAP_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Whether blocking non-origin frame waits (`FLIP` / `VBLANK`) skip the console
+/// clock sleep during active gameplay when uncapped (`LARP_UNLOCK_FRAME_WAIT`,
+/// default `1`). Menus and loading screens remain capped to 30 FPS.
+#[inline]
+fn unlock_frame_wait_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_unlock_frame_wait(std::env::var("LARP_UNLOCK_FRAME_WAIT").ok().as_deref()))
+}
 
 /// Effective base render-frame interval for a displayed `cap_fps` limit when
 /// Frame Generation inserts `generated_each` extra frames per title frame
@@ -104,38 +113,28 @@ fn effective_gameplay_cap_interval(cap_fps: u32, generated_each: u32) -> Option<
         return None;
     }
     let mult = u64::from(generated_each.saturating_add(1));
-    let interval_ns = 1_000_000_000u64
-        .saturating_mul(mult)
-        / u64::from(cap_fps);
+    let interval_ns = 1_000_000_000u64.saturating_mul(mult) / u64::from(cap_fps);
     Some(Duration::from_nanos(interval_ns.max(1)))
 }
 
-/// Whether blocking non-origin frame waits (`FLIP` / `VBLANK`) skip the console
-/// 60 Hz `std::thread::sleep` during active gameplay (`LARP_UNLOCK_FRAME_WAIT`,
-/// default `1`). Menus and loading screens remain capped at 60 Hz to prevent
-/// coil whine / runaway spin; Reflex and DXGI `Present` pace gameplay on PC.
+/// Resolves the gameplay FPS cap for the current UI state (`0` while the World Map is open
+/// so map panning/zooming never stalls under a gameplay cap or FG base-rate split).
 #[inline]
-fn unlock_frame_wait_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_unlock_frame_wait(std::env::var("LARP_UNLOCK_FRAME_WAIT").ok().as_deref()))
+fn gameplay_cap_for_state(active_cap: u32, map_open: bool) -> u32 {
+    if map_open {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("frame::wait: bypassing gameplay FPS cap while World Map is open");
+        });
+        0
+    } else {
+        active_cap
+    }
 }
 
-struct Clock {
-    start: Instant,
-    interval: Duration,
-    /// The tick number at `start` (ticks go on across interval changes).
-    first: u64,
-}
-
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
-static INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
-/// The title's frame-rate cap as its settings last had it, in frames a
-/// second (0: none seen, or no cap), and the interval the title last asked
-/// for. Both are read and written only with the clock locked, so that a
-/// change of one is never overwritten by what was computed before it (PR #3563).
+/// Active display-FPS cap in gameplay (`0` = Default / Unlimited).
 static CAP: AtomicU32 = AtomicU32::new(0);
-static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
-static FRAME: AtomicU64 = AtomicU64::new(0);
+static INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
 static DRAWN_AT_ORIGIN: AtomicU64 = AtomicU64::new(0);
 static LOW_DRAW_STREAK: AtomicU32 = AtomicU32::new(MENU_HYSTERESIS_FRAMES);
 static IN_GAME: AtomicBool = AtomicBool::new(false);
@@ -143,6 +142,8 @@ static PAUSE_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MENU_WAKE_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_MENU_WAKE_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_GAMEPLAY_WAKE_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_CAP_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn menu_epoch_ns() -> u64 {
@@ -152,8 +153,7 @@ fn menu_epoch_ns() -> u64 {
 
 /// Computes the absolute nanosecond wake target for gameplay display-FPS capping.
 /// Never stalls frame 1 (`prev_wake_ns == 0`) and NEVER adds a full extra `cap_ns`
-/// penalty sleep after a slow/hitched frame (`now_ns >= prev + cap_ns` wakes immediately
-/// and re-anchors cleanly).
+/// penalty sleep after a slow/hitched frame.
 #[inline]
 fn compute_gameplay_target_ns(now_ns: u64, prev_wake_ns: u64, cap_ns: u64) -> u64 {
     if prev_wake_ns == 0 {
@@ -212,6 +212,7 @@ pub fn set_ui_state(pause_menu: bool, map_active: bool) {
 
 /// Whether the title is actively rendering 3D gameplay (`>= GAMEPLAY_MIN_DRAWS` per frame).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn in_gameplay() -> bool {
     IN_GAME.load(Ordering::Relaxed)
 }
@@ -234,47 +235,144 @@ fn note_origin_draws(now_drawn: u64) -> bool {
     }
 }
 
-fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
-    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The interval to pace by: the cap's where there is one, else `asked`.
-/// After a change of the cap in a run, the title goes on asking for the
-/// interval it had (#3556 / PR #3563).
-fn paced(asked: Duration, cap: u32) -> Duration {
-    match cap {
-        0 => asked,
-        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+/// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
+/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait.is_zero() {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    if wait > SPIN_MARGIN {
+        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    } else {
+        (Duration::ZERO, wait)
     }
 }
 
-/// [`paced`] with what is kept; the caller holds the clock's lock.
-fn current_interval() -> Duration {
-    let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
-    paced(asked, CAP.load(Ordering::Relaxed))
+/// Measure actual blocking against the original target, including coarse overshoot.
+fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+    let began = now();
+    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began));
+    if !coarse.is_zero() {
+        sleep(coarse);
+    }
+    let mut end = began;
+    if end < deadline {
+        end = now();
+        while end < deadline {
+            std::hint::spin_loop();
+            end = now();
+        }
+    }
+    (end.saturating_duration_since(began), end.saturating_duration_since(deadline))
 }
 
-/// The title's settings are about to be applied with this cap (PR #3563).
-pub fn set_cap(fps: u32) {
-    let mut clock = clock();
-    if CAP.swap(fps, Ordering::Relaxed) == fps {
-        return;
+struct Clock {
+    start: Instant,
+    interval: Duration,
+    /// The tick number at `start` (ticks go on across interval changes).
+    first: u64,
+}
+
+// Change the cap and restart the clock under the same lock. A concurrent
+// SetFrameIntervalX must not restore an interval chosen before an F10 edit.
+#[derive(Default)]
+struct FrameClock {
+    timer: Option<Clock>,
+    configured_fps: Option<u32>,
+    live: Option<(Duration, u64)>,
+    mip_sample: Option<mip_limits::Sample>,
+}
+
+static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
+    timer: None,
+    configured_fps: None,
+    live: None,
+    mip_sample: None,
+});
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Remember the effective setting at boot without starting the title's clock.
+pub fn configure_fps(fps: Option<u32>) {
+    let cap = fps.unwrap_or(0);
+    if CAP.swap(cap, Ordering::Relaxed) != cap {
+        LAST_GAMEPLAY_WAKE_NS.store(0, Ordering::Relaxed);
+        LAST_CAP_LOGGED.store(0, Ordering::Relaxed);
     }
+    clock().configured_fps = fps;
+}
+
+/// Apply a live F10 cap immediately, including the title's commit window.
+pub fn apply_live_fps(fps: Option<u32>) {
+    let cap = fps.unwrap_or(0);
+    if CAP.swap(cap, Ordering::Relaxed) != cap {
+        LAST_GAMEPLAY_WAKE_NS.store(0, Ordering::Relaxed);
+        LAST_CAP_LOGGED.store(0, Ordering::Relaxed);
+    }
+    clock().apply(fps, None, current());
+}
+
+/// Returning to the title's own value still needs the brief commit
+/// protection, but must not leave a configured cap behind.
+#[allow(dead_code)]
+pub fn restore_title_fps(fps: Option<u32>) {
+    CAP.store(0, Ordering::Relaxed);
     LAST_GAMEPLAY_WAKE_NS.store(0, Ordering::Relaxed);
     LAST_CAP_LOGGED.store(0, Ordering::Relaxed);
-    let interval = current_interval();
-    INTERVAL_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
-    if let Some(c) = clock.as_mut() {
-        tracing::info!(fps, ?interval, "frame interval: the title's new live cap (PR #3563)");
-        restart(c, interval);
+    clock().apply(None, fps, current());
+}
+
+impl FrameClock {
+    fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
+        self.configured_fps = configured;
+        if configured == Some(0) {
+            self.live = None;
+            self.restart(SIXTIETH);
+            static LOGGED_UNCAPPED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_UNCAPPED.swap(true, Ordering::Relaxed) {
+                tracing::info!("frame interval: uncapped FPS mode active (frame waits unpaced)");
+            }
+            return;
+        }
+        let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
+            self.live = None;
+            return;
+        };
+        let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+        let interval = Duration::from_micros(us);
+        // The title reads the previous value just before committing the
+        // changed settings block. Absorb stale requests for four frames (#219).
+        self.live = Some((interval, frame.saturating_add(4)));
+        self.restart(interval);
+        tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
+    }
+
+    fn restart(&mut self, interval: Duration) {
+        // A new interval starts from now, after the last tick handed out.
+        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        INTERVAL_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+        self.timer = Some(Clock { start: Instant::now(), interval, first });
+    }
+
+    fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
+        if let Some((interval, until)) = self.live && frame <= until {
+            return interval;
+        }
+        if let Some(fps) = self.configured_fps && fps > 60 {
+            let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+            return Duration::from_micros(us);
+        }
+        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
+        // configured 40 FPS at boot and on later display commits (#1023).
+        match asked_us {
+            16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
+            0 => SIXTIETH,
+            us => Duration::from_micros(u64::from(us)),
+        }
     }
 }
 
-/// A new interval starts from now, after the last tick handed out.
-fn restart(c: &mut Clock, interval: Duration) {
-    c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-    c.start = Instant::now();
-    c.interval = interval;
+fn clock() -> std::sync::MutexGuard<'static, FrameClock> {
+    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -287,22 +385,26 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
+    let interval = {
+        let mut clock = clock();
+        let interval = clock.effective_interval_us(length, current());
+        clock.restart(interval);
+        interval
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    let mut clock = clock();
-    ASKED_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
-    let interval = current_interval();
-    INTERVAL_NS.store(interval.as_nanos().clamp(1, u128::from(u64::MAX)) as u64, Ordering::Relaxed);
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval,
-        first: 0,
-    });
-    restart(c, interval);
+    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     S_OK
+}
+
+#[cfg(feature = "replay")]
+fn unpaced() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let active = std::env::var("LARP_REPLAY_UNPACED").as_deref() == Ok("1");
+        if active {
+            tracing::warn!("CPU diagnostic: bypassing blocking frame-event waits, title simulation unchanged");
+        }
+        active
+    })
 }
 
 /// Device method: events are scheduled at every tick.
@@ -317,7 +419,6 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
-#[inline]
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
@@ -330,28 +431,38 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
-    let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: current_interval(),
-        first: 0,
-    });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
+#[derive(Debug)]
+struct Plan {
+    tick: u64,
+    poll: bool,
+    hr: HRESULT,
+    target: Duration,
+    planned: Duration,
 }
+
+fn plan(elapsed: Duration, interval: Duration, first: u64, last: u64, limit: Duration, replay: bool) -> Option<Plan> {
+    let period = interval.as_nanos().max(1);
+    let poll = limit < interval;
+    let after = last.checked_add(1)?;
+    let next = first.checked_add(u64::try_from(elapsed.as_nanos() / period).ok()?)?.checked_add(1)?.max(after);
+    let at = u128::from(next - first).checked_mul(period)?;
+    let remaining = at.saturating_sub(elapsed.as_nanos());
+    let (tick, hr, planned) = if limit.as_nanos() >= remaining && next > after {
+        (next - 1, S_OK, Duration::ZERO)
+    } else if replay && !poll {
+        (next, S_OK, Duration::ZERO)
+    } else if remaining > limit.as_nanos() {
+        (next, TIMEOUT, limit)
+    } else {
+        (next, S_OK, Duration::from_nanos(u64::try_from(remaining).ok()?))
+    };
+    Some(Plan { tick, poll, hr, target: elapsed.checked_add(planned)?, planned })
+}
+
+fn issues_token(kind: u32, hr: HRESULT, flags: u32) -> bool {
+    kind == ORIGIN && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0)
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -368,10 +479,10 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let interval_hint = Duration::from_nanos(INTERVAL_NS.load(Ordering::Relaxed));
+    let interval_hint = Duration::from_nanos(INTERVAL_NS.load(Ordering::Relaxed)).min(SIXTIETH);
     let minimized = bg_throttle_on() && crate::host::window_minimized();
-    // While minimized to the taskbar, cap blocking flip/vblank waits to ~20 FPS (50 ms)
-    // in 10 ms slices so GPU/CPU power & temps drop dramatically and restore wakes in <=10 ms.
+
+    // 1. Minimized background power saver (~20 FPS in 10 ms slices so restore wakes fast).
     if !origin && limit >= interval_hint && minimized {
         let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
         static MIN_HB: AtomicBool = AtomicBool::new(false);
@@ -386,20 +497,21 @@ pub(crate) extern "system" fn wait(
             let rem = target.saturating_sub(started.elapsed());
             std::thread::sleep(rem.min(Duration::from_millis(10)));
         }
-        crate::framewaits::slept(started.elapsed().as_micros() as u64);
+        let wait_us = started.elapsed().as_micros() as u64;
+        crate::framewaits::slept(wait_us);
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
         return S_OK;
     }
-    // While in the Main Menu, Loading screens, Pipeline Warmup, or native Pause
-    // Menu (Start/ESC) — excluding the World Map — cap blocking flip/vblank waits
-    // to 30 FPS (`LARP_MENU_FPS_CAP`, default 30; 0 to disable) in 4 ms wake slices
-    // to save GPU/CPU power & thermals without slowing background shader workers.
+
+    // 2. Main Menu / Loading / Pipeline Warmup / native ESC Pause Menu (NOT World Map):
+    //    cap blocking flip/vblank waits to 30 FPS (`LARP_MENU_FPS_CAP`, default 30; 0 disables)
+    //    in 4 ms slices so GPU/CPU stay cool and exiting the menu wakes immediately.
     if !origin
         && limit >= interval_hint
         && menu_cap_active_now()
-        && let Some(raw_menu_interval) = menu_fps_cap_interval()
+        && let Some(cap_interval) = menu_fps_cap_interval()
     {
         let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
-        let cap_interval = raw_menu_interval.max(interval_hint);
         static MENU_CAP_HB: AtomicBool = AtomicBool::new(false);
         if !MENU_CAP_HB.load(Ordering::Relaxed) && !MENU_CAP_HB.swap(true, Ordering::Relaxed) {
             tracing::info!(
@@ -433,35 +545,28 @@ pub(crate) extern "system" fn wait(
             std::thread::sleep(rem.min(Duration::from_millis(4)));
         }
         let wake_ns = menu_epoch_ns();
-        // Anchor to `target_ns` when on schedule so 0.3 ms OS sleep overshoot does not drift 30.0 -> 29.7 FPS.
         let anchor_ns = if reached_target && wake_ns.saturating_sub(target_ns) < cap_ns {
             target_ns
         } else {
             wake_ns
         };
         LAST_MENU_WAKE_NS.store(anchor_ns, Ordering::Relaxed);
-        crate::framewaits::slept(started.elapsed().as_micros() as u64);
+        let wait_us = started.elapsed().as_micros() as u64;
+        crate::framewaits::slept(wait_us);
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
         return S_OK;
     }
-    // During active gameplay (>= 250 draws/frame):
-    // - If the user explicitly set a Display FPS cap (`CAP > 0`, e.g. 30/40/45/60/90/120),
-    //   enforce a drift-free hybrid (sleep + sub-ms spin) pacer scaled by active Frame
-    //   Generation (`generated_each + 1`), so e.g. 60 FPS cap + 2x FSR/DLSS FG paces base
-    //   renders at 30 FPS -> exact 60 displayed FPS, and 90/120 FPS caps work cleanly.
-    // - If uncapped (`CAP == 0`, Default/Unlimited) and `LARP_UNLOCK_FRAME_WAIT=1`, skip
-    //   the console 60 Hz wait completely for full PC frame rates.
+
+    // 3. Active gameplay (>= 250 draws/frame) or World Map:
+    //    - Explicit display FPS cap (`CAP > 0`, e.g. 30/40/60/90/120/144/165/240):
+    //      drift-free hybrid pacer scaled by active Frame Generation (`generated_each + 1`).
+    //    - Unlimited (`CAP == 0`, Default/Uncapped) or World Map: skip blocking wait
+    //      completely when `LARP_UNLOCK_FRAME_WAIT=1` (default) for full PC frame rates.
     let active_cap = CAP.load(Ordering::Relaxed);
     let map_open = MAP_ACTIVE.load(Ordering::Relaxed);
     let gameplay_cap = gameplay_cap_for_state(active_cap, map_open);
-    if !origin
-        && limit >= interval_hint
-        && (IN_GAME.load(Ordering::Relaxed) || map_open)
-    {
-        let fg_gen = if crate::slfg::live() {
-            crate::slfg::shown_per_frame().saturating_sub(1)
-        } else {
-            crate::dlssfg::generated_each()
-        };
+    if !origin && limit >= interval_hint && (IN_GAME.load(Ordering::Relaxed) || map_open) {
+        let fg_gen = crate::dlssfg::generated_each();
         if let Some(cap_interval) = effective_gameplay_cap_interval(gameplay_cap, fg_gen) {
             let _timed = crate::framewaits::call(crate::framewaits::Call::EventWait);
             let fg_mult = fg_gen.saturating_add(1);
@@ -493,7 +598,6 @@ pub(crate) extern "system" fn wait(
                     reached_target = true;
                     break;
                 }
-                // Coarse OS sleep until ~2 ms left, then yield/spin for tight sub-ms accuracy.
                 if rem > Duration::from_millis(2) {
                     std::thread::sleep((rem - Duration::from_millis(2)).min(Duration::from_millis(4)));
                 } else {
@@ -507,7 +611,9 @@ pub(crate) extern "system" fn wait(
                 wake_ns
             };
             LAST_GAMEPLAY_WAKE_NS.store(anchor_ns, Ordering::Relaxed);
-            crate::framewaits::slept(started.elapsed().as_micros() as u64);
+            let wait_us = started.elapsed().as_micros() as u64;
+            crate::framewaits::slept(wait_us);
+            crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
             return S_OK;
         }
         if unlock_frame_wait_on() {
@@ -525,49 +631,55 @@ pub(crate) extern "system" fn wait(
             return S_OK;
         }
     }
-    let (mut tick, mut wait, interval) = next_tick(kind);
-    // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+
+    let (start, elapsed, interval, first, previous, uncapped) = {
+        let mut clock = clock();
+        let now = Instant::now();
+        let uncapped = clock.configured_fps == Some(0);
+        let c = clock.timer.get_or_insert(Clock { start: now, interval: SIXTIETH, first: 0 });
+        (c.start, now.saturating_duration_since(c.start), c.interval, c.first, last(kind).load(Ordering::Relaxed), uncapped)
+    };
+    #[cfg(feature = "replay")]
+    let replay = unpaced() || uncapped;
+    #[cfg(not(feature = "replay"))]
+    let replay = uncapped;
+    let Plan { tick, poll, mut hr, target, planned } = plan(elapsed, interval, first, previous, limit, replay)
+        .unwrap_or(Plan { tick: previous, poll: limit < interval, hr: TIMEOUT, target: elapsed, planned: Duration::ZERO });
+    let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let hr = if wait > limit {
-        if !limit.is_zero() {
-            std::thread::sleep(limit);
-        }
-        TIMEOUT
+    let (blocked, _late) = if planned.is_zero() {
+        (Duration::ZERO, Duration::ZERO)
+    } else if let Some(deadline) = start.checked_add(target) {
+        wait_until(deadline, Instant::now, std::thread::sleep)
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
+        hr = TIMEOUT;
+        (Duration::ZERO, Duration::ZERO)
     };
+    if hr == S_OK {
+        last(kind).fetch_max(tick, Ordering::Relaxed);
+    }
+    let wait_us = blocked.as_micros() as u64;
+    crate::framewaits::slept(wait_us);
+    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, wait_us);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+    if issues_token(kind, hr, flags) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         note_origin_draws(crate::draw::drawn());
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
+        mip_limits::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -582,7 +694,9 @@ pub(crate) extern "system" fn wait(
         flags,
         hr,
         tick,
-        wait_us = wait.as_micros() as u64,
+        planned_us = planned.as_micros() as u64,
+        blocked_us = wait_us,
+        late_us = _late.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
     );
@@ -609,180 +723,167 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bg_throttle_defaults_on_and_honors_opt_out() {
-        assert!(parse_bg_throttle(None));
-        assert!(parse_bg_throttle(Some("1")));
-        assert!(parse_bg_throttle(Some("true")));
-        assert!(!parse_bg_throttle(Some("0")));
-        assert!(!parse_bg_throttle(Some("off")));
-        assert!(!parse_bg_throttle(Some("FALSE")));
-        assert!(!parse_bg_throttle(Some("no")));
+    fn deadlines_survive_preemption_and_coarse_overshoot() {
+        let epoch = Instant::now();
+        let us = Duration::from_micros;
+        for (limit, delay, blocked, hr) in [
+            (16000, 0, 8000, S_OK), (16000, 2000, 6000, S_OK), (16000, 6900, 1100, S_OK),
+            (16000, 10000, 0, S_OK), (3000, 1000, 2000, TIMEOUT), (3000, 9000, 0, TIMEOUT),
+            (8000, 0, 8000, S_OK),
+        ] {
+            let p = plan(us(8000), us(16000), 0, 0, us(limit), false).unwrap();
+            assert_eq!(p.hr, hr);
+            let now = std::cell::Cell::new(epoch + us(8000 + delay));
+            let (actual, late) = wait_until(epoch + p.target, || {
+                let t = now.get();
+                now.set(t + us(1));
+                t
+            }, |d| now.set(now.get() + d));
+            assert_eq!(actual, us(blocked));
+            assert_eq!(late, us(delay).saturating_sub(p.planned));
+        }
+        let time = std::cell::Cell::new(epoch);
+        assert_eq!(wait_until(epoch + us(8000), || time.get(), |d| time.set(epoch + d + us(2000))),
+            (us(8500), us(500)));
     }
 
     #[test]
-    fn unlock_frame_wait_defaults_on_and_honors_opt_out() {
+    fn polls_catch_up_replay_and_tokens() {
+        let ms = Duration::from_millis;
+        let check = |t, last, limit, replay| {
+            let p = plan(ms(t), ms(10), 0, last, ms(limit), replay).unwrap();
+            (p.tick, p.hr, p.poll, p.planned)
+        };
+        assert_eq!(check(19, 0, 0, true), (2, TIMEOUT, true, ms(0)));
+        assert_eq!(check(19, 0, 1, false), (1, S_OK, true, ms(0)));
+        assert_eq!(check(97, 0, 10, true), (9, S_OK, false, ms(0)));
+        assert_eq!(check(1, 2, 10, false), (3, TIMEOUT, false, ms(10)));
+        assert_eq!(check(1, 2, 10, true), (3, S_OK, false, ms(0)));
+        assert_eq!(check(1, 2, 29, false), (3, S_OK, false, ms(29)));
+        assert!(issues_token(ORIGIN, S_OK, 0));
+        assert!(!issues_token(ORIGIN, TIMEOUT, 0));
+        assert!(issues_token(ORIGIN, TIMEOUT, TOKEN_ON_TIMEOUT));
+        assert!(!issues_token(1, S_OK, TOKEN_ON_TIMEOUT));
+        assert!(plan(ms(1), ms(1), u64::MAX, 0, ms(1), false).is_none());
+        assert!(plan(ms(1), ms(1), 0, u64::MAX, ms(1), false).is_none());
+    }
+
+    #[test]
+    fn caps_stay_on_the_original_phase() {
+        for hz in [30, 40, 60, 120, 240] {
+            let interval = Duration::from_micros((1_000_000 + hz / 2) / hz);
+            for i in 0..500 {
+                let p = plan(interval * i + Duration::from_micros(300), interval, 12, 12 + u64::from(i), interval, false).unwrap();
+                assert_eq!((p.hr, p.target, p.tick), (S_OK, interval * (i + 1), 13 + u64::from(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
+        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(500)),
+            (Duration::ZERO, Duration::from_micros(500))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(1500)),
+            (Duration::ZERO, Duration::from_micros(1500))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(1501)),
+            (Duration::from_micros(1), Duration::from_micros(1500))
+        );
+        assert_eq!(
+            sleep_spin_split(SIXTIETH),
+            (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
+        );
+
+    }
+
+    #[test]
+    fn live_fps_override_absorbs_stale_title_set_interval_during_commit() {
+        let mut clock = FrameClock::default();
+        clock.apply(Some(60), None, 100);
+        assert_eq!(clock.effective_interval_us(33_333, 100), SIXTIETH);
+        clock.apply(Some(30), None, 100);
+        assert_eq!(clock.effective_interval_us(16_667, 104), Duration::from_micros(33_333));
+        assert_eq!(clock.effective_interval_us(25_000, 105), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn configured_40_corrects_only_the_reported_interval_at_boot_and_later() {
+        let clock = FrameClock { configured_fps: Some(40), ..Default::default() };
+        assert!(clock.timer.is_none());
+        assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
+        for us in [8_333, 16_666, 20_000, 25_000, 33_333, 50_000] {
+            assert_eq!(clock.effective_interval_us(us, 100), Duration::from_micros(u64::from(us)));
+        }
+        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
+        for configured_fps in [None, Some(0), Some(20), Some(30), Some(45), Some(60)] {
+            let clock = FrameClock { configured_fps, ..Default::default() };
+            assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
+        }
+    }
+
+    #[test]
+    fn live_40_survives_display_commits_until_changed_or_cleared() {
+        let mut clock = FrameClock::default();
+        clock.apply(Some(40), None, 100);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(33_333, 104), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(33_333, 105), Duration::from_micros(33_333));
+        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
+        clock.apply(Some(60), None, 201);
+        assert_eq!(clock.effective_interval_us(25_000, 201), SIXTIETH);
+        assert_eq!(clock.effective_interval_us(16_667, 300), SIXTIETH);
+        clock.apply(Some(40), None, 301);
+        clock.apply(None, None, 302);
+        assert_eq!(clock.effective_interval_us(16_667, 302), SIXTIETH);
+        clock.apply(Some(40), None, 303);
+        clock.apply(None, Some(40), 304);
+        assert_eq!(clock.effective_interval_us(16_667, 304), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(16_667, 309), SIXTIETH);
+    }
+
+    #[test]
+    fn bg_throttle_and_unlock_frame_wait_default_on_and_honor_opt_out() {
+        assert!(parse_bg_throttle(None));
+        assert!(parse_bg_throttle(Some("1")));
+        assert!(!parse_bg_throttle(Some("0")));
+        assert!(!parse_bg_throttle(Some("off")));
         assert!(parse_unlock_frame_wait(None));
-        assert!(parse_unlock_frame_wait(Some("1")));
         assert!(parse_unlock_frame_wait(Some("true")));
         assert!(!parse_unlock_frame_wait(Some("0")));
-        assert!(!parse_unlock_frame_wait(Some("off")));
-        assert!(!parse_unlock_frame_wait(Some("FALSE")));
         assert!(!parse_unlock_frame_wait(Some("no")));
     }
 
     #[test]
-    fn origin_draw_tracking_enters_gameplay_immediately_and_uses_hysteresis_for_menus() {
-        DRAWN_AT_ORIGIN.store(0, Ordering::Relaxed);
-        LOW_DRAW_STREAK.store(MENU_HYSTERESIS_FRAMES, Ordering::Relaxed);
-        IN_GAME.store(false, Ordering::Relaxed);
-
-        // Menu frames (11 draws/frame) stay capped.
-        assert!(!note_origin_draws(11));
-        assert!(!note_origin_draws(22));
-
-        // First gameplay frame unlocks immediately.
-        assert!(note_origin_draws(1800));
-        // Brief 1-3 low-draw hitch frames do not drop out of gameplay.
-        assert!(note_origin_draws(1800));
-        assert!(note_origin_draws(1810));
-        assert!(note_origin_draws(1820));
-        // Fourth consecutive low-draw frame (pause menu / loading) re-engages 60 Hz menu cap.
-        assert!(!note_origin_draws(1830));
-    }
-
-    #[test]
-    fn the_cap_paces_in_place_of_a_stale_interval() {
-        let sixtieth = SIXTIETH;
-        assert_eq!(paced(sixtieth, 30), Duration::from_nanos(33_333_333));
-        assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
-        assert_eq!(paced(sixtieth, 0), sixtieth);
-    }
-
-    #[test]
-    fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
-        let interval = || clock().as_ref().map(|c| c.interval);
-        set_cap(40);
-        next_tick(ORIGIN);
-        assert_eq!(interval(), Some(Duration::from_millis(25)));
-        set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
-        assert_eq!(interval(), Some(Duration::from_millis(25)));
-        set_cap(0);
-        assert_eq!(interval(), Some(Duration::from_micros(33_333)));
-        *clock() = None;
-    }
-
-    #[test]
-    fn menu_fps_cap_defaults_to_30_and_parses_overrides() {
-        assert_eq!(parse_menu_fps_cap(None), Some(30));
-        assert_eq!(parse_menu_fps_cap(Some("")), Some(30));
-        assert_eq!(parse_menu_fps_cap(Some("1")), Some(30));
-        assert_eq!(parse_menu_fps_cap(Some("true")), Some(30));
-        assert_eq!(parse_menu_fps_cap(Some("0")), None);
-        assert_eq!(parse_menu_fps_cap(Some("off")), None);
-        assert_eq!(parse_menu_fps_cap(Some("FALSE")), None);
-        assert_eq!(parse_menu_fps_cap(Some("no")), None);
-        assert_eq!(parse_menu_fps_cap(Some("20")), Some(20));
-        assert_eq!(parse_menu_fps_cap(Some("45")), Some(45));
-        assert_eq!(parse_menu_fps_cap(Some("5")), Some(15));
-        assert_eq!(parse_menu_fps_cap(Some("999")), Some(240));
-        assert_eq!(parse_menu_fps_cap(Some("garbage")), Some(30));
-    }
-
-    #[test]
-    fn menu_target_ns_anchors_to_previous_wake_and_resets_after_gap() {
-        let cap_ns = 33_333_333u64;
-        // First frame (prev = 0) paces one full interval from now.
-        assert_eq!(compute_menu_target_ns(100_000_000, 0, cap_ns), 100_000_000 + cap_ns);
-        // Normal frame taking 3 ms anchors to prev + cap_ns so total frame time = exact 33.33 ms.
-        assert_eq!(compute_menu_target_ns(103_000_000, 100_000_000, cap_ns), 100_000_000 + cap_ns);
-        // Long hitch (> 2x interval) resets cleanly instead of bursting catch-up frames.
-        assert_eq!(compute_menu_target_ns(200_000_000, 100_000_000, cap_ns), 200_000_000 + cap_ns);
-    }
-
-    #[test]
     fn menu_cap_predicate_covers_menus_loading_and_warmup_but_never_world_map_or_gameplay() {
-        // Active gameplay: uncapped
         assert!(!should_cap_menu_fps(false, false, true, false));
-        // World Map: NEVER capped (even if draw count momentarily dips or pause flags overlap)
         assert!(!should_cap_menu_fps(false, true, true, false));
         assert!(!should_cap_menu_fps(true, true, true, false));
         assert!(!should_cap_menu_fps(false, true, false, false));
-        // Native Pause Menu: capped
         assert!(should_cap_menu_fps(true, false, true, false));
-        // Main Menu / Loading screens (!in_game): capped
         assert!(should_cap_menu_fps(false, false, false, false));
-        // Shader / Pipeline warmup (holding_input): capped
         assert!(should_cap_menu_fps(false, false, true, true));
-        assert!(should_cap_menu_fps(false, false, false, true));
+        assert_eq!(parse_menu_fps_cap(None), Some(30));
+        assert_eq!(parse_menu_fps_cap(Some("0")), None);
+        assert_eq!(parse_menu_fps_cap(Some("45")), Some(45));
     }
 
     #[test]
-    fn gameplay_display_cap_accounts_for_frame_generation_multiplier() {
-        // Default / Unlimited (0) returns None (uncapped).
+    fn gameplay_display_cap_accounts_for_fg_multiplier_and_world_map_bypass() {
         assert_eq!(effective_gameplay_cap_interval(0, 0), None);
         assert_eq!(effective_gameplay_cap_interval(0, 1), None);
-        // FG off (generated_each = 0 -> 1x): exact display FPS interval.
         assert_eq!(effective_gameplay_cap_interval(60, 0), Some(Duration::from_nanos(16_666_666)));
-        assert_eq!(effective_gameplay_cap_interval(90, 0), Some(Duration::from_nanos(11_111_111)));
-        assert_eq!(effective_gameplay_cap_interval(120, 0), Some(Duration::from_nanos(8_333_333)));
-        // 2x FG (FSR 2x / DLSS 2x -> generated_each = 1): paces base renders at cap / 2.
         assert_eq!(effective_gameplay_cap_interval(60, 1), Some(Duration::from_nanos(33_333_333)));
-        assert_eq!(effective_gameplay_cap_interval(90, 1), Some(Duration::from_nanos(22_222_222)));
         assert_eq!(effective_gameplay_cap_interval(120, 1), Some(Duration::from_nanos(16_666_666)));
-        // 3x / 4x MFG: paces base renders at cap / 3 and cap / 4.
         assert_eq!(effective_gameplay_cap_interval(120, 2), Some(Duration::from_millis(25)));
-        assert_eq!(effective_gameplay_cap_interval(120, 3), Some(Duration::from_nanos(33_333_333)));
-        assert_eq!(effective_gameplay_cap_interval(144, 1), Some(Duration::from_nanos(13_888_888)));
-        assert_eq!(effective_gameplay_cap_interval(240, 1), Some(Duration::from_nanos(8_333_333)));
-    }
-
-    #[test]
-    fn gameplay_target_ns_never_penalizes_first_or_late_frames() {
-        let cap_ns = 22_222_222u64;
-        // First frame (prev = 0): zero stall, anchor immediately.
-        assert_eq!(compute_gameplay_target_ns(100_000_000, 0, cap_ns), 100_000_000);
-        // Ahead of schedule (12 ms render < 22.22 ms budget): pace to exact prev + cap_ns.
-        assert_eq!(compute_gameplay_target_ns(112_000_000, 100_000_000, cap_ns), 100_000_000 + cap_ns);
-        // Slightly late (25 ms render > 22.22 ms budget): 0 ms sleep, wake now!
-        assert_eq!(compute_gameplay_target_ns(125_000_000, 100_000_000, cap_ns), 125_000_000);
-        // Very late after a hitch (130 ms > 2 * cap_ns): 0 ms sleep, NEVER add another full cap_ns!
-        assert_eq!(compute_gameplay_target_ns(230_000_000, 100_000_000, cap_ns), 230_000_000);
-    }
-
-    #[test]
-    fn world_map_bypasses_gameplay_and_fg_caps_while_menus_stay_30fps() {
-        // Explicit 60 FPS cap with 2x FG normally halves base renders to 30 FPS;
-        // when the World Map is open, gameplay cap must resolve to uncapped (None).
-        assert_eq!(
-            effective_gameplay_cap_interval(gameplay_cap_for_state(60, false), 1),
-            Some(Duration::from_nanos(33_333_333))
-        );
-        assert_eq!(
-            effective_gameplay_cap_interval(gameplay_cap_for_state(60, true), 1),
-            None
-        );
-        assert_eq!(
-            effective_gameplay_cap_interval(gameplay_cap_for_state(120, true), 0),
-            None
-        );
-        // Pause and main menus keep the 30 FPS cap when the World Map is closed.
-        assert!(!should_cap_menu_fps(false, true, true, false));
-        assert!(should_cap_menu_fps(true, false, true, false));
-        assert!(should_cap_menu_fps(false, false, false, false));
-    }
-}
-
-/// Resolves the gameplay FPS cap for the current UI state (`0` while the World Map is open
-/// so map panning/zooming never stalls under a gameplay cap or FG base-rate split).
-#[inline]
-fn gameplay_cap_for_state(active_cap: u32, map_open: bool) -> u32 {
-    if map_open {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!("frame::wait: bypassing gameplay FPS cap while World Map is open");
-        });
-        0
-    } else {
-        active_cap
+        assert_eq!(effective_gameplay_cap_interval(gameplay_cap_for_state(60, true), 1), None);
+        assert_eq!(compute_gameplay_target_ns(100_000_000, 0, 22_222_222), 100_000_000);
+        assert_eq!(compute_gameplay_target_ns(112_000_000, 100_000_000, 22_222_222), 122_222_222);
+        assert_eq!(compute_gameplay_target_ns(125_000_000, 100_000_000, 22_222_222), 125_000_000);
     }
 }

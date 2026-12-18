@@ -109,8 +109,8 @@ pub(super) fn frame(presents: u64) {
     }
     r.last_paint = now;
     let job = match size {
-        super::perf::Size::Small => Job::Small(r.snapshot(now, presents)),
-        super::perf::Size::Medium => r.medium_job(now, presents),
+        super::perf::Size::Simple => Job::Small(r.snapshot(now, presents)),
+        super::perf::Size::Full => r.medium_job(now, presents),
         super::perf::Size::Off => return,
     };
     let _ = r.to_paint.send(job);
@@ -413,7 +413,7 @@ fn gather_medium_telemetry(cpu_sampler: &mut CpuSampler) -> MediumTelemetry {
     let mut vram_pools = Vec::new();
     let mut vram_top: Vec<(&'static str, f64, [u8; 3])> = Vec::new();
     let mut vram_budget_mark = 0.0f32;
-    if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+    if let Some(g) = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups()) {
         let budget = g[0][0];
         let used = g[0][1];
         vram_used_gb = gb(used);
@@ -484,7 +484,7 @@ fn paint_loop(from: Receiver<Job>) {
                 let canvas = small::paint(&s, s.height);
                 let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-                if held.is_some() && super::perf::size() == super::perf::Size::Small {
+                if held.is_some() && super::perf::size() == super::perf::Size::Simple {
                     super::show_painted_in_corner(shows(strip));
                 }
             }
@@ -529,7 +529,7 @@ fn paint_loop(from: Receiver<Job>) {
                 let canvas = medium::paint(&ms, ms.height);
                 let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-                if held.is_some() && super::perf::size() == super::perf::Size::Medium {
+                if held.is_some() && super::perf::size() == super::perf::Size::Full {
                     super::show_painted_top_right(shows(strip));
                 }
             }

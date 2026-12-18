@@ -52,7 +52,7 @@ impl RateTracker {
     pub(crate) fn sample_at(
         &mut self,
         made: u64,
-        of: u64,
+        _of: u64,
         loading_cache: bool,
         now: Instant,
     ) -> Telemetry {
@@ -88,9 +88,7 @@ impl RateTracker {
             .map_or(0, |s| now.saturating_duration_since(s).as_secs());
         let active_rate = self.ema_rate.filter(|&r| elapsed_secs >= 3 && r >= 0.5);
         let rate_per_sec = active_rate.map(|r| r.round().min(f64::from(u32::MAX)) as u32);
-        let eta_secs = active_rate
-            .filter(|_| !loading_cache && made < of)
-            .map(|r| ((of - made) as f64 / r).round().min(359_999.0) as u64);
+        let eta_secs = None;
 
         Telemetry {
             loading_cache,
@@ -192,8 +190,8 @@ pub(crate) fn paint(
         tracing::info!("overlay: Hurricane obsidian-plum pipeline progress card active");
     }
     let k = (out_w as f32 / 1920.0).min(out_h as f32 / 1080.0).clamp(0.55, 2.25);
-    let cjk = larp_core::i18n::language().starts_with("zh")
-        || title.chars().any(|c| larp_core::i18n::char_width(c) > 1);
+    let cjk = std::env::var("LARP_LANG").ok().is_some_and(|l| l.starts_with("zh") || l.starts_with("ja") || l.starts_with("ko"))
+        || title.chars().any(|c| matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF));
     let title_text = if cjk {
         title.to_owned()
     } else {
@@ -203,7 +201,6 @@ pub(crate) fn paint(
     let count_text = format!("{} / {}", format_grouped(made), format_grouped(of));
     let speed_text = stats.rate_per_sec.map(|r| format!("  ·  {}/s", format_grouped(u64::from(r))));
     let elapsed_text = format!("ELAPSED {}", format_duration(stats.elapsed_secs));
-    let eta_text = stats.eta_secs.map(|s| format!("  ·  ETA ~{}", format_duration(s)));
     let pct = if of == 0 {
         100u32
     } else {
@@ -229,9 +226,6 @@ pub(crate) fn paint(
         .as_deref()
         .map_or(0.0, |s| Canvas::measure(Face::Ui, foot_size, 600, s).0);
     let (elapsed_w, _) = Canvas::measure(Face::Ui, foot_size, 600, &elapsed_text);
-    let eta_w = eta_text
-        .as_deref()
-        .map_or(0.0, |s| Canvas::measure(Face::Ui, foot_size, 600, s).0);
 
     let pad_l = 22.0 * k;
     let pad_r = 22.0 * k;
@@ -242,7 +236,7 @@ pub(crate) fn paint(
     let mid_gap = 34.0 * k;
 
     let top_row_w = icon_room + brand_w + pill_gap + ver_w + sep_gap * 2.0 + 1.5 * k + title_w + mid_gap + pct_w;
-    let bot_row_w = count_w + speed_w + 32.0 * k + elapsed_w + eta_w;
+    let bot_row_w = count_w + speed_w + 32.0 * k + elapsed_w;
     let min_w = 620.0 * k;
     let max_w = (out_w as f32 - 48.0 * k).max(320.0);
     let card_w = (pad_l + top_row_w.max(bot_row_w) + pad_r)
@@ -333,7 +327,7 @@ pub(crate) fn paint(
         c.disc(tip_x, (bar_y0 + bar_y1) * 0.5, tip_r, WHITE, 0.96);
     }
 
-    // Row 3: Telemetry footer (tabular Segoe UI semibold digits: counts, rate, elapsed, ETA).
+    // Row 3: Telemetry footer (tabular Segoe UI semibold digits: counts, rate, elapsed; no ETA).
     let row3_mid = 80.0 * k;
     let mut lx = pad_l;
     lx += c.text_clean(lx, row3_mid, Face::Ui, foot_size, 600, LILAC, 0.98, &count_text);
@@ -342,14 +336,7 @@ pub(crate) fn paint(
         lx += c.text_clean(lx, row3_mid, Face::Ui, foot_size, 600, DIM, 0.95, sp);
     }
 
-    let right_full_w = elapsed_w + if narrow { 0.0 } else { eta_w };
-    let right_x_full = fw - pad_r - right_full_w;
-    if right_x_full >= lx + 18.0 * k {
-        let rx = c.text_clean(right_x_full, row3_mid, Face::Ui, foot_size, 600, DIM, 0.95, &elapsed_text);
-        if !narrow && let Some(ref eta) = eta_text {
-            c.text_clean(right_x_full + rx, row3_mid, Face::Ui, foot_size, 600, LILAC, 0.98, eta);
-        }
-    } else if fw - pad_r - elapsed_w >= lx + 14.0 * k {
+    if fw - pad_r - elapsed_w >= lx + 14.0 * k {
         c.text_clean(fw - pad_r - elapsed_w, row3_mid, Face::Ui, foot_size, 600, DIM, 0.95, &elapsed_text);
     }
 
@@ -411,11 +398,11 @@ mod tests {
         assert_eq!(s1.rate_per_sec, None);
         assert_eq!(s1.eta_secs, None);
 
-        // At +4 s, EMA is populated (100/s initial at t=2s, then (200/2)=100/s) -> rate & ETA appear.
+        // At +4 s, EMA is populated (100/s) -> rate appears, ETA stays suppressed.
         let s2 = t.sample_at(400, 1000, false, t0 + Duration::from_secs(4));
         assert_eq!(s2.elapsed_secs, 4);
         assert_eq!(s2.rate_per_sec, Some(100));
-        assert_eq!(s2.eta_secs, Some(6));
+        assert_eq!(s2.eta_secs, None);
 
         // Switching to loading_cache resets elapsed/EMA and suppresses ETA even after 4 s.
         let c0 = t.sample_at(400, 1000, true, t0 + Duration::from_secs(5));

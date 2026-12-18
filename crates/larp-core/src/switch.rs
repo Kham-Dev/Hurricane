@@ -17,26 +17,6 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
-/// Read a switch from a value already read, returning `Some(true)` for on
-/// words, `Some(false)` for off words, `None` when unset or empty, and `None`
-/// with a warning for any other value (so the caller can keep its default).
-pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
-    let raw = value?;
-    let lossy = raw.to_string_lossy();
-    let trimmed = lossy.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => {
-            tracing::warn!("{name}: {raw:?} is not a switch word; keeping default");
-            None
-        }
-    }
-}
-
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -98,7 +78,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, asked_in, said, value_on, word_in};
+    use super::{Said, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -210,22 +190,5 @@ mod tests {
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
         assert_eq!(word_in("LARP_TEST", Some(OsStr::new("fast")), &[]), None);
-    }
-
-    #[test]
-    fn asked_in_preserves_unset_empty_and_unknown_for_caller_default() {
-        assert_eq!(asked_in("LARP_TEST", None), None);
-        for blank in ["", " ", "\r\n"] {
-            assert_eq!(asked_in("LARP_TEST", Some(OsStr::new(blank))), None, "{blank:?}");
-        }
-        for on_word in ["1", "on", "TRUE", " yes ", "1\r"] {
-            assert_eq!(asked_in("LARP_TEST", Some(OsStr::new(on_word))), Some(true), "{on_word:?}");
-        }
-        for off_word in ["0", "off", "FALSE", " no ", " 0 "] {
-            assert_eq!(asked_in("LARP_TEST", Some(OsStr::new(off_word))), Some(false), "{off_word:?}");
-        }
-        for unknown in ["garbage", "2", "\"0\""] {
-            assert_eq!(asked_in("LARP_TEST", Some(OsStr::new(unknown))), None, "{unknown:?}");
-        }
     }
 }

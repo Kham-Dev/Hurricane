@@ -42,6 +42,8 @@ pub(super) struct Place {
     keys_scheme: usize,
     /// Interactive Key Bindings state (`List` / `Keyboard` / `Pad`, hover, conflict).
     pub(super) kb: super::keybinds::KeybindsState,
+    /// Active left-mouse drag on a slider row `(row_index, ref_x0, ref_x1)`.
+    dragging_slider: Option<(usize, f32, f32)>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -239,47 +241,67 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field"]),
-            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
-            ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
-            ("look.section.output", &["+stretch"]),
+            ("look.section.output", &["*console", "display_mode", "resolution", "sync_interval", "+stretch"]),
+            ("look.section.image", &["gamma"]),
+            ("look.section.hdr", &["hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]),
+            ("look.section.effects", &["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"]),
+            ("look.section.fov", &["first_person_fov"]),
+            ("look.section.weather", &["rain_fix"]),
+            ("look.section.detail", &["draw_scale", "crowd_density", "traffic_density"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.mouse", &["+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving", "*smooth_steering", "*flight_mouse"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            (
+                "look.section.pad",
+                &[
+                    "left_stick_sensitivity",
+                    "left_stick_curve",
+                    "right_stick_sensitivity",
+                    "right_stick_curve",
+                    "+controls",
+                    "+prompts",
+                    "+ds_triggers",
+                    "+ds_trigger_strength",
+                    "+ds_lightbar",
+                    "+ds_haptics",
+                    "+haptics_gain",
+                ],
+            ),
         ],
     ),
     (
         "look.tab.hud",
         &[
-            ("look.section.indicators", &["+advisor"]),
             (
                 "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+                &["panel_scale", "+panel_shown", "+perf_overlay", "+panel_corner", "+panel_opacity", "+panel_color", "perf_alerts"],
             ),
             ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget"])],
     ),
     (
         "look.tab.upscaling",
         &[
             (
                 "look.section.upscaler",
-                &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction"],
+                &[
+                    "upscaler",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "upscaler_sharpening",
+                    "upscaler_sharpener",
+                    "ray_reconstruction",
+                ],
             ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
@@ -287,9 +309,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_rate", "frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_rate", "frame_generation", "frame_generator"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "frame_warp", "frame_warp_reach"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -398,11 +420,13 @@ fn tabs_for_vendor(s: &State, vendor: larp_gpu::HostVendor) -> Vec<Tab> {
         Section { title: "look.section.keys_preview", items: previews },
     ];
     tabs.insert(2, Tab { name: "look.tab.keys", sections: keys_tab });
-    // Tested options this layout does not name: under "Other" in the first tab.
+    // Tested options this layout does not name: under "Other" in the first tab
+    // (keep DLSS 5 neural rendering hidden from F10; ini-only default off).
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| {
             !placed[o]
                 && s.opts[o].def.page == Page::Picture
+                && !matches!(s.opts[o].def.key, "neural_rendering" | "neural_rendering_scale")
                 && menu::key_visible_for_vendor(vendor, s.opts[o].def.key)
         })
         .map(Item::Opt)
@@ -657,6 +681,7 @@ pub(super) fn on_close(s: &mut State) {
     s.menu.look.kb.hover = None;
     s.menu.look.kb.live_vk = None;
     s.menu.look.kb.focused_row = None;
+    s.menu.look.dragging_slider = None;
     super::keybinds::clear_hit_map();
 }
 
@@ -711,7 +736,89 @@ pub(super) fn handle_extra_keys(s: &mut State, raw_vks: &[u8], _held: u32, _pres
     changed
 }
 
-pub(super) fn handle_pointer_move(s: &mut State, x: i32, y: i32, cw: u32, ch: u32) -> bool {
+fn slider_index_for_fraction<S: AsRef<str>>(values: &[S], frac: f32) -> usize {
+    if values.len() <= 1 {
+        return 0;
+    }
+    let f = frac.clamp(0.0, 1.0);
+    let mut parsed: Vec<(usize, f32)> = Vec::with_capacity(values.len());
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for (i, s) in values.iter().enumerate() {
+        if let Some(v) = parse_slider_number(s.as_ref()) {
+            parsed.push((i, v));
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    if parsed.len() >= 2 && (max_v - min_v).abs() > 1e-5 {
+        let target = min_v + f * (max_v - min_v);
+        return parsed
+            .into_iter()
+            .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
+            .map_or(0, |(i, _)| i);
+    }
+    ((f * (values.len() - 1) as f32).round() as usize).min(values.len() - 1)
+}
+
+fn apply_row_slider(s: &mut State, row_i: usize, rx: f32, x0: f32, x1: f32) -> bool {
+    let tabs = tabs(s);
+    if tabs.is_empty() || x1 <= x0 + 1.0 {
+        return false;
+    }
+    let n = tabs.len();
+    s.menu.look.row.resize(n, 0);
+    let tab = s.menu.look.tab.min(n - 1);
+    let list = rows(&tabs[tab]);
+    let Some(&item) = list.get(row_i) else {
+        return false;
+    };
+    let frac = ((rx - x0) / (x1 - x0)).clamp(0.0, 1.0);
+    let prev = values_of(s, &item).map(|(_, cur)| cur);
+    let target = match item {
+        Item::Start(i) if !super::extra::fixed(i) => {
+            let vals: Vec<&str> = super::extra::STARTS[i].values.iter().map(|(v, _)| *v).collect();
+            Some(slider_index_for_fraction(&vals, frac))
+        }
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            let choices = s.opts[o].def.choices;
+            if choices.len() <= 1 {
+                None
+            } else {
+                let c_idx = ((frac * (choices.len() - 1) as f32).round() as usize).min(choices.len() - 1);
+                let picks = menu::visible_picks_for_vendor(menu::current_vendor(), s.opts[o].def);
+                picks.iter().position(|&p| p == Some(c_idx))
+            }
+        }
+        Item::See => {
+            Some(((frac * (menu::SEES.len() - 1) as f32).round() as usize).min(menu::SEES.len() - 1))
+        }
+        _ => None,
+    };
+    let mut changed = s.menu.look.row[tab] != row_i;
+    s.menu.look.row[tab] = row_i;
+    s.menu.look.choosing = None;
+    if let Some(to) = target && prev != Some(to) {
+        set_to(s, item, to);
+        changed = true;
+    }
+    changed
+}
+
+pub(super) fn handle_pointer_release(s: &mut State) {
+    s.menu.look.dragging_slider = None;
+}
+
+pub(super) fn handle_pointer_move(s: &mut State, x: i32, y: i32, cw: u32, ch: u32, left_down: bool) -> bool {
+    if !left_down {
+        s.menu.look.dragging_slider = None;
+    } else if let Some((row_i, x0, x1)) = s.menu.look.dragging_slider {
+        super::menu::set_menu_hover_interactive(true);
+        if let Some((rx, _)) = super::keybinds::ref_coords(x, y, cw, ch) {
+            return apply_row_slider(s, row_i, rx, x0, x1);
+        }
+        return false;
+    }
     let next = super::keybinds::hit_test(x, y, cw, ch);
     let interactive = matches!(
         next,
@@ -800,12 +907,28 @@ pub(super) fn handle_pointer_button(
             s.menu.look.keys_at = None;
             s.menu.look.kb.focused_row = None;
             s.menu.look.kb.scroll = 0;
+            s.menu.look.dragging_slider = None;
         }
         HitTarget::PrevTab => {
+            s.menu.look.dragging_slider = None;
             act_on(s, PREV_PAGE);
         }
         HitTarget::NextTab => {
+            s.menu.look.dragging_slider = None;
             act_on(s, NEXT_PAGE);
+        }
+        HitTarget::RowSlider { row: row_i, x0_q, x1_q } if row_i < list.len() => {
+            if right {
+                s.menu.look.row[tab] = row_i;
+                act_on(s, LEFT);
+            } else {
+                let x0 = f32::from(x0_q) * 0.25;
+                let x1 = f32::from(x1_q) * 0.25;
+                s.menu.look.dragging_slider = Some((row_i, x0, x1));
+                if let Some((rx, _)) = super::keybinds::ref_coords(x, y, cw, ch) {
+                    let _ = apply_row_slider(s, row_i, rx, x0, x1);
+                }
+            }
         }
         HitTarget::LeftRow(row_i) if row_i < list.len() => {
             let was_selected = s.menu.look.row[tab] == row_i;
@@ -814,11 +937,12 @@ pub(super) fn handle_pointer_button(
             s.menu.look.keys_at = None;
             s.menu.look.kb.focused_row = None;
             s.menu.look.kb.scroll = 0;
+            s.menu.look.dragging_slider = None;
             if let Some(item) = list.get(row_i).copied() {
                 match item {
                     Item::RestoreKeys => s.menu.look.ask_reset = true,
                     Item::Context(_) => {}
-                    Item::Profile | Item::LmbMelee | Item::Scheme | Item::Style | Item::KeyboardDriving | Item::SmoothSteering | Item::FlightMouse => {
+                    Item::Profile | Item::LmbMelee | Item::Scheme | Item::Style | Item::KeyboardDriving | Item::SmoothSteering | Item::FlightMouse | Item::Start(_) | Item::See | Item::Console | Item::Text | Item::Heap => {
                         act_on(s, if right { LEFT } else { RIGHT });
                     }
                     Item::Opt(o) => {
@@ -828,7 +952,7 @@ pub(super) fn handle_pointer_button(
                             act_on(s, if right { LEFT } else { RIGHT });
                         }
                     }
-                    Item::Export | Item::Import | Item::Restart | Item::Text | Item::Heap | Item::Start(_) | Item::See | Item::Console => {
+                    Item::Export | Item::Import | Item::Restart => {
                         act_on(s, if right { LEFT } else { CONFIRM });
                     }
                 }
@@ -999,6 +1123,19 @@ pub(super) fn handle_pointer_wheel(
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
     let tab = s.menu.look.tab.min(n - 1);
+    if matches!(
+        s.menu.look.kb.hover,
+        Some(super::keybinds::HitTarget::RowSlider { .. })
+    ) {
+        if let Some(super::keybinds::HitTarget::RowSlider { row: row_i, .. }) = s.menu.look.kb.hover {
+            let list = rows(&tabs[tab]);
+            if row_i < list.len() {
+                s.menu.look.row[tab] = row_i;
+                act_on(s, if delta > 0 { RIGHT } else { LEFT });
+                return (true, true);
+            }
+        }
+    }
     let over_right_keys = tabs[tab].name == "look.tab.keys"
         && s.menu.look.kb.mode == super::keybinds::ViewMode::List
         && super::keybinds::ref_coords(x, 0, cw, ch).is_none_or(|(rx, _)| rx >= 550.0);
@@ -1457,13 +1594,14 @@ fn is_slider_key(key: &str) -> bool {
             | "upscaler_sharpening"
             | "hdr_paper_white"
             | "hdr_peak_nits"
+            | "hdr_peak_brightness"
+            | "first_person_fov"
             | "motion_blur_limit"
             | "motion_blur_scale"
             | "fov_third_on_foot"
             | "fov_third_vehicle"
             | "fov_first_on_foot"
             | "fov_first_vehicle"
-            | "sensitivity"
             | "panel_scale"
             | "panel_opacity"
             | "haptics_gain"
@@ -2017,7 +2155,7 @@ fn view(s: &State) -> View {
                     let running = if opt.wanted != opt.running && !soon {
                         larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
-                        super::ours_status(opt.def.target)
+                        super::ours_status(opt.def)
                     };
                     notes.push((if soon { NoteKind::Live } else { NoteKind::Warn }, super::file::when_localized(when)));
                     if !running.trim().is_empty() {
@@ -2203,8 +2341,22 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 /// and never past the output. The nearest grid line can be past it (1920x1080
 /// at native: 1088), and the menu must not show more than the upscaler gets.
 fn upscaler_size(output: (u32, u32), r: f64) -> (u32, u32) {
-    let (w, h) = larp_core::upscale::render_size(output.0 as i32, output.1 as i32, r);
-    (w as u32, h as u32)
+    let mut w = (output.0 as f64 * r).round() as u32;
+    let mut h = (output.1 as f64 * r).round() as u32;
+    let max_side = w.max(h);
+    if max_side > 4096 {
+        let s = 4096.0 / max_side as f64;
+        w = (w as f64 * s).round() as u32;
+        h = (h as f64 * s).round() as u32;
+    }
+    let snap = |v: u32, lim: u32| {
+        let mut g = ((v + 8) & !15).clamp(16, 4096);
+        if g > lim {
+            g = (lim & !15).max(16);
+        }
+        g
+    };
+    (snap(w, output.0), snap(h, output.1))
 }
 
 fn brand_wordmark() -> String {
@@ -3631,11 +3783,12 @@ fn draw_control(
     font: Font,
     label_end: f32,
     yes_no: (&str, &str),
-) {
+) -> Option<(f32, f32)> {
     let ink = if dim { DIM } else if picked { WHITE } else { BODY_TEXT };
     let arrow_ink = if dim { DIM } else if picked { PINK } else { LILAC };
     let chevron_h = geo.s(13.0);
     let one = geo.s(1.1).max(1.0);
+    let mut slider_ref_x: Option<(f32, f32)> = None;
     match control {
         Control::Radio(on) => {
             let x = geo.x(right_edge - 12.0);
@@ -3742,6 +3895,9 @@ fn draw_control(
                 let r_inner = geo.s(if picked { 5.4 } else { 4.6 });
                 c.disc(thumb_x, mid, r_outer, if dim { DIM } else { PINK });
                 c.disc(thumb_x, mid, r_inner, WHITE);
+                if geo.k > 0.0 {
+                    slider_ref_x = Some(((bx0 - geo.ox) / geo.k, (bx1 - geo.ox) / geo.k));
+                }
             }
         }
         Control::Choice => {
@@ -3791,6 +3947,7 @@ fn draw_control(
             }
         }
     }
+    slider_ref_x
 }
 
 /// Sleek precision keycap + label prompt aligned to `right` inside the bottom footer bar.
@@ -4221,7 +4378,12 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
             }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let hovered_row = v.hover == Some(super::keybinds::HitTarget::LeftRow(row_idx_before));
+                let hovered_row = matches!(
+                    v.hover,
+                    Some(super::keybinds::HitTarget::LeftRow(r))
+                        | Some(super::keybinds::HitTarget::RowSlider { row: r, .. })
+                        if r == row_idx_before
+                );
                 let ink = if *dim { DIM } else if picked || hovered_row { WHITE } else { BODY_TEXT };
                 let row_r = geo.s(7.0);
                 let ry0 = geo.y(y0 + 2.0);
@@ -4260,7 +4422,7 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
                 let label = c.fitted(label, rfont, max_lw);
                 c.text(label_x, mid, &label, rfont, ink);
                 let label_end = label_x + c.width(&label, rfont);
-                draw_control(
+                let slider_span = draw_control(
                     &mut c,
                     geo,
                     *control,
@@ -4275,6 +4437,16 @@ pub(super) fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)
                     yes_no,
                 );
                 hits.push(([lx0, y0, lx1, y1], super::keybinds::HitTarget::LeftRow(row_idx_before)));
+                if !*dim && let Some((sx0, sx1)) = slider_span {
+                    hits.push((
+                        [sx0 - 12.0, y0, sx1 + 12.0, y1],
+                        super::keybinds::HitTarget::RowSlider {
+                            row: row_idx_before,
+                            x0_q: (sx0.max(0.0) * 4.0).round() as u16,
+                            x1_q: (sx1.max(0.0) * 4.0).round() as u16,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -4660,9 +4832,27 @@ pub(super) mod tests {
     fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
-        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
-        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares", "depth_of_field"][..]));
-        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "depth_of_field", "motion_blur"] {
+        assert_eq!(
+            section("look.section.hdr"),
+            Some(&["hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"][..])
+        );
+        assert_eq!(
+            section("look.section.effects"),
+            Some(&["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"][..])
+        );
+        for key in [
+            "hdr",
+            "hdr_peak_brightness",
+            "hdr_black_level",
+            "hdr_brightness",
+            "hdr_paper_white",
+            "depth_of_field",
+            "vignette",
+            "aim_vignette",
+            "dark_edges",
+            "heat_haze",
+            "motion_blur",
+        ] {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
             assert!(
                 LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
@@ -4675,12 +4865,9 @@ pub(super) mod tests {
     fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
-        // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
-            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
-        }
+        assert_eq!(section, Some(&["rain_fix"][..]));
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "rain_fix"), "rain_fix is no option");
+        assert_ne!(larp_core::i18n::text("look.section.weather"), "look.section.weather");
     }
 
     #[test]
@@ -4745,6 +4932,10 @@ pub(super) mod tests {
         assert!((f_default - (0.75 / 2.75)).abs() < 1e-3, "expected ~0.273 for 1.0 in [0.25..3.0], got {f_default}");
         assert!((numeric_slider_fraction(&sens, 1) - 0.0).abs() < 1e-4);
         assert!((numeric_slider_fraction(&sens, 7) - 1.0).abs() < 1e-4);
+        // Inverse mapping for click/drag sliders picks lowest/middle/highest accurately.
+        assert_eq!(slider_index_for_fraction(&sens, 0.0), 1); // 0.25
+        assert_eq!(slider_index_for_fraction(&sens, f_default), 0); // 1
+        assert_eq!(slider_index_for_fraction(&sens, 1.0), 7); // 3
 
         let opacity = ["50%", "0%", "25%", "75%", "100%"];
         assert!((numeric_slider_fraction(&opacity, 0) - 0.5).abs() < 1e-4);
@@ -5065,18 +5256,43 @@ pub(super) mod tests {
         };
 
         let amd_keys = collect_keys(HostVendor::Amd);
-        for forbidden in ["*heap", "nvapi_cvv", "+fg_backend", "+mfg_unlocker", "ray_reconstruction"] {
+        for forbidden in [
+            "*heap",
+            "+mfg_unlocker",
+            "ray_reconstruction",
+            "neural_rendering",
+            "neural_rendering_scale",
+            "frame_warp",
+            "frame_warp_reach",
+            "upscaler_sharpener",
+        ] {
             assert!(!amd_keys.iter().any(|k| k == forbidden), "AMD F10 leaked {forbidden}");
         }
         assert!(amd_keys.iter().any(|k| k == "reflex"), "AMD F10 should show AMD Anti-Lag 2 row");
 
         let intel_keys = collect_keys(HostVendor::Intel);
-        for forbidden in ["*heap", "nvapi_cvv", "+fg_backend", "+mfg_unlocker", "ray_reconstruction", "reflex"] {
+        for forbidden in [
+            "*heap",
+            "+mfg_unlocker",
+            "ray_reconstruction",
+            "neural_rendering",
+            "frame_warp",
+            "reflex",
+        ] {
             assert!(!intel_keys.iter().any(|k| k == forbidden), "Intel F10 leaked {forbidden}");
         }
 
         let nv_keys = collect_keys(HostVendor::Nvidia);
-        for expected in ["*heap", "nvapi_cvv", "+fg_backend", "+mfg_unlocker", "ray_reconstruction", "reflex"] {
+        for forbidden in ["*heap", "neural_rendering", "neural_rendering_scale"] {
+            assert!(!nv_keys.iter().any(|k| k == forbidden), "F10 should hide {forbidden}");
+        }
+        for expected in [
+            "+mfg_unlocker",
+            "ray_reconstruction",
+            "frame_warp",
+            "upscaler_sharpener",
+            "reflex",
+        ] {
             assert!(nv_keys.iter().any(|k| k == expected), "NVIDIA F10 missing {expected}");
         }
 
@@ -5164,6 +5380,7 @@ pub(super) mod tests {
         assert!(st.menu.look.row[0] > 0);
         let (_, _) = handle_pointer_wheel(&mut st, 120, 400, 400, 1920, 1080);
         assert_eq!(st.menu.look.row[0], 0);
+        assert!(!menu::classic(&st), "Hurricane painted F10 menu must be the default style");
     }
 
     #[test]

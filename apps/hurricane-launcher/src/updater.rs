@@ -18,6 +18,16 @@ pub const GITHUB_OWNER: &str = "Kham-Dev";
 pub const GITHUB_REPO: &str = "Hurricane";
 const API_URL: &str = "https://api.github.com/repos/Kham-Dev/Hurricane/releases/latest";
 
+/// Verified Intel XeSS SDK 3.0.2 runtime pins (matching upstream `vodka v0.7.7`).
+pub const XESS_SDK_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
+pub const XESS_ARCHIVE_SHA256: &str = "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990";
+pub const XESS_FILES_SHA256: [(&str, &str); 4] = [
+    ("libxess.dll", "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7"),
+    ("libxess_fg.dll", "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"),
+    ("libxell.dll", "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"),
+    ("LICENSE.txt", "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df"),
+];
+
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
@@ -643,6 +653,31 @@ pub fn cleanup_old_launcher(root_dir: &Path) {
     }
 }
 
+fn find_dir_named(dir: &Path, target_lower: &str, depth: usize) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_lower))
+            {
+                return Some(p);
+            }
+            if depth > 0 {
+                subdirs.push(p);
+            }
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_dir_named(&sub, target_lower, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn find_file_named(dir: &Path, target_lower: &str, depth: usize) -> Option<PathBuf> {
     let rd = fs::read_dir(dir).ok()?;
     let mut subdirs = Vec::new();
@@ -750,10 +785,196 @@ pub fn download_and_apply_update<F: FnMut(String)>(
     res
 }
 
+fn sanitize_tag(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() { "local".to_owned() } else { cleaned }
+}
+
+fn install_engine_exe(root_dir: &Path, new_larp: &Path, tag: &str) -> Result<(), String> {
+    if !is_valid_pe(new_larp) {
+        return Err("Engine binary is not a valid Windows PE executable".to_owned());
+    }
+    let bin_dir = root_dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Cannot create bin\\: {e}"))?;
+    let live_larp = bin_dir.join("larp-hurricane.exe");
+    let legacy_lk = bin_dir.join("larp-khamcity.exe");
+    let legacy_kl = bin_dir.join("khamcity-larp.exe");
+    let legacy_larp = bin_dir.join("larp.exe");
+    let prev_live = if live_larp.is_file() {
+        &live_larp
+    } else if legacy_lk.is_file() {
+        &legacy_lk
+    } else if legacy_kl.is_file() {
+        &legacy_kl
+    } else {
+        &legacy_larp
+    };
+    if prev_live.is_file() && !files_identical(prev_live, new_larp) {
+        let prev_tag = sanitize_tag(crate::config::BUILD_TAG);
+        let bak = bin_dir.join(format!("larp-hurricane.prev-{prev_tag}.exe"));
+        if !bak.is_file() {
+            let _ = fs::copy(prev_live, &bak);
+        }
+    }
+    let safe_tag = sanitize_tag(tag);
+    let _ = fs::copy(new_larp, bin_dir.join(format!("larp-hurricane.{safe_tag}.exe")));
+    fs::copy(new_larp, &live_larp)
+        .map_err(|e| format!("Failed updating bin\\larp-hurricane.exe (is the game closed?): {e}"))?;
+    for old in [&legacy_lk, &legacy_kl, &legacy_larp] {
+        if old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+    }
+    Ok(())
+}
+
+fn swap_launcher_exe(root_dir: &Path, new_launcher: &Path) -> Result<(bool, Option<PathBuf>), String> {
+    if !is_valid_pe(new_launcher) {
+        return Err("Launcher executable is not a valid Windows PE executable".to_owned());
+    }
+    let live_launcher = root_dir.join("Hurricane.exe");
+    if live_launcher.is_file() && files_identical(&live_launcher, new_launcher) {
+        return Ok((false, None));
+    }
+    let old_launcher = root_dir.join("Hurricane.exe.old");
+    let _ = fs::remove_file(&old_launcher);
+    if live_launcher.is_file() {
+        fs::rename(&live_launcher, &old_launcher)
+            .map_err(|e| format!("Failed staging old Hurricane.exe: {e}"))?;
+    }
+    if let Err(e) = fs::copy(new_launcher, &live_launcher) {
+        let _ = fs::rename(&old_launcher, &live_launcher);
+        return Err(format!("Failed writing updated Hurricane.exe: {e}"));
+    }
+    Ok((true, Some(live_launcher)))
+}
+
+fn is_standalone_launcher_name(fname_lower: &str) -> bool {
+    fname_lower == "hurricane.exe"
+        || fname_lower == "khamcity.exe"
+        || (fname_lower.starts_with("hurricane") && !fname_lower.contains("larp"))
+        || (fname_lower.contains("launcher") && !fname_lower.contains("larp"))
+}
+
+/// Applies an extracted/local Hurricane release directory onto `root_dir`, updating
+/// `bin\larp-hurricane.exe`, runtime DLLs (`D3D12`, `dlss`, `fsr`, `xess`, `streamline`,
+/// `shader-replace`, `truekeys`), `locales\`, and (when changed) self-updating `Hurricane.exe`.
+/// Never modifies `data\`, `cache\`, `backups\`, `mods\`, `loading\`, `game\`, or `*.ini`.
+pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<ApplyResult, String> {
+    let bin_dir = root_dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Cannot create bin\\: {e}"))?;
+
+    let mut updated_parts = 0usize;
+    let new_larp = find_file_named(stage, "larp-hurricane.exe", 4)
+        .or_else(|| find_file_named(stage, "larp-khamcity.exe", 4))
+        .or_else(|| find_file_named(stage, "khamcity-larp.exe", 4))
+        .or_else(|| find_file_named(stage, "larp.exe", 4));
+
+    if let Some(ref new_larp) = new_larp {
+        install_engine_exe(root_dir, new_larp, tag)?;
+        updated_parts += 1;
+        if let Some(src_bin) = new_larp.parent() {
+            for sub in ["D3D12", "dlss", "fsr", "xess", "streamline", "shader-replace"] {
+                let s = src_bin.join(sub);
+                if s.is_dir()
+                    && let Ok(n) = copy_dir_recursive(&s, &bin_dir.join(sub))
+                {
+                    updated_parts += n;
+                }
+            }
+            updated_parts += crate::config::sync_truekeys_dir(&src_bin.join("truekeys"), &bin_dir.join("truekeys"));
+            if let Ok(rd) = fs::read_dir(src_bin) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                        && let Some(name) = p.file_name()
+                        && fs::copy(&p, bin_dir.join(name)).is_ok()
+                    {
+                        updated_parts += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        // Also support partial update zips/folders (e.g., shader-replace, xess SDK, DLLs).
+        for sub in ["D3D12", "dlss", "fsr", "xess", "streamline", "shader-replace"] {
+            if let Some(s) = find_dir_named(stage, sub, 3)
+                && let Ok(n) = copy_dir_recursive(&s, &bin_dir.join(sub))
+            {
+                updated_parts += n;
+            }
+        }
+        if let Some(tk) = find_dir_named(stage, "truekeys", 3) {
+            updated_parts += crate::config::sync_truekeys_dir(&tk, &bin_dir.join("truekeys"));
+        }
+    }
+
+    // Install Intel XeSS runtime DLLs if dropped as XeSS SDK archive/folder.
+    for xess_dll in ["libxess.dll", "libxess_fg.dll", "libxell.dll"] {
+        if let Some(found_dll) = find_file_named(stage, xess_dll, 4) {
+            let xess_dir = bin_dir.join("xess");
+            let _ = fs::create_dir_all(&xess_dir);
+            if fs::copy(&found_dll, xess_dir.join(xess_dll)).is_ok() {
+                updated_parts += 1;
+            }
+            if xess_dll == "libxess.dll"
+                && let Some(parent) = found_dll.parent()
+            {
+                for rel in [parent.join("LICENSE.txt"), parent.parent().map_or_else(|| parent.join("LICENSE.txt"), |p| p.join("LICENSE.txt"))] {
+                    if rel.is_file() && fs::copy(&rel, xess_dir.join("LICENSE.txt")).is_ok() {
+                        updated_parts += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(src_locales) = find_dir_named(stage, "locales", 3)
+        && let Ok(n) = copy_dir_recursive(&src_locales, &root_dir.join("locales"))
+    {
+        updated_parts += n;
+    }
+
+    let mut relaunch_exe = None;
+    let new_launcher = find_file_named(stage, "hurricane.exe", 3)
+        .or_else(|| find_file_named(stage, "khamcity.exe", 3));
+    let mut launcher_already_identical = false;
+    if let Some(ref new_launcher) = new_launcher {
+        let (swapped, relaunch) = swap_launcher_exe(root_dir, new_launcher)?;
+        if swapped {
+            relaunch_exe = relaunch;
+            updated_parts += 1;
+        } else {
+            launcher_already_identical = true;
+        }
+    }
+
+    if updated_parts == 0 && !launcher_already_identical {
+        return Err("No Hurricane files (Hurricane.exe, bin\\larp-hurricane.exe, xess, shader-replace, or locales) found".to_owned());
+    }
+
+    let message = if relaunch_exe.is_some() {
+        format!("Updated to {tag} ({updated_parts} files) — relaunching Hurricane.exe...")
+    } else if updated_parts == 0 && launcher_already_identical {
+        format!("{tag}: Hurricane is already up to date")
+    } else {
+        format!("Updated to {tag} ({updated_parts} files) — saves, shaders & mods preserved")
+    };
+    Ok(ApplyResult { message, relaunch_exe })
+}
+
 /// Extracts and applies a Hurricane release `.zip` into `root_dir`, updating
-/// `bin\larp-hurricane.exe`, runtime DLLs/shaders, and (when present & changed) safely
+/// `bin\larp-hurricane.exe`, runtime DLLs/shaders, `locales\`, and (when present & changed) safely
 /// self-updating `Hurricane.exe` via atomic rename.
 pub fn apply_update_zip(root_dir: &Path, zip_path: &Path, tag: &str) -> Result<ApplyResult, String> {
+    if !is_valid_zip(zip_path) {
+        return Err("Selected file is not a valid .zip archive".to_owned());
+    }
     let stage = std::env::temp_dir().join(format!("hurricane-upd-stage-{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("Failed creating staging folder: {e}"))?;
@@ -761,118 +982,202 @@ pub fn apply_update_zip(root_dir: &Path, zip_path: &Path, tag: &str) -> Result<A
     let applied = (|| -> Result<ApplyResult, String> {
         crate::zipio::extract_zip_to_dir(zip_path, &stage)
             .map_err(|e| format!("Zip extraction failed: {e}"))?;
-
-        let bin_dir = root_dir.join("bin");
-        fs::create_dir_all(&bin_dir).map_err(|e| format!("Cannot create bin\\: {e}"))?;
-
-        let mut updated_parts = 0usize;
-        if let Some(new_larp) = find_file_named(&stage, "larp-hurricane.exe", 4)
-            .or_else(|| find_file_named(&stage, "larp-khamcity.exe", 4))
-            .or_else(|| find_file_named(&stage, "khamcity-larp.exe", 4))
-            .or_else(|| find_file_named(&stage, "larp.exe", 4))
-        {
-            if !is_valid_pe(&new_larp) {
-                return Err("Update archive contains an invalid bin\\larp-hurricane.exe".to_owned());
-            }
-            let live_larp = bin_dir.join("larp-hurricane.exe");
-            let legacy_lk = bin_dir.join("larp-khamcity.exe");
-            let legacy_kl = bin_dir.join("khamcity-larp.exe");
-            let legacy_larp = bin_dir.join("larp.exe");
-            let prev_live = if live_larp.is_file() {
-                &live_larp
-            } else if legacy_lk.is_file() {
-                &legacy_lk
-            } else if legacy_kl.is_file() {
-                &legacy_kl
-            } else {
-                &legacy_larp
-            };
-            // Archive current live binary before overwriting so rollback stays intact.
-            if prev_live.is_file() && !files_identical(prev_live, &new_larp) {
-                let prev_tag: String = crate::config::BUILD_TAG
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-                    .collect();
-                let bak = bin_dir.join(format!("larp-hurricane.prev-{prev_tag}.exe"));
-                if !bak.is_file() {
-                    let _ = fs::copy(prev_live, &bak);
-                }
-            }
-            let safe_tag: String = tag
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
-                .collect();
-            let _ = fs::copy(&new_larp, bin_dir.join(format!("larp-hurricane.{safe_tag}.exe")));
-            fs::copy(&new_larp, &live_larp)
-                .map_err(|e| format!("Failed updating bin\\larp-hurricane.exe (is the game closed?): {e}"))?;
-            for old in [&legacy_lk, &legacy_kl, &legacy_larp] {
-                if old.is_file() {
-                    let _ = fs::remove_file(old);
-                }
-            }
-            updated_parts += 1;
-
-            if let Some(src_bin) = new_larp.parent() {
-                for sub in ["D3D12", "dlss", "fsr", "streamline", "shader-replace"] {
-                    let s = src_bin.join(sub);
-                    if s.is_dir() {
-                        if let Ok(n) = copy_dir_recursive(&s, &bin_dir.join(sub)) {
-                            updated_parts += n;
-                        }
-                    }
-                }
-                updated_parts += crate::config::sync_truekeys_dir(&src_bin.join("truekeys"), &bin_dir.join("truekeys"));
-                if let Ok(rd) = fs::read_dir(src_bin) {
-                    for entry in rd.flatten() {
-                        let p = entry.path();
-                        if p.is_file()
-                            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                            && let Some(name) = p.file_name()
-                            && fs::copy(&p, bin_dir.join(name)).is_ok()
-                        {
-                            updated_parts += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut relaunch_exe = None;
-        if let Some(new_launcher) = find_file_named(&stage, "hurricane.exe", 3)
-            .or_else(|| find_file_named(&stage, "khamcity.exe", 3))
-            && is_valid_pe(&new_launcher)
-        {
-            let live_launcher = root_dir.join("Hurricane.exe");
-            if !live_launcher.is_file() || !files_identical(&live_launcher, &new_launcher) {
-                let old_launcher = root_dir.join("Hurricane.exe.old");
-                let _ = fs::remove_file(&old_launcher);
-                if live_launcher.is_file() {
-                    fs::rename(&live_launcher, &old_launcher)
-                        .map_err(|e| format!("Failed staging old Hurricane.exe: {e}"))?;
-                }
-                if let Err(e) = fs::copy(&new_launcher, &live_launcher) {
-                    let _ = fs::rename(&old_launcher, &live_launcher);
-                    return Err(format!("Failed writing updated Hurricane.exe: {e}"));
-                }
-                relaunch_exe = Some(live_launcher);
-                updated_parts += 1;
-            }
-        }
-
-        if updated_parts == 0 {
-            return Err("Update archive did not contain bin\\larp-hurricane.exe or Hurricane.exe".to_owned());
-        }
-
-        let message = if relaunch_exe.is_some() {
-            format!("Updated to {tag} ({updated_parts} files) — relaunching Hurricane.exe...")
-        } else {
-            format!("Updated to {tag} ({updated_parts} files) — saves, shaders & mods preserved")
-        };
-        Ok(ApplyResult { message, relaunch_exe })
+        apply_staged_dir(root_dir, &stage, tag)
     })();
 
     let _ = fs::remove_dir_all(&stage);
     applied
+}
+
+/// Imports a local update package dropped onto the window or picked via file dialog:
+/// accepts a release `.zip`, an extracted build folder, standalone `Hurricane.exe` (atomic
+/// self-update + relaunch), or a standalone engine `.exe` (`larp-hurricane.exe` / `larp.exe`).
+pub fn apply_local_import<F: FnMut(String)>(root_dir: &Path, picked: &Path, mut on_status: F) -> Result<ApplyResult, String> {
+    let redacted = crate::config::redact_user_path(&picked.display().to_string());
+    if !picked.exists() {
+        return Err(format!("Path does not exist: {redacted}"));
+    }
+    let tag = picked
+        .file_stem()
+        .or_else(|| picked.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-build")
+        .to_owned();
+
+    if picked.is_dir() {
+        on_status(format!("Applying folder {tag}..."));
+        return apply_staged_dir(root_dir, picked, &tag);
+    }
+
+    let ext = picked.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "zip" || is_valid_zip(picked) {
+        on_status(format!("Extracting {tag}.zip..."));
+        return apply_update_zip(root_dir, picked, &tag);
+    }
+
+    if ext == "exe" || is_valid_pe(picked) {
+        let lower_name = picked
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_standalone_launcher_name(&lower_name) {
+            on_status(format!("Updating Hurricane.exe from {tag}..."));
+            let (swapped, relaunch_exe) = swap_launcher_exe(root_dir, picked)?;
+            let message = if swapped {
+                format!("Updated Hurricane.exe from {tag} — relaunching...")
+            } else {
+                format!("Hurricane.exe already matches {tag}")
+            };
+            return Ok(ApplyResult { message, relaunch_exe });
+        }
+        on_status(format!("Installing engine binary {tag}..."));
+        install_engine_exe(root_dir, picked, &tag)?;
+        return Ok(ApplyResult {
+            message: format!("Installed {tag} -> bin\\larp-hurricane.exe — saves & shaders preserved"),
+            relaunch_exe: None,
+        });
+    }
+
+    Err("Drop a release .zip, extracted build folder, Hurricane.exe, or larp*.exe".to_owned())
+}
+
+/// Pure-Rust FIPS-180-4 SHA-256 digest (zero external crates).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let b = &chunk[i * 4..i * 4 + 4];
+            *slot = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// True when Intel XeSS 3.0.2 SR + FG + XeLL DLLs are all installed under `bin\xess\`.
+pub fn xess_runtime_ready(root_dir: &Path) -> bool {
+    let dir = root_dir.join("bin").join("xess");
+    ["libxess.dll", "libxess_fg.dll", "libxell.dll"]
+        .iter()
+        .all(|name| dir.join(name).is_file())
+}
+
+/// Verifies `zip_path` against `XESS_ARCHIVE_SHA256`, extracts it, verifies every pinned
+/// file in `XESS_FILES_SHA256`, and installs into `root_dir\bin\xess\`.
+pub fn install_xess_from_zip(root_dir: &Path, zip_path: &Path) -> Result<usize, String> {
+    let archive_hash = sha256_file_hex(zip_path)?;
+    if !archive_hash.eq_ignore_ascii_case(XESS_ARCHIVE_SHA256) {
+        return Err(format!(
+            "XeSS archive SHA-256 mismatch (got {archive_hash}, expected {XESS_ARCHIVE_SHA256})"
+        ));
+    }
+    let stage = std::env::temp_dir().join(format!("hurricane-xess-stage-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("Failed creating XeSS staging dir: {e}"))?;
+
+    let result = (|| -> Result<usize, String> {
+        crate::zipio::extract_zip_to_dir(zip_path, &stage)
+            .map_err(|e| format!("XeSS zip extraction failed: {e}"))?;
+        let mut verified = Vec::with_capacity(XESS_FILES_SHA256.len());
+        for &(name, expected) in &XESS_FILES_SHA256 {
+            let found = find_file_named(&stage, name, 6)
+                .ok_or_else(|| format!("XeSS archive missing {name}"))?;
+            let actual = sha256_file_hex(&found)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!("XeSS {name} SHA-256 mismatch ({actual})"));
+            }
+            verified.push((name, found));
+        }
+        let dst = root_dir.join("bin").join("xess");
+        fs::create_dir_all(&dst).map_err(|e| format!("Cannot create bin\\xess\\: {e}"))?;
+        for (name, src) in &verified {
+            let target = dst.join(name);
+            let tmp = dst.join(format!("{name}.tmp"));
+            fs::copy(src, &tmp).map_err(|e| format!("Failed staging {name}: {e}"))?;
+            let _ = fs::remove_file(&target);
+            fs::rename(&tmp, &target).map_err(|e| format!("Failed installing {name}: {e}"))?;
+        }
+        Ok(verified.len())
+    })();
+
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+/// First-boot seamless migration helper for `v91 -> v92` upgraders: if `bin\xess\` is
+/// missing, downloads the verified Intel XeSS 3.0.2 SDK silently in the background.
+pub fn ensure_xess_runtime(root_dir: &Path) -> Result<bool, String> {
+    if xess_runtime_ready(root_dir) {
+        return Ok(false);
+    }
+    let zip_path = std::env::temp_dir().join(format!("hurricane-xess-3.0.2-{}.zip", std::process::id()));
+    let _ = fs::remove_file(&zip_path);
+    let dl = http_download_file(XESS_SDK_URL, &zip_path, 0, |_, _| {});
+    if let Err(e) = dl {
+        let _ = fs::remove_file(&zip_path);
+        return Err(e);
+    }
+    let installed = install_xess_from_zip(root_dir, &zip_path);
+    let _ = fs::remove_file(&zip_path);
+    installed.map(|_| true)
 }
 
 #[cfg(test)]
@@ -977,5 +1282,95 @@ mod tests {
         assert!(!is_allowed_github_host("evil-github.com"));
         assert!(!is_allowed_github_host("example.com"));
         assert!(!is_allowed_github_host("github.com.evil.net"));
+    }
+
+    #[test]
+    fn apply_local_import_handles_folder_launcher_exe_and_engine_exe_while_preserving_saves() {
+        let base = std::env::temp_dir().join(format!("hurricane_local_imp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("Larp");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("data\\7952987A\\saves")).unwrap();
+        fs::write(root.join("data\\7952987A\\saves\\slot.sav"), b"KEEP").unwrap();
+        fs::write(root.join("hurricane.ini"), b"keep=1\n").unwrap();
+
+        let make_pe = |tag: u8| {
+            let mut b = vec![b'M', b'Z'];
+            b.extend_from_slice(&[tag; 128]);
+            b
+        };
+        fs::write(root.join("Hurricane.exe"), make_pe(1)).unwrap();
+        fs::write(root.join("bin\\larp-hurricane.exe"), make_pe(2)).unwrap();
+
+        // 1. Standalone engine exe
+        let ext_engine = base.join("drop").join("larp-hurricane-v92.exe");
+        fs::create_dir_all(ext_engine.parent().unwrap()).unwrap();
+        fs::write(&ext_engine, make_pe(3)).unwrap();
+        let r1 = apply_local_import(&root, &ext_engine, |_| {}).expect("engine exe import");
+        assert!(r1.relaunch_exe.is_none());
+        assert_eq!(fs::read(root.join("bin\\larp-hurricane.exe")).unwrap(), make_pe(3));
+
+        // 2. Standalone Hurricane.exe atomic swap + relaunch
+        let ext_launcher = base.join("drop").join("Hurricane.exe");
+        fs::write(&ext_launcher, make_pe(4)).unwrap();
+        let r2 = apply_local_import(&root, &ext_launcher, |_| {}).expect("launcher exe import");
+        assert!(r2.relaunch_exe.is_some());
+        assert_eq!(fs::read(root.join("Hurricane.exe")).unwrap(), make_pe(4));
+        assert_eq!(fs::read(root.join("Hurricane.exe.old")).unwrap(), make_pe(1));
+
+        // 3. Extracted folder with bin/xess, locales, and updated engine exe
+        let folder = base.join("drop_folder").join("Hurricane-v92");
+        fs::create_dir_all(folder.join("bin\\xess")).unwrap();
+        fs::create_dir_all(folder.join("locales")).unwrap();
+        fs::write(folder.join("bin\\larp-hurricane.exe"), make_pe(5)).unwrap();
+        fs::write(folder.join("bin\\xess\\libxess.dll"), b"XESS").unwrap();
+        fs::write(folder.join("locales\\en.ini"), b"lang=en\n").unwrap();
+        let r3 = apply_local_import(&root, &folder, |_| {}).expect("folder import");
+        assert!(r3.relaunch_exe.is_none());
+        assert_eq!(fs::read(root.join("bin\\larp-hurricane.exe")).unwrap(), make_pe(5));
+        assert_eq!(fs::read(root.join("bin\\xess\\libxess.dll")).unwrap(), b"XESS");
+        assert_eq!(fs::read(root.join("locales\\en.ini")).unwrap(), b"lang=en\n");
+
+        // Saves and ini completely untouched
+        assert_eq!(fs::read(root.join("data\\7952987A\\saves\\slot.sav")).unwrap(), b"KEEP");
+        assert_eq!(fs::read(root.join("hurricane.ini")).unwrap(), b"keep=1\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn xess_runtime_ready_and_hash_guard_work() {
+        let base = std::env::temp_dir().join(format!("hurricane_xess_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let xess = base.join("bin\\xess");
+        fs::create_dir_all(&xess).unwrap();
+        assert!(!xess_runtime_ready(&base));
+        fs::write(xess.join("libxess.dll"), b"1").unwrap();
+        fs::write(xess.join("libxess_fg.dll"), b"2").unwrap();
+        assert!(!xess_runtime_ready(&base));
+        fs::write(xess.join("libxell.dll"), b"3").unwrap();
+        assert!(xess_runtime_ready(&base));
+
+        let bad_zip = base.join("bad.zip");
+        fs::write(&bad_zip, b"not-the-xess-sdk").unwrap();
+        let err = install_xess_from_zip(&base, &bad_zip).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        let _ = fs::remove_dir_all(&base);
     }
 }

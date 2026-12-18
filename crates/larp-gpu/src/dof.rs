@@ -38,6 +38,18 @@
 //! `LARP_SKIP_PIPELINES=8bdf68156179f2a0` (or the pixel composites) then
 //! shows what the dropped pass leaves behind.
 
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Records live whether depth of field is wanted (`depth_of_field` in F10).
+pub fn set_kept(kept: bool) {
+    KEPT.store(kept, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether depth of field is currently wanted.
+pub fn is_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a program of the effect does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {

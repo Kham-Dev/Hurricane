@@ -74,16 +74,11 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
         );
         return;
     }
-    // (the control's replacement is built: its refusal below is for its missing interface)
-    for hash in [DECAL_RESOLVE, NO_INTERFACE] {
-        assert!(
-            dir.join(format!("{hash}.compute.dxil")).is_file(),
-            "{hash} is not built"
-        );
-    }
     shader_replace::open().unwrap();
+    assert!(shader_replace::has(NO_INTERFACE, "compute"));
     let native = decal_resolve_layout();
-    for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
+    // The same replacement directory serves both view heap capacities on this branch.
+    for limit in [999_999, 2_097_151] {
         emit::set_view_heap_limit(limit);
         let mut host = shader_replace::without_translation(DECAL_RESOLVE, "compute", &native)
             .unwrap_or_else(|| {
@@ -115,21 +110,14 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
         assert_eq!(host.samplers, vec![[0x92, 0x00c0_0000, 0x1450_0000, 0]]);
         let path = shader_replace::apply(DECAL_RESOLVE, "compute", &mut host)
             .unwrap_or_else(|| panic!("{DECAL_RESOLVE}: replacement refused, heap limit {limit}"));
-        let expected = dir
-            .join(folder)
-            .join(format!("{DECAL_RESOLVE}.compute.dxil"));
+        let expected = dir.join(format!("{DECAL_RESOLVE}.compute.dxil"));
         assert_eq!(path, expected);
-        assert!(
-            host.dxil == std::fs::read(&expected).unwrap(),
-            "{DECAL_RESOLVE} heap limit {limit}"
-        );
+        assert_eq!(host.user_data_dwords(), 12);
+        let mut bytes = std::fs::read(&expected).unwrap();
+        let digest = emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert!(host.dxil == bytes, "{DECAL_RESOLVE} heap limit {limit}");
 
-        // (its build for this heap is there: the refusal is for the missing interface)
-        assert!(
-            dir.join(folder)
-                .join(format!("{NO_INTERFACE}.compute.dxil"))
-                .is_file()
-        );
         assert!(
             shader_replace::without_translation(NO_INTERFACE, "compute", &native).is_none(),
             "{NO_INTERFACE} has no interface, heap limit {limit}"

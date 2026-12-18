@@ -1,16 +1,11 @@
-//! Program-specific `NonUniformResourceIndex` override (`LARP_HEAP_NONUNIFORM`).
-//! Adapted from ka1qux/clancy-larp d2050385 / fixafail/Legend d2447eae / VGLALALA/vodka-rdna 20b03d55.
-//!
-//! Default: marks dynamic heap descriptor indices in compute shader
-//! `0x3e28ebd6128bd351` as non-uniform on native Windows AMD RDNA 2 (RX 6000)
-//! to prevent first-cutscene `0x887A0006` GPU page faults in `amdxc64.dll`.
-//! Leaving other programs and GPU generations untouched avoids unnecessary
-//! waterfall loops or driver regressions on RDNA 3/4 and NVIDIA.
+//! Adapted from ka1qux/clancy-larp d2050385 (CLANCY_HEAP_NONUNIFORM).
+//! The workaround is program-specific. Forcing every dynamic index can
+//! crash the driver on other generations of Radeon hardware.
 
 use super::super::{bitcode::V, by_hash, lower};
 use std::sync::OnceLock;
 
-pub(crate) const RDNA2_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+const RDNA2_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
 
 struct Policy {
     include_default: bool,
@@ -54,44 +49,19 @@ impl Policy {
             && ((self.include_default && hash == RDNA2_PROGRAM && amd && rdna2)
                 || self.hashes.contains(&hash))
     }
-
-    fn cache_key(&self, amd: bool, rdna2: bool) -> Option<String> {
-        let mut active = self.hashes.clone();
-        if self.include_default && amd && rdna2 && !active.contains(&RDNA2_PROGRAM) {
-            active.push(RDNA2_PROGRAM);
-        }
-        if active.is_empty() {
-            return None;
-        }
-        active.sort_unstable();
-        active.dedup();
-        Some(
-            active
-                .into_iter()
-                .map(|h| format!("{h:016x}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-    }
-}
-
-fn policy() -> &'static Policy {
-    static POLICY: OnceLock<Policy> = OnceLock::new();
-    POLICY.get_or_init(|| Policy::parse(&std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default()))
-}
-
-pub(crate) fn cache_key() -> Option<String> {
-    policy().cache_key(lower::host_is_amd(), super::super::host_is_rdna2())
 }
 
 pub(super) fn for_index(index: V, per_lane: bool) -> bool {
     if per_lane || matches!(index, V::Const(_)) {
         return per_lane;
     }
-    policy().applies(
+    static POLICY: OnceLock<Policy> = OnceLock::new();
+    let policy = POLICY
+        .get_or_init(|| Policy::parse(&std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default()));
+    policy.applies(
         by_hash::current_hash(),
         lower::host_is_amd(),
-        super::super::host_is_rdna2(),
+        lower::host_is_rdna2(),
     )
 }
 
@@ -117,9 +87,6 @@ mod tests {
             assert!(!policy.applies(OTHER, true, true));
             assert!(!policy.applies(RDNA2_PROGRAM, true, false));
             assert!(!policy.applies(RDNA2_PROGRAM, false, true));
-            assert_eq!(policy.cache_key(true, true).as_deref(), Some("3e28ebd6128bd351"));
-            assert_eq!(policy.cache_key(true, false), None);
-            assert_eq!(policy.cache_key(false, false), None);
         }
     }
 
@@ -134,7 +101,8 @@ mod tests {
         assert!(!one.applies(RDNA2_PROGRAM, true, true));
         let both = Policy::parse("default, 3e7c51f5a390d0f0, 0000000000000000");
         assert!(both.applies(RDNA2_PROGRAM, true, true));
-        assert!(both.applies(OTHER, false, false));
+        assert!(!both.applies(RDNA2_PROGRAM, false, false));
+        assert!(both.applies(OTHER, true, false));
         assert!(!both.applies(0, true, true));
     }
 }

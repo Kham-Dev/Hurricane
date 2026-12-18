@@ -51,11 +51,12 @@
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
-//!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
+//!   them (`Host::pieces_send`, [`take_into`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]). The ready queue has its own lock. A queued
+//!   copy pins its sparse mapping through submission completion.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -110,8 +111,8 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -133,7 +134,7 @@ const OWN: u64 = LARGE / 2;
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
-const CHUNK: u64 = 4 << 20;
+pub(crate) const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -153,55 +154,12 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
-    SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
-    PIECES_EPOCH.fetch_add(1, Ordering::Release);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
         slots,
         "pieces: buffers of streamed memory are named by addresses in this range"
     );
-}
-
-#[cfg(test)]
-mod lookup_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires D3D12 and a private pieces reservation"]
-    fn a_lookup_must_fit_the_backing_buffer_even_inside_one_slot() {
-        const CHILD: &str = "LARP_TEST_PIECE_BUFFER_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-                .args([
-                    "--exact",
-                    "pieces::lookup_tests::a_lookup_must_fit_the_backing_buffer_even_inside_one_slot",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .expect("the test binary started again");
-            let report = String::from_utf8_lossy(&out.stdout);
-            eprint!("{}", String::from_utf8_lossy(&out.stderr));
-            assert!(out.status.success() && report.contains("test result: ok. 1 passed;"), "{report}");
-            return;
-        }
-        if crate::host::host().is_none() {
-            eprintln!("skipped: no compatible D3D12 device");
-            return;
-        }
-        let base = 0x7000_0000u64;
-        let bytes = 64 << 10;
-        open(base as usize, LARGE as usize);
-        let mut table = State::default();
-        assert_eq!(table.new_buffer(1, bytes, false), Some(0));
-        let last = base + bytes - 16;
-        let copy = crate::shadow::find(last, 16).expect("a view ending at the buffer boundary");
-        assert_eq!(copy.span(), (base, bytes));
-        assert!(crate::shadow::find(last, 17).is_none());
-        assert!(crate::shadow::find(base + bytes, 1).is_none());
-    }
 }
 
 /// The address range could not be reserved: no buffer gets a piece (said).
@@ -218,13 +176,6 @@ pub fn holds(at: u64, len: u64) -> bool {
     let _ = len;
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
-}
-
-/// Whether the watch `[start, end)` touches the synthetic address
-/// reservation. A watch can start below it, unlike an address passed to `answer`.
-pub(crate) fn meets_reservation(start: u64, end: u64) -> bool {
-    let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
-    start < end && size != 0 && end > base && (start < base || start - base < size)
 }
 
 /// The classes of buffer objects a piece is counted by: the vtables of a
@@ -262,7 +213,7 @@ fn kind_of(vtable: usize) -> Kind {
 }
 
 struct Piece {
-    /// Which making this is (a copy queued for an older one is dropped).
+    /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
@@ -281,7 +232,7 @@ struct Piece {
     written: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
-    span: Option<crate::sparse::Span>,
+    span: Option<Arc<crate::sparse::Span>>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -293,125 +244,13 @@ impl Piece {
     }
 }
 
-/// Size-bucketed exact first-fit free-run allocator for a large piece buffer.
-/// Bucket `b = bucket_of(len)` holds start offsets of runs with `len` in
-/// `[2^b, 2^(b+1))` (capped at `FREE_BUCKETS - 1`). Guarantees exact
-/// lowest-offset first-fit placement in O(log N) without linear scans over
-/// fragmented small holes.
-const FREE_BUCKETS: usize = 21;
-
-struct FreeRuns {
-    by_start: BTreeMap<u32, u32>,
-    buckets: [BTreeSet<u32>; FREE_BUCKETS],
-    non_empty: u32,
-}
-
-impl FreeRuns {
-    fn new(total: u32) -> Self {
-        let mut s = Self {
-            by_start: BTreeMap::new(),
-            buckets: std::array::from_fn(|_| BTreeSet::new()),
-            non_empty: 0,
-        };
-        if total > 0 {
-            s.insert_run(0, total);
-        }
-        s
-    }
-
-    #[inline]
-    fn bucket_of(len: u32) -> usize {
-        debug_assert!(len > 0);
-        (31 - len.leading_zeros()).min(FREE_BUCKETS as u32 - 1) as usize
-    }
-
-    #[inline]
-    fn insert_run(&mut self, first: u32, len: u32) {
-        self.by_start.insert(first, len);
-        let b = Self::bucket_of(len);
-        self.buckets[b].insert(first);
-        self.non_empty |= 1u32 << b;
-    }
-
-    #[inline]
-    fn remove_run(&mut self, first: u32, len: u32) {
-        self.by_start.remove(&first);
-        let b = Self::bucket_of(len);
-        self.buckets[b].remove(&first);
-        if self.buckets[b].is_empty() {
-            self.non_empty &= !(1u32 << b);
-        }
-    }
-
-    /// `n` units from the lowest-offset free run with `len >= n`.
-    fn take(&mut self, n: u32) -> Option<u32> {
-        if n == 0 || self.non_empty == 0 {
-            return None;
-        }
-        static HB: std::sync::Once = std::sync::Once::new();
-        HB.call_once(|| {
-            tracing::info!(
-                buckets = FREE_BUCKETS,
-                "pieces: size-bucketed O(log N) exact first-fit FreeRuns allocator active"
-            );
-        });
-        let b_min = Self::bucket_of(n);
-        let mut best: Option<u32> = None;
-        if b_min + 1 < FREE_BUCKETS {
-            let mut mask = self.non_empty >> (b_min + 1);
-            let mut b = b_min + 1;
-            while mask != 0 {
-                let step = mask.trailing_zeros() as usize;
-                b += step;
-                if let Some(&first) = self.buckets[b].first() {
-                    best = Some(best.map_or(first, |cur| cur.min(first)));
-                }
-                mask >>= step + 1;
-                b += 1;
-            }
-        }
-        if (self.non_empty & (1u32 << b_min)) != 0 {
-            let upper = best.unwrap_or(u32::MAX);
-            for &first in self.buckets[b_min].range(..upper) {
-                if self.by_start.get(&first).copied().unwrap_or(0) >= n {
-                    best = Some(first);
-                    break;
-                }
-            }
-        }
-        let first = best?;
-        let len = *self.by_start.get(&first)?;
-        self.remove_run(first, len);
-        if len > n {
-            self.insert_run(first + n, len - n);
-        }
-        Some(first)
-    }
-
-    /// Units `[first, first + n)` free again, joined with their neighbours.
-    fn give(&mut self, mut first: u32, mut n: u32) {
-        if let Some((&a, &len)) = self.by_start.range(..first).next_back()
-            && a + len == first
-        {
-            self.remove_run(a, len);
-            first = a;
-            n += len;
-        }
-        if let Some(&len) = self.by_start.get(&(first + n)) {
-            self.remove_run(first + n, len);
-            n += len;
-        }
-        self.insert_run(first, n);
-    }
-}
-
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: exact first-fit, size-bucketed.
-    free: Option<FreeRuns>,
+    /// A large buffer's free units: first unit → units, apart.
+    free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -421,7 +260,7 @@ struct Buffer {
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
-    Units(u32, u32, u32, Option<crate::sparse::Span>),
+    Units(u32, u32, u32, Option<Arc<crate::sparse::Span>>),
     /// An own buffer's slots.
     Own(u32),
 }
@@ -431,16 +270,6 @@ struct Upload {
     data: *mut u8,
     used: u64,
 }
-
-/// Objects removed from `State` during [`State::settle`] to be dropped
-/// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
-#[allow(dead_code)]
-enum SettledDrop {
-    Span(crate::sparse::Span),
-    Buffer(Buffer),
-}
-// SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
-unsafe impl Send for SettledDrop {}
 
 #[derive(Default)]
 struct State {
@@ -452,13 +281,10 @@ struct State {
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    by_system: HashMap<usize, Vec<u64>>,
     /// A buffer object's piece.
-    by_object: crate::host::FastMap<usize, u64>,
+    by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -469,11 +295,10 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
-static HAS_COPIES: AtomicBool = AtomicBool::new(false);
-static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Only publication nests locks, always STATE then PENDING. In particular
+/// a host drain never waits for the piece table to become available.
+static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
+/// Signalled when a submission or cancellation made room in PENDING.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -483,86 +308,6 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
-/// Bumped on every mutation to [`SHADOWS`] to invalidate per-thread `answer_kept` caches.
-static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(1);
-/// Bumped on every invalidating mutation to `State::pieces` (`release`, `gpu_written`,
-/// `reset`) to invalidate per-thread `readable`/`readable_unwritten`/`system` piece caches.
-/// Disjoint insertions (`make`) do not invalidate existing cached live pieces.
-static PIECES_EPOCH: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(not(feature = "diagnostics"))]
-const TLS_SHADOW_SLOTS: usize = 64;
-#[cfg(not(feature = "diagnostics"))]
-const TLS_PIECE_SETS: usize = 64;
-#[cfg(not(feature = "diagnostics"))]
-const TLS_PIECE_WAYS: usize = 4;
-#[cfg(not(feature = "diagnostics"))]
-const TLS_PIECE_SLOTS: usize = TLS_PIECE_SETS * TLS_PIECE_WAYS;
-
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "diagnostics", allow(dead_code))]
-struct CachedPiece {
-    start: u64,
-    end: u64,
-    system: usize,
-    id: u64,
-    written: bool,
-}
-
-#[cfg(not(feature = "diagnostics"))]
-struct TlsShadowCache {
-    epoch: u64,
-    slots: [Option<(u32, std::rc::Rc<Arc<Shadow>>)>; TLS_SHADOW_SLOTS],
-}
-
-#[cfg(not(feature = "diagnostics"))]
-impl TlsShadowCache {
-    const fn new() -> Self {
-        Self { epoch: 0, slots: [const { None }; TLS_SHADOW_SLOTS] }
-    }
-}
-
-#[cfg(not(feature = "diagnostics"))]
-struct TlsPieceCache {
-    epoch: u64,
-    last: Option<CachedPiece>,
-    sets: [[Option<CachedPiece>; TLS_PIECE_WAYS]; TLS_PIECE_SETS],
-    next_way: [u8; TLS_PIECE_SETS],
-}
-
-#[cfg(not(feature = "diagnostics"))]
-impl TlsPieceCache {
-    const fn new() -> Self {
-        Self {
-            epoch: 0,
-            last: None,
-            sets: [[None; TLS_PIECE_WAYS]; TLS_PIECE_SETS],
-            next_way: [0; TLS_PIECE_SETS],
-        }
-    }
-}
-
-#[cfg(not(feature = "diagnostics"))]
-thread_local! {
-    static TLS_SHADOWS: std::cell::RefCell<TlsShadowCache> = const { std::cell::RefCell::new(TlsShadowCache::new()) };
-    static TLS_PIECES: std::cell::RefCell<TlsPieceCache> = const { std::cell::RefCell::new(TlsPieceCache::new()) };
-}
-
-#[cfg(not(feature = "diagnostics"))]
-static TLS_CACHE_LOGGED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(not(feature = "diagnostics"))]
-#[inline]
-fn note_tls_cache_active() {
-    if !TLS_CACHE_LOGGED.load(Relaxed) && !TLS_CACHE_LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            shadow_slots = TLS_SHADOW_SLOTS,
-            piece_slots = TLS_PIECE_SLOTS,
-            piece_ways = TLS_PIECE_WAYS,
-            "pieces (v57): lock-free 64-slot answer_kept + 256-slot 4-way TLS readable/system/gpu_written caches active (no epoch wipe on make, header gated)"
-        );
-    }
-}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -578,6 +323,10 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
+    fn current(&self, address: u64, id: u64) -> Option<&Piece> {
+        self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
         let mut found = Vec::new();
@@ -590,11 +339,28 @@ impl State {
         found
     }
 
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// What waited for submissions that have now finished is free again.
-    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
-    fn settle(&mut self) -> Vec<SettledDrop> {
+    fn settle(&mut self) {
         let finished = crate::host::submissions().1;
-        let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -603,9 +369,7 @@ impl State {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
-                    if let Some(span) = span {
-                        dropped.push(SettledDrop::Span(span));
-                    }
+                    drop(span);
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
@@ -616,19 +380,16 @@ impl State {
                                 *e = None;
                             }
                         }
-                        SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
-                        // keep the buffer; drop outside `STATE`.
-                        dropped.push(SettledDrop::Buffer(b));
+                        // keep the buffer.
+                        drop(b);
                     }
                 }
             }
         }
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
-        dropped
     }
 
     /// The first run of `n` free slots.
@@ -696,10 +457,9 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| FreeRuns::new(UNITS));
+        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -761,7 +521,6 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
-        PIECES_EPOCH.fetch_add(1, Ordering::Release);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -778,7 +537,6 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -848,7 +606,7 @@ fn make_upload(want: Want) -> Option<Made> {
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
 /// CPU writes them. `STATE` protects the table only: memory to be made (a
 /// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
+/// with the lock let go ([`make_upload`]), so that a submission's [`take_into`]
 /// is not held up by a creation; then the lock is taken again and the cut
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
@@ -870,13 +628,29 @@ fn upload(len: u64) -> Option<Cut> {
 }
 
 /// `n` units from the first free run that has them.
-fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
-    free.take(n)
+fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+    free.remove(&first);
+    if len > n {
+        free.insert(first + n, len - n);
+    }
+    Some(first)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut FreeRuns, first: u32, n: u32) {
-    free.give(first, n);
+fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.range(..first).next_back()
+        && a + len == first
+    {
+        free.remove(&a);
+        first = a;
+        n += len;
+    }
+    if let Some(&len) = free.get(&(first + n)) {
+        free.remove(&(first + n));
+        n += len;
+    }
+    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -914,32 +688,32 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let settled_drop;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        settled_drop = s.settle();
+        s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
             s.release(old);
             add(REMADE, 1);
         }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| s.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+        #[cfg(feature = "diagnostics")]
+        {
+            let meeting = s.meeting(system, system + len.max(1));
+            if !meeting.is_empty() {
+                add(OVER_LIVE, 1);
+                let twice: usize = meeting
+                    .iter()
+                    .filter_map(|a| s.pieces.get(a))
+                    .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                    .max()
+                    .unwrap_or(0);
+                add(OVER_BYTES, twice as u64);
+                for old in &meeting {
+                    if let Some(p) = s.pieces.get(old) {
+                        made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                    }
                 }
             }
         }
@@ -963,24 +737,17 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
-                span,
+                span: span.map(Arc::new),
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
         );
-        // Note: inserting a disjoint new piece at a free address does not
-        // invalidate any live cached entry in `TLS_PIECES` (negative misses
-        // are never cached, and any replaced piece already bumped `PIECES_EPOCH`
-        // in `s.release(old)`).
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
         (address, id)
     };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -1021,18 +788,17 @@ pub fn ended(object: usize, system: usize) {
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
+/// piece `id` at `address`. Only publish if the same piece is still live
+/// after preparing the upload.
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
+    let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -1040,90 +806,328 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        drop(g);
-        DRAINED.notify_all();
-        return;
-    };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let g = state();
+    let Some(s) = g.as_ref() else { return };
+    let Some(piece) = s.current(address, id) else { return };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
-        to,
+        to: destination.resource.clone(),
         from: buffer,
         offset,
-        at: offset_in + at,
+        at: piece.offset + at,
         len: len as u64,
-    });
-    HAS_COPIES.store(true, Ordering::Release);
+    };
+    // Do not let release or reuse intervene between validation and publication.
+    reservation.publish(copy, piece.span.clone());
+    drop(g);
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
-        add(WAITS, 1);
+/// Only queued bytes leave with a drain. Other producers may still be
+/// preparing uploads outside both locks (#3009).
+struct PendingUploads<R = ID3D12Resource, S = crate::sparse::Span> {
+    copies: Vec<crate::host::CopyUp<R>>,
+    // A resource reference alone cannot prevent an unsent mapping from
+    // disappearing when a piece is released before the first drain.
+    holds: Vec<Arc<S>>,
+    preparing: u64,
+    queued: u64,
+}
+
+impl<R, S> PendingUploads<R, S> {
+    const fn new() -> Self {
+        Self { copies: Vec::new(), holds: Vec::new(), preparing: 0, queued: 0 }
+    }
+
+    fn outstanding(&self) -> u64 {
+        self.preparing.saturating_add(self.queued)
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let pending = self.outstanding();
+        pending != 0 && pending.saturating_add(len) > MOST
+    }
+}
+
+/// Declared before the final table guard in go_up. A stale piece, failed
+/// upload or unwind cancels the charge after releasing both locks.
+struct PreparingGuard<'a, R, S> {
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+}
+
+impl<R, S> PreparingGuard<'_, R, S> {
+    fn publish(&mut self, copy: crate::host::CopyUp<R>, hold: Option<Arc<S>>) {
+        debug_assert_eq!(self.len, copy.len);
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Reserve both before appending either, so unwind cannot leave an
+        // uncharged copy or a copy without its sparse mapping.
+        p.copies.reserve(1);
+        if let Some(span) = hold {
+            p.holds.reserve(1);
+            p.holds.push(span);
+        }
+        p.copies.push(copy);
+        p.preparing -= self.len;
+        p.queued += self.len;
+        self.len = 0;
+    }
+}
+
+impl<R, S> Drop for PreparingGuard<'_, R, S> {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).preparing -= self.len;
+            self.drained.notify_all();
+        }
+    }
+}
+
+fn reserve<'a, R, S>(
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+    on_wait: impl FnOnce(),
+) -> PreparingGuard<'a, R, S> {
+    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if p.busy(len) {
+        on_wait();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while p.busy(len) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            p = drained.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    p.preparing += len;
+    PreparingGuard { pending, drained, len }
 }
 
-/// Subtracts the byte lengths of drained copies from `in_flight` while keeping any unqueued reservations.
-#[inline]
-fn subtract_taken_bytes(in_flight: &mut u64, copy_lens: impl IntoIterator<Item = u64>) -> u64 {
-    let taken: u64 = copy_lens.into_iter().sum();
-    *in_flight = in_flight.saturating_sub(taken);
-    taken
-}
-
-fn release_room(len: u64) {
-    let mut g = state();
+fn try_settle(table: &Mutex<Option<State>>) {
+    let mut g = match table.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
     if let Some(s) = g.as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+        s.settle();
     }
-    drop(g);
-    DRAINED.notify_all();
 }
 
-/// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
-    {
-        return Vec::new();
+/// Take every copy published before the swap, even if maintenance had
+/// to skip a busy piece table. The caller returns empty scratch vectors.
+pub(crate) fn take_into(copies: &mut Vec<crate::host::CopyUp>, holds: &mut Vec<Arc<crate::sparse::Span>>) {
+    drain_into(&STATE, &PENDING, &DRAINED, copies, holds);
+}
+
+fn drain_into<R, S>(
+    table: &Mutex<Option<State>>,
+    pending: &Mutex<PendingUploads<R, S>>,
+    drained: &Condvar,
+    copies: &mut Vec<crate::host::CopyUp<R>>,
+    holds: &mut Vec<Arc<S>>,
+) {
+    debug_assert!(copies.is_empty() && holds.is_empty());
+    try_settle(table);
+    let bytes = {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(copies, &mut p.copies);
+        std::mem::swap(holds, &mut p.holds);
+        std::mem::take(&mut p.queued)
+    };
+    if bytes != 0 {
+        drained.notify_all();
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
-    let taken_bytes = subtract_taken_bytes(&mut s.bytes, copies.iter().map(|c| c.len));
-    drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    type Queue = PendingUploads<u64, ()>;
+
+    fn copy(from: u64, len: u64) -> crate::host::CopyUp<u64> {
+        crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from, offset: 0, at: 0, len }
     }
-    if taken_bytes != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!("pieces::take: subtracted drained copy bytes while preserving concurrent reservations");
+
+    #[test]
+    fn submission_only_releases_queued_bytes_while_producer_prepares() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, 192 << 20, || unreachable!());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut fast = reserve(&pending, &drained, 64 << 20, || unreachable!());
+                fast.publish(copy(1, 64 << 20), None);
+                {
+                    let p = pending.lock().unwrap();
+                    assert_eq!(p.outstanding(), MOST);
+                    assert!(p.busy(1));
+                }
+                let mut copies = Vec::new();
+                for bytes in [64 << 20, 0] {
+                    drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+                    assert_eq!(copies.drain(..).map(|c| c.len).sum::<u64>(), bytes);
+                }
+                let p = pending.lock().unwrap();
+                assert_eq!(p.outstanding(), 192 << 20);
+                assert!(!p.busy(64 << 20));
+                assert!(p.busy((64 << 20) + 1));
+                assert!(p.busy(u64::MAX));
+            });
         });
-        DRAINED.notify_all();
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
     }
-    copies
+
+    #[test]
+    fn cancellation_wakes_blocked_producer_on_oom_stale_piece_and_unwind() {
+        for reason in ["oom", "stale", "panic"] {
+            let pending = Mutex::new(Queue::new());
+            let drained = Condvar::new();
+            let (waiting, ready) = mpsc::channel();
+            let (done, woke) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let guard = reserve(&pending, &drained, MOST, || unreachable!());
+                scope.spawn(|| {
+                    let _next = reserve(&pending, &drained, 1, || waiting.send(()).unwrap());
+                    done.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let result = std::panic::catch_unwind(move || {
+                    let _guard = guard;
+                    if reason == "oom" {
+                        return;
+                    }
+                    let table = Mutex::new(State::default());
+                    let mut s = table.lock().unwrap();
+                    tests::insert(&mut s, UNIT, 0, 1);
+                    s.release(UNIT);
+                    tests::insert(&mut s, UNIT, 0, 1);
+                    s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+                    assert!(s.current(UNIT, UNIT).is_none());
+                    assert!(s.current(UNIT, UNIT + 1).is_some());
+                    if reason == "panic" {
+                        panic!("cancel during preparation");
+                    }
+                });
+                assert_eq!(result.is_err(), reason == "panic");
+                woke.recv_timeout(Duration::from_millis(750)).unwrap();
+            });
+            let p = pending.lock().unwrap();
+            assert_eq!((p.preparing, p.queued), (0, 0));
+            assert!(p.copies.is_empty() && p.holds.is_empty());
+        }
+    }
+
+    #[test]
+    fn lone_oversize_and_soft_timeout_keep_later_batch_charged() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, MOST + 1, || unreachable!());
+        let mut copies = Vec::new();
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        let start = Instant::now();
+        let mut later = reserve(&pending, &drained, 1, || {});
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        later.publish(copy(1, 1), None);
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 1);
+        assert!(pending.lock().unwrap().busy(MOST));
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies[0].len, 1);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn paused_table_owner_cannot_block_ready_drain_and_late_publication() {
+        let mut s = State::default();
+        s.resting.push_back((0, Rest::Units(0, 0, 1, None)));
+        s.resting.push_back((u64::MAX, Rest::Units(0, 1, 1, None)));
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        reserve(&pending, &drained, 7, || unreachable!()).publish(copy(1, 7), None);
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut late = reserve(&pending, &drained, 9, || unreachable!());
+            let g = table.lock().unwrap();
+            scope.spawn(|| {
+                let mut copies = Vec::with_capacity(16);
+                drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+                sent.send(copies).unwrap();
+            });
+            // A blocking maintenance lock would time out here. Unwinding
+            // releases the table before the scope joins its worker.
+            let first = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!((first[0].from, first[0].len), (1, 7));
+            assert_eq!(g.as_ref().unwrap().resting.len(), 2);
+            assert_eq!(pending.lock().unwrap().outstanding(), 9);
+            late.publish(copy(2, 9), None);
+            drop(g);
+        });
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].from, copies[0].len), (2, 9));
+        assert!(copies.capacity() >= 16);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        let g = table.lock().unwrap();
+        let resting = &g.as_ref().unwrap().resting;
+        assert_eq!(resting.len(), 1);
+        assert_eq!(resting[0].0, u64::MAX);
+    }
+
+    #[test]
+    fn empty_drain_reclaims_finished_releases_without_another_make() {
+        let mut s = State::default();
+        for first in 0..2048 {
+            s.resting.push_back((0, Rest::Units(0, first, 1, None)));
+        }
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &Condvar::new(), &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        assert!(table.lock().unwrap().as_ref().unwrap().resting.is_empty());
+    }
+
+    #[test]
+    fn released_sparse_mapping_survives_reuse_and_fifo_drain_until_retirement() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let old = Arc::new(());
+        let mapping = Arc::downgrade(&old);
+        let new = Arc::new(());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reserve(&pending, &drained, 8, || unreachable!()).publish(copy(1, 8), Some(old.clone()));
+            });
+        });
+        drop(old); // Last logical piece released and settled before the first drain.
+        assert_eq!(mapping.strong_count(), 1);
+        reserve(&pending, &drained, 4, || unreachable!()).publish(copy(2, 4), Some(new.clone()));
+        assert_eq!(pending.lock().unwrap().queued, 12);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 1, 8), (42, 2, 4)]);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        assert_eq!(holds.len(), 2);
+        assert!(Arc::ptr_eq(&holds[1], &new));
+        drop(copies);
+        assert_eq!(mapping.strong_count(), 1);
+        drop(holds); // Completion releases the retired batch.
+        assert!(mapping.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1171,58 +1175,105 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
     }
 }
 
-/// Lock-free thread-local fast path for [`answer`]: returns a thread-local
-/// `Rc<Arc<Shadow>>` so `shadow::found` avoids both the global `SHADOWS`
-/// `RwLock` and cross-core `Arc` refcount bounces on hot geometry piece binds.
-#[track_caller]
-pub(crate) fn answer_kept(address: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
-    if !holds(address, 1) {
-        return None;
-    }
-    #[cfg(feature = "diagnostics")]
-    {
-        return answer(address).map(std::rc::Rc::new);
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        note_tls_cache_active();
-        let slot = slot_of(address);
-        let idx = (slot as usize) & (TLS_SHADOW_SLOTS - 1);
-        let epoch = SHADOWS_EPOCH.load(Ordering::Acquire);
-        if let Some(hit) = TLS_SHADOWS.with_borrow_mut(|c| {
-            if c.epoch != epoch {
-                c.epoch = epoch;
-                c.slots = [const { None }; TLS_SHADOW_SLOTS];
-                return None;
-            }
-            match &c.slots[idx] {
-                Some((s, rc)) if *s == slot => Some(std::rc::Rc::clone(rc)),
-                _ => None,
-            }
-        }) {
-            return Some(hit);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
         }
-        let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize)?.clone()?;
-        let rc = std::rc::Rc::new(shadow);
-        TLS_SHADOWS.with_borrow_mut(|c| {
-            if c.epoch == epoch {
-                c.slots[idx] = Some((slot, std::rc::Rc::clone(&rc)));
-            }
-        });
-        Some(rc)
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|(_, rest)| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        for i in (0..2048).rev() {
+            insert(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert!(s.by_system.is_empty());
+        for address in expected {
+            s.release(address);
+        }
+        assert_eq!(s.resting.len(), 2048);
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
@@ -1260,23 +1311,9 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        note_tls_cache_active();
-        if let Some(p) = tls_piece_lookup(address) {
-            return Some(p.system as u64 + (address - p.start));
-        }
-    }
-    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
-    let (&a, p) = g.as_ref()?.at(address)?;
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: p.written };
-    drop(g);
-    #[cfg(not(feature = "diagnostics"))]
-    tls_piece_insert(epoch, address, cached);
-    #[cfg(feature = "diagnostics")]
-    let _ = epoch;
-    Some(cached.system as u64 + (address - a))
+    let (a, p) = g.as_ref()?.at(address)?;
+    Some(p.system as u64 + (address - a))
 }
 
 /// Who reads at an address it was given ([`readable`]).
@@ -1303,120 +1340,20 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// piece's system copy for a piece's address (counted by reader, and apart
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
-#[cfg(not(feature = "diagnostics"))]
-#[inline]
-fn tls_piece_lookup(at: u64) -> Option<CachedPiece> {
-    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
-    TLS_PIECES.with_borrow_mut(|c| {
-        if c.epoch != epoch {
-            c.epoch = epoch;
-            c.last = None;
-            c.sets = [[None; TLS_PIECE_WAYS]; TLS_PIECE_SETS];
-            c.next_way = [0; TLS_PIECE_SETS];
-            return None;
-        }
-        if let Some(p) = c.last
-            && at >= p.start
-            && at < p.end
-        {
-            return Some(p);
-        }
-        let set = ((at >> 12) as usize) & (TLS_PIECE_SETS - 1);
-        for slot in &c.sets[set] {
-            if let Some(p) = *slot
-                && at >= p.start
-                && at < p.end
-            {
-                c.last = Some(p);
-                return Some(p);
-            }
-        }
-        None
-    })
-}
-
-#[cfg(not(feature = "diagnostics"))]
-#[inline]
-fn tls_piece_insert(epoch: u64, at: u64, piece: CachedPiece) {
-    let set = ((at >> 12) as usize) & (TLS_PIECE_SETS - 1);
-    TLS_PIECES.with_borrow_mut(|c| {
-        if c.epoch != epoch {
-            c.epoch = epoch;
-            c.last = None;
-            c.sets = [[None; TLS_PIECE_WAYS]; TLS_PIECE_SETS];
-            c.next_way = [0; TLS_PIECE_SETS];
-        }
-        c.last = Some(piece);
-        let ways = &mut c.sets[set];
-        for slot in ways.iter_mut() {
-            if slot.is_none() || slot.is_some_and(|p| p.start == piece.start) {
-                *slot = Some(piece);
-                return;
-            }
-        }
-        let way = usize::from(c.next_way[set]) & (TLS_PIECE_WAYS - 1);
-        ways[way] = Some(piece);
-        c.next_way[set] = ((way + 1) & (TLS_PIECE_WAYS - 1)) as u8;
-    });
-}
-
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
-    readable_piece(at, len, reader).0
-}
-
-/// The identity behind a system address recorded for a later CPU read.
-#[derive(Clone, Copy)]
-pub(crate) struct PieceRead {
-    base: u64,
-    id: u64,
-}
-
-impl PieceRead {
-    /// Leases the recorded bytes for the copy only. The pager calls
-    /// [`released`] under its own lock before returning even a single slot.
-    /// The copy must not take the pager lock or wait for a mapping change.
-    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
-        let g = state();
-        let p = g.as_ref()?.pieces.get(&self.base)?;
-        // The aligned GPU allocation can extend past the actual system copy.
-        if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
-            return None;
-        }
-        let result = copy();
-        drop(g);
-        result
-    }
-}
-
-/// Like [`readable`], also recording the piece identity in the same lookup.
-pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
-        return (at, None);
+        return at;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        note_tls_cache_active();
-        if let Some(p) = tls_piece_lookup(at) {
-            return (p.system as u64 + (at - p.start), Some(PieceRead { base: p.start, id: p.id }));
-        }
-    }
-    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
-    let Some((&a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return (at, None);
+        return at;
     };
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: p.written };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    drop(g);
-    #[cfg(not(feature = "diagnostics"))]
-    tls_piece_insert(epoch, at, cached);
-    #[cfg(feature = "diagnostics")]
-    let _ = epoch;
-    (cached.system as u64 + (at - a), Some(PieceRead { base: a, id: cached.id }))
+    p.system as u64 + (at - a)
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1426,33 +1363,16 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        note_tls_cache_active();
-        if let Some(p) = tls_piece_lookup(at) {
-            return (!p.written).then_some(p.system as u64 + (at - p.start));
-        }
-    }
-    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let g = state();
-    let Some((&a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: p.written };
-    let written = p.written;
-    if !written {
-        add(READS + reader as usize, 1);
-    }
-    drop(g);
-    #[cfg(not(feature = "diagnostics"))]
-    tls_piece_insert(epoch, at, cached);
-    #[cfg(feature = "diagnostics")]
-    let _ = (epoch, cached);
-    if written {
+    if p.written {
         return None;
     }
-    Some(cached.system as u64 + (at - a))
+    add(READS + reader as usize, 1);
+    Some(p.system as u64 + (at - a))
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -1460,16 +1380,6 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        note_tls_cache_active();
-        if let Some(p) = tls_piece_lookup(address)
-            && p.written
-        {
-            return;
-        }
-    }
-    let epoch = PIECES_EPOCH.load(Ordering::Acquire);
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
@@ -1477,12 +1387,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         return;
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
-    let mut new_epoch = epoch;
-    if !p.written {
-        p.written = true;
-        new_epoch = PIECES_EPOCH.fetch_add(1, Ordering::Release) + 1;
-    }
-    let cached = CachedPiece { start: a, end: a + p.len.max(UNIT), system: p.system, id: p.id, written: true };
+    p.written = true;
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1492,14 +1397,9 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         drop(g);
         let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
         *binds.entry(bind).or_default() += 1;
-        let _ = (new_epoch, cached);
     }
     #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = len;
-        drop(g);
-        tls_piece_insert(new_epoch, address, cached);
-    }
+    let _ = len;
 }
 
 /// A write the layer would make itself at a piece's address.
@@ -1581,24 +1481,17 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
 /// piece's and the header lies outside that piece (the format's header is
 /// shorter than the input reads).
 pub(crate) fn header(header: u64, vb: u64) {
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = (header, vb);
+    if !holds(vb, 1) {
+        return;
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        if !holds(vb, 1) {
-            return;
-        }
-        let g = state();
-        let Some(s) = g.as_ref() else { return };
-        let same = match (s.at(header), s.at(vb)) {
-            (Some((a, _)), Some((b, _))) => a == b,
-            _ => false,
-        };
-        if !same {
-            add(HEADER_OUTSIDE, 1);
-        }
+    let g = state();
+    let Some(s) = g.as_ref() else { return };
+    let same = match (s.at(header), s.at(vb)) {
+        (Some((a, _)), Some((b, _))) => a == b,
+        _ => false,
+    };
+    if !same {
+        add(HEADER_OUTSIDE, 1);
     }
 }
 
@@ -1609,6 +1502,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1639,13 +1533,13 @@ mod at {
     pub(super) const OURS: usize = 42; // by kind, 2
     pub(super) const ALIAS_NO_PIECE: usize = 44;
     pub(super) const ALIAS_PAST_END: usize = 45;
-    #[cfg(feature = "diagnostics")]
     pub(super) const HEADER_OUTSIDE: usize = 46;
     #[cfg(feature = "diagnostics")]
     pub(super) const VERTEX_CONSTANT: usize = 47;
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
@@ -1837,16 +1731,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = PENDING.lock().unwrap_or_else(|e| e.into_inner()).outstanding();
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
@@ -1998,206 +1892,6 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod free_runs_tests {
-    use super::*;
-
-    fn ref_take(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-        let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-        free.remove(&first);
-        if len > n {
-            free.insert(first + n, len - n);
-        }
-        Some(first)
-    }
-
-    fn ref_give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-        if let Some((&a, &len)) = free.range(..first).next_back()
-            && a + len == first
-        {
-            free.remove(&a);
-            first = a;
-            n += len;
-        }
-        if let Some(&len) = free.get(&(first + n)) {
-            free.remove(&(first + n));
-            n += len;
-        }
-        free.insert(first, n);
-    }
-
-    #[test]
-    fn size_bucketed_matches_naive_first_fit_fuzz() {
-        let mut fast = FreeRuns::new(UNITS);
-        let mut naive = BTreeMap::from([(0u32, UNITS)]);
-        let mut live: Vec<(u32, u32)> = Vec::new();
-        let mut seed = 0x5EED_CAFE_1234_5678u64;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 32) as u32
-        };
-        for step in 0..5000 {
-            if live.is_empty() || (next() % 100) < 60 {
-                // Mix tiny, medium, and large requests across all bucket classes.
-                let shift = next() % 14;
-                let n = 1 + (next() % (1u32 << shift).max(1));
-                let a = fast.take(n);
-                let b = ref_take(&mut naive, n);
-                assert_eq!(a, b, "step {step} take({n}) mismatch");
-                if let Some(off) = a {
-                    live.push((off, n));
-                }
-            } else {
-                let idx = (next() as usize) % live.len();
-                let (off, n) = live.swap_remove(idx);
-                fast.give(off, n);
-                ref_give(&mut naive, off, n);
-            }
-            if step % 100 == 0 {
-                assert_eq!(fast.by_start, naive, "step {step} map divergence");
-            }
-        }
-        // Return everything and confirm full coalescing back to [0..UNITS).
-        for (off, n) in live {
-            fast.give(off, n);
-            ref_give(&mut naive, off, n);
-        }
-        assert_eq!(fast.by_start, naive);
-        assert_eq!(fast.by_start.len(), 1);
-        assert_eq!(fast.by_start.get(&0), Some(&UNITS));
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    pub(crate) const ADDRESS: u64 = 1 << 46;
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    /// A single piece address with real release indexing, without a GPU upload.
-    pub(crate) struct PieceRange {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        #[cfg(feature = "diagnostics")]
-        gone: u64,
-    }
-
-    impl PieceRange {
-        pub(crate) fn new() -> Self {
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(RANGE[1].load(Relaxed), 0);
-            assert!(state().is_none());
-            RANGE[0].store(ADDRESS, Relaxed);
-            RANGE[1].store(UNIT, Relaxed);
-            Self {
-                _lock: lock,
-                #[cfg(feature = "diagnostics")]
-                gone: FRAME[RECTS_GONE].load(Relaxed),
-            }
-        }
-
-        pub(crate) fn place(&self, bytes: &[u8]) {
-            assert!(!bytes.is_empty());
-            let len = (bytes.len() as u64).next_multiple_of(UNIT);
-            RANGE[1].store(len, Relaxed);
-            let system = bytes.as_ptr() as usize;
-            let mut g = state();
-            let s = g.get_or_insert_with(State::default);
-            s.next_id += 1;
-            let piece = Piece {
-                id: s.next_id,
-                slot: 0,
-                offset: 0,
-                len,
-                system,
-                used: bytes.len(),
-                object: 0,
-                bind: 0,
-                kind: Kind::Other,
-                written: false,
-                span: None,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            };
-            assert!(s.pieces.insert(ADDRESS, piece).is_none());
-            for part in system / REACH..=(system + bytes.len() - 1) / REACH {
-                s.by_system.entry(part).or_default().push(ADDRESS);
-            }
-        }
-
-        #[cfg(feature = "diagnostics")]
-        pub(crate) fn gone(&self) -> u64 {
-            FRAME[RECTS_GONE].load(Relaxed) - self.gone
-        }
-    }
-
-    impl Drop for PieceRange {
-        fn drop(&mut self) {
-            RANGE[1].store(0, Relaxed);
-            RANGE[0].store(0, Relaxed);
-            *state() = None;
-            NEXT_REST.store(u64::MAX, Ordering::Release);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::test_support::{ADDRESS, PieceRange};
-    use super::*;
-
-    #[test]
-    fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {
-        let bytes = [0x11; 64];
-        let range = PieceRange::new();
-        range.place(&bytes);
-        let (from, piece) = readable_piece(ADDRESS + 16, 48, Reader::Rects);
-        let piece = piece.expect("a live piece");
-        let from = from as usize;
-        let blocked = piece.with_source(from, 48, || {
-            // A concurrent release must not get past the identity check.
-            let probe = std::thread::spawn(|| {
-                matches!(STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-            });
-            Some(probe.join().unwrap())
-        });
-        assert_eq!(blocked, Some(true));
-        assert_eq!(piece.with_source(from, 49, || Some(())), None);
-        released(from, 1);
-        assert_eq!(piece.with_source(from, 48, || Some(())), None);
-    }
-
-    #[test]
-    fn take_preserves_unqueued_bytes_and_release_room_wakes_waiters() {
-        let mut total = 1024u64;
-        assert_eq!(subtract_taken_bytes(&mut total, [256u64, 512u64]), 768);
-        assert_eq!(total, 256);
-
-        let bytes = [0x22; 64];
-        let range = PieceRange::new();
-        range.place(&bytes);
-        {
-            let mut g = state();
-            g.as_mut().unwrap().bytes = MOST;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            wait_for_room(128);
-            let _ = tx.send(());
-        });
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        release_room(MOST);
-        rx.recv_timeout(std::time::Duration::from_secs(2))
-            .expect("release_room must wake a thread blocked in wait_for_room");
-        handle.join().unwrap();
-        // Clean up any bytes left by the test before PieceRange drops.
-        let mut g = state();
-        if let Some(s) = g.as_mut() {
-            s.bytes = 0;
         }
     }
 }

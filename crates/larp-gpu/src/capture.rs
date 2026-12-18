@@ -3,13 +3,16 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
-//! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
+//! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
 
 use std::path::PathBuf;
 
+use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+pub mod photo;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -17,6 +20,18 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
     FOLDER
         .get_or_init(|| std::env::var_os("LARP_CAPTURE").map(PathBuf::from))
         .as_ref()
+}
+
+/// With `LARP_CAPTURE_SCENE=1`, read back the rendered scene plane directly
+/// instead of the swap-chain back buffer (avoids occluded swap-chain reads).
+pub(crate) fn scene_only() -> bool {
+    static SCENE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCENE.get_or_init(|| std::env::var_os("LARP_CAPTURE_SCENE").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+fn full_res() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("LARP_CAPTURE_FULLRES").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
@@ -208,25 +223,23 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `LARP_CAPTURE_WORLD` is on.
+/// Whether `LARP_CAPTURE_WORLD` is set.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_WORLD"))
+    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
 }
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// At the present of `frame`: the draws run on the host so far.
-pub(crate) fn frame_drew(frame: u64, drawn: u64) {
+/// Share the present thread's world-frame classification with HDR startup.
+pub(crate) fn frame_drew(frame: u64, world: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let before = LAST.swap(drawn, Relaxed);
     if world_on()
-        && drawn.saturating_sub(before) >= 500
+        && world
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
-        tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
+        tracing::info!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
@@ -261,47 +274,117 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size by default. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
-            }
+    let step = if full_res() { 1 } else { 2 };
+    let rows = match png_rows(width, height, pitch, rows, step, 4, |p| rgb8(p, bgra)) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "capture: picture not saved");
+            return;
         }
-    }
+    };
     let path = folder.join(format!("{name}.png"));
     let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
+        match rows.encode().and_then(|png| std::fs::write(&path, png).context("writing the PNG")) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+fn rgb8(p: &[u8], bgra: bool) -> [u8; 3] {
+    if bgra {
+        [p[2], p[1], p[0]]
+    } else {
+        [p[0], p[1], p[2]]
+    }
+}
+
+fn pixel_span(width: u32, height: u32, pitch: usize, pixel_size: usize) -> Option<usize> {
+    let row = (width as usize).checked_mul(pixel_size)?;
+    if row == 0 || row > pitch {
+        return None;
+    }
+    (height.checked_sub(1)? as usize)
+        .checked_mul(pitch)?
+        .checked_add(row)
+}
+
+struct PngRows {
+    width: u32,
+    height: u32,
+    raw: Vec<u8>,
+}
+
+fn png_rows(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    rows: &[u8],
+    step: usize,
+    pixel_size: usize,
+    rgb: impl Fn(&[u8]) -> [u8; 3],
+) -> Result<PngRows> {
+    let span = pixel_span(width, height, pitch, pixel_size)
+        .filter(|&len| len <= rows.len())
+        .context("invalid capture dimensions or row pitch")?;
+    let w = (width as usize / step).max(1);
+    let h = (height as usize / step).max(1);
+    let capacity = w
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(h))
+        .context("capture is too large")?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(capacity)?;
+    for row in rows[..span].chunks(pitch).step_by(step).take(h) {
+        raw.push(0); // PNG filter type None.
+        for pixel in row.chunks_exact(pixel_size).step_by(step).take(w) {
+            raw.extend(rgb(pixel));
+        }
+    }
+    Ok(PngRows {
+        width: w as u32,
+        height: h as u32,
+        raw,
+    })
+}
+
+impl PngRows {
+    fn encode(self) -> Result<Vec<u8>> {
+        let Self { width, height, raw } = self;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = [0; 13];
+        header[..4].copy_from_slice(&width.to_be_bytes());
+        header[4..8].copy_from_slice(&height.to_be_bytes());
+        header[8..10].copy_from_slice(&[8, 2]); // 8-bit RGB.
+        chunk(&mut png, b"IHDR", &header);
+        let bound = zlib_rs::compress_bound(raw.len());
+        let mut compressed = Vec::new();
+        compressed.try_reserve_exact(bound)?;
+        compressed.resize(bound, 0);
+        let (idat, rc) =
+            zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        ensure!(
+            rc == zlib_rs::ReturnCode::Ok,
+            "PNG compression failed: {rc:?}"
+        );
+        ensure!(
+            idat.len() <= i32::MAX as usize,
+            "capture is too large for a PNG chunk"
+        );
+        png.try_reserve_exact(idat.len() + 24)?;
+        chunk(&mut png, b"IDAT", idat);
+        chunk(&mut png, b"IEND", &[]);
+        Ok(png)
     }
 }
 
@@ -410,6 +493,49 @@ fn read_back_of(
     }
 }
 
+fn with_read_back<T>(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pixel_size: usize,
+    read: impl FnOnce(u32, u32, usize, &[u8]) -> Result<T>,
+) -> Result<T> {
+    let f = footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let len =
+        pixel_span(f.Width, f.Height, pitch, pixel_size).context("invalid capture footprint")?;
+    let offset = usize::try_from(footprint.Offset)?;
+    let end = offset
+        .checked_add(len)
+        .filter(|&n| n <= isize::MAX as usize)
+        .context("capture readback range overflow")?;
+
+    // SAFETY: callers wait for the copy to finish. The checked footprint
+    // fits the mapped buffer and the borrow ends before Unmap.
+    unsafe {
+        ensure!(
+            end as u64 <= buffer.GetDesc().Width,
+            "short capture readback buffer"
+        );
+        let mut data = std::ptr::null_mut();
+        buffer.Map(
+            0,
+            Some(&D3D12_RANGE {
+                Begin: offset,
+                End: end,
+            }),
+            Some(&mut data),
+        )?;
+        let result = if data.is_null() {
+            Err(anyhow::anyhow!("empty capture readback mapping"))
+        } else {
+            let rows = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len);
+            read(f.Width, f.Height, pitch, rows)
+        };
+        buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        result
+    }
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
@@ -425,17 +551,11 @@ pub(crate) fn save_read_back(
             return;
         }
     };
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
-    unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
-        let len = f.RowPitch as usize * f.Height as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
-        buffer.Unmap(0, None);
+    if let Err(e) = with_read_back(buffer, footprint, 4, |width, height, pitch, rows| {
+        save(frame, width, height, pitch, bgra, rows);
+        Ok(())
+    }) {
+        tracing::debug!(error = %e, "capture: picture readback failed");
     }
 }
 
@@ -452,7 +572,7 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
-/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` on
+/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` set
 /// every captured frame ([`recorded`]).
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
@@ -460,7 +580,8 @@ fn dumped(window: u64) -> bool {
     // `recorded` first: its `listed` is what finds the file.
     recorded(window).is_some_and(|frame| {
         folder().is_some()
-            && (on_demand(frame) || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
+            && (on_demand(frame)
+                || *ALL.get_or_init(|| std::env::var_os("LARP_DUMP_TARGETS").is_some()))
     })
 }
 
@@ -1161,6 +1282,7 @@ fn dump_one(
         (read, stencil)
     };
     let (read, stencil) = read;
+    list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
     if let Some((buffer, footprint)) = stencil {
@@ -1271,7 +1393,7 @@ fn stencil_values(
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
@@ -1283,7 +1405,7 @@ fn half(h: u16) -> f32 {
     if sign == 1 { -v } else { v }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 /// A float packed in `bits` with a 5-bit exponent and `man` mantissa bits
 /// (the 11- and 10-bit floats of R11G11B10).
 fn small_float(bits: u32, man: u32) -> f32 {
@@ -1296,9 +1418,9 @@ fn small_float(bits: u32, man: u32) -> f32 {
     }
 }
 
-#[cfg(feature = "diagnostics")]
-/// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
-/// as channel values scaled so the largest finite one is white (single
+#[cfg(any(test, feature = "diagnostics"))]
+/// Rows of a host format as 8-bit RGBA: 8-bit and packed BGR colors at full UNORM scale,
+/// other channels scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
 fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
@@ -1506,21 +1628,6 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 #[cfg(feature = "diagnostics")]
-/// Whether [`probe`] may copy from a resource: a single-sampled,
-/// non-degenerate TEXTURE2D of one of the 8-bit colour formats the grid's
-/// 256-byte footprints name. The guards [`probe_cells`] applies before it
-/// copies a pixel box: a multisampled, 3D or volume resource, or one under
-/// 64 pixels on a side, is a validation error (device removal on strict
-/// drivers) at `CopyTextureRegion`.
-fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64) -> bool {
-    matches!(format, 27..=29 | 87 | 90 | 91)
-        && samples == 1
-        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
-        && width >= 64
-        && height >= 64
-}
-
-#[cfg(feature = "diagnostics")]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1530,7 +1637,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height as u64) {
+    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -1645,7 +1752,7 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     levels.iter().copied().collect()
 }
 
-#[cfg(all(test, feature = "diagnostics"))]
+#[cfg(test)]
 mod packed_bgr_tests {
     #[test]
     fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
@@ -1666,42 +1773,6 @@ mod packed_bgr_tests {
                 Some(expected),
                 "format {format}"
             );
-        }
-    }
-}
-
-#[cfg(all(test, feature = "diagnostics"))]
-mod probe_shape_tests {
-    use super::probeable;
-
-    const TEXTURE2D: i32 = 3;
-    const TEXTURE1D: i32 = 2;
-    const TEXTURE3D: i32 = 4;
-
-    #[test]
-    fn probe_rejects_shapes_copy_texture_region_cannot_read() {
-        // Multisampled (SampleDesc.Count > 1).
-        assert!(!probeable(27, 2, TEXTURE2D, 1920, 1080), "2x MSAA target");
-        assert!(!probeable(27, 4, TEXTURE2D, 1920, 1080), "4x MSAA target");
-        // Non-TEXTURE2D.
-        assert!(!probeable(27, 1, TEXTURE1D, 1920, 1080), "1D texture");
-        assert!(!probeable(27, 1, TEXTURE3D, 1920, 1080), "3D texture");
-        assert!(!probeable(27, 1, 0, 1920, 1080), "buffer");
-        // Degenerate extents (the pixel box would fall outside).
-        assert!(!probeable(27, 1, TEXTURE2D, 63, 1080), "width 63");
-        assert!(!probeable(27, 1, TEXTURE2D, 1920, 0), "height 0");
-        assert!(!probeable(27, 1, TEXTURE2D, 0, 0), "zero-sized");
-        // Formats outside the 8-bit colour set the footprints name.
-        assert!(!probeable(0, 1, TEXTURE2D, 1920, 1080), "R32G32B32A32_FLOAT");
-    }
-
-    #[test]
-    fn probe_still_accepts_single_sampled_texture2d_targets() {
-        // The formats the pre-fix check accepted, single-sampled and at
-        // least 64 on a side: still probed.
-        for format in [27i32, 28, 29, 87, 90, 91] {
-            assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
-            assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
     }
 }

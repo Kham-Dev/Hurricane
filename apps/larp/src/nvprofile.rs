@@ -336,7 +336,13 @@ fn describe(value: Option<u32>) -> String {
 }
 
 pub fn status(exes: &[String]) -> Result<()> {
-    let drs = Drs::open()?;
+    let drs = match Drs::open() {
+        Ok(drs) => drs,
+        Err(why) => {
+            println!("NVIDIA driver profile: nothing to set here ({why})");
+            return Ok(());
+        }
+    };
     for exe in exes {
         match drs.profile_of(exe)? {
             Some((handle, name)) => {

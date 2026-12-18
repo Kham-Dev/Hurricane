@@ -24,21 +24,25 @@
 //!
 //! The context is not thread-safe (`frame-interpolation-api.md`, "Thread
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
-//! of its presenting side.
+//! of its presenting side, including the proxy's Present, which calls back
+//! into the context.
 //!
-//! DittoSR's frame generation is the same three calls on its runtime
-//! ([`ffx::Library::Ditto`]), which makes a context of its own (no
-//! swap chain) and answers its preparation and generation with its warp.
-//! It takes FSR 3.1's preparation (`ffxDispatchDescFrameGenerationPrepare`),
-//! not FSR 4's second one: the first's fields are the start of the second's,
-//! so the same description is passed with the first's type, and the camera's
-//! axes after them are not read.
+//! **AMD's swap chain** (`LARP_FSR_FG_PROXY=1`): the layer's swap chain is
+//! wrapped by AMD's frame generation swap chain ([`wrap`]) when it is made.
+//! The context is then configured onto it, with a generation callback and
+//! without `NO_SWAPCHAIN_CONTEXT_NOTIFY`; a frame is given by the
+//! configuration and the preparation only, and the title's own picture is
+//! presented at once: AMD's swap chain generates the frame before it and
+//! shows both, paced by its own thread, as on Windows.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -52,12 +56,38 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS` and
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`.
+const DEBUG_RESETS: u32 = 1 << 1;
+const DEBUG_VIEW: u32 = 1 << 2;
+
+/// The runtime's own debug drawing, asked for by `LARP_FSR_FG_DEBUG`: `1`
+/// (or `view`) the debug view in place of the generated picture (its
+/// inputs: the motion vectors, the optical flow, the disocclusion), `resets`
+/// the marks of a reset only.
+fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let asked = std::env::var("LARP_FSR_FG_DEBUG").unwrap_or_default().trim().to_ascii_lowercase();
+        let flags = match asked.as_str() {
+            "1" | "on" | "true" | "view" => DEBUG_VIEW | DEBUG_RESETS,
+            "resets" => DEBUG_RESETS,
+            _ => 0,
+        };
+        if flags != 0 {
+            tracing::info!(flags = format_args!("{flags:#x}"), "FSR frame generation: the runtime's debug drawing on (LARP_FSR_FG_DEBUG)");
+        }
+        flags
+    })
+}
+
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -75,6 +105,46 @@ struct CreateDesc {
 struct CreateVersion {
     header: Header,
     version: u32,
+}
+
+/// `ffxOverrideVersion`.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+/// The version id `LARP_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the
+/// first version the runtime offers whose name holds it), if it names one the
+/// card has. `None`: the runtime picks the newest, as without the switch.
+fn pinned_version() -> Option<(u64, String)> {
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let asked = std::env::var("LARP_FSR_FG_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
+            let asked = if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+                // Under AMD's swap chain, which takes 3.1 unless asked ([`wrap`]), use
+                // the matching 3.1 frame generation line: 4.0 under the proxy hung RDNA 4.
+                if !proxy_asked() {
+                    return None;
+                }
+                "3.1".to_owned()
+            } else {
+                asked
+            };
+            let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
+            match &found {
+                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION"),
+                None => tracing::warn!(
+                    asked,
+                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    "FSR frame generation: LARP_FSR_FG_VERSION names no version the card offers; the newest is taken"
+                ),
+            }
+            found
+        })
+        .clone()
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -174,15 +244,367 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
+/// HDR10 PQ or linear scRGB: the two high-dynamic-range formats we present.
 fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
 }
 
-/// Rejects zero sizes, inputs larger than output pictures, or unknown formats
-/// before calling into the FidelityFX DLL (ported from vodka-rdna 1d23ea2e).
+fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+        (TRANSFER_PQ, [0.0, 10000.0])
+    } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
+}
+
+/// The FSR input size and scene rectangle. With AMD's proxy the input is the
+/// composited back buffer, which may be larger than the game's picture.
+pub(crate) fn frame_geometry(
+    picture: [u32; 2],
+    proxy_display: Option<[u32; 2]>,
+    viewport: Option<D3D12_VIEWPORT>,
+) -> ([u32; 2], [i32; 4]) {
+    let display = proxy_display.unwrap_or(picture);
+    let [width, height] = display.map(|extent| extent as i32);
+    let (Some(_), Some(vp)) = (proxy_display, viewport) else { return (display, [0, 0, width, height]) };
+    let x = (vp.TopLeftX.round() as i32).clamp(0, width);
+    let y = (vp.TopLeftY.round() as i32).clamp(0, height);
+    let right = ((vp.TopLeftX + vp.Width).round() as i32).clamp(x, width);
+    let bottom = ((vp.TopLeftY + vp.Height).round() as i32).clamp(y, height);
+    (display, [x, y, right - x, bottom - y])
+}
+
+/// `ffxCreateContextDescFrameGenerationSwapChainWrapDX12`.
+#[repr(C)]
+struct WrapDx12 {
+    header: Header,
+    swap_chain: *mut *mut c_void,
+    queue: *mut c_void,
+}
+
+/// `ffxCreateContextDescFrameGenerationSwapChainVersionDX12`.
+#[repr(C)]
+struct SwapChainVersion {
+    header: Header,
+    version: u32,
+}
+
+/// `ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12`.
+#[repr(C)]
+struct WaitForPresents {
+    header: Header,
+}
+
+/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
+const SWAP_CHAIN_VERSION: u32 = 4 << 22;
+
+/// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off`
+/// off; unset: on for Radeon hosts when XeSS FG is inactive).
+pub(crate) fn proxy_asked() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        _ => None,
+    });
+    if crate::xefg::on() {
+        return false;
+    }
+    asked.unwrap_or_else(crate::vendor::host_radeon)
+}
+
+/// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
+/// for the run: it owns the swap chain the layer presents to.
+static SWAP_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the layer's swap chain is AMD's: FSR frame generation is then
+/// given to it rather than generated and paced by the layer.
+pub(crate) fn proxy() -> bool {
+    SWAP_CONTEXT.load(Relaxed) != 0
+}
+
+/// Hands `swap_chain`, presenting on `queue`, to AMD's frame generation swap chain when it
+/// was asked for and the runtime has one. AMD's runtime does not wrap: it releases the swap
+/// chain it is given and makes a new one for the same window (FidelityFX SDK,
+/// `ffxReplaceSwapchainForFrameinterpolationDX12`), which Windows allows only once no other
+/// swap chain of the window lives. So the layer keeps no reference of its own: `Ok` is AMD's
+/// swap chain; `Err(Some(_))` gives the layer's back untouched (not asked for, no runtime);
+/// `Err(None)`: the runtime took it and failed, and the caller makes its own again.
+pub(crate) fn wrap(
+    swap_chain: windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+    queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+) -> Result<windows::Win32::Graphics::Dxgi::IDXGISwapChain3, Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>> {
+    use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, IDXGISwapChain4};
+    if !proxy_asked() || proxy() {
+        return Err(Some(swap_chain));
+    }
+    let Some(api) = ffx::api() else {
+        tracing::warn!("FSR frame generation: AMD's swap chain was asked for, but there is no FidelityFX runtime");
+        return Err(Some(swap_chain));
+    };
+    let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else { return Err(Some(swap_chain)) };
+    drop(swap_chain);
+    let offered = ffx::versions(ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
+    let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
+    let pick = match &wanted {
+        Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
+        // 3.1 unless asked: on RDNA 4 the 4.0 swap chain hung as its FG context was made.
+        None => offered.iter().find(|(_, name)| name.starts_with('3')),
+    };
+    tracing::info!(
+        offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+        picked = pick.map_or("the runtime's", |(_, name)| name.as_str()),
+        "FSR frame generation: AMD's swap chain versions"
+    );
+    // The layer's only reference goes in; the runtime releases it, and on success leaves
+    // its own swap chain there with one reference for us.
+    let mut raw = four.into_raw();
+    let mut version = SwapChainVersion {
+        header: Header::new(ffx::CREATE_FGSWAPCHAIN_VERSION_DX12),
+        version: SWAP_CHAIN_VERSION,
+    };
+    let mut override_version = OverrideVersion {
+        header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut version.header },
+        id: pick.map_or(0, |(id, _)| *id),
+    };
+    let chained: *mut Header = if pick.is_some() { &mut override_version.header } else { &mut version.header };
+    let mut desc = WrapDx12 {
+        header: Header { kind: ffx::CREATE_FGSWAPCHAIN_WRAP_DX12, next: chained },
+        swap_chain: &mut raw,
+        queue: queue.as_raw(),
+    };
+    let mut handle: ffx::Context = std::ptr::null_mut();
+    // SAFETY: descriptions that live until the call returns; a live swap chain and queue.
+    let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    if result != OK || handle.is_null() || raw.is_null() {
+        // What `raw` holds now is not ours: the runtime released the layer's swap chain.
+        tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be made; the layer makes its own again");
+        return Err(None);
+    }
+    // SAFETY: the one reference of ours, to the swap chain the call left there.
+    let back = unsafe { IDXGISwapChain4::from_raw(raw) };
+    SWAP_CONTEXT.store(handle as usize, Relaxed);
+    let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+    tracing::info!(provider, "FSR frame generation: AMD's swap chain presents and paces the frames");
+    back.cast::<IDXGISwapChain3>().map_err(|_| None)
+}
+
+/// AMD's swap chain calls this during Present to record frame generation
+/// (`FfxApiFrameGenerationDispatchFunc`). The handle is the user context.
+unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_void) -> u32 {
+    static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+    if !HEARTBEAT.swap(true, Relaxed) {
+        tracing::info!("FSR frame generation: swapchain proxy generation callback active");
+    }
+    let Some(api) = ffx::api() else { return ffx::ERROR };
+    let mut handle: ffx::Context = context;
+    // SAFETY: the runtime's description and a live context of ours (the
+    // swap chain is told to stop calling before it is destroyed).
+    unsafe { (api.dispatch)(&mut handle, params) }
+}
+
+/// The title's UI planes and the layer's panels for one pair of presents.
+pub(crate) struct PresentUi {
+    pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    pub panels: Option<crate::overlay::PreparedPanels>,
+    pub size: [u32; 2],
+    pub format: DXGI_FORMAT,
+    pub viewport: Option<D3D12_VIEWPORT>,
+}
+
+static INTERFACE: Mutex<Option<Arc<PresentUi>>> = Mutex::new(None);
+
+/// The interface drawn over AMD's swap chain's pictures from now on (none:
+/// the pictures as they are).
+pub(crate) fn set_interface(interface: Option<PresentUi>) {
+    let interface = interface.filter(|ui| !ui.planes.is_empty() || ui.panels.is_some());
+    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface.map(Arc::new);
+}
+
+fn wait_for_presents() -> Result<(), u32> {
+    let mut swap = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
+    let Some(api) = ffx::api() else { return Err(ffx::ERROR) };
+    let wait = WaitForPresents { header: Header::new(ffx::DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12) };
+    // SAFETY: the swap chain context is kept for the run.
+    let result = unsafe { (api.dispatch)(&mut swap, &wait.header) };
+    if result == OK { Ok(()) } else { Err(result) }
+}
+
+/// Finish outstanding reads before rewriting the title's planes or replacing
+/// a panel snapshot. Unchanged panels can keep using the same immutable uploads.
+pub(crate) fn finish_interface(panels: Option<&crate::overlay::PreparedPanels>) -> Result<(), u32> {
+    let in_use = INTERFACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|ui| !ui.planes.is_empty() || ui.panels.as_ref() != panels);
+    if in_use {
+        wait_for_presents()?;
+        set_interface(None);
+    }
+    Ok(())
+}
+
+/// `ffxCallbackDescFrameGenerationPresent`.
+#[repr(C)]
+struct PresentParams {
+    header: Header,
+    device: *mut c_void,
+    command_list: *mut c_void,
+    current: Resource,
+    current_ui: Resource,
+    output: Resource,
+    generated: bool,
+    frame: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<PresentParams>() == 192);
+
+/// A D3D12 state for an `FfxApiResourceState`.
+fn d3d12_state(state: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut out = D3D12_RESOURCE_STATE_COMMON.0;
+    for (bit, d3d) in [
+        (1 << 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        (1 << 2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        (1 << 3, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        (1 << 4, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        (1 << 5, D3D12_RESOURCE_STATE_COPY_DEST),
+        (1 << 6, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+        (1 << 8, D3D12_RESOURCE_STATE_RENDER_TARGET),
+    ] {
+        if state & bit != 0 {
+            out |= d3d.0;
+        }
+    }
+    D3D12_RESOURCE_STATES(out)
+}
+
+/// Render target views of our own for the present callback, which runs on
+/// AMD's swap chain's thread and must not share the host's: a ring.
+struct Views {
+    heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    next: AtomicUsize,
+}
+
+const VIEW_RING: usize = 16;
+
+fn views(host: &crate::host::Host) -> Option<&'static Views> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static VIEWS: OnceLock<Option<Views>> = OnceLock::new();
+    VIEWS
+        .get_or_init(|| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: VIEW_RING as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain object creation on the host device.
+            let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: as above.
+            let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+            Some(Views { heap, start, step, next: AtomicUsize::new(0) })
+        })
+        .as_ref()
+}
+
+/// Every picture AMD's swap chain shows, real and generated alike (its present callback):
+/// a line every 5 s with how many a second, the one count of the generated pictures there
+/// is under it (the layer presents only the title's own).
+fn count_shown() {
+    static SINCE: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, n) = held.get_or_insert((now, 0));
+    *n += 1;
+    let seconds = now.duration_since(*start).as_secs_f64();
+    if seconds >= 5.0 {
+        tracing::info!(
+            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated)",
+            f64::from(*n) / seconds
+        );
+        *held = Some((now, 0));
+    }
+}
+
+/// AMD's swap chain calls this for every picture it shows, real or
+/// generated (`FfxApiPresentCallbackFunc`), to put it into the buffer that
+/// is presented: copied, with the interface drawn over it. Without it the
+/// swap chain copies the picture as it is.
+unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+    if !HEARTBEAT.swap(true, Relaxed) {
+        tracing::info!("FSR frame generation: swapchain proxy present callback active");
+    }
+    count_shown();
+    let Some(host) = crate::host::host() else { return ffx::ERROR };
+    // SAFETY: the runtime's description, live through the call.
+    let p = unsafe { &*params };
+    // SAFETY: borrowed pointers the runtime gives for the call.
+    let (Some(list), Some(current), Some(output)) = (unsafe {
+        (
+            ID3D12GraphicsCommandList::from_raw_borrowed(&p.command_list),
+            ID3D12Resource::from_raw_borrowed(&p.current.resource),
+            ID3D12Resource::from_raw_borrowed(&p.output.resource),
+        )
+    }) else {
+        return ffx::ERROR;
+    };
+    let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
+    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let out_size = [p.output.description.width, p.output.description.height];
+    let interface = interface.filter(|i| i.size == out_size);
+    let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+        if from != next {
+            // SAFETY: an open list the runtime gave and its resources.
+            unsafe { list.ResourceBarrier(&[crate::host::transition(resource, from, next)]) };
+        }
+    };
+    to(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    to(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    // SAFETY: as above.
+    unsafe { list.CopyResource(output, current) };
+    let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
+    let mut target_rtv = None;
+    let ui_ref = interface.as_deref();
+    let needs_rtv = ui_ref.is_some_and(|ui| {
+        !ui.planes.is_empty() || ui.panels.as_ref().is_some_and(crate::overlay::PreparedPanels::has_blended)
+    });
+    if needs_rtv && let Some(views) = views(host) {
+        to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        last = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let slot = views.next.fetch_add(1, Relaxed) % VIEW_RING;
+        let target = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
+        // SAFETY: a slot of our own heap and the runtime's live buffer.
+        unsafe { host.device.CreateRenderTargetView(output, None, target) };
+        let _ = &views.heap;
+        target_rtv = Some(target);
+        if let Some(ui) = ui_ref {
+            for (plane, viewed) in &ui.planes {
+                crate::planes::record_to(host, list, target, ui.size, ui.format, plane, *viewed, true, ui.viewport);
+            }
+        }
+    }
+    if let Some(panels) = ui_ref.and_then(|ui| ui.panels.as_ref()) {
+        panels.record_into(host, list, output, target_rtv, &mut last);
+    }
+    to(output, last, output_state);
+    to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+    OK
+}
+
+/// Why a context for pictures of `size` in the runtime's surface format
+/// `format`, from inputs of `render` at most, is not asked of the runtime,
+/// if it is not: a size of nothing, inputs larger than the pictures or a
+/// format the runtime has no name for (0).
 fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String> {
     let [w, h] = size;
     let [rw, rh] = render;
@@ -198,9 +620,10 @@ fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String
     None
 }
 
-/// Rejects frames whose picture/input/depth/motion-vector dimensions do not match
-/// the created FidelityFX context.
-#[allow(clippy::too_many_arguments)]
+/// Why a frame is not given to a context made for pictures of `size` and
+/// inputs of `max_render` at most, if it is not: its pictures and inputs
+/// are not of the sizes the context was made for, or its depth or motion
+/// vector texture is smaller than the part of it the frame uses.
 fn unfit_frame(
     size: [u32; 2],
     max_render: [u32; 2],
@@ -209,16 +632,19 @@ fn unfit_frame(
     depth: [u32; 2],
     vectors: [u32; 2],
     picture: [u32; 2],
-    output: [u32; 2],
+    output: Option<[u32; 2]>,
 ) -> Option<String> {
     let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
     let text = |s: [u32; 2]| format!("{}x{}", s[0], s[1]);
-    if frame != size || picture != size || output != size {
+    if frame != size
+        || output.is_some_and(|out| out != size)
+        || if output.is_some() { picture != size } else { !fits(picture, size) }
+    {
         return Some(format!(
             "pictures of {} (ours {} and {}) given to a context made for {}",
             text(frame),
             text(picture),
-            text(output),
+            output.map_or_else(|| "proxy".to_owned(), text),
             text(size)
         ));
     }
@@ -236,20 +662,21 @@ fn unfit_frame(
     None
 }
 
+/// The width and height of a texture.
 fn dims(texture: &ID3D12Resource) -> [u32; 2] {
-    // SAFETY: a live D3D12 resource.
+    // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
     [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height]
 }
 
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
-    /// The runtime that made it.
-    library: ffx::Library,
     handle: ffx::Context,
     /// The pictures' size and the largest inputs it was made for.
     size: [u32; 2],
     max_render: [u32; 2],
+    /// The swap chain it was configured onto under AMD's swap chain (0: none).
+    configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -263,21 +690,54 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-impl Drop for Context {
-    fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
-        if ffx::device_removed() {
+impl Context {
+    /// Detaches this context before presenting without prepared inputs or
+    /// configuring another context on the same swap chain.
+    pub(crate) fn pause_proxy(&self) {
+        let onto = self.configured_onto.load(Relaxed);
+        if onto == 0 {
             return;
         }
-        let _lifecycle = ffx::lifecycle_lock();
-        // Every list of ours that named the context has run (as for NGX's
-        // feature, `crate::dlssfg`). The SDK's shutdown configures the
-        // context off first to flush its replacement swap chain's work,
-        // which there is none of here.
+        let Some(api) = ffx::api() else { return };
+        let off = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain: onto as *mut c_void,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: false,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame: self.next.load(Relaxed),
+        };
+        let mut handle = self.handle;
+        // SAFETY: a live context and its swap chain, serialized with Present.
+        let result = unsafe { (api.configure)(&mut handle, &off.header) };
+        if result == OK {
+            self.configured_onto.store(0, Relaxed);
+        } else {
+            tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be disabled");
+        }
+        match wait_for_presents() {
+            Ok(()) => set_interface(None),
+            Err(result) => tracing::warn!(result, "FSR frame generation: AMD's presents could not be drained"),
+        }
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.pause_proxy();
+        let Some(api) = ffx::api() else { return };
+        // Every list of ours that named the context has run.
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
-            tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
+            tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }
     }
 }
@@ -290,11 +750,14 @@ pub(crate) struct Frame<'a> {
     /// a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// The title's picture, in the same state; and the generated one's
-    /// texture, in the state of unordered access. Each is left as it was.
+    /// The title's picture, in the same state.
     pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    /// The generated picture in unordered access state. AMD's swap chain
+    /// supplies its own output.
+    pub output: Option<&'a ID3D12Resource>,
     pub size: [u32; 2],
+    /// The scene's rectangle within the input colour, in display pixels.
+    pub rect: [i32; 4],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
     /// As the title gives them to its upscaler: jitter in render pixels,
@@ -317,85 +780,71 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Context {
-    /// The runtime that made it.
-    pub(crate) fn library(&self) -> ffx::Library {
-        self.library
-    }
-
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
-    pub(crate) fn make(
-        library: ffx::Library,
-        size: [u32; 2],
-        format: DXGI_FORMAT,
-        render: [u32; 2],
-        flags: u32,
-    ) -> Result<Context, String> {
-        let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+        let api = ffx::api().ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
         }
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
+        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+            let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut over = OverrideVersion {
+                header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
+                id: pin.unwrap_or(0),
+            };
+            let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
+            let mut version =
+                CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            Ok((result, handle))
+        };
+        let pinned = pinned_version();
+        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        if pinned.is_some() && (result != OK || handle.is_null()) {
+            tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+            (result, handle) = create(None)?;
+        }
+        if result != OK || handle.is_null() {
+            return Err(format!("the context could not be made (FidelityFX {result})"));
+        }
+        let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+        let mut usage = MemoryUsage::default();
+        let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
+        // SAFETY: a context the runtime made; it writes the usage.
+        let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        Ok(Context {
+            handle,
+            size,
             max_render: render,
-            format: ffx::surface_format(format),
-        };
-        let offered = if library == ffx::Library::Amd {
-            ffx::versions(library, ffx::CREATE_FRAMEGENERATION)
-        } else {
-            Vec::new()
-        };
-        let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
-        let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
-        let (handle, provider, memory) = {
-            let _lifecycle = ffx::lifecycle_lock();
-            let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
-                let mut ov = override_id.map(|id| ffx::OverrideVersion {
-                    header: Header::new(ffx::OVERRIDE_VERSION),
-                    version: id,
-                });
-                backend.header.next = ov.as_mut().map_or(std::ptr::null_mut(), |o| &mut o.header);
-                let mut h: ffx::Context = std::ptr::null_mut();
-                // SAFETY: a chain of descriptions that live until the call returns;
-                // no allocation callbacks, serialized by `ffx::lifecycle_lock()`.
-                let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
-                backend.header.next = std::ptr::null_mut();
-                if result != OK || h.is_null() {
-                    Err(format!("the context could not be made (FidelityFX {result})"))
-                } else {
-                    Ok(h)
-                }
-            })?;
-            // (DittoSR's own context answers no version query.)
-            let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
-                ffx::Library::Amd => "?".to_owned(),
-                ffx::Library::Ditto => "DittoSR".to_owned(),
-            });
-            let mut usage = MemoryUsage::default();
-            let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
-            // SAFETY: a context the runtime made; it writes the usage.
-            let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-            (handle, provider, memory)
-        };
-        Ok(Context { library, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+            configured_onto: AtomicUsize::new(0),
+            next: AtomicU64::new(0),
+            provider,
+            memory,
+        })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let api = ffx::api().ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
             return Err("the host device is removed".to_owned());
         }
-        if let Some(why) = unfit_frame(
+        let unfit = unfit_frame(
             self.size,
             self.max_render,
             f.size,
@@ -403,28 +852,33 @@ impl Context {
             dims(f.depth),
             dims(f.vectors),
             dims(f.picture),
-            dims(f.output),
-        ) {
+            f.output.map(dims),
+        );
+        if let Some(why) = unfit {
             return Err(format!("the frame is not given to the context: {why}"));
         }
         let frame = self.next.fetch_add(1, Relaxed);
-        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        let onto = proxy();
+        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN } | debug_flags();
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
-            present_callback: std::ptr::null(),
+            present_callback: if onto { present_callback as *const c_void } else { std::ptr::null() },
             present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
-            generation_callback_context: std::ptr::null_mut(),
+            generation_callback: if onto { generation_callback as *const c_void } else { std::ptr::null() },
+            generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             enabled: true,
             allow_async: false,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
-            flags: NO_SWAP_CHAIN,
+            flags: own_flags,
             only_generated: false,
-            rect,
+            rect: f.rect,
             frame,
         };
+        if onto {
+            self.configured_onto.store(f.swap_chain as usize, Relaxed);
+        }
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
@@ -432,14 +886,9 @@ impl Context {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
         let prepare = Prepare {
-            header: Header::new(match self.library {
-                ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
-                // The first preparation's fields: the start of this one
-                // (module comment).
-                ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
-            }),
+            header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: own_flags,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -463,9 +912,13 @@ impl Context {
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
+        if onto {
+            return Ok(());
+        }
+        let output = f.output.ok_or("no output texture")?;
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
+        let (transfer, luminance) = transfer_and_luminance(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -473,11 +926,9 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
-            rect,
+            transfer,
+            luminance,
+            rect: f.rect,
             frame,
         };
         // SAFETY: as above.
@@ -489,108 +940,14 @@ impl Context {
     }
 }
 
-fn parse_version_tuple(name: &str) -> Vec<u32> {
-    name.trim()
-        .split('.')
-        .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
-        .collect()
-}
-
-fn version_matches(requested: &str, offered: &str) -> bool {
-    let req = requested.trim();
-    let off = offered.trim();
-    if req.is_empty() {
-        return false;
-    }
-    off.eq_ignore_ascii_case(req)
-        || (off.len() > req.len()
-            && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
-            && off.as_bytes().get(req.len()) == Some(&b'.'))
-}
-
-/// Resolves `LARP_FSR_FG_VERSION` against AMD's offered frame-generation providers.
-fn resolve_fg_version_override(
-    library: ffx::Library,
-    requested: Option<&str>,
-    offered: &[(u64, String)],
-) -> Option<(u64, String)> {
-    if library != ffx::Library::Amd {
-        return None;
-    }
-    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
-    let best = offered
-        .iter()
-        .filter(|(_, name)| version_matches(req, name))
-        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
-        .cloned();
-    if let Some((id, name)) = best {
-        tracing::info!(requested = req, selected = %name, id, "FSR frame generation: LARP_FSR_FG_VERSION selected provider");
-        Some((id, name))
-    } else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
-        SAID.call_once(|| {
-            tracing::warn!(requested = req, ?names, "FSR frame generation: LARP_FSR_FG_VERSION matched no offered provider; using default");
-        });
-        None
-    }
-}
-
-/// Attempts `create_once` using the pinned version (if set) or runtime default,
-/// and on AMD falls back through older offered providers (e.g. 4.0.2 -> 3.1.6)
-/// if creation fails.
-fn create_fg_context_with_fallback<T>(
-    library: ffx::Library,
-    pinned: Option<&(u64, String)>,
-    offered: &[(u64, String)],
-    mut create_once: impl FnMut(Option<u64>) -> Result<T, String>,
-) -> Result<T, String> {
-    if let Some((id, _)) = pinned {
-        return create_once(Some(*id));
-    }
-    let first_err = match create_once(None) {
-        Ok(v) => return Ok(v),
-        Err(e) => e,
-    };
-    if library != ffx::Library::Amd || offered.len() <= 1 {
-        return Err(first_err);
-    }
-    let mut fallbacks: Vec<(u64, String)> = offered.to_vec();
-    fallbacks.sort_by(|(_, a), (_, b)| parse_version_tuple(b).cmp(&parse_version_tuple(a)));
-    for (id, name) in fallbacks.into_iter().skip(1) {
-        tracing::warn!(
-            primary_error = %first_err,
-            fallback = %name,
-            "FSR frame generation: primary provider failed; retrying older FidelityFX FG provider"
-        );
-        if let Ok(v) = create_once(Some(id)) {
-            return Ok(v);
-        }
-    }
-    Err(first_err)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{create_fg_context_with_fallback, resolve_fg_version_override, unfit_context, unfit_frame};
-    use crate::ffx::Library;
-
-    #[test]
-    fn fsr_fg_version_override_and_fallback_work_for_amd() {
-        let offered = vec![(1, "4.0.2".to_owned()), (2, "3.1.6".to_owned())];
-        assert_eq!(resolve_fg_version_override(Library::Amd, Some("3.1"), &offered), Some((2, "3.1.6".to_owned())));
-        assert_eq!(resolve_fg_version_override(Library::Ditto, Some("3.1"), &offered), None);
-        let mut tried = Vec::new();
-        let ok = create_fg_context_with_fallback(Library::Amd, None, &offered, |ov| {
-            tried.push(ov);
-            if ov == Some(2) { Ok("3.1.6") } else { Err("failed".to_owned()) }
-        });
-        assert_eq!(ok, Ok("3.1.6"));
-        assert_eq!(tried, vec![None, Some(2)]);
-    }
+    use super::{D3D12_VIEWPORT, frame_geometry, unfit_context, unfit_frame};
 
     #[test]
     fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {
+        // The run that crashed: 2560x1440 pictures (R8G8B8A8_UNORM, 10 to
+        // the runtime) from FSR Quality's 1712x960.
         assert_eq!(unfit_context([2560, 1440], [1712, 960], 10), None);
         assert_eq!(unfit_context([2560, 1440], [2560, 1440], 10), None);
         assert!(unfit_context([0, 1440], [1712, 960], 10).is_some());
@@ -602,15 +959,46 @@ mod tests {
     #[test]
     fn a_frame_is_given_only_as_the_context_was_made() {
         let (size, render) = ([2560, 1440], [1712, 960]);
-        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size), None);
-        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, size, render).is_some());
-        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size).is_some());
-        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+        // Inputs in textures of the render size or larger (the part the
+        // frame uses at their top left), motion vectors at either size.
+        assert_eq!(unfit_frame(size, render, size, render, render, render, size, Some(size)), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, size, Some(size)), None);
+        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, Some(size)), None);
+        // Proxy path allows a smaller letterboxed picture inside a larger composited buffer.
+        assert_eq!(unfit_frame([3840, 2160], render, [3840, 2160], render, render, render, size, None), None);
+        // Pictures of another size than the context's, or ours not of it.
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, Some(size)).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], Some(size)).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, Some(render)).is_some());
+        // Inputs past the most the context was made for, or of nothing.
+        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, Some(size)).is_some());
+        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, Some(size)).is_some());
+        // A depth or motion vector texture smaller than the part used.
+        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, Some(size)).is_some());
+        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, Some(size)).is_some());
+    }
+
+    #[test]
+    fn proxy_uses_composited_4k_buffer_for_1440p_scene() {
+        let picture = [2560, 1440];
+        let back_buffer = [3840, 2160];
+        assert_eq!(frame_geometry(picture, Some(back_buffer), None), (back_buffer, [0, 0, 3840, 2160]));
+        assert_eq!(frame_geometry(picture, None, None), (picture, [0, 0, 2560, 1440]));
+    }
+
+    #[test]
+    fn proxy_rect_excludes_bars_from_the_composited_buffer() {
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 491.5,
+            TopLeftY: 0.0,
+            Width: 2857.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(
+            frame_geometry([2560, 1440], Some([3840, 2160]), Some(viewport)),
+            ([3840, 2160], [492, 0, 2857, 2160])
+        );
     }
 }

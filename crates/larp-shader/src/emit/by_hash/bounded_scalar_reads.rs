@@ -3,16 +3,13 @@
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
     // The mirror makeup's decoration blur, horizontal then vertical (1024x1024 viewport into
-    // the 2048x2048 decoration atlas; RGBA `dmask:0xf` and RGB `dmask:0x7` variants).
-    // `count = min(cb[0x08], 97)`, then for i < count an `s_buffer_load_dwordx2` of an
-    // (offset, weight) pair at byte i*8 of the raw SRV at table +0 (`lower_bound: 78`,
-    // `stride: 8`, register offset: computed), sampling at +/-offset and accumulating
-    // weights. The title makes that view 16 bytes (two pairs) and sets the count to 7;
-    // the console's range check returns zero for pairs 2-6. Served in-heap, pairs 2-6 read
+    // the 2048x2048 decoration atlas). `count = min(cb[0x08], 97)`, then for
+    // i < count an `s_buffer_load_dwordx2` of an (offset, weight) pair at byte i*8 of the
+    // raw SRV at table +0 (register offset: computed), sampling at +/-offset and accumulating
+    // rgb*a*w and a*w. The title makes that view 16 bytes (two pairs) and sets the count to
+    // 7; the console's range check returns zero for pairs 2-6. Served in-heap, pairs 2-6 read
     // the blur's own constants that follow the view (a weight of 29.0), and the decoration's
-    // alpha/color saturates over the whole face (#3259).
+    // alpha saturates over the whole face (#3259).
     0xfd67_a8f1_ed9d_bd52,
     0x99c7_7b68_6a2d_332c,
-    0xa5a7_9f92_5460_d149,
-    0xb084_b0f9_4910_ed53,
 ]

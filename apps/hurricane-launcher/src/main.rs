@@ -19,16 +19,18 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON,
-    IsIconic, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO,
-    MINMAXINFO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SM_CXICON,
-    SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CAPTION,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    AdjustWindowRectEx, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, IDYES, IMAGE_ICON, IsIconic, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MB_ICONINFORMATION,
+    MB_SETFOREGROUND, MB_YESNO, MINMAXINFO, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SIZE_MINIMIZED, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SETICON, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use config::{BUILD_TAG, LauncherConfig, restore_pgo_binary};
@@ -114,6 +116,29 @@ impl App {
             self.canvas = fresh;
             self.repaint();
         }
+    }
+
+    fn start_local_import(&mut self, picked: PathBuf) {
+        if self.ui.running_pid.is_some() {
+            self.ui.status_text = "Close the running game before importing an update".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        if matches!(self.ui.update_state, UpdateState::Downloading(_)) {
+            self.ui.status_text = "An update is already in progress — please wait".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        let name = picked.file_name().and_then(|n| n.to_str()).unwrap_or("update").to_owned();
+        self.ui.update_popup_open = false;
+        self.ui.picker = None;
+        self.ui.update_state = UpdateState::Downloading(format!("Importing {name}..."));
+        self.ui.status_text = format!("Importing {name}...");
+        self.ui.status_is_error = false;
+        self.repaint();
+        spawn_local_import(self.hwnd, self.cfg.root_dir.clone(), picked, Arc::clone(&self.updates));
     }
 
     fn drain_updates(&mut self) {
@@ -419,19 +444,9 @@ impl App {
                 if let Some(picked) = pick_build_file(
                     self.hwnd,
                     start.as_deref(),
-                    "Select Build Package (.zip) or Engine Binary (.exe)",
+                    "Select Release .zip, Hurricane.exe, or Engine Binary (.exe)",
                 ) {
-                    match self.cfg.import_build_from_file(&picked) {
-                        Ok(msg) => {
-                            self.ui.status_text = msg;
-                            self.ui.status_is_error = false;
-                        }
-                        Err(e) => {
-                            self.ui.status_text = e;
-                            self.ui.status_is_error = true;
-                        }
-                    }
-                    self.repaint();
+                    self.start_local_import(picked);
                 }
             }
             Action::SwitchArchivedBuild => {
@@ -946,6 +961,29 @@ fn spawn_update_check(hwnd: HWND, updates: Arc<Mutex<AsyncUpdates>>, manual: boo
     });
 }
 
+fn spawn_local_import(hwnd: HWND, root_dir: PathBuf, picked: PathBuf, updates: Arc<Mutex<AsyncUpdates>>) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let result = updater::apply_local_import(&root_dir, &picked, |msg| {
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.update_progress = Some(msg);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        });
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.update_progress = None;
+            u.update_applied = Some(result);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
 fn spawn_update_install(hwnd: HWND, root_dir: PathBuf, rel: ReleaseInfo, updates: Arc<Mutex<AsyncUpdates>>) {
     let hwnd_raw = hwnd as usize;
     std::thread::spawn(move || {
@@ -1192,10 +1230,38 @@ fn save_zip_file(owner: HWND, start: Option<&Path>, title: &str, default_name: &
     }
 }
 
+fn extract_dropped_path(wparam: WPARAM) -> Option<PathBuf> {
+    let hdrop = wparam as HDROP;
+    // SAFETY: `hdrop` is the valid HDROP handle delivered with WM_DROPFILES.
+    unsafe {
+        let len = DragQueryFileW(hdrop, 0, std::ptr::null_mut(), 0);
+        if len == 0 {
+            DragFinish(hdrop);
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32);
+        DragFinish(hdrop);
+        if copied == 0 {
+            return None;
+        }
+        buf.truncate(copied as usize);
+        Some(PathBuf::from(OsString::from_wide(&buf)))
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App };
     match msg {
         WM_CREATE => 0,
+        WM_DROPFILES => {
+            if let Some(picked) = extract_dropped_path(wparam)
+                && !app_ptr.is_null()
+            {
+                unsafe { (*app_ptr).start_local_import(picked) };
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
             if lparam != 0 {
@@ -1533,7 +1599,11 @@ fn main() {
     if hwnd.is_null() {
         return;
     }
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
     unsafe {
+        DragAcceptFiles(hwnd, 1);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, std::ptr::null_mut());
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, std::ptr::null_mut());
         if !icon_big.is_null() {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon_big as isize);
         }
@@ -1577,6 +1647,7 @@ fn main() {
 
     let updates = Arc::new(Mutex::new(AsyncUpdates::default()));
     let larp_exe = cfg.bin_larp_exe();
+    let xess_root = cfg.root_dir.clone();
     let vendor = hw.vendor;
     let mut app = Box::new(App {
         hwnd,
@@ -1599,6 +1670,13 @@ fn main() {
         spawn_heap_probe(hwnd, larp_exe, vendor, Arc::clone(&updates), 0);
     }
     spawn_update_check(hwnd, updates, false);
+    if !updater::xess_runtime_ready(&xess_root) {
+        let _ = std::thread::Builder::new()
+            .name("hurricane-xess-fetch".into())
+            .spawn(move || {
+                let _ = updater::ensure_xess_runtime(&xess_root);
+            });
+    }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {

@@ -7,6 +7,8 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use smallvec::SmallVec;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -534,7 +536,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
 }
 
 /// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (Vec<Texture>, Vec<Texture>) {
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
@@ -563,6 +565,7 @@ pub(super) fn record(
     list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
+    list.note_gpu_work();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {

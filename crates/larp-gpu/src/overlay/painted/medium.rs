@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::super::panels;
 use super::canvas::{Canvas, Face};
 use super::paint::{
-    AMBER, BAR_NORMAL, GRAPH_BG, MINT, MINT_HI, MediumSnapshot, TILE_BG, draw_badge,
+    BAR_NORMAL, GRAPH_BG, MINT, MediumSnapshot, TILE_BG, draw_badge,
     draw_capsule_fill_tip, draw_capsule_track, draw_card_shell, draw_text_ink, draw_text_right,
     measure_badge, panel_bg_alpha, truncate_to_width,
 };
@@ -32,12 +32,23 @@ fn ink_w(face: Face, size: f32, weight: i32, text: &str) -> f32 {
     if iw > 0.0 { iw } else { tw }
 }
 
-fn blend_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
-    [
-        (f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * t).round() as u8,
-        (f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * t).round() as u8,
-        (f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * t).round() as u8,
-    ]
+/// Two-pass binomial smoothing so micro-jitter renders as a calm MSI-style wave.
+fn smooth_frametimes(samples: &[f32]) -> Vec<f32> {
+    if samples.len() < 3 {
+        return samples.to_vec();
+    }
+    let mut cur = samples.to_vec();
+    let mut next = vec![0.0f32; cur.len()];
+    for _ in 0..2 {
+        next[0] = cur[0];
+        let last = cur.len() - 1;
+        next[last] = cur[last];
+        for i in 1..last {
+            next[i] = cur[i - 1] * 0.25 + cur[i] * 0.50 + cur[i + 1] * 0.25;
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur
 }
 
 /// Paints the Studio Obsidian-Plum top-right F9 telemetry card (`~384 x 394` at 1080p).
@@ -165,12 +176,12 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
         Face::Names,
         22.5 * k,
         700,
-        PEACH,
+        WHITE,
         0.98,
         &ms_num,
     );
 
-    // ----------------------------------------- 3. Frame-Time Scope Well
+    // ----------------------------------------- 3. Calm MSI-Style Frame-Time Wave
     let gx0 = pad;
     let gx1 = inner_r;
     let gy0 = 78.0 * k;
@@ -187,8 +198,23 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
     let inner_graph_r = 4.0 * k;
     let max_h = (py1 - py0).max(4.0);
 
-    let max_sample = s.history.iter().copied().fold(0.0f32, f32::max);
-    let top_ms = max_sample.clamp(33.3, 66.7);
+    const GRAPH_SLOTS: usize = 96;
+    let shown = s.history.len().min(GRAPH_SLOTS);
+    let smoothed = if shown > 0 {
+        smooth_frametimes(&s.history[s.history.len() - shown..])
+    } else {
+        Vec::new()
+    };
+    let (median, max_smooth) = if smoothed.is_empty() {
+        (16.67f32, 33.33f32)
+    } else {
+        let mut sorted = smoothed.clone();
+        sorted.sort_by(f32::total_cmp);
+        (sorted[sorted.len() / 2], *sorted.last().unwrap_or(&33.33))
+    };
+    // Keep generous vertical headroom so steady 30/60 FPS glides calmly in the
+    // middle band instead of slamming against the top border.
+    let top_ms = max_smooth.max(median * 2.0).clamp(50.0, 100.0);
     let dash = (4.0 * k).max(2.0);
     let dash_gap = (4.0 * k).max(2.0);
     for &ref_ms in &[16.67f32, 33.33f32] {
@@ -197,66 +223,37 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
             let mut dx = px0;
             while dx < px1 {
                 let x_end = (dx + dash).min(px1);
-                c.fill_rect(dx, ry, x_end, ry + one, BORDER, 0.14);
+                c.fill_rect(dx, ry, x_end, ry + one, BORDER, 0.12);
                 dx += dash + dash_gap;
             }
         }
     }
 
-    if !s.history.is_empty() {
-        const GRAPH_SLOTS: usize = 96;
-        let mut sorted: Vec<f32> = s.history.clone();
-        sorted.sort_by(f32::total_cmp);
-        let median = sorted[sorted.len() / 2];
-        let slot_w = (px1 - px0).max(1.0) / GRAPH_SLOTS as f32;
-        let bar_w = (slot_w * 0.68).clamp(1.2, (slot_w - 0.5).max(1.2));
-        let shown = s.history.len().min(GRAPH_SLOTS);
-        let start = s.history.len() - shown;
-        let mut bx = px1 - shown as f32 * slot_w;
-        let cap_h = (1.5 * k).max(1.0);
-        for &ms in &s.history[start..] {
-            let bh = ((ms / top_ms) * max_h).clamp(1.5, max_h);
-            let col = if ms > (median * 1.45).max(38.0) {
-                PINK
-            } else if ms <= 18.0 {
-                MINT
-            } else if ms >= 34.0 {
-                AMBER
-            } else {
-                BAR_NORMAL
-            };
-            let bar_bot_col = blend_rgb(col, GRAPH_BG, 0.35);
-            let by0 = py1 - bh;
-            c.fill_rect_grad_y_clipped(
-                bx,
-                by0,
-                bx + bar_w,
-                py1,
-                px0,
-                py0,
-                px1,
-                py1,
-                inner_graph_r,
-                col,
-                bar_bot_col,
-                0.94,
-            );
-            c.fill_rect_grad_y_clipped(
-                bx,
-                by0,
-                bx + bar_w,
-                (by0 + cap_h).min(py1),
-                px0,
-                py0,
-                px1,
-                py1,
-                inner_graph_r,
-                col,
-                col,
-                1.0,
-            );
-            bx += slot_w;
-        }
+    if smoothed.len() >= 2 {
+        let step_x = (px1 - px0).max(1.0) / (GRAPH_SLOTS - 1) as f32;
+        let x_start = px1 - (smoothed.len() - 1) as f32 * step_x;
+        let pts: Vec<(f32, f32)> = smoothed
+            .iter()
+            .enumerate()
+            .map(|(i, &ms)| {
+                let x = x_start + i as f32 * step_x;
+                let bh = ((ms / top_ms) * max_h).clamp(1.5, max_h - 1.5);
+                (x, py1 - bh)
+            })
+            .collect();
+        c.draw_wave_clipped(
+            &pts,
+            px0,
+            py0,
+            px1,
+            py1,
+            inner_graph_r,
+            (1.75 * k).max(1.2),
+            WHITE,
+            0.94,
+            BAR_NORMAL,
+            0.16,
+        );
     }
 
     for &(ref_ms, lbl) in &[(16.67f32, "16"), (33.33f32, "33")] {
@@ -294,14 +291,14 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
                 "LONGEST",
                 format!("{:.0}", 1000.0 / max_ms.max(0.1)),
                 if max_ms < 99.95 { format!("{max_ms:.1} ms") } else { format!("{max_ms:.0} ms") },
-                LILAC,
+                WHITE,
             ),
         ]
     } else {
         [
             ("1% LOW", "--".into(), "-- ms".into(), WHITE),
             ("0.1% LOW", "--".into(), "-- ms".into(), WHITE),
-            ("LONGEST", "--".into(), "-- ms".into(), LILAC),
+            ("LONGEST", "--".into(), "-- ms".into(), WHITE),
         ]
     };
 
@@ -325,8 +322,6 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
 
     // ----------------------------------------- 5. GPU Name + Capsule Bar
     let gpu_y = 203.0 * k;
-    let gpu_hot = s.gpu_busy.is_some_and(|b| b >= 95.0);
-    let gpu_col = if gpu_hot { PINK } else { MINT };
     let gpu_pct = s.gpu_busy.map_or_else(|| "--%".to_owned(), |b| format!("{b:.0}%"));
     let gpu_copy = s.copied_mb.map(|mb| format!("· {mb:.1} MB/f"));
     let dot_gap = 3.5 * k;
@@ -336,7 +331,7 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
     if let Some(ref copy_txt) = gpu_copy {
         draw_text_right(&mut c, inner_r, gpu_y + 1.0 * k, Face::Ui, 11.0 * k, 600, DIM, 0.95, copy_txt);
     }
-    draw_text_right(&mut c, inner_r - copy_w, gpu_y, Face::Names, 15.0 * k, 700, gpu_col, 0.98, &gpu_pct);
+    draw_text_right(&mut c, inner_r - copy_w, gpu_y, Face::Names, 15.0 * k, 700, WHITE, 0.98, &gpu_pct);
 
     let g_badge_w = draw_badge(
         &mut c,
@@ -348,13 +343,13 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
         one,
         PILL_BG,
         0.95,
-        PINK,
-        0.42,
+        BORDER,
+        0.30,
         Face::Names,
         10.0 * k,
         700,
-        PEACH,
-        0.98,
+        WHITE,
+        0.96,
         "GPU",
     );
     let g_name_x = pad + g_badge_w + 7.0 * k;
@@ -367,13 +362,11 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
     let gbar_y = 216.0 * k;
     draw_capsule_track(&mut c, pad, gbar_y, inner_r, gbar_y + bar_h, one);
     if let Some(busy) = s.gpu_busy {
-        let (gl, gr) = if gpu_hot { (PINK, PEACH) } else { (MINT, MINT_HI) };
-        draw_capsule_fill_tip(&mut c, pad, gbar_y, inner_r, gbar_y + bar_h, one, busy / 100.0, gl, gr, 0.98);
+        draw_capsule_fill_tip(&mut c, pad, gbar_y, inner_r, gbar_y + bar_h, one, busy / 100.0, LILAC, BAR_NORMAL, 0.92);
     }
 
     // ----------------------------------------- 6. CPU Name + Capsule Bar
     let cpu_y = 241.0 * k;
-    let cpu_col = if s.cpu_sys_pct.is_some_and(|v| v >= 85.0) { AMBER } else { WHITE };
     let cpu_pct = s.cpu_proc_pct.map_or_else(|| "--%".to_owned(), |p| format!("{p:.0}%"));
     let cpu_sys = s.cpu_sys_pct.map(|sys| format!("· PC {sys:.0}%"));
     let sys_w = cpu_sys.as_deref().map_or(0.0, |t| dot_gap + ink_w(Face::Ui, 11.0 * k, 600, t));
@@ -382,7 +375,7 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
     if let Some(ref sys_txt) = cpu_sys {
         draw_text_right(&mut c, inner_r, cpu_y + 1.0 * k, Face::Ui, 11.0 * k, 600, DIM, 0.95, sys_txt);
     }
-    draw_text_right(&mut c, inner_r - sys_w, cpu_y, Face::Names, 15.0 * k, 700, cpu_col, 0.98, &cpu_pct);
+    draw_text_right(&mut c, inner_r - sys_w, cpu_y, Face::Names, 15.0 * k, 700, WHITE, 0.98, &cpu_pct);
 
     let c_badge_w = draw_badge(
         &mut c,
@@ -394,13 +387,13 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
         one,
         PILL_BG,
         0.95,
-        PINK,
-        0.42,
+        BORDER,
+        0.30,
         Face::Names,
         10.0 * k,
         700,
-        PEACH,
-        0.98,
+        WHITE,
+        0.96,
         "CPU",
     );
     let c_name_x = pad + c_badge_w + 7.0 * k;
@@ -419,11 +412,11 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
         let ir = ((fy1 - fy0) * 0.5).max(1.0);
         let fw_s = (ix1 - fx0).max(0.0) * (sys / 100.0).clamp(0.0, 1.0);
         if fw_s >= 1.0 {
-            c.fill_rect_grad_x_clipped(fx0, fy0, (fx0 + fw_s).min(ix1), fy1, fx0, fy0, ix1, fy1, ir, LILAC, LILAC, 0.36);
+            c.fill_rect_grad_x_clipped(fx0, fy0, (fx0 + fw_s).min(ix1), fy1, fx0, fy0, ix1, fy1, ir, LILAC, LILAC, 0.30);
         }
     }
     if let Some(proc_p) = s.cpu_proc_pct {
-        draw_capsule_fill_tip(&mut c, pad, cbar_y, inner_r, cbar_y + bar_h, one, proc_p / 100.0, PINK, PEACH, 0.98);
+        draw_capsule_fill_tip(&mut c, pad, cbar_y, inner_r, cbar_y + bar_h, one, proc_p / 100.0, LILAC, BAR_NORMAL, 0.92);
     }
     c.fill_rect(pad, 271.0 * k, inner_r, 271.0 * k + one, BORDER, 0.12);
 
@@ -433,9 +426,8 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
     if s.vram_budget_gb > 0.05 {
         let used_t = format!("{:.1}", s.vram_used_gb);
         let bud_t = format!(" / {:.1} GB", s.vram_budget_gb);
-        let used_col = if s.vram_used_gb > s.vram_budget_gb { PINK } else { WHITE };
         let bw = draw_text_right(&mut c, inner_r, v_y + 0.5 * k, Face::Names, 12.5 * k, 600, DIM, 0.96, &bud_t);
-        draw_text_right(&mut c, inner_r - bw - 3.5 * k, v_y, Face::Names, 15.0 * k, 700, used_col, 0.98, &used_t);
+        draw_text_right(&mut c, inner_r - bw - 3.5 * k, v_y, Face::Names, 15.0 * k, 700, WHITE, 0.98, &used_t);
     } else {
         draw_text_right(&mut c, inner_r, v_y, Face::Names, 14.0 * k, 700, DIM, 0.96, "--");
     }
@@ -509,18 +501,18 @@ fn paint_with_brand(s: &MediumSnapshot, out_h: u32, build_raw: &str) -> Canvas {
             one,
             PILL_BG,
             0.96,
-            PINK,
-            0.50,
+            BORDER,
+            0.35,
             Face::Names,
             10.5 * k,
             700,
-            PINK,
-            0.98,
+            WHITE,
+            0.96,
             &wait_t,
         );
-        draw_text_right(&mut c, inner_r - wait_w - 6.0 * k, r_pso, Face::Names, 14.0 * k, 700, PEACH, 0.98, &total_t);
+        draw_text_right(&mut c, inner_r - wait_w - 6.0 * k, r_pso, Face::Names, 14.0 * k, 700, WHITE, 0.98, &total_t);
     } else {
-        draw_text_right(&mut c, inner_r, r_pso, Face::Names, 14.0 * k, 700, MINT, 0.98, &total_t);
+        draw_text_right(&mut c, inner_r, r_pso, Face::Names, 14.0 * k, 700, WHITE, 0.98, &total_t);
     }
 
     c

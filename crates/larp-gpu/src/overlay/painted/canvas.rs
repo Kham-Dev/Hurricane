@@ -321,6 +321,86 @@ impl Canvas {
         }
     }
 
+    /// Anti-aliased continuous waveform line with gentle vertical area fill underneath,
+    /// clipped to the rounded rectangle `[cx0..cx1, cy0..cy1]` with radius `cr`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_wave_clipped(
+        &mut self,
+        pts: &[(f32, f32)],
+        cx0: f32,
+        cy0: f32,
+        cx1: f32,
+        cy1: f32,
+        cr: f32,
+        line_w: f32,
+        line_col: [u8; 3],
+        line_a: f32,
+        fill_col: [u8; 3],
+        fill_a: f32,
+    ) {
+        if pts.len() < 2 || cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let half_w = (line_w * 0.5).max(0.5);
+        let ix0 = (pts[0].0.max(cx0).floor() as i32).max(0);
+        let ix1 = (pts[pts.len() - 1].0.min(cx1).ceil() as i32).min(self.w as i32);
+        let iy0 = (cy0.floor() as i32).max(0);
+        let iy1 = (cy1.ceil() as i32).min(self.h as i32);
+        let span_y = (cy1 - cy0).max(1.0);
+        let mut seg = 0usize;
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5;
+            while seg + 2 < pts.len() && pts[seg + 1].0 < px {
+                seg += 1;
+            }
+            let (ax, ay) = pts[seg];
+            let (bx, by) = pts[seg + 1];
+            let dx = bx - ax;
+            let t = if dx.abs() > 1e-4 { ((px - ax) / dx).clamp(0.0, 1.0) } else { 0.0 };
+            let wy = ay + (by - ay) * t;
+            let seg_len = dx.hypot(by - ay).max(1e-4);
+            let inv_slope = seg_len / dx.abs().max(1e-4);
+            let fill_h = (cy1 - wy).max(1.0);
+            for y in iy0..iy1 {
+                let py = y as f32 + 0.5;
+                let clip_cov = (0.5 - rounded_rect_sdf(px, py, cx0, cy0, cx1, cy1, cr)).clamp(0.0, 1.0);
+                if clip_cov <= 0.0 {
+                    continue;
+                }
+                if py >= wy && fill_a > 0.0 {
+                    let depth = ((py - wy) / fill_h.max(span_y * 0.35)).clamp(0.0, 1.0);
+                    let fa = fill_a * (1.0 - depth * 0.85) * clip_cov;
+                    if fa > 0.002 {
+                        self.put(x, y, fill_col, fa);
+                    }
+                }
+                // Perpendicular distance to the active segment (plus adjacent join check).
+                let dy = (py - wy).abs();
+                let mut dist = dy / inv_slope;
+                if seg > 0 {
+                    let (px0, py0) = pts[seg - 1];
+                    let vx = ax - px0;
+                    let vy = ay - py0;
+                    let l2 = vx * vx + vy * vy;
+                    let proj = if l2 > 1e-4 { (((px - px0) * vx + (py - py0) * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                    dist = dist.min((px - (px0 + proj * vx)).hypot(py - (py0 + proj * vy)));
+                }
+                if seg + 2 < pts.len() {
+                    let (nx, ny) = pts[seg + 2];
+                    let vx = nx - bx;
+                    let vy = ny - by;
+                    let l2 = vx * vx + vy * vy;
+                    let proj = if l2 > 1e-4 { (((px - bx) * vx + (py - by) * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                    dist = dist.min((px - (bx + proj * vx)).hypot(py - (by + proj * vy)));
+                }
+                let stroke_cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                if stroke_cov > 0.0 && line_a > 0.0 {
+                    self.put(x, y, line_col, line_a * stroke_cov * clip_cov);
+                }
+            }
+        }
+    }
+
     /// Anti-aliased filled circle centered at `(cx, cy)`.
     pub fn disc(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
         if alpha <= 0.0 || r <= 0.0 {

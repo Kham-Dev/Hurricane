@@ -61,7 +61,9 @@ use super::progress::{BORDER, CARD_BOT, CARD_TOP, PEACH, PINK, TRACK_BG, WHITE};
 pub(super) const GRAPH_BG: [u8; 3] = [10, 6, 15];
 pub(super) const TILE_BG: [u8; 3] = [20, 10, 28];
 pub(super) const MINT: [u8; 3] = [138, 236, 184];
+#[allow(dead_code)]
 pub(super) const MINT_HI: [u8; 3] = [182, 248, 214];
+#[allow(dead_code)]
 pub(super) const AMBER: [u8; 3] = [255, 198, 108];
 pub(super) const BAR_NORMAL: [u8; 3] = [226, 214, 238];
 

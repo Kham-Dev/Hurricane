@@ -486,6 +486,7 @@ fn unspill(
         .collect();
     let mut webs = site_webs(&candidates, &parks, &partner, &graph);
     // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
     let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
         let mut out = Vec::new();
         for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
@@ -510,6 +511,7 @@ fn unspill(
             }
             singles
         }
+        None if !crate::paired_shadows() => return Vec::new(),
         None => {
             webs.clear();
             let Some(singles) = single_codes(free) else {
@@ -1032,81 +1034,12 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     strip(p, which)
 }
 
-/// Route both sides of a forward entry EXECZ through a single barrier. The nonempty
-/// side must reach it once, without changing EXEC. Retest the same EXEC after the
-/// meeting: neither side speculates the other side's memory accesses.
-pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
-    let entry = program.blocks.first()?;
-    let Exit::Branch { taken, not_taken } = entry.exit else { return None };
-    let guard = entry.insts.last()?;
-    if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() { return None; }
-    // Moving the barrier does not make an SCC selected by different edges a
-    // per-thread value. Keep the original join for the wave-wide safety check.
-    if program.blocks[taken].phis.iter().any(|phi| phi.reg == Reg::Scc) { return None; }
-    let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
-        code.insts.iter().enumerate().filter(|(_, inst)| inst.name() == "s_barrier").map(move |(index, _)| (block, index))
-    });
-    let (site, index) = barriers.next()?;
-    if barriers.next().is_some() || site == 0 || site == taken { return None; }
-    let mut prefix = vec![not_taken];
-    let mut visited = std::collections::HashSet::new();
-    while let Some(block) = prefix.pop() {
-        if block == taken { return None; }
-        if !visited.insert(block) { continue; }
-        let code = &program.blocks[block];
-        let instructions = if block == site { &code.insts[..index] } else { &code.insts };
-        if instructions.iter().any(|inst| inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))) { return None; }
-        if block != site {
-            let successors = code.exit.successors();
-            if successors.is_empty() || successors.iter().any(|&next| next <= block) { return None; }
-            prefix.extend(successors);
-        }
-    }
-    if !visited.contains(&site) || visited.iter().any(|&block| program.blocks[block].preds.iter().any(|pred| *pred != 0 && (!visited.contains(pred) || *pred == site))) { return None; }
-    let mut blocks = program.blocks.clone();
-    let meeting = blocks.len();
-    let tail = blocks[site].insts.split_off(index + 1);
-    let barrier = blocks[site].insts.pop()?;
-    let tail_offset = tail.first().map_or(barrier.machine.offset + 4, |inst| inst.machine.offset);
-    let old_exit = blocks[site].exit;
-    blocks[0].exit = Exit::Branch { taken: meeting, not_taken };
-    blocks[site].exit = Exit::Jump(meeting);
-    blocks.push(Block { offset: barrier.machine.offset, preds: Vec::new(), phis: Vec::new(), insts: vec![barrier, guard.clone()], exit: Exit::Branch { taken, not_taken: meeting + 1 } });
-    blocks.push(Block { offset: tail_offset, preds: Vec::new(), phis: Vec::new(), insts: tail, exit: old_exit });
-    for block in &mut blocks { block.phis.clear(); }
-    link(&mut blocks);
-    Some(rename(blocks, program.wave64, program.vgprs))
-}
-
-#[cfg(test)]
-#[test]
-fn entry_barrier_meets_before_testing_exec_again() {
-    fn program(body: &[u32]) -> Program {
-        let mut words = vec![0x7d84_0080, 0xbe94_246a, 0xbf88_0000 | body.len() as u32];
-        words.extend_from_slice(body);
-        words.extend([0xbefe_0414, 0xbf81_0000]);
-        let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
-        build(&bytes, true, 8).unwrap()
-    }
-    let fixed = reconverge_entry_barrier(&program(&[0x7e02_0281, 0xbf8a_0000, 0x7e04_0282])).unwrap();
-    let Exit::Branch { taken: meeting, not_taken: writer } = fixed.blocks[0].exit else { panic!() };
-    assert_eq!(fixed.blocks[writer].exit, Exit::Jump(meeting));
-    let block = &fixed.blocks[meeting];
-    assert_eq!(block.insts.iter().map(Inst::name).collect::<Vec<_>>(), ["s_barrier", "s_cbranch_execz"]);
-    let Exit::Branch { taken: skip, not_taken: reader } = block.exit else { panic!() };
-    assert_eq!(fixed.blocks[reader].exit, Exit::Jump(skip));
-    assert_eq!(fixed.blocks[reader].insts[0].name(), "v_mov_b32");
-    assert!(reconverge_entry_barrier(&program(&[0xbf8a_0000, 0xbf8a_0000])).is_none());
-    assert!(reconverge_entry_barrier(&program(&[0xbefe_0414, 0xbf8a_0000])).is_none());
-}
-
 /// `p` with the branches closing the blocks of `which` left out (each with the block it
 /// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
 /// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see
 /// [`early_out_continuation`]) has no mark and goes. Branches that turn out [`unfit`] are
 /// put back, until none is. `None` if no branch is left out.
 fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
-
     loop {
         if which.is_empty() {
             return None;
@@ -1155,20 +1088,13 @@ fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
     }
 }
 
-/// Whether the stripped forms of the program being translated keep the `s_cbranch_execz`
-/// branches they leave out as marks and keep a wave with no lane left there from the region
-/// behind them: for the programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The
-/// stripped forms of other programs leave such a wave to walk the region like any other (its
-/// scalar loads and loops on whatever its registers hold). An early-out over a far jump
-/// (`s_cbranch_execnz`, [`early_out_continuation`]) has no mark either way: a wave with no
-/// lane left there walks the rest of the program.
+/// Whether the stripped forms of the program being translated keep the branches they leave
+/// out as marks and keep a wave with no lane left there from the region behind them: for the
+/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
+/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
+/// whatever its registers hold).
 pub(crate) fn gone_on() -> bool {
     GONE.get()
-}
-
-thread_local! {
-    /// See [`gone_on`].
-    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1176,38 +1102,42 @@ thread_local! {
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`loops_open`].
+    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`gone_on`].
+    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
-/// in front of a region that reads lanes and has any loop): for a console wave64 compute
-/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
-/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
-/// of a loop that provably never ends for a wave with no lane is kept either way.
 pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
 
-/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
-/// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
-/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
 pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
 }
 
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
+/// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
+/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs.
+pub(crate) fn loops_open() -> bool {
+    LOOPS_OPEN.get()
+}
+
+/// Runs `f` with [`loops_open`] for the program being translated on this thread.
+pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LOOPS_OPEN, on, f)
+}
+
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -1707,11 +1637,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        // A loop that provably never ends for a wave with no lane is always guarded. The
-        // second test (a region that reads lanes and has any loop at all) is a cautious one
-        // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1905,36 +1832,11 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order. Ported from slatefield's
-/// sparse register-set walk in VIctory/Darner: most blocks use only a
-/// handful of the 513 possible registers.
+/// In [`Reg`] order, which is also index order.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    let (mut word, mut bits) = (0, set[0]);
-    std::iter::from_fn(move || loop {
-        if bits != 0 {
-            let at = word * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            return (at < REGS).then(|| reg_at(at));
-        }
-        word += 1;
-        bits = *set.get(word)?;
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn sparse_members_match_a_full_scan_in_register_order() {
-    let verify = |set: RegSet| {
-        let scan = (0..REGS).filter(|&i| (set[i / 64] >> (i % 64)) & 1 != 0).map(reg_at);
-        assert!(members(&set).eq(scan));
-    };
-    verify([0; REGS.div_ceil(64)]);
-    verify([u64::MAX; REGS.div_ceil(64)]); // Includes padding in the final word.
-    let mut spread = [0; REGS.div_ceil(64)];
-    for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
-        insert(&mut spread, reg_at(i));
-        verify(spread);
-    }
+    (0..REGS)
+        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
+        .map(reg_at)
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -2670,3 +2572,53 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 4] {
+        [stall_guard_off(), STILL_WIDE.get(), loops_open(), gone_on()]
+    }
+
+    #[test]
+    fn failed_retry_restores_all_four_worker_flags() {
+        assert_eq!(modes(), [false; 4]);
+        let failed = catch_unwind(|| {
+            without_stall_guard(|| {
+                note_still_wide();
+                with_loops_open(true, || with_gone(true, || panic_any(modes())))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 4]));
+        assert_eq!(modes(), [false; 4]);
+    }
+
+    #[test]
+    fn nested_retry_preserves_the_outer_result_and_reports_its_own_width() {
+        let result = without_stall_guard(|| {
+            note_still_wide();
+            with_loops_open(true, || {
+                with_gone(true, || {
+                    let failed = catch_unwind(|| {
+                        without_stall_guard(|| {
+                            with_loops_open(false, || with_gone(false, || panic_any(modes())))
+                        })
+                    })
+                    .unwrap_err();
+                    assert_eq!(failed.downcast_ref(), Some(&[true, false, false, false]));
+                    assert_eq!(modes(), [true; 4]);
+                    let retry = without_stall_guard(|| 42);
+                    assert_eq!(retry, (42, false));
+                    assert_eq!(modes(), [true; 4]);
+                    retry.0
+                })
+            })
+        });
+        assert_eq!(result, (42, true));
+        assert_eq!(modes(), [false; 4]);
+    }
+}

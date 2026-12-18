@@ -1,12 +1,13 @@
-// eae3498e6553afa8, compute: CS_CalcRasterClassificationListCounts (the count pass of b8f3f7979d6bbc50).
-// Dual-mode build:
-// - Default (`RWBuffer<uint>`): matches Stage-1 classifiers with LARP_CLASSIFIER_UINT=1 (AMD).
-// - `-DLARP_TILE_LIST_FLOAT4`: restores the 88bfe4b8 [WaveSize(32)] ballot-reduction RWBuffer<float4>
-//   pass matching Stage-1 classifiers with LARP_CLASSIFIER_UINT=0 (NVIDIA/Intel).
-
-#include "view_heap_layout.hlsli"
-
-#ifdef LARP_TILE_LIST_FLOAT4
+// eae3498e6553afa8, compute: CS_CalcRasterClassificationListCounts.
+// Counts how many 16x16 tiles in each 1024-tile chunk belong to each of 25 raster classification bins.
+//
+// Interface (matches translation 1:1):
+// - b0, space0: UserData (8 dwords): ud[1].x = tab0, ud[1].y = tab1, ud[1].z = USER_GROUP_BASE
+// - t252, space1: descriptor table slot lists
+// - t253, space1: per-slot raw buffer view byte shifts
+// - ResourceDescriptorHeap: CBV (tab1 + 96), raw SRV (tab1 + 0), RWBuffer<float4> (tab0 + 1920),
+//   RWByteAddressBuffer (tab1 + 64)
+//
 // Optimizations vs translated DXIL (2,331 IR lines, WaveSize=64 emulated -> ~120 IR lines, native WaveSize=32):
 // - Switches to native [WaveSize(32)] on Ampere SM86 (eliminating Wave64 emulation overhead).
 // - Eliminates 800 serial single-thread LDS stores (25-thread parallel init of 100-byte groupshared histogram).
@@ -22,7 +23,8 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
@@ -177,97 +179,3 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         outBuf.Store(raw_off(outBase, byteOff), g_counts[tid]);
     }
 }
-#else
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .z Other(260)
-
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-
-static const uint MAX_BYTE = 2147483584u;
-static const uint MAX_ELEMENT = 134217727u;
-
-groupshared uint counts[25];
-
-uint list_word(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
-uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
-
-[numthreads(1024, 1, 1)]
-void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
-{
-    uint4 u = ud[1u];
-    uint table0 = u.x;
-    uint table1 = u.y;
-    uint group = group_id.x + u.z;
-
-    if (t < 25u)
-        counts[t] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    // Table 1 +0x60, constants: .x flags, .y the tile count, .z tiles in a row.
-    uint ce = list_word(table1, 96u);
-    bool ce_heap = (ce >> 31u) != 0u;
-    ByteAddressBuffer cv = ResourceDescriptorHeap[min(ce_heap ? HEAP_VIEW_SLOT : ce, NULL_SLOT)];
-    uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
-    uint count = k.y;
-    uint width = k.z;                           // as the console and b8f3: no clamp
-    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
-
-    // Table 1 +0x0: the floats at bytes 68 and 72, the picture's size.
-    uint se = list_word(table1, 0u);
-    uint ss = view_shift(se);
-    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se, NULL_SLOT)];
-    float edge_x = asfloat(sv.Load(68u + ss));
-    float edge_y = asfloat(sv.Load(72u + ss));
-
-    uint gid = (group << 10u) + t;
-    bool live = edge_x > float((gid % width) << 4u) && edge_y > float((gid / width) << 4u) && gid < count;
-
-    uint word = live ? words[min((count << 1u) + gid, MAX_ELEMENT)] : 0u;
-
-    // 0x138-0x280: its classes, at most two, as a mask.
-    uint mask = 0u;
-    if (live && (word & 1u) != 0u)
-    {
-        bool b10 = ((word >> 10u) & 1u) != 0u;
-        bool b11 = ((word >> 11u) & 1u) != 0u;
-        bool b13 = ((word >> 13u) & 1u) != 0u;
-        bool a = (word & 0x200u) == 0u && ((word & 16u) | ((k.x >> 8u) & 1u)) != 0u;   // 0x154, 0x168, 0x1c4
-        uint c0;
-        if ((word & 2u) == 0u)                  // 0x1cc
-        {
-            if (b11) c0 = b10 ? 15u : (a ? 12u : 10u);                                    // 0x1d8, 0x1e0
-            else c0 = b10 ? 6u : (a ? 3u : 1u);                                           // 0x1ec, 0x1f4
-        }
-        else
-        {
-            if (b11) c0 = a ? (b10 ? 14u : 11u) : (b10 ? 13u : 9u);                       // 0x208-0x21c
-            else c0 = a ? (b10 ? 5u : 2u) : (b10 ? 4u : 0u);                              // 0x228, 0x230
-        }
-        mask = 1u << c0;                        // 0x25c, 0x270
-        if ((word & 0x2004u) != 0u)             // 0x190, 0x1b0, 0x240
-        {
-            uint c1 = (((word >> 6u) & 1u) | 18u) + (b13 ? 2u : 0u);                      // 0x244-0x254
-            mask |= 1u << c1;                   // 0x278, 0x280
-        }
-    }
-    [unroll]
-    for (uint c = 0u; c < 25u; c += 1u)
-    {
-        if ((mask & (1u << c)) != 0u)
-            InterlockedAdd(counts[c], 1u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint gid0 = group << 10u;
-    bool live0 = edge_x > float((gid0 % width) << 4u) && edge_y > float((gid0 / width) << 4u) && gid0 < count;
-    if (live0 && t < 25u)
-    {
-        uint be = list_word(table1, 64u);
-        uint bs = view_shift(be);
-        RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
-        uint off = group * 100u + (t << 2u);
-        uint off_s = off + bs;
-        bv.Store(min(off_s < bs ? off : off_s, MAX_BYTE), counts[t]);
-    }
-}
-#endif

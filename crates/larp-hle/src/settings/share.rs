@@ -24,7 +24,28 @@ use larp_game::settings::{SETTINGS, When};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
 use super::extra::{self, STARTS, Store};
-use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
+use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save_raw as save};
+
+fn renamed_key(key: &str) -> Option<&'static str> {
+    match key {
+        "ped_density" => Some("crowd_density"),
+        "vehicle_density" => Some("traffic_density"),
+        "weather_fix" => Some("rain_fix"),
+        "hdr_peak_nits" => Some("hdr_peak_brightness"),
+        _ => None,
+    }
+}
+
+fn redact_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    if let Some(profile) = std::env::var_os("USERPROFILE").and_then(|v| v.into_string().ok())
+        && !profile.is_empty()
+        && let Some(rest) = s.strip_prefix(&profile)
+    {
+        return format!("<user>{rest}");
+    }
+    s
+}
 
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
@@ -252,7 +273,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
-            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
+            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == renamed_key(&l.key).unwrap_or(&l.key)) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
@@ -440,7 +461,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             Ok(path) => {
                 applied += controls_count;
                 restart |= controls_restart;
-                println!("settings       import: controls saved to {}", larp_core::logging::redact_path(&path));
+                println!("settings       import: controls saved to {}", redact_path(&path));
             }
             Err(e) => plan.skipped.push((format!("{CONTROLS_SECTION}.*"), format!("controls.ini not saved ({e})"))),
         }
@@ -469,7 +490,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
         Ok(outcome) => {
             println!(
                 "settings       import: {}: {} applied, {} skipped, {} ignored{}",
-                larp_core::logging::redact_path(path),
+                redact_path(path),
                 outcome.applied,
                 outcome.skipped.len(),
                 outcome.ignored,
@@ -478,7 +499,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
             outcome.note()
         }
         Err(e) => {
-            println!("settings       import: {} not imported ({e})", larp_core::logging::redact_path(path));
+            println!("settings       import: {} not imported ({e})", redact_path(path));
             larp_core::i18n::format("share.import_failed", &[&e])
         }
     }
@@ -527,14 +548,14 @@ pub(super) fn export(s: &State) -> String {
     match save(&path, &render(&entries)) {
         Ok(()) => {
             let full = absolute_clean(&path);
-            println!("settings       export: {} values written to {}", entries.len(), larp_core::logging::redact_path(&full));
+            println!("settings       export: {} values written to {}", entries.len(), redact_path(&full));
             show_in_explorer(&full);
             // One line of the classic panel (74 columns): the path's end if it does not fit.
             let room = NOTE_COLUMNS.saturating_sub(larp_core::i18n::display_width(&larp_core::i18n::format("share.exported", &[&entries.len(), &""])));
             larp_core::i18n::format("share.exported", &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
         }
         Err(e) => {
-            println!("settings       export: {} not written ({e})", larp_core::logging::redact_path(&path));
+            println!("settings       export: {} not written ({e})", redact_path(&path));
             larp_core::i18n::format("share.export_failed", &[&e])
         }
     }
@@ -793,10 +814,10 @@ mod tests {
 
     #[test]
     fn an_export_with_an_old_key_still_imports() {
-        let text = "[larp-settings]\nversion = 1\n[settings]\ntex_lod_scale_global = 0.75\n";
+        let text = "[larp-settings]\nversion = 1\n[settings]\nped_density = 75%\n";
         let plan = plan(&parse(text).unwrap());
         assert_eq!(plan.settings.len(), 1);
-        assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
+        assert_eq!(SETTINGS[plan.settings[0].0].key, "crowd_density");
         assert!(plan.ignored.is_empty());
     }
 

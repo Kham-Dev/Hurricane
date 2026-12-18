@@ -25,9 +25,11 @@ windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Performance",
-    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).

@@ -1,43 +1,48 @@
-//! Keep the title's dependent culling pipeline chain available before its draws.
+//! The title's culling on the card never runs without its pipelines
+//! (`LARP_CULL_FIRST`, on; `=0` or `=off` disables it). Ported from DILIH's
+//! `DILIH_CULL_FIRST` (`cullwatch`).
 //!
-//! The title builds a depth pyramid, resets culling counters, and then fills
-//! those counters with visibility results consumed by indirect mesh dispatches.
-//! If one of those pipelines is skipped or its first draw returns before the
-//! host pipeline exists, later draws can consume stale counters from another
-//! frame and make trees or objects flicker. Culling-chain pipelines therefore
-//! bypass the diagnostic skip lists (`LARP_SKIP_PIPELINES` and `LARP_LEAVE_OUT`)
-//! and wait for creation on first use. A matching skip hash is reported once;
-//! the AMD glass-prepass compiler-crash workaround remains authoritative.
-//!
-//! LARP_CULL_FIRST=0 (or off/false/no) disables this guard for diagnostics.
+//! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
+//! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
+//! (`CS_InitBatchCullDispatchArgs`, `CS_BatchCullInitArgs`,
+//! `CS_InitTotalCulledMeshlets`, `CS_ClearCulledMeshletOffsets`,
+//! `CS_AllocBatchCSCullOutput`) and culls (`CS_BatchCullMeshlets` and its
+//! forms, `CS_Prop_`/`Tree_`/`Grass_`/`Slod_`/`Simple_BatchCull`,
+//! `CS_Visibility`, `CS_CullMaskPass`) into the counts its indirect mesh
+//! dispatches read. One of them dropped leaves those draws with another
+//! frame's counts: trees and objects flicker in and out. So a pipeline with
+//! one of these programs is waited for however long it takes to make (as
+//! every pipeline is where the title's watchdog is fed,
+//! `crate::pipeline::make`), and `LARP_SKIP_PIPELINES` does not skip it.
 
-use std::ffi::OsStr;
 use std::sync::OnceLock;
 
-/// The program name embedded in a shader container, without its group or
-/// wrapper suffix.
+/// The program name a shader container carries (`group:Name_hash`, ending
+/// in `_Wrapped` in the container), as DILIH reads it.
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
-    let name = crate::pipeline::entry_name(container)?.strip_suffix("_Wrapped")?;
-    (name.len() >= 4).then_some(name)
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
 }
 
-/// Remove an optional eight-digit hash suffix.
+/// A program name without its group (`group:`) and its hash suffix (`_445ed429`).
 fn bare(name: &str) -> &str {
+    let name = name.rsplit(':').next().unwrap_or(name);
     match name.rsplit_once('_') {
-        Some((head, tail))
-            if tail.len() == 8 && tail.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            head
-        }
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
         _ => name,
     }
 }
 
-/// Whether a program builds the depth pyramid, resets culling counts, or
-/// produces the visibility results consumed by indirect mesh dispatches.
+/// Whether the program named `name` builds the depth pyramid, resets the
+/// culling's counts or culls (DILIH's `Role::chain`).
 pub(crate) fn in_chain(name: &str) -> bool {
-    let name = bare(name);
-    let has = |part: &str| name.contains(part);
+    let n = bare(name);
+    let has = |s: &str| n.contains(s);
     has("DepthPyramid")
         || has("DownsampleMinDepth")
         || has("HiZ")
@@ -48,28 +53,21 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchCSCull")
         || has("BatchNoCull")
         || has("CullMaskPass")
-        || name == "CS_Visibility"
+        || n == "CS_Visibility"
 }
 
-/// Only compute and pixel shaders in the original console container participate.
+/// Whether a `stage` shader with `container` is part of the culling chain
+/// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-fn enabled_by_default(value: Option<&OsStr>) -> bool {
-    larp_core::switch::asked_in("LARP_CULL_FIRST", value).unwrap_or(true)
-}
-
-/// Whether the culling-chain guard is active (on by default).
+/// `LARP_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let value = std::env::var_os("LARP_CULL_FIRST");
-        let on = enabled_by_default(value.as_deref());
-        tracing::info!(
-            on,
-            "culling: dependent title pipelines cannot be skipped and wait for creation (LARP_CULL_FIRST)"
-        );
+        let on = crate::enabled_by_default("LARP_CULL_FIRST");
+        tracing::info!(on, "culling: the title's culling chain waits for its pipelines and is never skipped (LARP_CULL_FIRST)");
         on
     })
 }
@@ -79,18 +77,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_program_names_from_wrapped_containers() {
+    fn names_are_read_from_the_container() {
         assert_eq!(
             program_name(b"\0\x01billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped\0"),
-            Some("CS_RaytracingResolve_a56bfb9c")
+            Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
         );
-        assert_eq!(program_name(b"not a shader container"), None);
-        assert_eq!(program_name(b"abc_Wrapped"), None);
+        assert_eq!(program_name(b"nothing here"), None);
     }
 
     #[test]
-    fn recognizes_only_the_dependent_culling_chain() {
-        for name in [
+    fn the_chain_is_known_by_name() {
+        for n in [
             "g:CS_InitDepthPyramid3x3_0123abcd",
             "CS_DepthPyramid4",
             "PS_DownsampleMinDepth",
@@ -104,49 +101,12 @@ mod tests {
             "CS_Visibility",
             "CS_CullMaskPass",
         ] {
-            assert!(in_chain(name), "{name}");
+            assert!(in_chain(n), "{n}");
         }
-        for name in [
-            "CS_LodBlend",
-            "CS_RaytracingResolve",
-            "PS_Visibility2",
-            "CS_Tonemap_0123abcd",
-        ] {
-            assert!(!in_chain(name), "{name}");
+        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
+            assert!(!in_chain(n), "{n}");
         }
-    }
-
-    #[test]
-    fn guards_only_compute_and_pixel_containers() {
-        let bytes = b"a:CS_Tree_BatchCull_0123abcd_Wrapped";
-        assert!(of_container("compute", bytes));
-        assert!(of_container("pixel", bytes));
-        assert!(!of_container("vertex", bytes));
-        assert!(!of_container("mesh", bytes));
-    }
-
-    #[test]
-    fn guard_is_enabled_unless_explicitly_disabled() {
-        for value in [
-            None,
-            Some(""),
-            Some("1"),
-            Some("true"),
-            Some("yes"),
-            Some("on"),
-            Some("unknown"),
-            Some("\"0\""),
-        ] {
-            assert!(enabled_by_default(value.map(OsStr::new)), "{value:?}");
-        }
-        for value in [
-            Some("0"),
-            Some("off"),
-            Some("false"),
-            Some("no"),
-            Some(" OFF "),
-        ] {
-            assert!(!enabled_by_default(value.map(OsStr::new)), "{value:?}");
-        }
+        assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+        assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
     }
 }

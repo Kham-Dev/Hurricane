@@ -12,13 +12,16 @@
 
 use std::path::Path;
 
-/// The release this executable was built as (`LARP_BUILD` at compile time),
+/// The release this executable was built as (`LARP_BUILD` / `LARP_BUILD_BUILT` at compile time),
 /// or "dev".
 pub fn build_name() -> &'static str {
-    match option_env!("LARP_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => "dev",
+    if let Some(name) = option_env!("LARP_BUILD").map(str::trim).filter(|n| !n.is_empty()) {
+        return name;
     }
+    if let Some(name) = option_env!("LARP_BUILD_BUILT").map(str::trim).filter(|n| !n.is_empty()) {
+        return name;
+    }
+    "dev"
 }
 
 /// The source commit `build.rs` found (`LARP_COMMIT`, else git's), or

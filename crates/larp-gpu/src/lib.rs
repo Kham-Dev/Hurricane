@@ -16,17 +16,23 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+pub mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cacheprune;
+mod cullfirst;
+pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
@@ -40,6 +46,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -51,15 +58,18 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-pub mod rr;
-/// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
-pub mod mfg;
-pub mod slfg;
+pub mod framewarp;
+pub mod rr;
+pub(crate) mod mip_bias;
 pub mod ffx;
+mod fgcadence;
+mod fgpacing;
+mod fgspeed;
 pub mod fsr;
+pub mod xess;
+pub mod xefg;
 mod fsrfg;
-mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -76,39 +86,38 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
-mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
-pub mod hdr;
-pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
 mod indirect;
 pub mod list;
+pub mod mfg;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
-mod output_mode;
-mod cullfirst;
+mod perf_flags;
 pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod streamline;
 pub mod regions;
 mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -128,13 +137,16 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
 mod texture;
 mod titleviews;
-pub mod planes;
+mod planes;
 mod stall;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
+mod vendor;
+pub use vendor::{HostVendor, TranslationFixture, TranslationProfile, host_vendor, stand_in_for};
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -142,13 +154,15 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use host::{
-    HostVendor, WindowMessageHandler, alt_enter, build_name, dispatch_presenter_message, host_vendor, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, presenter_window_proc_addr,
-    set_borderless,
+    alt_enter, ask_display_mode, build_name, closes_game_window, display_mode_status, mesh_shader_support,
+    on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread, on_report,
+    on_window_gone, on_window_input, presenter_window_proc_addr, require_gameplay_device, set_borderless,
+    set_frame_threads, window_input,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use pipeline::start_cache_prune;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -216,4 +230,9 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-pub mod hud_layout;
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

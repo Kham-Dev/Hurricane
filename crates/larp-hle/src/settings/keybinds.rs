@@ -59,6 +59,7 @@ pub(super) enum HitTarget {
     PrevTab,
     NextTab,
     LeftRow(usize),
+    RowSlider { row: usize, x0_q: u16, x1_q: u16 },
     OptionPick(usize),
     Mode(ViewMode),
     ToggleGlyphs,
@@ -1316,9 +1317,9 @@ fn paint_list_view(
         let fit_desc = c.fitted(desc, df, geo.s(1240.0));
         c.text(geo.x(px0 + 18.0), geo.y(894.0), &fit_desc, df, desc_col);
 
-        // Action strip (`y = 932`)
-        let mut ax = px1 - 16.0;
+        // Action strip (`y = 932`): Rebind/Reset pills
         let amid = 932.0f32;
+        let mut ax = px1 - 16.0;
         ax = draw_pill_btn(
             c,
             geo,

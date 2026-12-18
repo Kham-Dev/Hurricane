@@ -12,20 +12,20 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
 }
 
-pub fn main_image() -> Option<usize> {
-    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
-        0 => None,
-        base => Some(base),
-    }
-}
-
-/// The `SizeOfImage` of the image mapped at `base`.
+/// The `SizeOfImage` of the image mapped at `base` (from larpcity/larp#1525).
 pub(crate) fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
     // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
     unsafe {
         let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
         ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
+pub fn main_image() -> Option<usize> {
+    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
+        0 => None,
+        base => Some(base),
     }
 }
 
@@ -191,91 +191,83 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Returns `true` unless `LARP_HALF_MS_TIMER` is explicitly turned off (`0`, `off`, `false`, `no`).
-fn half_ms_timer_switch(val: Option<&str>) -> bool {
-    !matches!(
-        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
-/// Requests Windows 0.5 ms (`5000` * 100ns) per-process timer resolution via
-/// `ntdll!NtSetTimerResolution` so `Sleep(1)` / `Sleep(2)` and short
-/// `WaitOnAddress` waits don't oversleep by 1.5–3.2 ms on a 1.0 ms tick.
-fn try_half_ms_timer() {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-
-    if !half_ms_timer_switch(std::env::var("LARP_HALF_MS_TIMER").ok().as_deref()) {
-        tracing::info!("timers: 0.5 ms NtSetTimerResolution disabled via LARP_HALF_MS_TIMER");
-        return;
-    }
-    type NtSetTimerResolution = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
-    type Procedure = unsafe extern "system" fn() -> isize;
-    // SAFETY: `ntdll.dll` is always loaded in every Win32 process; function signature matches
-    // `NTSTATUS NtSetTimerResolution(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution)`.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        if ntdll.is_null() {
-            return;
-        }
-        let Some(proc_fn) = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast()) else {
-            return;
-        };
-        let nt_set: NtSetTimerResolution = std::mem::transmute::<Procedure, NtSetTimerResolution>(proc_fn);
-        let mut actual_100ns = 0u32;
-        let status = nt_set(5_000, 1, &raw mut actual_100ns);
-        tracing::info!(
-            status = format_args!("{status:#x}"),
-            requested_us = 500,
-            actual_us = actual_100ns as f64 / 10.0,
-            "timers: per-process NtSetTimerResolution(0.5 ms) active"
-        );
-    }
-}
-
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
+/// block). Keep millisecond timers even when the window is occluded.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+
+    disable_ecoqos();
+    // SAFETY: process-wide timer resolution request.
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
+/// LARP_DISABLE_ECOQOS=0 leaves execution speed to Windows while retaining
+/// the timer request. Supply the entire control mask in one process update.
+fn disable_ecoqos() {
+    let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
+    configure_throttling(setting.as_deref(), set_power_throttling);
+}
+
+fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    if setting.map(str::trim) == Some("0") {
+        apply(TIMER);
+    } else if !apply(SPEED | TIMER) {
+        // If the combined update is rejected, apply each opt-out independently
+        // so the 1 ms mixer timer opt-out is never dropped silently.
+        apply(SPEED);
+        apply(TIMER);
+    }
+}
+
+fn set_power_throttling(mask: u32) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: mask,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    // SAFETY: the current process pseudo-handle and state are valid for this call.
+    let ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(mask, %error, "could not set process power throttling");
     }
-    try_half_ms_timer();
+    ok != 0
 }
 
 #[cfg(test)]
-mod timer_switch_tests {
-    use super::half_ms_timer_switch;
-
-    #[test]
-    fn half_ms_timer_defaults_on_and_respects_opt_out() {
-        assert!(half_ms_timer_switch(None));
-        assert!(half_ms_timer_switch(Some("1")));
-        assert!(half_ms_timer_switch(Some("on")));
-        assert!(!half_ms_timer_switch(Some("0")));
-        assert!(!half_ms_timer_switch(Some("off")));
-        assert!(!half_ms_timer_switch(Some("FALSE")));
-        assert!(!half_ms_timer_switch(Some("no")));
-    }
+#[test]
+fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    let masks = |setting, success| {
+        let mut calls = Vec::new();
+        configure_throttling(setting, |mask| {
+            calls.push(mask);
+            success
+        });
+        calls
+    };
+    assert_eq!(masks(None, true), [SPEED | TIMER]);
+    assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
+    assert_eq!(masks(Some(" 0 "), true), [TIMER]);
+    assert_eq!(masks(Some("0"), false), [TIMER]);
 }

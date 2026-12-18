@@ -879,9 +879,9 @@ pub fn rows_for_tab_full(
                 },
                 UiRow {
                     id: RowId::ImportBuild,
-                    label: "Import Build (.zip / .exe)".into(),
-                    desc_title: "OFFLINE BUILD IMPORTER".into(),
-                    desc_body: "Install a Hurricane release .zip or .exe offline. Automatically archives your current version and keeps all saves, caches, mods, and settings safe.".into(),
+                    label: "Import / Drop Update (.zip / .exe)".into(),
+                    desc_title: "DRAG & DROP SELF-UPDATER".into(),
+                    desc_body: "Drag & drop any Hurricane .zip, extracted folder, Hurricane.exe, or engine .exe anywhere onto this window (or click IMPORT). Safely updates binaries/DLLs/locales & preserves saves, caches, mods, and .ini files.".into(),
                     impact: None,
                     kind: RowKind::ActionButton {
                         value: active_build_txt,

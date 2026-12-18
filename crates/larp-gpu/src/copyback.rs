@@ -46,9 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
-use windows::Win32::Graphics::Direct3D12::*;
-
-use crate::host::{Host, HostList};
+use crate::host::{Host, HostList, SubmissionTail};
+use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -68,15 +67,8 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: keeps both the readback buffer and source host texture
-/// alive until the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, Arc<crate::resource::HostTexture>, u64);
-
-/// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
-fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
-    let current = pointer(&items[index]);
-    !items[..index].iter().any(|item| pointer(item) == current)
-}
+/// sent in that frame: counted once the submission has run ([`ran`]).
+pub(crate) struct Back(Arc<buffers::Kept>, u64);
 
 // ----- Counts -----
 
@@ -216,7 +208,7 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// The list behind submission `number` of `runs` that copies each texture
+/// Records into the tail of submission `number` of `runs` to copy each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
 /// readback objects' ranges they wrote (`readbacks`), leaving each texture
@@ -225,31 +217,43 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
-pub(crate) fn behind(
+pub(crate) fn behind<'a>(
     host: &Host,
-    runs: &[&HostList],
+    runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
-    let last = runs.last()?;
+    tail: &mut Option<SubmissionTail<'a>>,
+) {
+    let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
-        return None;
+        return;
     }
+    if tail.is_none() {
+        *tail = last.open_behind();
+    }
+    let Some(tail) = tail else {
+        buffers::not_recorded(&kept);
+        readbacks::not_recorded(&buffer_copies);
+        return;
+    };
     let frame = crate::frame::current();
-    // Every host texture copied, once; deduplicate in-place without a second Vec.
+    // Every host texture copied, once.
+    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
+    for (_, copy) in &kept {
+        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+            sources.push(copy);
+        }
+    }
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
-            continue;
-        }
+    for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
@@ -257,36 +261,26 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
-        readbacks::record(list, &buffer_copies);
-    });
-    let Some(list) = list else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        return None;
-    };
+    tail.mark("layer: copies back behind the lists");
+    let list = tail.list();
+    // The textures are live (the runs and the work hold them).
+    crate::barriers::record_textures(list, &to);
+    buffers::record(list, &kept);
+    crate::barriers::record_textures(list, &from);
+    readbacks::record(list, &buffer_copies);
+    tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!("copyback: retaining source host textures across deferred readback submissions");
-        });
-        last.defer_texture_backs(kept.into_iter().map(|(k, source)| Back(k, source, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`), then the retained source textures drop.
+/// run: counted (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, source, sent) in backs {
+    for Back(k, sent) in backs {
         buffers::ran(&k, sent);
-        drop(source);
     }
 }
 
@@ -390,22 +384,4 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
-}
-
-
-#[cfg(test)]
-mod source_dedup_tests {
-    use super::first_pointer;
-    use std::sync::Arc;
-
-    #[test]
-    fn first_pointer_skips_only_prior_occurrences_of_the_same_allocation() {
-        let shared = Arc::new(1u8);
-        let items = vec![(0, shared.clone()), (1, Arc::new(2)), (2, shared.clone())];
-        let pointer = |item: &(u8, Arc<u8>)| Arc::as_ptr(&item.1) as usize;
-
-        assert!(first_pointer(&items, 0, pointer));
-        assert!(first_pointer(&items, 1, pointer));
-        assert!(!first_pointer(&items, 2, pointer));
-    }
 }

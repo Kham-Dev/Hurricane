@@ -14,6 +14,29 @@
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
 
+    // These ten unreplaced tile writers have independent console waves and no guest LDS.
+    // Keep paired lanes for their 64-lane ballots without block-wide rendezvous.
+    // Preserve the guarded stripped fallback if pairing is ever refused. The six
+    // previously changed by #432 deliberately retain their separate policy.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
+    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
+    // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -31,9 +54,7 @@
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
-    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
-    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
-    // 0x7b90).
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
@@ -231,41 +252,26 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88; paired-lane route
+    // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via LARP_PAIRED_SHADOWS=0.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
+    // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
+    // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
+    // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
+    // rows alone.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+
+    // VGLALALA/vodka-rdna #39 (c72843e4).
     // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
-    // pre-passes (car paint and glass, #2935). Both run in their stripped forms on a host of
-    // 32-lane waves ([`STRIPPED_GONE`]: 54 and 20 skips left out), and their masks came out in
-    // 4x4 stair-steps that showed as small square blocks in the reflections on paint and glass,
-    // with #3251's reciprocal fix in. Run as the console runs them, every skip kept and the two
-    // host waves exchanging, the squares were gone in every capture (RTX 4080, native Windows
-    // D3D12, 1968x1104 drawn, DLSS to 2560x1440); with both passes left out the squares went
-    // too and so did nearly every reflection, and with the ray-traced reflection traces left out
-    // instead the squares stayed. The idle-LDS-read rule they also carry still holds for the
-    // forms tried after this one.
+    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
+    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
+    // every skip kept and the two host waves exchanging, the squares were gone (frontier
+    // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
-    // CS_Visibility (64 x 1 x 1: one console wave per group, ptfx emitter visibility, sort-key
-    // assignment, and particle-slice reservation). In its first loop (0x0f8-0x48c), every active
-    // lane issues two coupled `ds_add_rtn_u32` calls on LDS with no `s_barrier` between them:
-    // - 0x390: `ds_add_rtn_u32 v7, 0, 1 offset:8` (LDS[2], emitter sort key packed into bits
-    //   31..20 of `s1+48[slot].w1`),
-    // - 0x3a8: `ds_add_rtn_u32 v3, 0, v11 offset:12` (LDS[3], contiguous particle slice base
-    //   packed into bits 19..0 of `s1+48[slot].w1`).
-    // Downstream particle sorting tags every particle of emitter `slot` with `v7 << 20` and sorts
-    // `s1+40` by `(v7, distance)`, assuming `v3 == sum_{m < v7} count[m]` — which holds on the
-    // console because all 64 lanes execute 0x390 and 0x3a8 in identical wave order. Split into
-    // two 32-lane host waves (`widen` last resort, 15 `LDS meetings` barriers), the two warps
-    // interleave differently at 0x390 vs 0x3a8 (after `s_waitcnt vmcnt(3)` at 0x3a0), shifting
-    // `s1+48[slot].start` off its own `v7` range in `s1+40` whenever many emitters are active
-    // (3+ burning/exploding vehicles) and causing giant smoke/fire plumes to read wrong emitters'
-    // particles and pop in and out between frames. As lane pairs (`[32, 1, 1]`, one single host
-    // wave carrying console lanes `n` and `n + 32`), lanes 0..31 execute both atomics together
-    // followed by lanes 32..63 together with zero inter-wave race and zero LDS-meeting barriers.
-    (0x369c_be90_6ea7_2764, Rule::LanePairs),
-    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave):
-    // classifier of constant-cost RT local shadows (`rt_local_shadows` medium+), one thread per
-    // 2 x 2 tiles (16 x 16 render pixels). Without a rule it runs per-half-wave on 32-lane hosts.
-    (0x2620_6188_6907_2a85, Rule::WaveWide),
-    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
-    // wave), same path (`s_bcnt1_i32_b64` of VCC chooses the whole tile's path).
-    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]

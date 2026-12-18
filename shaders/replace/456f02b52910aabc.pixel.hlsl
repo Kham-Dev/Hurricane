@@ -31,8 +31,8 @@ SamplerState s0 : register(s0, space0); // linear clamp
 SamplerState s1 : register(s1, space0); // point clamp
 SamplerState s2 : register(s2, space0); // trilinear clamp
 
-#include "view_heap_layout.hlsli"
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 

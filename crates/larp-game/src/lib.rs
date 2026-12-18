@@ -27,15 +27,15 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
-    /// Optional spatial reflection denoisers (kept active by default under RR; opt-out via LARP_TITLE_DENOISERS).
+    /// Spatial reflection and shadow denoisers replaced by DLSS Ray Reconstruction.
     pub denoiser_filters: &'static [CodePatch],
-    /// Optional temporal reflection and GI history patches (opt-out via LARP_TITLE_DENOISERS=0).
+    /// Temporal reflection and GI history, disabled only by LARP_TITLE_DENOISERS=0.
     pub denoiser_histories: &'static [CodePatch],
 }
 
-/// Builds we support.
+/// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
-    label: "Xbox Series master",
+    label: "Series X 1.0.2.1",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
@@ -91,4 +91,19 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
     KNOWN_BUILDS
         .iter()
         .find(|b| b.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denoiser_patches_match_lengths() {
+        for build in KNOWN_BUILDS {
+            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories) {
+                assert!(!patch.write.is_empty(), "{}", patch.name);
+                assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
+            }
+        }
+    }
 }

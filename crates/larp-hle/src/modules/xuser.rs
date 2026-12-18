@@ -56,8 +56,7 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Play";
-static GAMERTAG_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const GAMERTAG: &str = "Player";
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -167,9 +166,6 @@ extern "system" fn get_gamertag(
     used: *mut usize,
 ) -> HRESULT {
     const MODERN_SUFFIX: u32 = 2;
-    if !GAMERTAG_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::info!(gamertag = GAMERTAG, "xuser: serving landing/profile gamertag");
-    }
     let text = match component {
         MODERN_SUFFIX => "",
         _ => GAMERTAG,

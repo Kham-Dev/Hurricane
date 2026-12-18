@@ -1,8 +1,8 @@
 1 ICON "hurricane.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,91,0,0
-PRODUCTVERSION 0,91,0,0
+FILEVERSION 0,92,0,0
+PRODUCTVERSION 0,92,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "-Kham-"
             VALUE "FileDescription", "Hurricane Launcher"
-            VALUE "FileVersion", "0.91.0.0"
+            VALUE "FileVersion", "0.92.0.0"
             VALUE "InternalName", "Hurricane"
             VALUE "OriginalFilename", "Hurricane.exe"
             VALUE "ProductName", "Hurricane"
-            VALUE "ProductVersion", "Hurricane-v91"
+            VALUE "ProductVersion", "Hurricane-v92"
         END
     END
     BLOCK "VarFileInfo"

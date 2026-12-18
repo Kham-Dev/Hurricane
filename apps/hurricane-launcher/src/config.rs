@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v91",
+    _ => "Hurricane-v92",
 };
 
 /// Launcher-managed 5-tier PC graphics quality presets (+ auto-detected `Custom` when
@@ -488,8 +488,11 @@ impl LauncherConfig {
             }
         };
 
+        let raw_frame_rate = ini_get(&set_text, "frame_rate")
+            .or_else(|| ini_get(&opts_text, "frame_rate"))
+            .map(|v| if v.trim().eq_ignore_ascii_case("uncapped") { "default" } else { v });
         let mut frame_rate = pick_one(
-            ini_get(&set_text, "frame_rate").or_else(|| ini_get(&opts_text, "frame_rate")),
+            raw_frame_rate,
             &["default", "240", "165", "144", "120", "90", "60", "45", "40", "30"],
             "default",
         );
@@ -1523,14 +1526,13 @@ impl LauncherConfig {
         set_text = ini_upsert(&set_text, Some("picture"), "scaling_mode", scaling_mode);
         set_text = ini_upsert(&set_text, Some("picture"), "frame_generation", &self.frame_generation);
         if self.is_amd_host {
-            // Ensure AMD hosts using 2X FSR Frame Generation actually get AMD's FSR FG
-            // (not stale `mvfg` warp or `dlss` left in settings.ini), while still
-            // preserving an explicit `dittosr` choice if the user configured DittoSR.
+            // Upgrade stale NVIDIA/legacy `frame_generator` values (`mvfg`/`dlss`)
+            // to `auto`, while preserving `auto`, `xess`, `fsr`, or `dittosr`.
             if self.frame_generation != "off" {
                 let cur_fg_gen = ini_get(&set_text, "frame_generator")
                     .map(|v| v.trim().to_ascii_lowercase());
-                if cur_fg_gen.as_deref() != Some("dittosr") {
-                    set_text = ini_upsert(&set_text, Some("picture"), "frame_generator", "fsr");
+                if matches!(cur_fg_gen.as_deref(), Some("mvfg") | Some("dlss")) {
+                    set_text = ini_upsert(&set_text, Some("picture"), "frame_generator", "auto");
                 }
             }
             set_text = ini_upsert(
@@ -1814,7 +1816,6 @@ impl LauncherConfig {
             .env("LARP_OPT_RECORD_PRIORITY", if self.capture_mode { "0" } else { "1" })
             .env("LARP_FEED_DIRECT", if self.feed_direct { "1" } else { "0" })
             .env("LARP_DEFER_LISTS", "1")
-            .env("LARP_DEFER_THREADS", plan.defer_threads.to_string())
             // Keep larp-list workers at +1 ABOVE_NORMAL normally, or NORMAL in Capture Mode
             // so Discord Clips / OBS Studio encoders get clean CPU scheduling headroom.
             .env("LARP_WORKER_PRIORITY", if self.capture_mode { "normal" } else { "above_normal" });
@@ -1844,27 +1845,19 @@ impl LauncherConfig {
             let reflex_sleep = if self.capture_mode { "1" } else if self.reflex_sleep_off { "0" } else { "1" };
             cmd.env("LARP_DLSS_PATH", bin_dir.join("dlss"))
                 .env("LARP_STREAMLINE_DIR", bin_dir.join("streamline"))
-                .env("LARP_FG_BACKEND", &self.fg_backend)
-                .env("LARP_FG_HUDLESS", "1")
                 .env("LARP_REFLEX_SLEEP", reflex_sleep);
-        } else {
-            // AMD / Intel: do not pass NVIDIA Streamline/DLSS/Reflex env vars; enable hudless for FSR FG.
-            cmd.env("LARP_FG_HUDLESS", "1");
-            if is_amd {
-                cmd.env("LARP_ANTILAG2", if self.amd_anti_lag2 { "1" } else { "0" });
-            }
+        } else if is_amd {
+            let anti_lag = if self.amd_anti_lag2 { "1" } else { "0" };
+            cmd.env("LARP_ANTI_LAG", anti_lag)
+                .env("LARP_ANTILAG2", anti_lag);
         }
 
-        if self.shader_suite {
-            if plan.w32_barrier_opt {
-                cmd.env("LARP_W32_BARRIER_OPT", "1");
-            }
-            cmd.env("LARP_FAST_LEGACY_MUL", "1");
-            if is_nvidia {
-                cmd.env("LARP_HOST_FLOAT", "1")
-                    .env("LARP_FP16_FULL", "1");
-            }
+        let xess_dir = bin_dir.join("xess");
+        if xess_dir.join("libxess.dll").is_file() {
+            cmd.env("LARP_XESS_PATH", &xess_dir);
         }
+        // Leave LARP_HOST_FLOAT unset so larp-shader uses v0.7.7's verified per-profile
+        // translation manifest table instead of falling back to custom cold re-translation.
         if is_nvidia && self.mfg_unlocker {
             cmd.env("LARP_MFG_UNLOCKER", "1");
         }
@@ -1887,14 +1880,7 @@ impl LauncherConfig {
             cmd.env("LARP_D3D12_DRED", "1");
         }
         if self.async_compute_mode {
-            // Keep the title's native 5 recording workers so its built-in Async Compute
-            // stays enabled and dispatches onto larp-gpu's real hardware COMPUTE queue.
-            cmd.env("LARP_SUBRENDER_WORKERS", "5")
-                .env("LARP_COMPUTE_QUEUE", "compute");
-        } else {
-            // Default: 8 subrender workers on a single DIRECT queue (3x fewer submissions/frame,
-            // higher FPS, and avoids LOD/vegetation flickering seen under async compute).
-            cmd.env("LARP_COMPUTE_QUEUE", "direct");
+            cmd.env("LARP_ASYNC_COMPUTE", "1");
         }
         if self.pgo_gen_mode {
             let pgo_dir = self.root_dir.join("pgo-data");
@@ -2131,16 +2117,23 @@ pub fn resolve_saves_source(picked: &Path) -> Option<(PathBuf, Option<&'static s
     if !picked.is_dir() {
         return None;
     }
-    if let Some(cand) = resolve_auto_saves_source(picked) {
-        return Some((cand, None));
+    let nested = [
+        picked.join("data").join(TITLE_ID).join("saves"),
+        picked.join(TITLE_ID).join("saves"),
+        picked.join("saves"),
+    ];
+    for cand in nested {
+        if has_title_save_tree(&cand) {
+            return Some((cand, None));
+        }
     }
-    if has_title_save_tree(picked) {
+    if picked.join(SAVE_USER_DIR).is_dir() && count_files_and_newest(picked).0 > 0 {
         return Some((picked.to_path_buf(), None));
     }
-    let title_uuid = picked.join(SAVE_TITLE_UUID);
-    if title_uuid.is_dir() && count_files_and_newest(&title_uuid).0 > 0 {
+    if picked.join(SAVE_TITLE_UUID).is_dir() && count_files_and_newest(picked).0 > 0 {
         return Some((picked.to_path_buf(), Some(SAVE_USER_DIR)));
     }
+    // Check if the user selected the deepest UUID folder containing SARC*/Player~* files.
     if has_title_save_leaf_files(picked) {
         return Some((picked.to_path_buf(), Some("0009000000000001\\00000000-0000-0000-0000-00007952987a")));
     }
@@ -2874,7 +2867,8 @@ mod tests {
         assert!(!cfg.shader_suite, "fresh AMD install should default shader_suite off for RDNA4 specular stability");
         assert_eq!(cfg.save_file_count, 0);
 
-        // Saving on AMD with stale `frame_generator = mvfg` must upgrade it to `fsr` and preserve Ultra Quality.
+        // Saving on AMD with stale `frame_generator = mvfg` must upgrade it to `auto`
+        // while preserving explicit `xess`/`fsr`/`dittosr` and Ultra Quality.
         let data_dir = cfg.data_title_dir();
         fs::create_dir_all(&data_dir).unwrap();
         fs::write(
@@ -2886,9 +2880,14 @@ mod tests {
         cfg.frame_generation = "2x".to_owned();
         cfg.save_all().expect("save_all on AMD");
         let saved_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
-        assert!(saved_ini.contains("frame_generator = fsr"), "AMD must switch stale mvfg to fsr: {saved_ini}");
+        assert!(saved_ini.contains("frame_generator = auto"), "AMD must switch stale mvfg to auto: {saved_ini}");
         assert!(saved_ini.contains("upscaler_mode = ultra quality"), "Ultra Quality must persist: {saved_ini}");
         assert!(saved_ini.contains("reflex = on"), "AMD Anti-Lag 2 must persist: {saved_ini}");
+
+        fs::write(data_dir.join("settings.ini"), "[picture]\r\nframe_generator = xess\r\n").unwrap();
+        cfg.save_all().expect("save_all preserves xess on AMD");
+        let xess_ini = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(xess_ini.contains("frame_generator = xess"), "AMD must preserve explicit xess: {xess_ini}");
 
         let msg = cfg.snatch_saves_auto().expect("auto snatch should find sibling build");
         assert!(msg.contains("2 save file(s)"), "unexpected message: {msg}");
@@ -3207,6 +3206,14 @@ mod tests {
             let reloaded = LauncherConfig::load(base.clone(), &hw);
             assert_eq!(reloaded.frame_rate, cap, "roundtrip failed for {cap}");
         }
+        // F10 `frame_rate = uncapped` maps cleanly to Launcher `"default"` (Unlimited).
+        fs::write(
+            base.join("data").join("7952987A").join("settings.ini"),
+            "[picture]\r\nframe_rate = uncapped\r\n",
+        )
+        .unwrap();
+        let from_uncapped = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(from_uncapped.frame_rate, "default", "uncapped must load as Unlimited (default)");
         let _ = fs::remove_dir_all(&base);
     }
 
