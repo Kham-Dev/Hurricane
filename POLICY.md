@@ -21,7 +21,7 @@ Building a game at this scale represents years of work by thousands of engineers
 - **[Official Publisher Website](https://www.rockstargames.com/)**
 
 ## 4. Automatic End-of-Life (Sunset Switch)
-> The moment an **official PC version** is announced or released, development of the Hurricane compatibility-layer builds will stop immediately and permanently, and those engine releases will be retired.
+> The moment an **official PC release date is publicly announced on Rockstar Games' official channels/socials**, development of the Hurricane compatibility-layer builds will stop immediately and permanently, and those engine releases will be retired.
 
 After sunset, only the original, general-purpose Rust launcher/mod-manager codebase (if kept) will remain — containing zero compatibility-layer or title-specific patches.
 
