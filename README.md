@@ -13,14 +13,14 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0f172a?style=flat-square)](#quick-start)
 
-[Preview](#ui-preview) · [What's New](#whats-new-in-hurricane-v94) · [At a Glance](#at-a-glance) · [Quick Start](#quick-start) · [Hotkeys](#in-game-hotkeys) · [Support](https://fluxer.gg/q9FQZZRX) · [History](#full-release-history) · [Build](#building-from-source) · [Docs](#documentation--troubleshooting) · [Credits](#credits--license)
+[Preview](#ui-preview) · [What's New](#whats-new-in-hurricane-v94) · [Policy](POLICY.md) · [Buy Official](#support-the-official-release) · [At a Glance](#at-a-glance) · [Quick Start](#quick-start) · [Hotkeys](#in-game-hotkeys) · [Support](https://fluxer.gg/q9FQZZRX) · [History](#full-release-history) · [Build](#building-from-source) · [Docs](#documentation--troubleshooting) · [Credits](#credits--license)
 
 </div>
 
 ---
 
 > [!IMPORTANT]
-> **Legal, Asset & Zero-Donation Notice:** **This repository contains zero game files, zero keys, and zero copyrighted artwork.** You must supply your own legally obtained files. Hurricane is an independent community fork built on open-source GPL-3.0 work and is not affiliated with, endorsed by, or connected to any game developer or publisher. **Hurricane does not accept donations, subscriptions, or payments of any kind** — both for legal safety and out of principle: community modding and open-source preservation should stay free.
+> **Project Scope & Sunset Commitment:** **This repository contains zero game files, keys, decryptors, or copyrighted publisher artwork**, and we strictly prohibit sharing or requesting them here or in our community. Hurricane is an independent, **100% non-commercial** GPL-3.0 project (no donations, tips, or paywalls) unaffiliated with any game developer or publisher. It will be **permanently discontinued** the moment an official PC version is announced or released — or immediately upon a rightsholder request (`khamcity@proton.me` or GitHub DMCA). See **[POLICY.md](POLICY.md)** for our full charter, and please **buy and support the official release**.
 
 ---
 
@@ -99,6 +99,31 @@
 - **Safe Cross-Version Upgrading & Fresh `0`-Mismatch PGO:**
   - Upgrading directly over older Hurricane releases pulls in every `v94` launcher, runtime, shader, TrueKeys, and locale update while strictly preserving `saves\`, `data\`, `mods\`, `cache\`, `backups\`, `hurricane.ini`, `controls.ini`, and `truekeys.ini`.
   - Built with fresh `Hurricane-v94` Profile-Guided Optimization (**0 hash mismatches**).
+
+---
+
+## Support the Official Release
+
+Hurricane is a non-commercial, open-source engineering project — never a substitute for buying the real game. If you enjoy it, please support the developers who built it by purchasing the official release when available on PlayStation 5 or Xbox Series X|S, and on PC when it launches:
+
+[![PlayStation Store](https://img.shields.io/badge/PlayStation_Store-Official_Release-0070D1?style=for-the-badge&logo=playstation&logoColor=white)](https://store.playstation.com/)
+[![Xbox Store](https://img.shields.io/badge/Xbox_Store-Official_Release-107C10?style=for-the-badge&logo=xbox&logoColor=white)](https://www.xbox.com/)
+[![Official Publisher Site](https://img.shields.io/badge/Rockstar_Games-Official_Site-170F23?style=for-the-badge)](https://www.rockstargames.com/)
+
+### Project Standards & Good-Faith Principles
+
+*Hurricane is maintained by an independent developer. These rules reflect our personal ethical standards — not a claim of legal exemption or immunity.*
+
+| Principle | Commitment |
+| --- | --- |
+| **No Piracy & Zero Assets** | No game binaries, assets, audio, scripts, encryption keys, or download links are ever hosted or shared. Asking for or posting links in issues, PRs, discussions, or Fluxer results in immediate removal. |
+| **Zero Monetization** | No donations, Patreon, Ko-fi, PayPal, crypto, ads, sponsorships, or paywalled builds — ever. |
+| **Automatic Sunset** | Development and distribution of the compatibility-layer builds stop permanently once an official PC version is announced or released. |
+| **Voluntary Takedown** | If an authorized rightsholder requests removal directly (`khamcity@proton.me`) or submits a DMCA notice via GitHub, we will comply promptly and permanently with zero re-uploads or alternate accounts. |
+| **Full License Integrity** | 100% open-source (`GPL-3.0-or-later`). Matching source code, upstream attribution, and third-party notices are always preserved. No official publisher logos or artwork are used. |
+| **Verifiable & Private** | Zero telemetry or analytics. Every release includes `SHA256SUMS.txt` so users can verify file integrity. |
+
+Full charter: **[POLICY.md](POLICY.md)** · Direct rightsholder contact: `khamcity@proton.me` (or GitHub's official DMCA process).
 
 ---
 

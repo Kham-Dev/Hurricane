@@ -30,3 +30,11 @@ body:
         - Linux / Proton / SteamOS
     validations:
       required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checklist
+      options:
+        - label: This request does NOT ask for or share game files, keys, decryptors, or piracy/repack links (see POLICY.md).
+          required: true
