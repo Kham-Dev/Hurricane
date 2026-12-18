@@ -112,8 +112,8 @@ impl Opt {
                 if self.def.target == Target::Upscaler && raw == "off" {
                     return "Game Default (TAAU)".to_owned();
                 }
-                if self.def.key == "frame_rate" && raw == "uncapped" {
-                    return "Uncapped".to_owned();
+                if self.def.key == "frame_rate" {
+                    return frame_rate_display(raw, larp_gpu::dlssfg::generated_each());
                 }
                 let key = format!("menu.choice.{raw}");
                 larp_core::i18n::lookup(&key).unwrap_or(raw).to_owned()
@@ -468,6 +468,24 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 /// every frame's `dt` up to `16.67 ms` (speeding up animations/world indoors). Writing
 /// `1000` for Unlimited (`<= 0`) and `v.clamp(20.0, 1000.0)` for explicit caps keeps
 /// simulation speed 1.0x up to 1000 native FPS.
+/// Formats an F10 `frame_rate` choice, annotating the effective base FPS when
+/// frame generation is actively dividing the gameplay cap (`frame.rs`).
+fn frame_rate_display(raw: &str, fg_gen: u32) -> String {
+    if raw == "uncapped" {
+        return "Uncapped".to_owned();
+    }
+    if fg_gen > 0
+        && let Ok(cap) = raw.parse::<u32>()
+        && cap > 0
+    {
+        let mult = fg_gen.saturating_add(1);
+        let base = cap.saturating_add(mult / 2) / mult;
+        return format!("{raw} ({base} base)");
+    }
+    let key = format!("menu.choice.{raw}");
+    larp_core::i18n::lookup(&key).unwrap_or(raw).to_owned()
+}
+
 fn title_frame_rate_value(v: f64) -> f64 {
     if v <= 0.0 { 1000.0 } else { v.clamp(20.0, 1000.0) }
 }
@@ -2010,6 +2028,13 @@ mod tests {
         assert_eq!(title_frame_rate_value(120.0), 120.0);
         assert_eq!(title_frame_rate_value(240.0), 240.0);
         assert_eq!(title_frame_rate_value(1500.0), 1000.0);
+        assert_eq!(frame_rate_display("uncapped", 1), "Uncapped");
+        assert_eq!(frame_rate_display("60", 0), "60");
+        assert_eq!(frame_rate_display("60", 1), "60 (30 base)");
+        assert_eq!(frame_rate_display("120", 1), "120 (60 base)");
+        assert_eq!(frame_rate_display("120", 2), "120 (40 base)");
+        assert_eq!(frame_rate_display("120", 3), "120 (30 base)");
+        assert_eq!(frame_rate_display("165", 1), "165 (83 base)");
     }
 
     #[test]

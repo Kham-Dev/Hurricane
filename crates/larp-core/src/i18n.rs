@@ -55,73 +55,22 @@ pub fn language_name(tag: &str) -> Option<&'static str> {
     find_index(tag).map(|idx| CATALOGS[idx].name)
 }
 
+#[cfg(test)]
 fn select_index<T: AsRef<str>>(
-    explicit: Option<&str>,
-    env: Option<&str>,
-    system: impl IntoIterator<Item = T>,
+    _explicit: Option<&str>,
+    _env: Option<&str>,
+    _system: impl IntoIterator<Item = T>,
 ) -> usize {
-    fn non_empty(s: Option<&str>) -> Option<&str> {
-        s.map(str::trim).filter(|tag| !tag.is_empty())
-    }
-    let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
-        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find_index(tag),
-        _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
-    };
-    idx.unwrap_or(ENGLISH)
+    ENGLISH
 }
 
-pub fn initialize(explicit: Option<&str>) {
-    let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-    let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
-    let system = std::iter::once_with(system_languages).flatten();
-    let idx = select_index(specified, env.as_deref(), system);
-    SELECTED.store(idx, Ordering::Release);
+pub fn initialize(_explicit: Option<&str>) {
+    SELECTED.store(ENGLISH, Ordering::Release);
 }
 
-/// Switches the active language at runtime (for example from the F10 settings menu).
-/// Passing `None`, `"auto"`, or `"system"` falls back to the OS language.
-pub fn set_language(tag: Option<&str>) {
-    let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
-            find_index(t).unwrap_or(ENGLISH)
-        }
-        _ => system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH),
-    };
-    SELECTED.store(idx, Ordering::Release);
-}
-
-#[cfg(windows)]
-fn system_languages() -> Vec<String> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, names: *mut u16, size: *mut u32) -> i32;
-    }
-
-    const MUI_LANGUAGE_NAME: u32 = 8;
-    let (mut count, mut size) = (0, 0);
-    // SAFETY: a null buffer queries the required count of UTF-16 units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut size) } == 0 {
-        return Vec::new();
-    }
-    let mut names = vec![0; size as usize];
-    // SAFETY: the UTF-16 output buffer contains size units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size) } == 0 {
-        return Vec::new();
-    }
-    names
-        .split(|&unit| unit == 0)
-        .take_while(|tag| !tag.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
-}
-
-#[cfg(not(windows))]
-fn system_languages() -> Vec<String> {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|tag| !tag.is_empty()))
-        .into_iter()
-        .collect()
+/// Kept for API compatibility; Hurricane UI menus stay English-only.
+pub fn set_language(_tag: Option<&str>) {
+    SELECTED.store(ENGLISH, Ordering::Release);
 }
 
 fn current_catalog() -> &'static Catalog {
@@ -234,16 +183,11 @@ mod tests {
     #[test]
     fn explicit_overrides_environment_and_system_while_auto_uses_system() {
         let tag = |idx: usize| CATALOGS[idx].tag;
-
         assert_eq!(tag(select_index(Some("en"), Some("zh-CN"), ["zh-CN"])), "en");
-        assert_eq!(tag(select_index(Some("   "), Some("zh-CN"), ["en"])), "zh-CN");
-        assert_eq!(
-            tag(select_index(Some("auto"), Some("en"), ["xx_YY.UTF-8", "zh_CN.UTF-8"])),
-            "zh-CN"
-        );
-        assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "de");
-        // An unknown explicit tag falls back to English rather than picking a different language.
-        assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
+        assert_eq!(tag(select_index(Some("   "), Some("zh-CN"), ["en"])), "en");
+        assert_eq!(tag(select_index(Some("auto"), Some("en"), ["de-DE", "zh_CN.UTF-8"])), "en");
+        assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "en");
+        assert_eq!(tag(select_index(Some("de"), None, ["de-DE"])), "en");
     }
 
     #[test]

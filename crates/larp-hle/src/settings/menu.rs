@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, Target, When};
+use larp_game::settings::{Page, ScreenEffect, Setting, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 
 use crate::modules::gameinput::{mnk, mouse};
@@ -132,21 +132,8 @@ static PAUSE_EXIT: std::sync::Mutex<PauseExitState> = std::sync::Mutex::new(Paus
     wrap_release_dir: 0,
 });
 
-fn current_game_locale() -> String {
-    if let Some(loc) = crate::modules::kernel::game_language_override() {
-        return loc.to_owned();
-    }
-    let mut buf = [0u16; 85];
-    let len = crate::modules::kernel::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
-    if len > 1 {
-        let slice = &buf[..(len as usize - 1).min(buf.len())];
-        if let Ok(s) = String::from_utf16(slice)
-            && !s.is_empty()
-        {
-            return s;
-        }
-    }
-    "en-US".to_owned()
+fn current_game_locale() -> &'static str {
+    "en-US"
 }
 
 /// Returns the most recently synced prompt style for the `EXIT GAME?` confirmation banner.
@@ -500,7 +487,7 @@ pub fn poll_pause_exit(
     };
 
     if sync_locale {
-        overlay::set_pause_exit_locale(&current_game_locale());
+        overlay::set_pause_exit_locale(current_game_locale());
     }
     if note_missing {
         crate::pausemenu::note_missing_list();
@@ -881,6 +868,8 @@ pub(super) struct Menu {
     swallow: Option<CloseHold>,
     /// A line for the next panel (status / feedback note).
     pub(super) note: Option<String>,
+    /// Key armed for two-step confirmation before saving a shader-rebuilding change.
+    pub(super) shader_confirm: Option<String>,
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
@@ -1432,6 +1421,7 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.rebind_got.clear();
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.shader_confirm = None;
     s.menu.swallow = Some(CloseHold {
         sources: s.menu.held & sources,
         deadline: Instant::now() + SWALLOW_MAX,
@@ -1596,7 +1586,40 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
     });
 }
 
-fn edit_setting(s: &mut State, o: usize, e: usize, act: u32) {
+pub(super) const SHADER_CONFIRM_NOTE: &str =
+    "Changing this rebuilds shaders on next launch. Press again to apply.";
+
+/// Settings whose change alters the compiled shader cache key or console preset on next launch.
+pub(super) fn needs_shader_confirm(def: &Setting) -> bool {
+    matches!(
+        def.target,
+        Target::ScreenEffect(
+            ScreenEffect::DepthOfField
+                | ScreenEffect::Vignette
+                | ScreenEffect::DarkEdges
+                | ScreenEffect::HeatHaze
+        )
+    ) || def.key == "graphics_quality_preset"
+}
+
+/// Two-step gate before saving a shader-rebuilding setting. Returns `true` on the
+/// second consecutive attempt for `key`; otherwise arms `key`, shows a warning note,
+/// and returns `false`.
+pub(super) fn confirm_shader_change(s: &mut State, armed_key: Option<&str>, key: &str) -> bool {
+    if armed_key == Some(key) {
+        s.menu.shader_confirm = None;
+        if s.menu.note.as_deref() == Some(SHADER_CONFIRM_NOTE) {
+            s.menu.note = None;
+        }
+        true
+    } else {
+        s.menu.shader_confirm = Some(key.to_owned());
+        s.menu.note = Some(SHADER_CONFIRM_NOTE.to_owned());
+        false
+    }
+}
+
+fn edit_setting(s: &mut State, o: usize, e: usize, act: u32, shader_armed: Option<&str>) {
     let def = s.opts[o].def;
     if def.target == Target::FirstPersonFov {
         fov::adjust(s, o, e, act);
@@ -1608,9 +1631,18 @@ fn edit_setting(s: &mut State, o: usize, e: usize, act: u32) {
     } else if act & (DOWN | RIGHT) != 0 {
         s.menu.edit = Some(step_choice(def, e, 1, n));
     } else if act & CONFIRM != 0 {
+        let chosen = pick(e);
+        if !hidden(def, e)
+            && s.opts[o].wanted != chosen
+            && needs_shader_confirm(def)
+            && !confirm_shader_change(s, shader_armed, def.key)
+        {
+            s.menu.edit = Some(e);
+            return;
+        }
         s.menu.edit = None;
         if !hidden(def, e) {
-            change(s, o, pick(e));
+            change(s, o, chosen);
         }
     } else if act & BACK != 0 {
         s.menu.edit = None;
@@ -1622,10 +1654,11 @@ fn act_on_controls(s: &mut State, act: u32) {
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let Some(&row) = list.get(at) else { return };
     s.menu.note = None;
+    s.menu.shader_confirm = None;
 
     if let Some(e) = s.menu.edit {
         if let ControlRow::PadSetting(o) = row {
-            edit_setting(s, o, e, act);
+            edit_setting(s, o, e, act, None);
             return;
         }
         let n = control_choice_count(row).max(1);
@@ -1711,9 +1744,10 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    let shader_armed = s.menu.shader_confirm.take();
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
-        edit_setting(s, o, e, act);
+        edit_setting(s, o, e, act, shader_armed.as_deref());
         return;
     }
     if act & UP != 0 {
@@ -2997,5 +3031,37 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn shader_rebuilding_settings_require_two_step_confirm() {
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-shader-confirm-v97-{}.ini", std::process::id()));
+        let _ = std::fs::write(&s.path, "[picture]\n");
+        s.file = file::File::parse("[picture]\n");
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let dark = s.opts.iter().position(|o| o.def.key == "dark_edges").unwrap();
+        let dof = s.opts.iter().position(|o| o.def.key == "depth_of_field").unwrap();
+        let aim = s.opts.iter().position(|o| o.def.key == "aim_vignette").unwrap();
+        assert!(needs_shader_confirm(s.opts[dark].def));
+        assert!(needs_shader_confirm(s.opts[dof].def));
+        assert!(!needs_shader_confirm(s.opts[aim].def));
+
+        let armed = s.menu.shader_confirm.take();
+        assert!(!confirm_shader_change(&mut s, armed.as_deref(), "dark_edges"));
+        assert_eq!(s.menu.shader_confirm.as_deref(), Some("dark_edges"));
+        assert_eq!(s.menu.note.as_deref(), Some(SHADER_CONFIRM_NOTE));
+
+        // Different key re-arms instead of confirming.
+        let armed = s.menu.shader_confirm.take();
+        assert!(!confirm_shader_change(&mut s, armed.as_deref(), "depth_of_field"));
+        assert_eq!(s.menu.shader_confirm.as_deref(), Some("depth_of_field"));
+
+        // Second consecutive attempt on the same key confirms and clears state.
+        let armed = s.menu.shader_confirm.take();
+        assert!(confirm_shader_change(&mut s, armed.as_deref(), "depth_of_field"));
+        assert_eq!(s.menu.shader_confirm, None);
+
+        let _ = std::fs::remove_file(s.path);
     }
 }

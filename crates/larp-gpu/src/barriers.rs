@@ -1328,6 +1328,9 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// After a dispatch of `CS_DistanceWindowEmissivesCulling`
+    /// ([`WINDOW_CULL_HASH`]), before later draws/indirect args read its output.
+    WindowVisibility,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1356,6 +1359,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1367,6 +1374,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowVisibility => "after the distant windows' culling",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1377,6 +1385,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1586,6 +1595,36 @@ pub(crate) fn wait_for_copy(list: &HostList, phase: Wait, src: &ID3D12Resource, 
     } else {
         wait(list, phase);
     }
+}
+
+/// `CS_DistanceWindowEmissivesCulling`: culls distant emissive window cards on
+/// the GPU and writes visibility + indirect draw arguments (clancy-larp af36e19).
+pub(crate) const WINDOW_CULL_HASH: &str = "a1f6cdf8874960a9";
+
+fn window_cull_barrier_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_WINDOW_CULL_BARRIER",
+        "global barrier after distant windows' culling",
+    )
+}
+
+pub(crate) fn after_compute(hash: &str) -> Option<Wait> {
+    after_compute_for(hash, window_cull_barrier_on)
+}
+
+fn after_compute_for(hash: &str, on: impl FnOnce() -> bool) -> Option<Wait> {
+    (hash == WINDOW_CULL_HASH && on()).then_some(Wait::WindowVisibility)
+}
+
+/// Records a global barrier of everything before and everything after ([`FULL`])
+/// around the layer's UAV clears of a dropped RT dispatch (`LARP_RT_DROP_CLEAR`).
+pub(crate) fn full(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    let global = if list.compute { sanitize_compute_global(&FULL) } else { FULL };
+    record(&list.list7, &[global], &[]);
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -2438,7 +2477,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -2617,7 +2657,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after the distant windows' culling; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2627,6 +2667,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -3644,5 +3685,16 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
+    }
+
+    #[test]
+    fn window_culling_emits_wait_unless_switched_off() {
+        assert!(after_compute_for(WINDOW_CULL_HASH, || true) == Some(Wait::WindowVisibility));
+        let b = Wait::WindowVisibility.global();
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(b.orders_indirect());
+        assert!(after_compute_for(WINDOW_CULL_HASH, || false).is_none());
+        assert!(after_compute_for("577248728544d74b", || panic!("read")).is_none());
     }
 }

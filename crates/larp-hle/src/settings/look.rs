@@ -485,12 +485,15 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
-fn set_to(s: &mut State, item: Item, to: usize) {
+fn set_to(s: &mut State, item: Item, to: usize, shader_armed: Option<&str>) {
     match item {
         Item::Opt(o) => {
             let picks = menu::visible_picks_for_vendor(menu::current_vendor(), s.opts[o].def);
             let chosen = picks.get(to).copied().flatten();
-            if s.opts[o].wanted != chosen {
+            if s.opts[o].wanted != chosen
+                && (!menu::needs_shader_confirm(s.opts[o].def)
+                    || menu::confirm_shader_change(s, shader_armed, s.opts[o].def.key))
+            {
                 menu::change(s, o, chosen);
             }
         }
@@ -514,7 +517,9 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
         Item::Console => {
-            if (to == 1) != menu::series_s(s) {
+            if (to == 1) != menu::series_s(s)
+                && menu::confirm_shader_change(s, shader_armed, "*console")
+            {
                 menu::switch_console(s);
             }
         }
@@ -799,7 +804,8 @@ fn apply_row_slider(s: &mut State, row_i: usize, rx: f32, x0: f32, x1: f32) -> b
     s.menu.look.row[tab] = row_i;
     s.menu.look.choosing = None;
     if let Some(to) = target && prev != Some(to) {
-        set_to(s, item, to);
+        let shader_armed = s.menu.shader_confirm.take();
+        set_to(s, item, to, shader_armed.as_deref());
         changed = true;
     }
     changed
@@ -908,6 +914,7 @@ pub(super) fn handle_pointer_button(
             s.menu.look.kb.focused_row = None;
             s.menu.look.kb.scroll = 0;
             s.menu.look.dragging_slider = None;
+            s.menu.shader_confirm = None;
         }
         HitTarget::PrevTab => {
             s.menu.look.dragging_slider = None;
@@ -950,6 +957,8 @@ pub(super) fn handle_pointer_button(
                             && s.opts[o].def.choices.iter().all(|c| matches!(c.text, "off" | "on"));
                         if is_switch || was_selected {
                             act_on(s, if right { LEFT } else { RIGHT });
+                        } else {
+                            s.menu.shader_confirm = None;
                         }
                     }
                     Item::Export | Item::Import | Item::Restart => {
@@ -961,8 +970,9 @@ pub(super) fn handle_pointer_button(
         HitTarget::OptionPick(opt_i) => {
             let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
             if let Some(item) = list.get(at).copied() {
+                let shader_armed = s.menu.shader_confirm.take();
                 s.menu.look.choosing = None;
-                set_to(s, item, opt_i);
+                set_to(s, item, opt_i, shader_armed.as_deref());
             }
         }
         HitTarget::Mode(m) => {
@@ -1192,6 +1202,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let shader_armed = s.menu.shader_confirm.take();
     s.menu.note = None;
     // Conflict resolution modal takes priority when open.
     if s.menu.look.kb.conflict.is_some() {
@@ -1243,8 +1254,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         } else if act & DOWN != 0 {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
-            s.menu.look.choosing = None;
-            set_to(s, list[at], k);
+            set_to(s, list[at], k, shader_armed.as_deref());
+            if s.menu.shader_confirm.is_none() {
+                s.menu.look.choosing = None;
+            }
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
@@ -1465,7 +1478,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
             Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
+                if (act & RESET == 0 || menu::series_s(s))
+                    && menu::confirm_shader_change(s, shader_armed.as_deref(), "*console")
+                {
                     menu::switch_console(s);
                 }
             }
@@ -1492,13 +1507,22 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let picks = menu::visible_picks_for_vendor(menu::current_vendor(), s.opts[o].def);
-                    let count = picks.len().max(1);
-                    let now = picks.iter().position(|&p| p == s.opts[o].wanted).unwrap_or(0);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, picks[next]);
+                    let chosen = if act & RESET != 0 {
+                        None
+                    } else {
+                        let picks = menu::visible_picks_for_vendor(menu::current_vendor(), s.opts[o].def);
+                        let count = picks.len().max(1);
+                        let now = picks.iter().position(|&p| p == s.opts[o].wanted).unwrap_or(0);
+                        let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                        picks[next]
+                    };
+                    if s.opts[o].wanted != chosen
+                        && (!menu::needs_shader_confirm(s.opts[o].def)
+                            || menu::confirm_shader_change(s, shader_armed.as_deref(), s.opts[o].def.key))
+                    {
+                        menu::change(s, o, chosen);
+                    }
                 }
             },
             None => {}

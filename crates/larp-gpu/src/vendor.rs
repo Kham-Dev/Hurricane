@@ -442,6 +442,12 @@ pub(crate) fn host_radeon() -> bool {
     policy().vendor == Vendor::Amd
 }
 
+/// Default FSR upscaler major version for the selected host adapter (`4` on
+/// RX 9000 / RDNA 4, `3` on older Radeon GPUs, `None` elsewhere).
+pub(crate) fn default_fsr_major() -> Option<u32> {
+    crate::fsr::default_major(host_radeon(), emit::host_rx_9000())
+}
+
 /// Whether the selected host adapter runs natively (not under Wine / Proton).
 pub(crate) fn host_native() -> bool {
     !policy().translator.wine

@@ -233,6 +233,76 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// `ffxOverrideVersion`.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+/// Default FSR upscaler major version by GPU: FSR 4 on RX 9000 (RDNA 4),
+/// FSR 3.1 on older AMD cards (RDNA 2/3, where FidelityFX's 4.1.2 provider
+/// causes grainy shadows and dark patches), and the newest
+/// offered elsewhere.
+pub(crate) fn default_major(is_amd: bool, is_rdna4: bool) -> Option<u32> {
+    if is_rdna4 {
+        Some(4)
+    } else if is_amd {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn parse_asked_major(raw: Option<&str>) -> Option<u32> {
+    let t = raw?.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "default" || t == "auto" {
+        return None;
+    }
+    let t = t.strip_prefix("fsr").unwrap_or(&t).trim();
+    if t == "4" || t.starts_with("4.") {
+        Some(4)
+    } else if t == "3" || t.starts_with("3.") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn version_key(name: &str) -> Vec<u32> {
+    name.trim().split('.').map(|p| p.trim().parse().unwrap_or(0)).collect()
+}
+
+fn pick_version(offered: &[(u64, String)], major: u32) -> Option<(u64, String)> {
+    let prefix = if major >= 4 { "4." } else { "3.1" };
+    offered
+        .iter()
+        .filter(|(_, name)| name.trim().starts_with(prefix))
+        .max_by(|(_, a), (_, b)| version_key(a).cmp(&version_key(b)))
+        .cloned()
+}
+
+fn pinned_version() -> Option<(u64, String)> {
+    let env_val = std::env::var("LARP_FSR_VERSION").ok();
+    let asked = parse_asked_major(env_val.as_deref());
+    let major = asked.or_else(crate::vendor::default_fsr_major)?;
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let found = pick_version(&offered, major);
+    match &found {
+        Some((_, name)) => tracing::info!(
+            version = %name,
+            by = if asked.is_some() { "LARP_FSR_VERSION" } else { "the card's default" },
+            "FSR: upscaler version picked"
+        ),
+        None => tracing::warn!(
+            major,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR: runtime offers no matching upscaler version; taking newest"
+        ),
+    }
+    found
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -258,8 +328,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), id: 0 };
+    let pinned = pinned_version();
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
+        if let Some((id, _)) = &pinned {
+            override_desc.id = *id;
+            version_desc.header.next = &mut override_desc.header;
+        }
+    } else if let Some((id, _)) = &pinned {
+        override_desc.id = *id;
+        backend.header.next = &mut override_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -481,3 +560,29 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn picks_newest_matching_major_and_defaults_by_gpu() {
+        let offered = vec![
+            (1, "4.1.2".to_owned()),
+            (2, "3.1.6".to_owned()),
+            (3, "2.3.4".to_owned()),
+            (4, "3.1.10".to_owned()),
+        ];
+        assert_eq!(pick_version(&offered, 4).map(|v| v.1).as_deref(), Some("4.1.2"));
+        assert_eq!(pick_version(&offered, 3).map(|v| v.1).as_deref(), Some("3.1.10"));
+        assert_eq!(pick_version(&offered[1..3], 4), None);
+        assert_eq!(pick_version(&[(3, "2.3.4".to_owned())], 3), None);
+        assert_eq!(default_major(true, true), Some(4));
+        assert_eq!(default_major(true, false), Some(3));
+        assert_eq!(default_major(false, false), None);
+        assert_eq!(parse_asked_major(Some("3.1")), Some(3));
+        assert_eq!(parse_asked_major(Some("fsr4")), Some(4));
+        assert_eq!(parse_asked_major(Some("auto")), None);
+        assert_eq!(parse_asked_major(None), None);
+    }
+}

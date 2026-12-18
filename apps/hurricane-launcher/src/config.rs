@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v96",
+    _ => "Hurricane-v97",
 };
 
 /// Top-level graphics mode selector shown in the launcher (`Series S` / `Series X` / `Custom`).
@@ -397,6 +397,9 @@ pub struct LauncherConfig {
     /// One-time v94 migration flag so any saved `perf_overlay` auto-show resets once to `"0"`
     /// (hidden unless the user presses F9 or explicitly re-enables it in Settings).
     pub perf_overlay_migrated_v94: bool,
+    /// One-time v97 migration flag resetting graphics/F10 settings to standard console defaults
+    /// while preserving autodetected resolution/ultrawide, console profile, controls, mods & saves.
+    pub graphics_reset_migrated_v97: bool,
     // Mods, Saves, Builds & Cache
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
@@ -430,6 +433,13 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_MIP_BIAS_FILTER",
     "LARP_FG_PAUSE_SPEED",
     "LARP_DSTORAGE_WORKERS",
+    "LARP_FSR_VERSION",
+    "LARP_SECONDARY_MIP_BIAS",
+    "LARP_RT_DROP_CLEAR",
+    "LARP_WINDOW_CULL_BARRIER",
+    "LARP_FMA_SPLIT",
+    "LARP_AMD_FAST_FP",
+    "LARP_HEAP_NONUNIFORM",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {
@@ -585,6 +595,12 @@ impl LauncherConfig {
             perf_overlay = "0".to_owned();
         }
         perf_overlay_migrated_v94 = true;
+        let has_existing_config = root_dir.join("hurricane.ini").is_file()
+            || root_dir.join("khamcity.ini").is_file()
+            || root_dir.join("options.ini").is_file()
+            || root_dir.join("data").join(TITLE_ID).join("settings.ini").is_file();
+        let graphics_reset_migrated_v97_was = ini_bool(&kham_text, "graphics_reset_migrated_v97", false);
+        let run_graphics_reset_v97 = has_existing_config && !graphics_reset_migrated_v97_was;
 
         // On fresh installs on any sub-4K monitor (1080p, 1440p, 21:9) OR any ultrawide
         // monitor (including 3840x1600, 5120x1440, 5120x2160), default to the user's native
@@ -602,10 +618,10 @@ impl LauncherConfig {
                 if let Some((w, h)) = parse_res_pair(s) {
                     format!("{w}x{h}")
                 } else {
-                    default_resolution
+                    default_resolution.clone()
                 }
             }
-            None => default_resolution,
+            None => default_resolution.clone(),
         };
 
         let default_upscaler = if vendor == GpuVendor::Nvidia { "dlss" } else { "fsr" };
@@ -723,6 +739,7 @@ impl LauncherConfig {
             fps_cap_migrated_v88,
             fps_cap_migrated_v89,
             perf_overlay_migrated_v94,
+            graphics_reset_migrated_v97: true,
             mods: Vec::new(),
             has_vice_hook: false,
             has_script_hook_vi: false,
@@ -742,7 +759,9 @@ impl LauncherConfig {
         cfg.scan_builds();
         cfg.scan_cache();
         cfg.scan_console_overrides();
-        if migrated_legacy_60 || migrated_v89 || migrated_perf_v94 {
+        if run_graphics_reset_v97 {
+            cfg.apply_v97_standard_graphics_reset(vendor, &default_resolution);
+        } else if migrated_legacy_60 || migrated_v89 || migrated_perf_v94 {
             // Persist migrated `frame_rate = default` (Unlimited), hidden-by-default F9 overlay,
             // and migration flags immediately so clicking PLAY right after upgrading applies them.
             let _ = cfg.save_all();
@@ -1022,6 +1041,40 @@ impl LauncherConfig {
                 "Restored {reset_count} override(s) to authentic Xbox Series X / Series S defaults (saves & upscaler kept)"
             ))
         }
+    }
+
+    /// One-time `Hurricane-v97` upgrade reset: puts every graphics/F10 setting
+    /// back on the clean console baseline (and clears saved `frame_generator = fsr`
+    /// so AMD installs auto-select XeSS FG), while preserving autodetected
+    /// resolution/ultrawide, display mode, console profile, controls, mods & saves.
+    fn apply_v97_standard_graphics_reset(&mut self, vendor: GpuVendor, default_resolution: &str) {
+        let is_series_s = self.console == "series-s";
+        self.graphics_mode = if is_series_s { GraphicsMode::SeriesS } else { GraphicsMode::SeriesX };
+        self.graphics_preset = if is_series_s { GraphicsPreset::Low } else { GraphicsPreset::Medium };
+        self.frame_rate = "default".to_owned();
+        self.upscaler = if vendor == GpuVendor::Nvidia { "dlss" } else { "fsr" }.to_owned();
+        self.upscaler_mode = "quality".to_owned();
+        self.frame_generation = "2x".to_owned();
+        self.fg_backend = if vendor == GpuVendor::Nvidia { "streamline" } else { "ngx" }.to_owned();
+        self.mfg_unlocker = false;
+        self.ray_reconstruction = false;
+        self.depth_of_field = true;
+        self.hdr = false;
+        self.amd_anti_lag2 = true;
+        self.ped_density = "100%".to_owned();
+        self.vehicle_density = "100%".to_owned();
+        if self.resolution == "default" && default_resolution != "default" {
+            self.resolution = default_resolution.to_owned();
+        }
+        let set_path = self.data_title_dir().join("settings.ini");
+        if set_path.is_file() {
+            let mut text = read_text_no_bom(&set_path);
+            text = ini_upsert(&text, Some("picture"), "frame_generator", "default");
+            text = ini_upsert(&text, Some("picture"), "language", "en");
+            let _ = fs::write(&set_path, text);
+        }
+        self.graphics_reset_migrated_v97 = true;
+        let _ = self.reset_graphics_to_console_standard();
     }
 
     pub fn scan_saves(&mut self) {
@@ -1737,7 +1790,8 @@ impl LauncherConfig {
              pgo_gen_mode = {}\r\n\
              fps_cap_migrated_v88 = {}\r\n\
              fps_cap_migrated_v89 = {}\r\n\
-             perf_overlay_migrated_v94 = {}\r\n",
+             perf_overlay_migrated_v94 = {}\r\n\
+             graphics_reset_migrated_v97 = {}\r\n",
             self.profile.as_ini(),
             self.graphics_mode.as_ini(),
             self.graphics_preset.as_ini(),
@@ -1759,6 +1813,7 @@ impl LauncherConfig {
             b01(self.fps_cap_migrated_v88),
             b01(self.fps_cap_migrated_v89),
             b01(self.perf_overlay_migrated_v94),
+            b01(self.graphics_reset_migrated_v97),
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
@@ -3606,6 +3661,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let data_dir = base.join("data").join("7952987A");
         fs::create_dir_all(&data_dir).unwrap();
+        fs::write(base.join("hurricane.ini"), "[hurricane]\r\ngraphics_reset_migrated_v97 = 1\r\n").unwrap();
         fs::write(
             data_dir.join("settings.ini"),
             "[picture]\r\nresolution = 2560x1440\r\nupscaler = dlss\r\nframe_generation = 2x\r\ntaa = 0\r\nped_density = 150%\r\n[untested]\r\ndesired_fps = 60\r\nobject_detail_distance = 1\r\n",
@@ -3726,6 +3782,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let data_dir = base.join("data").join("7952987A");
         fs::create_dir_all(&data_dir).unwrap();
+        fs::write(base.join("hurricane.ini"), "[hurricane]\r\ngraphics_reset_migrated_v97 = 1\r\n").unwrap();
         fs::write(
             data_dir.join("settings.ini"),
             "[picture]\r\nupscaler = fsr\r\ntaa = 0\r\ndirectional_screen_space_shadow_quality = 3\r\nrt_directional_shadows = ultra\r\nrt_local_shadows = ultra\r\n",
@@ -3967,6 +4024,69 @@ mod tests {
         cfg.capture_mode = true;
         assert_eq!(cfg.borderless_composed_env(), "1");
         assert_eq!(cfg.thin_priority_env(), Some("normal-unthrottled"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v97_migration_resets_graphics_once_while_preserving_resolution_ultrawide_and_console() {
+        let base = std::env::temp_dir().join("hurricane_test_v97_graphics_reset");
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data").join("7952987A");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            base.join("hurricane.ini"),
+            "[hurricane]\r\n\
+             graphics_mode = custom\r\n\
+             graphics_preset = ultra\r\n\
+             ultrawide_virtual_hud = 1\r\n\
+             fps_cap_migrated_v88 = 1\r\n\
+             fps_cap_migrated_v89 = 1\r\n\
+             perf_overlay_migrated_v94 = 1\r\n",
+        )
+        .unwrap();
+        fs::write(data_dir.join("menu_style.ini"), "console = series-s\r\ndisplay_mode = windowed\r\n").unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            "[picture]\r\n\
+             resolution = 3440x1440\r\n\
+             frame_rate = 60\r\n\
+             frame_generator = fsr\r\n\
+             depth_of_field = off\r\n\
+             hdr = on\r\n\
+             language = de\r\n\
+             [untested]\r\n\
+             global_illumination_quality = high\r\n",
+        )
+        .unwrap();
+
+        let hw = test_hw(GpuVendor::Amd, 24_000, 3440, 1440);
+        let cfg = LauncherConfig::load(base.clone(), &hw);
+        assert!(cfg.graphics_reset_migrated_v97);
+        assert_eq!(cfg.console, "series-s");
+        assert_eq!(cfg.graphics_mode, GraphicsMode::SeriesS);
+        assert_eq!(cfg.graphics_preset, GraphicsPreset::Low);
+        assert_eq!(cfg.resolution, "3440x1440");
+        assert!(cfg.ultrawide_virtual_hud);
+        assert_eq!(cfg.display_mode, "windowed");
+        assert_eq!(cfg.frame_rate, "default");
+        assert!(cfg.depth_of_field);
+        assert!(!cfg.hdr);
+
+        let saved_set = read_text_no_bom(&data_dir.join("settings.ini"));
+        assert_eq!(ini_get(&saved_set, "frame_generator").as_deref(), Some("default"));
+        assert_eq!(ini_get(&saved_set, "language").as_deref(), Some("en"));
+        assert_eq!(ini_get(&saved_set, "global_illumination_quality").as_deref(), Some("default"));
+        assert_eq!(ini_get(&saved_set, "resolution").as_deref(), Some("3440x1440"));
+
+        // Subsequent edits must survive reload once migrated.
+        let mut cfg2 = cfg;
+        cfg2.frame_rate = "120".to_owned();
+        cfg2.hdr = true;
+        cfg2.save_all().unwrap();
+        let reloaded = LauncherConfig::load(base.clone(), &hw);
+        assert_eq!(reloaded.frame_rate, "120");
+        assert!(reloaded.hdr);
 
         let _ = fs::remove_dir_all(&base);
     }

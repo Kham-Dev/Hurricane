@@ -1435,14 +1435,18 @@ struct FedTableSrvEntry {
     shadow: bool,
 }
 
+/// A list's fed-heap raw SRV slots by range: a 256-entry direct-mapped front
+/// with a per-list `FastMap` spill behind it so evicted ranges reuse their slot
+/// instead of leaking dynamic descriptor slots on busy lists.
 struct FedTableSrvCache {
     entries: [FedTableSrvEntry; 256],
     epoch: u16,
+    spill: crate::host::FastMap<(usize, u64, u32), (u32, u32, bool)>,
 }
 
 impl Default for FedTableSrvCache {
     fn default() -> Self {
-        Self { entries: [FedTableSrvEntry::default(); 256], epoch: 1 }
+        Self { entries: [FedTableSrvEntry::default(); 256], epoch: 1, spill: Default::default() }
     }
 }
 
@@ -1454,19 +1458,33 @@ impl FedTableSrvCache {
     }
 
     #[inline]
-    fn get(&self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
+    fn get(&mut self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
         let e = &self.entries[Self::index(key)];
-        (e.epoch == self.epoch && (e.heap, e.at, e.len) == key && (!in_bundle || e.shadow))
-            .then_some((e.slot, e.bias))
+        if e.epoch == self.epoch && (e.heap, e.at, e.len) == key && (!in_bundle || e.shadow) {
+            return Some((e.slot, e.bias));
+        }
+        let &(slot, bias, shadow) = self.spill.get(&key)?;
+        if in_bundle && !shadow {
+            return None;
+        }
+        self.front(key, slot, bias, shadow);
+        Some((slot, bias))
     }
 
     #[inline]
     fn insert(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
+        self.front(key, slot, bias, shadow);
+        self.spill.insert(key, (slot, bias, shadow));
+    }
+
+    #[inline]
+    fn front(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
         let (heap, at, len) = key;
         self.entries[Self::index(key)] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
     }
 
     fn clear(&mut self) {
+        self.spill.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.entries.fill(FedTableSrvEntry::default());
@@ -6626,14 +6644,21 @@ impl State {
                 crate::rt::walks_bound(&stage.shader.hash);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
-            // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            // dropped before the host side is ready (and in the hold).
+            if stage.heap_structures
+                && let Err(why) = crate::rt::heap_structures(list, &stage.shader.hash)
+            {
+                self.drop_clear(list, stage, compute, why);
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if plan.memory
+                && !plan.structures
+                && let Err(why) = crate::rt::walks_unbuilt(&stage.shader.hash)
+            {
+                self.drop_clear(list, stage, compute, why);
                 return false;
             }
             STORES.set(t.stores);
@@ -6970,8 +6995,12 @@ impl State {
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
                             .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
+                        let (gpu, array) = match crate::rt::structure(list, title, &stage.shader.hash, k) {
+                            Ok(found) => found,
+                            Err(why) => {
+                                self.drop_clear(list, stage, compute, why);
+                                return false;
+                            }
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
@@ -7149,7 +7178,113 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        if compute && crate::rt::drop_clear_on() {
+            for stage in &p.stages {
+                if stage.heap_structures || stage.plan.structures || stage.plan.memory {
+                    crate::rt::drop_clear_ran(&stage.shader.hash);
+                }
+            }
+        }
         true
+    }
+
+    /// `LARP_RT_DROP_CLEAR`: clear the unordered texture views of a dropped
+    /// ray-tracing dispatch to neutral values so temporal passes do not read
+    /// unwritten garbage (clancy-larp 4c187ff + afe5de6).
+    fn drop_clear(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        compute: bool,
+        why: crate::rt::Dropped,
+    ) {
+        use crate::descriptor::host::DropOutput;
+        if !compute || !why.clears() {
+            return;
+        }
+        let hash = stage.shader.hash.as_str();
+        if !crate::rt::drop_clear_due(hash) {
+            return;
+        }
+        let t = stage.translated();
+        if !t.stores_images {
+            return;
+        }
+        let mut outputs: Vec<(u64, u32)> = Vec::new();
+        for table_plan in &stage.plan.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            for u in table_plan.used.iter().filter(|u| u.kind == ResourceType::Uav) {
+                let k = u.table_offset_dwords / 8;
+                if !outputs.contains(&(table, k)) {
+                    outputs.push((table, k));
+                }
+            }
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|heap| Some((heap, heap.host()?))) else {
+            crate::rt::drop_cleared(hash, 0, 0, outputs.len() as u32);
+            return;
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, 0u32);
+        let mut fenced = false;
+        for (table, k) in outputs {
+            let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                continue;
+            };
+            let (texture, desc, format) = match crate::descriptor::host::drop_output(&view) {
+                DropOutput::Texture(texture, desc, format) => (texture, desc, format),
+                DropOutput::Buffer => {
+                    buffers += 1;
+                    continue;
+                }
+                DropOutput::Unmade => {
+                    unmade += 1;
+                    continue;
+                }
+            };
+            let Some(cpu) = crate::descriptor::host::drop_clear_slot() else {
+                unmade += 1;
+                continue;
+            };
+            let Some(index) = self.single(heap_key, host) else {
+                unmade += 1;
+                continue;
+            };
+            if !crate::descriptor::host::write_drop_output(&texture, desc.as_ref(), host.cpu(index))
+                || !crate::descriptor::host::write_drop_output(&texture, desc.as_ref(), cpu)
+            {
+                unmade += 1;
+                continue;
+            }
+            if !fenced {
+                crate::barriers::full(list);
+                fenced = true;
+            }
+            let _ = readable(list, ResourceType::Uav, &view, None);
+            list.keep(&texture);
+            let bits = crate::rt::drop_clear_bits(hash, k, format);
+            // SAFETY: open list, bound view heap slot `index`, matching non-shader-visible `cpu` slot.
+            unsafe {
+                list.list.ClearUnorderedAccessViewUint(
+                    host.gpu_handle(index),
+                    cpu,
+                    &texture,
+                    &[bits; 4],
+                    &[],
+                );
+            }
+            views += 1;
+        }
+        if fenced {
+            crate::barriers::full(list);
+        }
+        crate::rt::drop_cleared(hash, views, buffers, unmade);
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -7858,6 +7993,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -12455,12 +12591,25 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            order_compute_output(list, p);
             inc_dispatched();
         } else {
             inc_drawn();
         }
         true
     }
+}
+
+fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+    let hash = pipeline.stages.first().map(|s| s.shader.hash.as_str());
+    let Some(wait) = hash.and_then(crate::barriers::after_compute) else {
+        return;
+    };
+    crate::barriers::wait(list, wait);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!("distant windows: global barrier after their culling dispatch (LARP_WINDOW_CULL_BARRIER)");
+    });
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -15799,9 +15948,13 @@ mod promoted_stage_cache_tests {
         let other = (1..).map(|i| (7, key.1 + i * 16, 64))
             .find(|&k| FedTableSrvCache::index(k) == FedTableSrvCache::index(key)).unwrap();
         cache.insert(other, 11, 4, false);
-        assert_eq!(cache.get(key, false), None);
+        assert_eq!(cache.entries[FedTableSrvCache::index(key)].slot, 11);
+        assert_eq!(cache.get(key, false), Some((10, 4)));
+        assert_eq!(cache.get(key, true), Some((10, 4)));
         assert_eq!(cache.get(other, false), Some((11, 4)));
+        assert_eq!(cache.get(other, true), None);
         cache.clear();
+        assert_eq!(cache.get(key, false), None);
         assert_eq!(cache.get(other, false), None);
         cache.epoch = 1;
         cache.insert(key, 12, 4, true);
@@ -15819,6 +15972,21 @@ mod promoted_stage_cache_tests {
             reset(&mut state);
             assert_eq!(state.fed_table_srv_cache.get(key, false), None);
         }
+    }
+
+    #[test]
+    fn fed_table_srv_cache_keeps_one_slot_per_range_past_the_front() {
+        let mut cache = FedTableSrvCache::default();
+        let keys: Vec<_> = (0..4096u64).map(|i| (7usize, 0x10_0000 + i * 256, 64u32)).collect();
+        for (n, &key) in keys.iter().enumerate() {
+            assert_eq!(cache.get(key, true), None);
+            cache.insert(key, n as u32, 0, true);
+        }
+        for (n, &key) in keys.iter().enumerate().rev() {
+            assert_eq!(cache.get(key, true), Some((n as u32, 0)));
+        }
+        cache.clear();
+        assert!(keys.iter().all(|&key| cache.get(key, false).is_none()));
     }
 
     #[test]

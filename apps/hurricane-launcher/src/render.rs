@@ -159,6 +159,8 @@ pub enum Action {
     CycleSetting(RowId, i32),
     AcceptModWarning,
     DeclineModWarning,
+    ConfirmShaderWarning,
+    CancelShaderWarning,
     DisableAllMods,
     SetModFilter(crate::mods::ModBrowseFilter),
     FocusModSearch,
@@ -170,6 +172,15 @@ pub enum Action {
     ToggleInstalledMod(usize),
     InstallDetectedMod,
     DismissDetectedMod,
+}
+
+/// A graphics preset or shader-affecting change awaiting explicit user confirmation
+/// before modifying settings on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingShaderChange {
+    GraphicsMode(GraphicsMode),
+    CustomTier(GraphicsPreset),
+    ToggleDepthOfField { target_on: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -359,6 +370,7 @@ pub struct UiState {
     pub picker: Option<PickerState>,
     pub update_popup_open: bool,
     pub update_popup_scroll: usize,
+    pub pending_shader_warning: Option<PendingShaderChange>,
     pub heap_status: HeapStatus,
     pub setup_report: crate::setup::PcSetupReport,
     pub update_state: crate::updater::UpdateState,
@@ -413,6 +425,7 @@ impl UiState {
             picker: None,
             update_popup_open: false,
             update_popup_scroll: 0,
+            pending_shader_warning: None,
             heap_status,
             setup_report,
             update_state: crate::updater::UpdateState::Idle,
@@ -3457,6 +3470,7 @@ impl Canvas {
         let px = |v: f32| (v * k).round().max(9.0) as u32;
         let one = s(1.0).max(1.0);
         let modal_open = ui.picker.is_some()
+            || ui.pending_shader_warning.is_some()
             || (ui.update_popup_open && matches!(ui.update_state, crate::updater::UpdateState::Available(_)));
         let mod_warn_open = !modal_open && ui.tab == Tab::Mods && !ui.mod_warning_accepted;
         let card_r = s(4.0);
@@ -4930,6 +4944,9 @@ impl Canvas {
         {
             hits.clear();
             self.paint_update_modal(rel, ui, k, &mut hits);
+        } else if let Some(pending) = ui.pending_shader_warning {
+            hits.clear();
+            self.paint_shader_warning_modal(pending, ui, k, &mut hits);
         }
 
         hits
@@ -6408,6 +6425,89 @@ impl Canvas {
 
         hits.push(HitRect { x0: bk_x0, y0: by0, x1: bk_x1, y1: by1, action: Action::DeclineModWarning, row_idx: None });
         hits.push(HitRect { x0: ok_x0, y0: by0, x1: ok_x1, y1: by1, action: Action::AcceptModWarning, row_idx: None });
+    }
+
+    /// Confirmation modal shown before applying a graphics preset/mode or Depth of Field change
+    /// that can trigger a fresh shader compilation on the next launch.
+    fn paint_shader_warning_modal(
+        &mut self,
+        pending: PendingShaderChange,
+        ui: &UiState,
+        k: f32,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let fw = self.w as f32;
+        let fh = self.h as f32;
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+
+        self.fill(0.0, 0.0, fw, fh, (0x08, 0x04, 0x0D), 0.80);
+
+        let mw = s(470.0).min(fw - s(48.0));
+        let mh = s(212.0).min(fh - s(48.0));
+        let mx0 = ((fw - mw) * 0.5).max(s(16.0));
+        let my0 = ((fh - mh) * 0.5).max(s(16.0));
+        let mx1 = mx0 + mw;
+        let my1 = my0 + mh;
+
+        self.rounded_rect(mx0, my0, mx1, my1, card_r, MODAL_BG, 0.99);
+        self.rounded_outline(mx0, my0, mx1, my1, card_r, one, (0x7D, 0x55, 0x3B), 1.0);
+        self.fill_top_accent_clipped(mx0, my0, mx1, my1, card_r, s(2.5).max(2.0), AMBER, AMBER, 1.0);
+
+        let pad = s(20.0);
+        let badge_sz = s(30.0);
+        self.rounded_rect(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, AMBER_BG, 0.98);
+        self.rounded_outline(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, one, AMBER, 0.8);
+        self.text_center(mx0 + pad + badge_sz * 0.5, my0 + s(18.0) + badge_sz * 0.5, "!", (HEAD_FACE, px(18.0), 700), AMBER);
+
+        let tx = mx0 + pad + badge_sz + s(12.0);
+        self.text(tx, my0 + s(25.0), "BEFORE YOU SWITCH", (HEAD_FACE, px(11.5), 700), AMBER);
+        self.text(tx, my0 + s(41.0), "Fresh Shader Load Required", (HEAD_FACE, px(17.5), 700), WHITE);
+        self.fill(mx0 + pad, my0 + s(58.0), mx1 - pad, my0 + s(58.0) + one, BORDER_SUBTLE, 1.0);
+
+        let change_desc = match pending {
+            PendingShaderChange::GraphicsMode(mode) => format!("Switch graphics mode to {}?", mode.title()),
+            PendingShaderChange::CustomTier(preset) => format!("Switch graphics preset to {}?", preset.label()),
+            PendingShaderChange::ToggleDepthOfField { target_on } => {
+                format!("Turn Depth of Field {}?", if target_on { "On" } else { "Off" })
+            }
+        };
+        let box_w = mw - pad * 2.0;
+        let body_font = (BODY_FACE, px(12.0), 400);
+        self.text(mx0 + pad, my0 + s(80.0), &change_desc, (BODY_FACE, px(12.8), 700), WHITE);
+        let msg = "Changing this setting can trigger a fresh shader load on your next launch (this can take a few minutes). Nothing has been changed yet.";
+        for (i, line) in self.wrap(msg, body_font, box_w).iter().take(3).enumerate() {
+            self.text(mx0 + pad, my0 + s(103.0) + i as f32 * s(17.0), line, body_font, BODY_TEXT);
+        }
+
+        let btn_h = s(32.0);
+        let by1 = my1 - s(16.0);
+        let by0 = by1 - btn_h;
+        let btn_font = (BODY_FACE, px(12.0), 700);
+        let ok_lbl = "Apply Change";
+        let ok_w = self.width(ok_lbl, btn_font) + s(26.0);
+        let ok_x1 = mx1 - pad;
+        let ok_x0 = ok_x1 - ok_w;
+        let ca_lbl = "Cancel";
+        let ca_w = self.width(ca_lbl, btn_font) + s(26.0);
+        let ca_x1 = ok_x0 - s(8.0);
+        let ca_x0 = ca_x1 - ca_w;
+
+        let ok_hov = ui.hover_action == Some(Action::ConfirmShaderWarning);
+        let ca_hov = ui.hover_action == Some(Action::CancelShaderWarning);
+        self.rounded_rect(ca_x0, by0, ca_x1, by1, card_r, if ca_hov { ELEV_BG } else { CARD_TOP }, 0.98);
+        self.rounded_outline(ca_x0, by0, ca_x1, by1, card_r, one, if ca_hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+        self.text_center((ca_x0 + ca_x1) * 0.5, (by0 + by1) * 0.5, ca_lbl, btn_font, BODY_TEXT);
+
+        self.rounded_rect(ok_x0, by0, ok_x1, by1, card_r, if ok_hov { PINK_HOVER } else { PINK }, 0.99);
+        self.rounded_outline(ok_x0, by0, ok_x1, by1, card_r, one, PEACH_HI, 0.85);
+        self.text_center((ok_x0 + ok_x1) * 0.5, (by0 + by1) * 0.5, ok_lbl, btn_font, WHITE);
+
+        hits.push(HitRect { x0: ca_x0, y0: by0, x1: ca_x1, y1: by1, action: Action::CancelShaderWarning, row_idx: None });
+        hits.push(HitRect { x0: ok_x0, y0: by0, x1: ok_x1, y1: by1, action: Action::ConfirmShaderWarning, row_idx: None });
     }
 
     fn paint_picker_modal(&mut self, picker: PickerState, meta: &PickerMeta, ui: &UiState, k: f32, hits: &mut Vec<HitRect>) {

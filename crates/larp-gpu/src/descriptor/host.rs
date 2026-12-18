@@ -4548,6 +4548,99 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<(
     Ok(make_inner(view, at)?.map(|(kept, shift, _, _)| (kept, shift)))
 }
 
+/// What a dropped ray-tracing dispatch's output view is to the host (`LARP_RT_DROP_CLEAR`).
+pub(crate) enum DropOutput {
+    Texture(ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>, DXGI_FORMAT),
+    Buffer,
+    Unmade,
+}
+
+pub(crate) fn drop_output(view: &View) -> DropOutput {
+    let (resource, desc) = match view {
+        View::Unordered(resource, _, desc) => (*resource as crate::object::This, desc),
+        View::Placed(true, resource, _) if resource[0] == 1 => return DropOutput::Buffer,
+        View::Constant(..) => return DropOutput::Buffer,
+        _ => return DropOutput::Unmade,
+    };
+    if crate::resource::buffer_bytes(resource).is_some() {
+        return DropOutput::Buffer;
+    }
+    let Some(texture) = crate::resource::host_resource(resource) else {
+        return DropOutput::Unmade;
+    };
+    if crate::resource::twin_resource(resource).is_some()
+        || crate::resource::twin_plane_resource(resource).is_some()
+    {
+        return DropOutput::Unmade;
+    }
+    let mut desc = desc.as_ref().map(uav_desc);
+    // SAFETY: live host texture.
+    let shape = unsafe { texture.GetDesc() };
+    if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+        return DropOutput::Unmade;
+    }
+    if let Some(d) = &desc
+        && !in_texture_desc(&shape, &view_words(d), 2, true)
+    {
+        return DropOutput::Unmade;
+    }
+    let format = match desc.as_ref().map(|d| d.Format) {
+        Some(f) if f != DXGI_FORMAT_UNKNOWN => f,
+        _ => shape.Format,
+    };
+    DropOutput::Texture(texture.clone(), desc, format)
+}
+
+pub(crate) fn write_drop_output(
+    texture: &ID3D12Resource,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: live texture and slot of a host view heap.
+    unsafe {
+        host.device.CreateUnorderedAccessView(
+            texture,
+            None::<&ID3D12Resource>,
+            desc.map(std::ptr::from_ref),
+            at,
+        )
+    };
+    true
+}
+
+pub(crate) fn drop_clear_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    const SLOTS: u32 = 16;
+    thread_local! {
+        static HEAP: std::cell::RefCell<Option<(ID3D12DescriptorHeap, usize, u32, u32)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    HEAP.with_borrow_mut(|heap| {
+        if heap.is_none() {
+            let host = host()?;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain heap description.
+            let made: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: live heap.
+            let start = unsafe { made.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            // SAFETY: plain query.
+            let step = unsafe {
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            };
+            *heap = Some((made, start, step, 0));
+        }
+        let (_, start, step, next) = heap.as_mut()?;
+        let at = *start + *next as usize * *step as usize;
+        *next = (*next + 1) % SLOTS;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at })
+    })
+}
+
 fn make_shaped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<(Kept, u32, u8)> {
     Ok(make_inner(view, at)?.map(|(kept, shift, shape, _)| (kept, shift, shape)))
 }

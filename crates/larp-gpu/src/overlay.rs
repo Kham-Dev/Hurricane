@@ -231,12 +231,13 @@ pub(crate) fn show_in_corner(panel: Panel) {
 }
 
 /// Shows a painted RGBA picture in the top-left corner from the next present on.
+#[allow(dead_code)]
 pub(crate) fn show_painted_in_corner(painter: Painter) {
     CORNER_FORCE_TOP_RIGHT.store(false, Ordering::Release);
     put_content(Place::Corner, Content::Painted(painter));
 }
 
-/// Shows a painted RGBA picture in the top-right corner (compact 2nd F9 telemetry card).
+/// Shows a painted RGBA picture in the top-right corner (F9 mini bar and full telemetry card).
 pub(crate) fn show_painted_top_right(painter: Painter) {
     CORNER_FORCE_TOP_RIGHT.store(true, Ordering::Release);
     put_content(Place::Corner, Content::Painted(painter));

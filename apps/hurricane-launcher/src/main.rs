@@ -35,11 +35,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use config::{BUILD_TAG, LauncherConfig, restore_pgo_binary};
+use config::{BUILD_TAG, GraphicsMode, GraphicsPreset, LauncherConfig, restore_pgo_binary};
 use hw::{HardwareInfo, HeapStatus, detect_hardware, probe_nvidia_heap};
 use render::{
-    Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PickerState, RowId, RowKind, Tab, UiState,
-    apply_picker_index, apply_row_action, apply_row_id_action, picker_meta, rows_for_tab_all, rows_for_tab_full,
+    Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PendingShaderChange, PickerState, RowId, RowKind,
+    Tab, UiState, apply_picker_index, apply_row_action, apply_row_id_action, picker_meta, rows_for_tab_all,
+    rows_for_tab_full,
 };
 use updater::{ApplyResult, CheckOutcome, ReleaseInfo, UpdateState};
 
@@ -615,6 +616,17 @@ impl App {
                 };
                 picker.focused = idx;
                 let row_id = picker.row_id;
+                if row_id == RowId::Console
+                    && let Some(&preset) = GraphicsPreset::SELECTABLE.get(idx)
+                    && preset != GraphicsPreset::Custom
+                    && preset != self.cfg.graphics_preset
+                {
+                    self.ui.picker = None;
+                    self.ui.hover_action = None;
+                    self.ui.pending_shader_warning = Some(PendingShaderChange::CustomTier(preset));
+                    self.repaint();
+                    return;
+                }
                 match apply_picker_index(row_id, idx, &mut self.cfg, &self.hw) {
                     Ok((close, msg)) => {
                         if let Some(m) = msg {
@@ -1198,6 +1210,15 @@ impl App {
                 self.repaint();
             }
             Action::SetGraphicsMode(mode) => {
+                if mode == self.cfg.graphics_mode {
+                    return;
+                }
+                if mode != GraphicsMode::Custom {
+                    self.ui.pending_shader_warning = Some(PendingShaderChange::GraphicsMode(mode));
+                    self.ui.hover_action = None;
+                    self.repaint();
+                    return;
+                }
                 match self.cfg.apply_graphics_mode(mode) {
                     Ok(msg) => {
                         self.ui.status_text = msg;
@@ -1211,19 +1232,22 @@ impl App {
                 self.repaint();
             }
             Action::SetCustomTier(preset) => {
-                match self.cfg.apply_graphics_preset(preset) {
-                    Ok(()) => {
-                        self.ui.status_text = format!("Custom graphics preset set to {}", preset.label());
-                        self.ui.status_is_error = false;
-                    }
-                    Err(e) => {
-                        self.ui.status_text = e;
-                        self.ui.status_is_error = true;
-                    }
+                if preset == GraphicsPreset::Custom || preset == self.cfg.graphics_preset {
+                    return;
                 }
+                self.ui.pending_shader_warning = Some(PendingShaderChange::CustomTier(preset));
+                self.ui.hover_action = None;
                 self.repaint();
             }
             Action::CycleSetting(row_id, delta) => {
+                if row_id == RowId::DepthOfField {
+                    self.ui.pending_shader_warning = Some(PendingShaderChange::ToggleDepthOfField {
+                        target_on: !self.cfg.depth_of_field,
+                    });
+                    self.ui.hover_action = None;
+                    self.repaint();
+                    return;
+                }
                 match apply_row_id_action(row_id, delta, &mut self.cfg, &self.hw) {
                     Ok(Some(msg)) => {
                         self.ui.status_text = msg;
@@ -1236,6 +1260,40 @@ impl App {
                     }
                 }
                 self.repaint();
+            }
+            Action::ConfirmShaderWarning => {
+                let Some(pending) = self.ui.pending_shader_warning.take() else {
+                    return;
+                };
+                self.ui.hover_action = None;
+                let res = match pending {
+                    PendingShaderChange::GraphicsMode(mode) => self.cfg.apply_graphics_mode(mode).map(Some),
+                    PendingShaderChange::CustomTier(preset) => self
+                        .cfg
+                        .apply_graphics_preset(preset)
+                        .map(|()| Some(format!("Custom graphics preset set to {}", preset.label()))),
+                    PendingShaderChange::ToggleDepthOfField { .. } => {
+                        apply_row_id_action(RowId::DepthOfField, 1, &mut self.cfg, &self.hw)
+                    }
+                };
+                match res {
+                    Ok(Some(msg)) => {
+                        self.ui.status_text = msg;
+                        self.ui.status_is_error = false;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::CancelShaderWarning => {
+                if self.ui.pending_shader_warning.take().is_some() {
+                    self.ui.hover_action = None;
+                    self.repaint();
+                }
             }
             Action::AcceptModWarning => {
                 self.ui.mod_warning_accepted = true;
@@ -2183,6 +2241,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let app = unsafe { &mut *app_ptr };
                 let wheel_delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
                 let step = if wheel_delta > 0 { -3 } else { 3 };
+                if app.ui.pending_shader_warning.is_some() {
+                    return 0;
+                }
                 if app.ui.picker.is_some() {
                     app.handle_action(Action::PickerScroll(step));
                 } else if app.ui.update_popup_open {
@@ -2198,6 +2259,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if !app_ptr.is_null() {
                 let app = unsafe { &mut *app_ptr };
                 let vk = wparam as u32;
+                if app.ui.pending_shader_warning.is_some() {
+                    match vk {
+                        0x1B => app.handle_action(Action::CancelShaderWarning), // VK_ESCAPE
+                        0x0D => app.handle_action(Action::ConfirmShaderWarning), // VK_RETURN
+                        _ => {}
+                    }
+                    return 0;
+                }
                 if let Some(mut picker) = app.ui.picker {
                     let total = picker_meta(picker.row_id, &app.cfg, &app.hw)
                         .map(|m| m.options.len())

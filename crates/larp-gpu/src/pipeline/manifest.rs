@@ -242,6 +242,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
+    "LARP_FSR_VERSION",
+    "LARP_RT_DROP_CLEAR",
+    "LARP_WINDOW_CULL_BARRIER",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.

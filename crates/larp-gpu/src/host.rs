@@ -2218,11 +2218,11 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref().ok())
 }
 
-/// Build tag baked in by `build.rs` (for example `Hurricane-v96`).
+/// Build tag baked in by `build.rs` (for example `Hurricane-v97`).
 pub fn build_name() -> &'static str {
     option_env!("LARP_BUILD")
         .or(option_env!("HURRICANE_BUILD_ID"))
-        .unwrap_or("Hurricane-v96")
+        .unwrap_or("Hurricane-v97")
 }
 
 /// Called before starting title code, after the usual upscaler probes.

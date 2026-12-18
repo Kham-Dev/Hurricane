@@ -2414,7 +2414,7 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
+pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Result<(u64, u64), Dropped> {
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
@@ -2424,7 +2424,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     let ready = made();
     if ready.is_some() && held() {
         count(hash, P_DROPPED);
-        return None;
+        return Err(Dropped::Held);
     }
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -2435,7 +2435,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
                  (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
             );
         });
-        return None;
+        return Err(Dropped::Unready);
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
@@ -2447,28 +2447,151 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
                 keep_generation(list, g);
             }
             count(hash, P_BOUND_HOST);
-            return Some(binding);
+            return Ok(binding);
         }
     }
-    // A top level in the title's structure memory whose first build has not been recorded
-    // yet: the dispatch is dropped until it has been, not bound to the empty one (SousaTrashBin
-    // 747eec1). With a warm driver cache the title's first builds are recorded before the first
-    // dispatches that trace them. With a cold cache (the driver making pipelines as they are
-    // first used) the builds are recorded seconds later, and a program that traces the empty
-    // top level there never ends: 3592426e3e9142d8 (Primary_GatherVBuffer_WithFar), the first
-    // world frames after a driver cache rebuild, device removed 0x887A0006. A view of an
-    // address outside that memory still gets the empty one. `LARP_DROP_UNBUILT_RT=0` binds the
-    // empty one as before.
     if drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
         count(hash, P_DROPPED);
         dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
-        return None;
+        return Err(Dropped::Unbuilt);
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
-    Some((ready.empty_gpu, pool))
+    Ok((ready.empty_gpu, pool))
+}
+
+/// Why a ray-tracing dispatch was dropped (`LARP_RT_DROP_CLEAR`, clancy-larp 4c187ff + afe5de6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    Unready,
+    Held,
+    Unbuilt,
+}
+
+impl Dropped {
+    pub(crate) fn clears(self) -> bool {
+        matches!(self, Dropped::Held | Dropped::Unbuilt) && drop_clear_on()
+    }
+}
+
+pub(crate) fn drop_clear_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_RT_DROP_CLEAR",
+        "clear dropped ray-tracing dispatch texture outputs",
+    )
+}
+
+const LIT_WHERE_MISSED: [&str; 4] = [
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+const LIT_ENTRY: u32 = 10;
+
+pub(crate) fn drop_clear_bits(hash: &str, entry: u32, format: DXGI_FORMAT) -> u32 {
+    if entry != LIT_ENTRY || !LIT_WHERE_MISSED.contains(&hash) {
+        return 0;
+    }
+    if matches!(
+        format,
+        DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+    ) {
+        return 255;
+    }
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            format = format.0,
+            "host ray tracing: dropped distant shadow output format not cleared to 255; cleared to 0"
+        );
+    }
+    0
+}
+
+#[cfg(test)]
+#[test]
+fn drop_clear_bits_by_program_entry_and_format() {
+    assert_eq!(drop_clear_bits("6d7fe7745ab9c6d8", 10, DXGI_FORMAT_R32_UINT), 0);
+    assert_eq!(drop_clear_bits("a1b20bc47e3c9597", 10, DXGI_FORMAT_R32_UINT), 255);
+    assert_eq!(drop_clear_bits("17829ac71aab4e8d", 10, DXGI_FORMAT_R16_UINT), 255);
+    assert_eq!(drop_clear_bits("e8c962358d862e3f", 10, DXGI_FORMAT_R32_FLOAT), 255);
+    assert_eq!(drop_clear_bits("e8c962358d862e3f", 11, DXGI_FORMAT_R32_UINT), 0);
+    assert_eq!(drop_clear_bits("afeea48bbb9913ad", 10, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
+}
+
+static DROP_CLEAR_RAN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static DROP_CLEAR_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn drop_clear_ran(hash: &str) {
+    let Ok(key) = u64::from_str_radix(hash, 16) else { return };
+    let now = crate::frame::current();
+    let mut ran = DROP_CLEAR_RAN.lock().unwrap_or_else(|e| e.into_inner());
+    match ran.iter_mut().find(|(k, _)| *k == key) {
+        Some(at) => at.1 = now,
+        None => ran.push((key, now)),
+    }
+}
+
+pub(crate) fn drop_clear_due(hash: &str) -> bool {
+    let now = crate::frame::current();
+    let ran_now = u64::from_str_radix(hash, 16).is_ok_and(|key| {
+        DROP_CLEAR_RAN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(k, at)| k == key && at == now && now != 0)
+    });
+    if ran_now {
+        DROP_CLEAR_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    !ran_now
+}
+
+pub(crate) fn drop_cleared(hash: &str, views: u32, buffers: u32, unmade: u32) {
+    DROP_CLEAR_COUNTS[1].fetch_add(u64::from(views), Ordering::Relaxed);
+    DROP_CLEAR_COUNTS[2].fetch_add(u64::from(buffers), Ordering::Relaxed);
+    DROP_CLEAR_COUNTS[3].fetch_add(u64::from(unmade), Ordering::Relaxed);
+    let dispatches = if views > 0 {
+        DROP_CLEAR_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        0
+    };
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        if views > 0 {
+            tracing::info!(
+                hash,
+                views,
+                buffers,
+                unmade,
+                "host ray tracing: cleared dropped dispatch texture outputs (LARP_RT_DROP_CLEAR)"
+            );
+        }
+    }
+    if dispatches.is_power_of_two() {
+        tracing::info!(
+            dispatches,
+            views = DROP_CLEAR_COUNTS[1].load(Ordering::Relaxed),
+            buffers_left = DROP_CLEAR_COUNTS[2].load(Ordering::Relaxed),
+            textures_unmade = DROP_CLEAR_COUNTS[3].load(Ordering::Relaxed),
+            left_ran_this_frame = DROP_CLEAR_COUNTS[4].load(Ordering::Relaxed),
+            "host ray tracing: dropped dispatches cleared so far"
+        );
+    }
 }
 
 /// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
@@ -3319,10 +3442,14 @@ fn slot_owners(
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
-pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() || held() {
+pub(crate) fn heap_structures(list: &HostList, hash: &str) -> Result<(), Dropped> {
+    if made().is_none() {
         count(hash, P_DROPPED);
-        return false;
+        return Err(Dropped::Unready);
+    }
+    if held() {
+        count(hash, P_DROPPED);
+        return Err(Dropped::Held);
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
@@ -3380,7 +3507,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             );
         });
     }
-    true
+    Ok(())
 }
 
 /// The slots showing a host top level and the empty one, and the [`H`] counts.
@@ -3434,7 +3561,7 @@ pub(crate) fn walks_bound(hash: &str) {
 /// device removed 0x887A0006 in 6d7fe7745ab9c6d8 (RaytraceVBuffer_..._WithFar) right after
 /// this program was said (2026-12-12). Its effect is lost either way: what it would have
 /// traced is not there.
-pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+pub(crate) fn walks_unbuilt(hash: &str) -> Result<(), Dropped> {
     let run = !drop_unbuilt();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
@@ -3457,7 +3584,7 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
             None => u.push((hash.to_owned(), 1)),
         }
     }
-    run
+    if run { Ok(()) } else { Err(Dropped::Unbuilt) }
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.

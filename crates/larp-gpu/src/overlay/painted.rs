@@ -485,7 +485,7 @@ fn paint_loop(from: Receiver<Job>) {
                 let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_some() && super::perf::size() == super::perf::Size::Simple {
-                    super::show_painted_in_corner(shows(strip));
+                    super::show_painted_top_right(shows(strip));
                 }
             }
             Job::Medium {
