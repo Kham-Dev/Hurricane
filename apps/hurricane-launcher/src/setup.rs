@@ -447,6 +447,68 @@ pub fn clean_stale_shader_defines(root_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Summary returned after clearing GPU driver / Windows DirectX shader caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheResetReport {
+    pub files_removed: usize,
+    pub bytes_removed: u64,
+    pub files_skipped: usize,
+    pub folders_touched: usize,
+}
+
+fn clear_dir_contents_best_effort(dir: &Path, report: &mut CacheResetReport) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    report.folders_touched += 1;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            report.files_skipped += 1;
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            clear_dir_contents_best_effort(&p, report);
+            let _ = fs::remove_dir(&p);
+        } else if meta.is_file() {
+            let len = meta.len();
+            match fs::remove_file(&p) {
+                Ok(()) => {
+                    report.files_removed += 1;
+                    report.bytes_removed = report.bytes_removed.saturating_add(len);
+                }
+                Err(_) => report.files_skipped += 1,
+            }
+        }
+    }
+}
+
+/// Safely removes temporary compiled shader files from `%LOCALAPPDATA%` GPU driver
+/// and Windows DirectX shader cache folders, skipping any file currently locked by
+/// Windows or other open apps. Never touches saves, mods, settings, or game files.
+pub fn clear_gpu_driver_shader_cache(vendor: GpuVendor) -> Result<CacheResetReport, String> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "Could not find your Windows LocalAppData folder.".to_owned())?;
+    let rels: &[&str] = match vendor {
+        GpuVendor::Amd => &[r"AMD\DxCache", r"AMD\DxcCache", r"AMD\GLCache", r"AMD\VkCache", "D3DSCache"],
+        GpuVendor::Nvidia => &[r"NVIDIA\DXCache", r"NVIDIA\GLCache", r"NVIDIA Corporation\NV_Cache", "D3DSCache"],
+        GpuVendor::Intel => &[r"Intel\ShaderCache", r"Intel\DXCache", "D3DSCache"],
+        GpuVendor::Other => &["D3DSCache"],
+    };
+    let mut report = CacheResetReport::default();
+    for rel in rels {
+        let dir = local.join(rel);
+        if dir.is_dir() {
+            clear_dir_contents_best_effort(&dir, &mut report);
+        }
+    }
+    Ok(report)
+}
+
 fn query_gpu_driver_version(vendor: GpuVendor, gpu_name: &str) -> Option<String> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     const BASE: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -819,6 +881,26 @@ mod tests {
         // Fixed pagefile at >= 48 GB commit -> Ok.
         hw.commit_gb = 64;
         assert_eq!(rep.pagefile_level(&hw), CheckLevel::Ok);
+    }
+
+    #[test]
+    fn clear_dir_contents_removes_nested_files_and_keeps_root_folder() {
+        let base = std::env::temp_dir().join(format!("hurricane_cache_clear_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(base.join("a.bin"), vec![1u8; 120]).unwrap();
+        fs::write(sub.join("b.bin"), vec![2u8; 80]).unwrap();
+
+        let mut report = CacheResetReport::default();
+        clear_dir_contents_best_effort(&base, &mut report);
+        assert!(base.is_dir());
+        assert!(!sub.exists());
+        assert_eq!(report.files_removed, 2);
+        assert_eq!(report.bytes_removed, 200);
+        assert_eq!(report.files_skipped, 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

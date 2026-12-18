@@ -161,6 +161,15 @@ pub enum Action {
     DeclineModWarning,
     ConfirmShaderWarning,
     CancelShaderWarning,
+    OpenSetupGuide(RowId),
+    CloseSetupGuide,
+    OpenShaderCacheModal,
+    CloseShaderCacheModal,
+    ClearGameAndDriverCache,
+    OpenShadersFolder,
+    OpenWindowsPagefile,
+    OpenWindowsGraphics,
+    OpenGpuDriverPage,
     DisableAllMods,
     SetModFilter(crate::mods::ModBrowseFilter),
     FocusModSearch,
@@ -181,6 +190,13 @@ pub enum PendingShaderChange {
     GraphicsMode(GraphicsMode),
     CustomTier(GraphicsPreset),
     ToggleDepthOfField { target_on: bool },
+}
+
+/// Active PC Setup "How to Fix" tutorial modal state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupGuideState {
+    pub row_id: RowId,
+    pub error_note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -371,6 +387,8 @@ pub struct UiState {
     pub update_popup_open: bool,
     pub update_popup_scroll: usize,
     pub pending_shader_warning: Option<PendingShaderChange>,
+    pub setup_guide: Option<SetupGuideState>,
+    pub shader_cache_modal_open: bool,
     pub heap_status: HeapStatus,
     pub setup_report: crate::setup::PcSetupReport,
     pub update_state: crate::updater::UpdateState,
@@ -426,6 +444,8 @@ impl UiState {
             update_popup_open: false,
             update_popup_scroll: 0,
             pending_shader_warning: None,
+            setup_guide: None,
+            shader_cache_modal_open: false,
             heap_status,
             setup_report,
             update_state: crate::updater::UpdateState::Idle,
@@ -1434,32 +1454,32 @@ fn build_setup_rows(
     let (vr_label, vr_title, vr_body, vr_val, vr_act) = match hw.vendor {
         GpuVendor::Nvidia => match heap {
             HeapStatus::Ok(mb) => (
-                "NVIDIA Shader Cache Profile",
+                "NVIDIA Shader Heap (Profile)",
                 "NVIDIA DRIVER SHADER HEAP",
                 format!("Driver shader heap is raised to {mb} MiB for larp-hurricane.exe, preventing random 0x887A0005 device resets during heavy world streaming."),
                 format!("{mb} MiB raised"),
                 None,
             ),
             HeapStatus::Low(mb) => (
-                "NVIDIA Shader Cache Profile",
+                "NVIDIA Shader Heap (Profile)",
                 "NVIDIA DRIVER SHADER HEAP (ACTION NEEDED)",
-                format!("Your NVIDIA shader heap is still at the {mb} MiB driver default. Click FIX NOW to automatically raise it for larp-hurricane.exe (one-time Windows Admin prompt) and eliminate 0x887A0005 device-lost crashes."),
-                format!("{mb} MiB default"),
-                Some(("FIX NOW".into(), Action::FixNvidiaHeap)),
+                format!("Your NVIDIA shader heap is still at the {mb} MiB driver default. Click Fix Now to automatically raise it for larp-hurricane.exe (one-time Windows Admin prompt) and eliminate 0x887A0005 device-lost crashes."),
+                format!("{mb} MiB (too low)"),
+                Some(("Fix Now".into(), Action::FixNvidiaHeap)),
             ),
             HeapStatus::Checking => (
-                "NVIDIA Shader Cache Profile",
+                "NVIDIA Shader Heap (Profile)",
                 "CHECKING NVIDIA SHADER HEAP...",
                 "Probing the active NVIDIA driver profile for larp-hurricane.exe in the background.".into(),
                 "Checking…".into(),
                 None,
             ),
             _ => (
-                "NVIDIA Shader Cache Profile",
+                "NVIDIA Shader Heap (Profile)",
                 "NVIDIA DRIVER SHADER HEAP",
-                "Could not verify the NVIDIA shader heap profile automatically. Click FIX NOW to apply the recommended shader heap profile.".into(),
-                "Unverified".into(),
-                Some(("FIX NOW".into(), Action::FixNvidiaHeap)),
+                "Could not verify the NVIDIA shader heap profile automatically. Click Fix Now to apply the recommended shader heap profile.".into(),
+                "Not verified yet".into(),
+                Some(("Fix Now".into(), Action::FixNvidiaHeap)),
             ),
         },
         GpuVendor::Amd => (
@@ -3471,6 +3491,8 @@ impl Canvas {
         let one = s(1.0).max(1.0);
         let modal_open = ui.picker.is_some()
             || ui.pending_shader_warning.is_some()
+            || ui.setup_guide.is_some()
+            || ui.shader_cache_modal_open
             || (ui.update_popup_open && matches!(ui.update_state, crate::updater::UpdateState::Available(_)));
         let mod_warn_open = !modal_open && ui.tab == Tab::Mods && !ui.mod_warning_accepted;
         let card_r = s(4.0);
@@ -3519,14 +3541,15 @@ impl Canvas {
         let upd_avail = matches!(ui.update_state, crate::updater::UpdateState::Available(_));
         let (st_txt, st_bg, st_rim, st_dot, st_fg, st_act, st_boxed) = match ui.heap_status {
             HeapStatus::Low(_) => {
-                let hov = !modal_open && ui.hover_action == Some(Action::FixNvidiaHeap);
+                let act = Action::OpenSetupGuide(RowId::SetupVendorRuntime);
+                let hov = !modal_open && ui.hover_action == Some(act);
                 (
                     ui.heap_status.pill_text(hw.vendor),
                     WARN_BG,
                     PINK,
                     PINK,
                     if hov { WHITE } else { PEACH },
-                    Some(Action::FixNvidiaHeap),
+                    Some(act),
                     true,
                 )
             }
@@ -4947,6 +4970,12 @@ impl Canvas {
         } else if let Some(pending) = ui.pending_shader_warning {
             hits.clear();
             self.paint_shader_warning_modal(pending, ui, k, &mut hits);
+        } else if let Some(ref guide) = ui.setup_guide {
+            hits.clear();
+            self.paint_setup_guide_modal(guide, cfg, hw, ui, k, &mut hits);
+        } else if ui.shader_cache_modal_open {
+            hits.clear();
+            self.paint_shader_cache_modal(hw, ui, k, &mut hits);
         }
 
         hits
@@ -4982,8 +5011,50 @@ impl Canvas {
         let mut cy = y0;
 
         // 1. Unified Hero Header Card (`Ready to Play` + Active Profile summary)
-        let pf_fix = ui.setup_report.pagefile_level(hw) == crate::setup::CheckLevel::Fix;
-        let hero_h = if pf_fix { s(106.0) } else { s(88.0) };
+        let setup_banner: Option<(RowId, String)> = {
+            let mut fixes: Vec<(RowId, String)> = Vec::new();
+            if ui.setup_report.pagefile_level(hw) == crate::setup::CheckLevel::Fix {
+                fixes.push((
+                    RowId::SetupPagefile,
+                    format!("Windows Virtual Memory is capped at {} GB — click for 1-click fix", hw.commit_gb),
+                ));
+            }
+            if ui.setup_report.vendor_runtime_level(hw, ui.heap_status) == crate::setup::CheckLevel::Fix {
+                let msg = match (hw.vendor, ui.heap_status) {
+                    (crate::hw::GpuVendor::Nvidia, HeapStatus::Low(mb)) => {
+                        format!("NVIDIA Shader Heap is too low ({mb} MiB) — click for 1-click fix")
+                    }
+                    _ => "Missing GPU/upscaler files — click for how to fix".to_owned(),
+                };
+                fixes.push((RowId::SetupVendorRuntime, msg));
+            }
+            if ui.setup_report.shaders_level() == crate::setup::CheckLevel::Fix {
+                fixes.push((
+                    RowId::SetupShaders,
+                    "Shader files are missing — click for how to fix".to_owned(),
+                ));
+            }
+            if ui.setup_report.memory_disk_level(hw) == crate::setup::CheckLevel::Fix
+                && !fixes.iter().any(|(id, _)| *id == RowId::SetupVendorRuntime)
+            {
+                fixes.push((
+                    RowId::SetupMemoryDisk,
+                    "Missing core runtime files — click for how to fix".to_owned(),
+                ));
+            }
+            if fixes.is_empty() {
+                None
+            } else {
+                let extra = fixes.len() - 1;
+                let (id, mut text) = fixes.remove(0);
+                if extra > 0 {
+                    text.push_str(&format!(" (+{extra} more)"));
+                }
+                text.push_str(" →");
+                Some((id, text))
+            }
+        };
+        let hero_h = if setup_banner.is_some() { s(106.0) } else { s(88.0) };
         let hy1 = cy + hero_h;
         self.rounded_rect_grad_h(x0, cy, x1, hy1, card_r, (0x29, 0x13, 0x33), CARD_TOP, 0.98);
         self.rounded_outline(x0, cy, x1, hy1, card_r, one, BORDER_SUBTLE, 1.0);
@@ -5035,16 +5106,16 @@ impl Canvas {
         let sub_fit = self.fitted(sub_txt, body_font, (x1 - x0 - pad * 2.0 - right_reserve).max(s(140.0)));
         self.text(x0 + pad, cy + s(66.0), &sub_fit, body_font, LILAC);
 
-        if pf_fix {
+        if let Some((banner_row, ref msg)) = setup_banner {
             let wy0 = hy1 - s(28.0);
             let wy1 = hy1 - s(7.0);
             let wx0 = x0 + pad;
             let wx1 = x1 - pad;
-            let hov = !blocked && ui.hover_action == Some(Action::JumpToSetupRow(RowId::SetupPagefile));
+            let act = Action::JumpToSetupRow(banner_row);
+            let hov = !blocked && ui.hover_action == Some(act);
             self.rounded_rect(wx0, wy0, wx1, wy1, tag_r, if hov { (0x3A, 0x22, 0x24) } else { AMBER_BG }, 0.98);
             self.rounded_outline(wx0, wy0, wx1, wy1, tag_r, one, AMBER, if hov { 0.95 } else { 0.65 });
-            let msg = format!("Windows Pagefile is capped at {} GB — click to auto-fix in PC Setup →", hw.commit_gb);
-            let mfit = self.fitted(&msg, (BODY_FACE, px(11.0), 600), (wx1 - wx0 - s(18.0)).max(s(80.0)));
+            let mfit = self.fitted(msg, (BODY_FACE, px(11.0), 600), (wx1 - wx0 - s(18.0)).max(s(80.0)));
             self.text(wx0 + s(9.0), (wy0 + wy1) * 0.5, &mfit, (BODY_FACE, px(11.0), 600), AMBER);
             if !blocked {
                 hits.push(HitRect {
@@ -5052,7 +5123,7 @@ impl Canvas {
                     y0: wy0,
                     x1: wx1,
                     y1: wy1,
-                    action: Action::JumpToSetupRow(RowId::SetupPagefile),
+                    action: act,
                     row_idx: None,
                 });
             }
@@ -5753,7 +5824,7 @@ impl Canvas {
             let mut rx = x1 - s(14.0);
             for (lbl, act) in [
                 ("Reset Graphics", Action::ResetConsoleDefaults),
-                ("Clear Cache", Action::ClearShaderCache),
+                ("Reset Shader Cache", Action::OpenShaderCacheModal),
                 ("Switch Build", Action::OpenPicker(RowId::SelectArchivedBuild, 0)),
             ] {
                 let w = self.width(lbl, btn_font) + s(20.0);
@@ -5806,21 +5877,28 @@ impl Canvas {
         let mut cy = y0;
         let hdr_h = s(42.0);
         self.text(x0, cy + s(11.0), "PC Setup", h_font, WHITE);
-        let r_w = self.width("Rescan", btn_font) + s(24.0);
+        let mut hdr_rx = x1;
         let r_h = s(26.0);
-        let rx0 = x1 - r_w;
         let ry0 = cy + s(5.0);
-        let rhov = !blocked && ui.hover_action == Some(Action::RescanPcSetup);
-        self.rounded_rect(rx0, ry0, x1, ry0 + r_h, tag_r, if rhov { ELEV_BG } else { CARD_TOP }, 0.98);
-        self.rounded_outline(rx0, ry0, x1, ry0 + r_h, tag_r, one, if rhov { PINK } else { BORDER_HOVER }, 1.0);
-        self.text_center((rx0 + x1) * 0.5, ry0 + r_h * 0.5, "Rescan", btn_font, WHITE);
-        if !blocked {
-            hits.push(HitRect { x0: rx0, y0: ry0, x1, y1: ry0 + r_h, action: Action::RescanPcSetup, row_idx: None });
+        for (lbl, act) in [
+            ("Rescan", Action::RescanPcSetup),
+            ("Reset Shader Cache", Action::OpenShaderCacheModal),
+        ] {
+            let bw = self.width(lbl, btn_font) + s(20.0);
+            let bx0 = hdr_rx - bw;
+            let hov = !blocked && ui.hover_action == Some(act);
+            self.rounded_rect(bx0, ry0, hdr_rx, ry0 + r_h, tag_r, if hov { ELEV_BG } else { CARD_TOP }, 0.98);
+            self.rounded_outline(bx0, ry0, hdr_rx, ry0 + r_h, tag_r, one, if hov { PINK } else { BORDER_HOVER }, 1.0);
+            self.text_center((bx0 + hdr_rx) * 0.5, ry0 + r_h * 0.5, lbl, btn_font, WHITE);
+            if !blocked {
+                hits.push(HitRect { x0: bx0, y0: ry0, x1: hdr_rx, y1: ry0 + r_h, action: act, row_idx: None });
+            }
+            hdr_rx = bx0 - s(8.0);
         }
         let sfit = self.fitted(
-            "Quick health check. Anything needing attention shows a 1-click Fix button.",
+            "Click any row for a plain-English explanation and step-by-step fix.",
             sub_font,
-            (rx0 - x0 - s(16.0)).max(s(120.0)),
+            (hdr_rx - x0 - s(8.0)).max(s(120.0)),
         );
         self.text(x0, cy + s(30.0), &sfit, sub_font, LILAC);
         self.fill(x0, cy + hdr_h, x1, cy + hdr_h + one, BORDER_SUBTLE, 1.0);
@@ -5848,11 +5926,22 @@ impl Canvas {
                 break;
             }
             let rmid = cy + item_h * 0.5;
-            self.rounded_rect(x0, cy, x1, cy + item_h, card_r, CARD_TOP, 0.98);
-            self.rounded_outline(x0, cy, x1, cy + item_h, card_r, one, BORDER_SUBTLE, 1.0);
+            let guide_act = Action::OpenSetupGuide(row.id);
+            let row_hov = !blocked && ui.hover_action == Some(guide_act);
+            self.rounded_rect(x0, cy, x1, cy + item_h, card_r, if row_hov { ELEV_BG } else { CARD_TOP }, 0.98);
+            self.rounded_outline(
+                x0,
+                cy,
+                x1,
+                cy + item_h,
+                card_r,
+                one,
+                if row_hov { BORDER_HOVER } else { BORDER_SUBTLE },
+                1.0,
+            );
 
             let mut right_limit = x1 - s(14.0);
-            if let RowKind::HealthCheck { status, badge, value, action } = &row.kind {
+            if let RowKind::HealthCheck { status, value, action, .. } = &row.kind {
                 if let Some((btn_lbl, act)) = action {
                     let bw = (self.width(btn_lbl, btn_font) + s(20.0)).max(s(66.0));
                     let bh = s(25.0);
@@ -5868,25 +5957,48 @@ impl Canvas {
                         self.rounded_outline(bx0, by0, right_limit, by0 + bh, tag_r, one, AMBER, 0.85);
                         self.text_center((bx0 + right_limit) * 0.5, rmid, btn_lbl, btn_font, if hov { SELECT_INK } else { AMBER });
                     }
+                    // Push action button hit BEFORE the row-wide guide hit (first hit wins).
                     if !blocked {
                         hits.push(HitRect { x0: bx0, y0: by0, x1: right_limit, y1: by0 + bh, action: *act, row_idx: None });
                     }
-                    right_limit = bx0 - s(10.0);
+                    right_limit = bx0 - s(6.0);
+
+                    // Subtle `?` guide button beside any 1-click button so users can read steps first.
+                    let qw = s(24.0);
+                    let qx0 = right_limit - qw;
+                    self.rounded_rect(qx0, by0, right_limit, by0 + bh, tag_r, if row_hov { PILL_BG } else { RECESS_BG }, 0.98);
+                    self.rounded_outline(qx0, by0, right_limit, by0 + bh, tag_r, one, if row_hov { PINK } else { BORDER_SUBTLE }, 1.0);
+                    self.text_center((qx0 + right_limit) * 0.5, rmid, "?", btn_font, if row_hov { WHITE } else { LILAC });
+                    right_limit = qx0 - s(10.0);
                 } else {
-                    let (bg, rim, fg) = match status {
-                        crate::setup::CheckLevel::Ok => (MINT_BG, (0x21, 0x5E, 0x48), MINT),
-                        crate::setup::CheckLevel::Warn => (AMBER_BG, (0x6B, 0x4A, 0x34), AMBER),
-                        crate::setup::CheckLevel::Fix => (WARN_BG, PINK, WARN_RED),
-                        crate::setup::CheckLevel::Checking => (PILL_BG, BORDER_HOVER, LILAC),
+                    let (pill_lbl, bg, rim, fg, bh) = match status {
+                        crate::setup::CheckLevel::Ok => ("OK", MINT_BG, (0x21, 0x5E, 0x48), MINT, s(22.0)),
+                        crate::setup::CheckLevel::Warn => (
+                            "See Why ▸",
+                            if row_hov { AMBER } else { AMBER_BG },
+                            AMBER,
+                            if row_hov { SELECT_INK } else { AMBER },
+                            s(24.0),
+                        ),
+                        crate::setup::CheckLevel::Fix => (
+                            "How to Fix ▸",
+                            if row_hov { PINK_HOVER } else { PINK },
+                            PEACH_HI,
+                            WHITE,
+                            s(25.0),
+                        ),
+                        crate::setup::CheckLevel::Checking => ("Checking…", PILL_BG, BORDER_HOVER, LILAC, s(22.0)),
                     };
-                    let bw = (self.width(badge, btn_font) + s(18.0)).max(s(44.0));
-                    let bh = s(22.0);
+                    let bw = (self.width(pill_lbl, btn_font) + s(18.0)).max(s(44.0));
                     let bx0 = right_limit - bw;
                     let by0 = rmid - bh * 0.5;
                     self.rounded_rect(bx0, by0, right_limit, by0 + bh, tag_r, bg, 0.98);
-                    self.rounded_outline(bx0, by0, right_limit, by0 + bh, tag_r, one, rim, 1.0);
-                    self.text_center((bx0 + right_limit) * 0.5, rmid, badge, btn_font, fg);
+                    self.rounded_outline(bx0, by0, right_limit, by0 + bh, tag_r, one, rim, 0.95);
+                    self.text_center((bx0 + right_limit) * 0.5, rmid, pill_lbl, btn_font, fg);
                     right_limit = bx0 - s(10.0);
+                }
+                if !blocked {
+                    hits.push(HitRect { x0, y0: cy, x1, y1: cy + item_h, action: guide_act, row_idx: None });
                 }
                 let troom = (right_limit - x0 - s(24.0)).max(s(100.0));
                 let l_fit = self.fitted(&row.label, bold_font, troom);
@@ -6508,6 +6620,298 @@ impl Canvas {
 
         hits.push(HitRect { x0: ca_x0, y0: by0, x1: ca_x1, y1: by1, action: Action::CancelShaderWarning, row_idx: None });
         hits.push(HitRect { x0: ok_x0, y0: by0, x1: ok_x1, y1: by1, action: Action::ConfirmShaderWarning, row_idx: None });
+    }
+
+    /// Plain-English step-by-step tutorial modal shown when clicking any `PC Setup` row,
+    /// the top-bar NVIDIA heap pill, a Play-tab warning banner, or when an automatic fix fails.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_setup_guide_modal(
+        &mut self,
+        guide: &SetupGuideState,
+        cfg: &LauncherConfig,
+        hw: &HardwareInfo,
+        ui: &UiState,
+        k: f32,
+        hits: &mut Vec<HitRect>,
+    ) {
+        let info = build_setup_guide(guide.row_id, cfg, hw, ui.heap_status, &ui.setup_report);
+        let fw = self.w as f32;
+        let fh = self.h as f32;
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+
+        self.fill(0.0, 0.0, fw, fh, (0x08, 0x04, 0x0D), 0.82);
+
+        let mw = s(560.0).min(fw - s(40.0));
+        let pad = s(20.0);
+        let box_w = mw - pad * 2.0;
+        let body_font = (BODY_FACE, px(12.0), 400);
+        let step_font = (BODY_FACE, px(11.8), 400);
+        let bold_font = (BODY_FACE, px(11.8), 700);
+
+        let err_lines: Vec<String> = guide
+            .error_note
+            .as_deref()
+            .map(|e| self.wrap(e, body_font, box_w - s(24.0)))
+            .unwrap_or_default();
+        let sum_lines = self.wrap(&info.summary, body_font, box_w);
+        let wrapped_steps: Vec<Vec<String>> = info
+            .steps
+            .iter()
+            .map(|st| self.wrap(st, step_font, box_w - s(46.0)))
+            .collect();
+
+        let err_h = if err_lines.is_empty() { 0.0 } else { s(22.0) + err_lines.len().min(3) as f32 * s(16.5) + s(10.0) };
+        let sum_h = sum_lines.len().min(4) as f32 * s(16.5) + s(14.0);
+        let steps_inner_h: f32 = wrapped_steps
+            .iter()
+            .map(|ls| (ls.len().min(4) as f32 * s(16.5)).max(s(20.0)) + s(8.0))
+            .sum();
+        let steps_box_h = s(36.0) + steps_inner_h + s(12.0);
+        let mh = (s(72.0) + err_h + sum_h + steps_box_h + s(66.0)).min(fh - s(28.0));
+
+        let mx0 = ((fw - mw) * 0.5).max(s(14.0));
+        let my0 = ((fh - mh) * 0.5).max(s(14.0));
+        let mx1 = mx0 + mw;
+        let my1 = my0 + mh;
+
+        let (accent, accent_bg, rim, icon, eyebrow) = match info.level {
+            crate::setup::CheckLevel::Fix => (PINK, WARN_BG, (0x7D, 0x36, 0x56), "!", "ACTION NEEDED"),
+            crate::setup::CheckLevel::Warn => (AMBER, AMBER_BG, (0x7D, 0x55, 0x3B), "!", "RECOMMENDED"),
+            crate::setup::CheckLevel::Ok => (MINT, MINT_BG, (0x21, 0x5E, 0x48), "✓", "ALL GOOD"),
+            crate::setup::CheckLevel::Checking => (LILAC, PILL_BG, BORDER_HOVER, "…", "CHECKING"),
+        };
+
+        self.rounded_rect(mx0, my0, mx1, my1, card_r, MODAL_BG, 0.99);
+        self.rounded_outline(mx0, my0, mx1, my1, card_r, one, rim, 1.0);
+        self.fill_top_accent_clipped(mx0, my0, mx1, my1, card_r, s(2.5).max(2.0), accent, accent, 1.0);
+
+        let badge_sz = s(30.0);
+        self.rounded_rect(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, accent_bg, 0.98);
+        self.rounded_outline(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, one, accent, 0.85);
+        self.text_center(mx0 + pad + badge_sz * 0.5, my0 + s(18.0) + badge_sz * 0.5, icon, (HEAD_FACE, px(17.0), 700), accent);
+
+        let tx = mx0 + pad + badge_sz + s(12.0);
+        self.text(tx, my0 + s(25.0), eyebrow, (HEAD_FACE, px(11.5), 700), accent);
+        let t_fit = self.fitted(&info.title, (HEAD_FACE, px(17.5), 700), (mx1 - pad - tx).max(s(100.0)));
+        self.text(tx, my0 + s(41.0), &t_fit, (HEAD_FACE, px(17.5), 700), WHITE);
+        self.fill(mx0 + pad, my0 + s(58.0), mx1 - pad, my0 + s(58.0) + one, BORDER_SUBTLE, 1.0);
+
+        let mut cy = my0 + s(70.0);
+        let btn_h = s(32.0);
+        let by1 = my1 - s(16.0);
+        let by0 = by1 - btn_h;
+
+        if !err_lines.is_empty() {
+            let eh = s(18.0) + err_lines.len().min(3) as f32 * s(16.0);
+            self.rounded_rect(mx0 + pad, cy, mx1 - pad, cy + eh, card_r, WARN_BG, 0.98);
+            self.rounded_outline(mx0 + pad, cy, mx1 - pad, cy + eh, card_r, one, PINK, 0.85);
+            for (i, line) in err_lines.iter().take(3).enumerate() {
+                self.text(mx0 + pad + s(12.0), cy + s(16.0) + i as f32 * s(16.0), line, body_font, PEACH);
+            }
+            cy += eh + s(10.0);
+        }
+
+        for (i, line) in sum_lines.iter().take(4).enumerate() {
+            self.text(mx0 + pad, cy + s(7.0) + i as f32 * s(16.5), line, body_font, BODY_TEXT);
+        }
+        cy += sum_lines.len().min(4) as f32 * s(16.5) + s(12.0);
+
+        let sb_y1 = (cy + steps_box_h).min(by0 - s(12.0));
+        if sb_y1 > cy + s(34.0) {
+            self.rounded_rect(mx0 + pad, cy, mx1 - pad, sb_y1, card_r, (0x1B, 0x11, 0x24), 0.98);
+            self.rounded_outline(mx0 + pad, cy, mx1 - pad, sb_y1, card_r, one, BORDER_SUBTLE, 1.0);
+            self.text(mx0 + pad + s(12.0), cy + s(16.0), "WHAT TO DO", (HEAD_FACE, px(11.5), 700), accent);
+            let mut sy = cy + s(34.0);
+            for (idx, lines) in wrapped_steps.iter().enumerate() {
+                if sy + s(14.0) > sb_y1 - s(4.0) {
+                    break;
+                }
+                let num = format!("{}", idx + 1);
+                let nc_x = mx0 + pad + s(19.0);
+                let nc_y = sy + s(2.0);
+                self.rounded_rect(nc_x - s(8.5), nc_y - s(8.5), nc_x + s(8.5), nc_y + s(8.5), tag_r, accent_bg, 0.98);
+                self.rounded_outline(nc_x - s(8.5), nc_y - s(8.5), nc_x + s(8.5), nc_y + s(8.5), tag_r, one, accent, 0.7);
+                self.text_center(nc_x, nc_y, &num, bold_font, accent);
+                for (li, line) in lines.iter().take(4).enumerate() {
+                    let ly = sy + s(2.0) + li as f32 * s(16.5);
+                    if ly + s(8.0) > sb_y1 {
+                        break;
+                    }
+                    self.text(mx0 + pad + s(35.0), ly, line, step_font, WHITE);
+                }
+                sy += (lines.len().min(4) as f32 * s(16.5)).max(s(20.0)) + s(8.0);
+            }
+        }
+
+        let btn_font = (BODY_FACE, px(11.8), 700);
+        let mut rx = mx1 - pad;
+        if let Some((lbl, act)) = info.primary {
+            let bw = self.width(&lbl, btn_font) + s(24.0);
+            let bx0 = rx - bw;
+            let hov = ui.hover_action == Some(act);
+            self.rounded_rect(bx0, by0, rx, by1, card_r, if hov { PINK_HOVER } else { PINK }, 0.99);
+            self.rounded_outline(bx0, by0, rx, by1, card_r, one, PEACH_HI, 0.85);
+            self.text_center((bx0 + rx) * 0.5, (by0 + by1) * 0.5, &lbl, btn_font, WHITE);
+            hits.push(HitRect { x0: bx0, y0: by0, x1: rx, y1: by1, action: act, row_idx: None });
+            rx = bx0 - s(8.0);
+        }
+        if let Some((lbl, act)) = info.secondary {
+            let bw = self.width(&lbl, btn_font) + s(22.0);
+            let bx0 = rx - bw;
+            let hov = ui.hover_action == Some(act);
+            self.rounded_rect(bx0, by0, rx, by1, card_r, if hov { ELEV_BG } else { CARD_TOP }, 0.98);
+            self.rounded_outline(bx0, by0, rx, by1, card_r, one, if hov { PINK } else { BORDER_HOVER }, 1.0);
+            self.text_center((bx0 + rx) * 0.5, (by0 + by1) * 0.5, &lbl, btn_font, WHITE);
+            hits.push(HitRect { x0: bx0, y0: by0, x1: rx, y1: by1, action: act, row_idx: None });
+            rx = bx0 - s(8.0);
+        }
+        let cl_lbl = "Close";
+        let cl_w = self.width(cl_lbl, btn_font) + s(24.0);
+        let cl_x0 = rx - cl_w;
+        let cl_hov = ui.hover_action == Some(Action::CloseSetupGuide);
+        self.rounded_rect(cl_x0, by0, rx, by1, card_r, if cl_hov { ELEV_BG } else { RECESS_BG }, 0.98);
+        self.rounded_outline(cl_x0, by0, rx, by1, card_r, one, if cl_hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+        self.text_center((cl_x0 + rx) * 0.5, (by0 + by1) * 0.5, cl_lbl, btn_font, BODY_TEXT);
+        hits.push(HitRect { x0: cl_x0, y0: by0, x1: rx, y1: by1, action: Action::CloseSetupGuide, row_idx: None });
+    }
+
+    /// Foolproof modal for resetting Hurricane's compiled shader cache (and optionally
+    /// the Windows / AMD / NVIDIA / Intel GPU driver shader cache).
+    fn paint_shader_cache_modal(&mut self, hw: &HardwareInfo, ui: &UiState, k: f32, hits: &mut Vec<HitRect>) {
+        let fw = self.w as f32;
+        let fh = self.h as f32;
+        let s = |v: f32| v * k;
+        let px = |v: f32| (v * k).round().max(9.0) as u32;
+        let one = s(1.0).max(1.0);
+        let card_r = s(4.0);
+        let tag_r = s(3.0);
+
+        self.fill(0.0, 0.0, fw, fh, (0x08, 0x04, 0x0D), 0.82);
+
+        let mw = s(560.0).min(fw - s(40.0));
+        let pad = s(20.0);
+        let box_w = mw - pad * 2.0;
+        let body_font = (BODY_FACE, px(12.0), 400);
+        let intro = "Use this if you see flickering, weird lighting, or just updated your GPU driver. Your saves, mods, and settings are NEVER deleted. Next launch will rebuild shaders once (takes a few minutes).";
+        let intro_lines = self.wrap(intro, body_font, box_w);
+
+        let (gpu_short, tip) = match hw.vendor {
+            crate::hw::GpuVendor::Amd => (
+                "AMD",
+                "Manual AMD way: open AMD Software: Adrenalin Edition → Gaming → Graphics → Reset Shader Cache → Perform Reset.",
+            ),
+            crate::hw::GpuVendor::Nvidia => (
+                "NVIDIA",
+                "Tip: in NVIDIA Control Panel → Manage 3D Settings → Shader Cache Size, pick Unlimited (or 100 GB) and click Apply.",
+            ),
+            crate::hw::GpuVendor::Intel => (
+                "Intel",
+                "Safe to run whenever lighting glitches appear after an Intel Arc driver update.",
+            ),
+            crate::hw::GpuVendor::Other => (
+                "GPU",
+                "Full Reset also wipes Windows DirectX shader cache (other games may briefly recompile once).",
+            ),
+        };
+        let rows_txt = [
+            "• Reset Game Cache — clears only Hurricane's shaders (try this first).".to_owned(),
+            format!("• Full Reset (+ {gpu_short} Cache) — also clears {gpu_short} & Windows driver cache (skips locked files)."),
+            tip.to_owned(),
+        ];
+        let wrapped_rows: Vec<Vec<String>> = rows_txt
+            .iter()
+            .map(|txt| self.wrap(txt, body_font, box_w - s(24.0)))
+            .collect();
+
+        let line_h = s(17.0);
+        let intro_h = intro_lines.len().min(4) as f32 * line_h;
+        let rows_h: f32 = wrapped_rows
+            .iter()
+            .map(|ls| ls.len().min(3) as f32 * line_h + s(6.0))
+            .sum();
+        let inner_box_h = s(14.0) + rows_h + s(10.0);
+        let mh = (s(72.0) + intro_h + s(14.0) + inner_box_h + s(66.0)).min(fh - s(28.0));
+
+        let mx0 = ((fw - mw) * 0.5).max(s(14.0));
+        let my0 = ((fh - mh) * 0.5).max(s(14.0));
+        let mx1 = mx0 + mw;
+        let my1 = my0 + mh;
+
+        self.rounded_rect(mx0, my0, mx1, my1, card_r, MODAL_BG, 0.99);
+        self.rounded_outline(mx0, my0, mx1, my1, card_r, one, (0x7D, 0x55, 0x3B), 1.0);
+        self.fill_top_accent_clipped(mx0, my0, mx1, my1, card_r, s(2.5).max(2.0), AMBER, PINK, 1.0);
+
+        let badge_sz = s(30.0);
+        self.rounded_rect(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, AMBER_BG, 0.98);
+        self.rounded_outline(mx0 + pad, my0 + s(18.0), mx0 + pad + badge_sz, my0 + s(18.0) + badge_sz, tag_r, one, AMBER, 0.85);
+        self.text_center(mx0 + pad + badge_sz * 0.5, my0 + s(18.0) + badge_sz * 0.5, "!", (HEAD_FACE, px(17.0), 700), AMBER);
+
+        let tx = mx0 + pad + badge_sz + s(12.0);
+        self.text(tx, my0 + s(25.0), "SAFE MAINTENANCE", (HEAD_FACE, px(11.5), 700), AMBER);
+        self.text(tx, my0 + s(41.0), "Reset Shader Cache", (HEAD_FACE, px(17.5), 700), WHITE);
+        self.fill(mx0 + pad, my0 + s(58.0), mx1 - pad, my0 + s(58.0) + one, BORDER_SUBTLE, 1.0);
+
+        let mut cy = my0 + s(72.0);
+        for (i, line) in intro_lines.iter().take(4).enumerate() {
+            self.text(mx0 + pad, cy + s(6.0) + i as f32 * line_h, line, body_font, BODY_TEXT);
+        }
+        cy += intro_h + s(12.0);
+
+        let btn_h = s(32.0);
+        let by1 = my1 - s(16.0);
+        let by0 = by1 - btn_h;
+        let b_y0 = cy;
+        let b_y1 = (b_y0 + inner_box_h).min(by0 - s(14.0));
+        self.rounded_rect(mx0 + pad, b_y0, mx1 - pad, b_y1, card_r, (0x1B, 0x11, 0x24), 0.98);
+        self.rounded_outline(mx0 + pad, b_y0, mx1 - pad, b_y1, card_r, one, BORDER_SUBTLE, 1.0);
+
+        let mut sy = b_y0 + s(18.0);
+        for (idx, lines) in wrapped_rows.iter().enumerate() {
+            let col = if idx == 2 { LILAC } else { WHITE };
+            for line in lines.iter().take(3) {
+                if sy + s(8.0) > b_y1 {
+                    break;
+                }
+                self.text(mx0 + pad + s(12.0), sy, line, body_font, col);
+                sy += line_h;
+            }
+            sy += s(6.0);
+        }
+        let btn_font = (BODY_FACE, px(11.6), 700);
+        let mut rx = mx1 - pad;
+
+        let ok_lbl = "Reset Game Cache";
+        let ok_w = self.width(ok_lbl, btn_font) + s(20.0);
+        let ok_x0 = rx - ok_w;
+        let ok_hov = ui.hover_action == Some(Action::ClearShaderCache);
+        self.rounded_rect(ok_x0, by0, rx, by1, card_r, if ok_hov { PINK_HOVER } else { PINK }, 0.99);
+        self.rounded_outline(ok_x0, by0, rx, by1, card_r, one, PEACH_HI, 0.85);
+        self.text_center((ok_x0 + rx) * 0.5, (by0 + by1) * 0.5, ok_lbl, btn_font, WHITE);
+        hits.push(HitRect { x0: ok_x0, y0: by0, x1: rx, y1: by1, action: Action::ClearShaderCache, row_idx: None });
+        rx = ok_x0 - s(8.0);
+
+        let full_lbl = format!("Full Reset (+ {gpu_short} Cache)");
+        let full_w = self.width(&full_lbl, btn_font) + s(20.0);
+        let full_x0 = rx - full_w;
+        let full_hov = ui.hover_action == Some(Action::ClearGameAndDriverCache);
+        self.rounded_rect(full_x0, by0, rx, by1, card_r, if full_hov { AMBER } else { AMBER_BG }, 0.98);
+        self.rounded_outline(full_x0, by0, rx, by1, card_r, one, AMBER, 0.90);
+        self.text_center((full_x0 + rx) * 0.5, (by0 + by1) * 0.5, &full_lbl, btn_font, if full_hov { SELECT_INK } else { AMBER });
+        hits.push(HitRect { x0: full_x0, y0: by0, x1: rx, y1: by1, action: Action::ClearGameAndDriverCache, row_idx: None });
+        rx = full_x0 - s(8.0);
+
+        let ca_lbl = "Cancel";
+        let ca_w = self.width(ca_lbl, btn_font) + s(20.0);
+        let ca_x0 = rx - ca_w;
+        let ca_hov = ui.hover_action == Some(Action::CloseShaderCacheModal);
+        self.rounded_rect(ca_x0, by0, rx, by1, card_r, if ca_hov { ELEV_BG } else { RECESS_BG }, 0.98);
+        self.rounded_outline(ca_x0, by0, rx, by1, card_r, one, if ca_hov { BORDER_HOVER } else { BORDER_SUBTLE }, 1.0);
+        self.text_center((ca_x0 + rx) * 0.5, (by0 + by1) * 0.5, ca_lbl, btn_font, BODY_TEXT);
+        hits.push(HitRect { x0: ca_x0, y0: by0, x1: rx, y1: by1, action: Action::CloseShaderCacheModal, row_idx: None });
     }
 
     fn paint_picker_modal(&mut self, picker: PickerState, meta: &PickerMeta, ui: &UiState, k: f32, hits: &mut Vec<HitRect>) {
@@ -7267,6 +7671,435 @@ fn stamp_palm(
     }
 }
 
+struct SetupGuideInfo {
+    level: crate::setup::CheckLevel,
+    title: String,
+    summary: String,
+    steps: Vec<String>,
+    primary: Option<(String, Action)>,
+    secondary: Option<(String, Action)>,
+}
+
+fn build_setup_guide(
+    row_id: RowId,
+    cfg: &LauncherConfig,
+    hw: &HardwareInfo,
+    heap: HeapStatus,
+    setup: &crate::setup::PcSetupReport,
+) -> SetupGuideInfo {
+    use crate::hw::GpuVendor;
+    use crate::setup::CheckLevel;
+
+    match row_id {
+        RowId::SetupVendorRuntime => match hw.vendor {
+            GpuVendor::Nvidia => {
+                let lvl = setup.vendor_runtime_level(hw, heap);
+                match heap {
+                    HeapStatus::Ok(mb) => SetupGuideInfo {
+                        level: lvl,
+                        title: format!("NVIDIA Shader Heap Ready ({mb} MiB)"),
+                        summary: "Your NVIDIA shader heap is already raised for Hurricane. You're all set here.".into(),
+                        steps: vec![
+                            "Optional: open NVIDIA Control Panel → Manage 3D Settings → Shader Cache Size → set to Unlimited (or 100 GB) → click Apply.".into(),
+                            "If you ever see visual glitches after a driver update, use Reset Shader Cache below.".into(),
+                        ],
+                        primary: None,
+                        secondary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                    },
+                    HeapStatus::Low(mb) => SetupGuideInfo {
+                        level: lvl,
+                        title: format!("NVIDIA Shader Heap Too Low ({mb} MiB)"),
+                        summary: "NVIDIA limits each app's shader heap to 512 MiB by default, which can cause random crashes (0x887A0005) while playing. Raising it takes one click and one Windows permission prompt.".into(),
+                        steps: vec![
+                            "Click Fix Automatically below, then click Yes on the Windows Admin popup.".into(),
+                            "Wait a second — Hurricane will re-check automatically and update this row to OK.".into(),
+                            "Optional (helps stuttering too): open NVIDIA Control Panel → Manage 3D Settings → Shader Cache Size → set to Unlimited (or 100 GB) → Apply.".into(),
+                        ],
+                        primary: Some(("Fix Automatically".into(), Action::FixNvidiaHeap)),
+                        secondary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                    },
+                    _ => SetupGuideInfo {
+                        level: lvl,
+                        title: "NVIDIA Shader Heap Not Verified".into(),
+                        summary: "Hurricane couldn't read your NVIDIA driver profile automatically. You can apply the recommended shader heap in one click.".into(),
+                        steps: vec![
+                            "Click Fix Automatically below, then click Yes on the Windows Admin popup.".into(),
+                            "If the popup doesn't work, make sure your NVIDIA driver is installed and try launching Hurricane once as Administrator.".into(),
+                            "Optional: in NVIDIA Control Panel → Manage 3D Settings → Shader Cache Size, pick Unlimited (or 100 GB) → Apply.".into(),
+                        ],
+                        primary: Some(("Fix Automatically".into(), Action::FixNvidiaHeap)),
+                        secondary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                    },
+                }
+            }
+            GpuVendor::Amd => {
+                let lvl = setup.vendor_runtime_level(hw, heap);
+                if !setup.runtime_missing.is_empty() {
+                    SetupGuideInfo {
+                        level: lvl,
+                        title: "Missing AMD / Runtime Files".into(),
+                        summary: format!(
+                            "Some bundled files are missing from your Hurricane folder: {}. AMD GPUs do NOT need NVIDIA's shader heap fix.",
+                            setup.runtime_missing.join(", ")
+                        ),
+                        steps: vec![
+                            "Click Download Release below and grab the Hurricane portable ZIP (not just the tiny update ZIP).".into(),
+                            "Extract the missing bin\\ folders (like bin\\fsr\\ or bin\\D3D12\\) into your Hurricane folder.".into(),
+                            "Come back and click Rescan. Your saves, mods, and settings won't be touched.".into(),
+                        ],
+                        primary: Some(("Download Release".into(), Action::OpenReleasePage)),
+                        secondary: Some(("Open Folder".into(), Action::OpenRoot)),
+                    }
+                } else if !setup.amd_antilag2_dll {
+                    SetupGuideInfo {
+                        level: lvl,
+                        title: "Update AMD Adrenalin Driver".into(),
+                        summary: "Your bundled FSR files are OK, but amdxc64.dll (AMD Anti-Lag 2) was not found in Windows. Updating your AMD driver enables lower input lag and cleaner shaders.".into(),
+                        steps: vec![
+                            "Click Get AMD Drivers below and install the latest AMD Software: Adrenalin Edition for your GPU.".into(),
+                            "Restart your PC after installing the driver.".into(),
+                            "After updating, click Reset Shader Cache below (or inside Adrenalin → Gaming → Graphics → Reset Shader Cache).".into(),
+                        ],
+                        primary: Some(("Get AMD Drivers".into(), Action::OpenGpuDriverPage)),
+                        secondary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                    }
+                } else {
+                    SetupGuideInfo {
+                        level: lvl,
+                        title: "AMD Graphics & Shader Cache".into(),
+                        summary: "Your AMD FSR files and Adrenalin Anti-Lag 2 driver are ready. AMD GPUs do NOT need NVIDIA's shader heap fix.".into(),
+                        steps: vec![
+                            "If you see flickering or just updated Adrenalin, click Reset Shader Cache below (keeps saves & settings).".into(),
+                            "Or do it inside AMD Software: Adrenalin Edition → Gaming → Graphics → scroll down to Reset Shader Cache → Perform Reset.".into(),
+                            "Your next game launch will rebuild shaders once (takes a few minutes).".into(),
+                        ],
+                        primary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                        secondary: None,
+                    }
+                }
+            }
+            _ => {
+                let lvl = setup.vendor_runtime_level(hw, heap);
+                SetupGuideInfo {
+                    level: lvl,
+                    title: if setup.runtime_missing.is_empty() {
+                        "Graphics Runtimes Ready".into()
+                    } else {
+                        "Missing Graphics Runtime Files".into()
+                    },
+                    summary: if setup.runtime_missing.is_empty() {
+                        "All DirectX 12, SDL3, and upscaler DLLs are present and ready.".into()
+                    } else {
+                        format!("Missing files: {}.", setup.runtime_missing.join(", "))
+                    },
+                    steps: if setup.runtime_missing.is_empty() {
+                        vec!["If lighting ever glitches after a driver update, click Reset Shader Cache below.".into()]
+                    } else {
+                        vec![
+                            "Click Download Release below and download the Hurricane portable ZIP.".into(),
+                            "Extract the bin\\ folder into your Hurricane folder, then click Rescan.".into(),
+                        ]
+                    },
+                    primary: if setup.runtime_missing.is_empty() {
+                        Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal))
+                    } else {
+                        Some(("Download Release".into(), Action::OpenReleasePage))
+                    },
+                    secondary: (!setup.runtime_missing.is_empty()).then(|| ("Open Folder".into(), Action::OpenRoot)),
+                }
+            }
+        },
+        RowId::SetupShaders => {
+            let lvl = setup.shaders_level();
+            if setup.shader_defines_nonempty {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Leftover Shader Config File Found".into(),
+                    summary: "An old bin\\shader-replace\\shader-replace.defines file was found (usually left over from another build or shader pack). It can break lighting or shadows.".into(),
+                    steps: vec![
+                        "Click Remove Bad File below — Hurricane deletes only that one leftover file.".into(),
+                        "Your saves, mods, and shader cache are completely untouched.".into(),
+                    ],
+                    primary: Some(("Remove Bad File".into(), Action::CleanShaderDefines)),
+                    secondary: Some(("Open Shaders Folder".into(), Action::OpenShadersFolder)),
+                }
+            } else if !setup.shader_foreign_dirs.is_empty() {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Extra Folder Inside Shaders".into(),
+                    summary: format!(
+                        "Found unexpected folder(s) inside bin\\shader-replace\\: {}. Third-party shader packs can cause visual bugs or crashes.",
+                        setup.shader_foreign_dirs.join(", ")
+                    ),
+                    steps: vec![
+                        "Click Open Shaders Folder below.".into(),
+                        format!("Delete or move out: {} (keep heap-2097152, nvidia-od, and nvidia-float4).", setup.shader_foreign_dirs.join(", ")),
+                        "Come back here and click Rescan.".into(),
+                    ],
+                    primary: Some(("Open Shaders Folder".into(), Action::OpenShadersFolder)),
+                    secondary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                }
+            } else if setup.shader_dxil_count == 0 || setup.shader_heap_count == 0 {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Shader Replacement Files Missing".into(),
+                    summary: "Hurricane's bin\\shader-replace\\ folder is missing or incomplete. Without it, shadows and lighting won't look right.".into(),
+                    steps: vec![
+                        "Click Download Update ZIP below and download the newest Hurricane-...-update.zip from GitHub.".into(),
+                        "Drag and drop that ZIP file straight onto this Hurricane window — it updates bin\\shader-replace\\ automatically.".into(),
+                        "Click Rescan. Your saves, mods, and settings are never touched.".into(),
+                    ],
+                    primary: Some(("Download Update ZIP".into(), Action::OpenReleasePage)),
+                    secondary: Some(("Open Shaders Folder".into(), Action::OpenShadersFolder)),
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Shader Files Look Good".into(),
+                    summary: format!(
+                        "All {} Hurricane shader files ({} large-heap variants) are in place with no extra packs detected.",
+                        setup.shader_dxil_count, setup.shader_heap_count
+                    ),
+                    steps: vec![
+                        "Nothing to fix here! If you ever want a fresh shader compile after a GPU driver update, click Reset Shader Cache below.".into(),
+                    ],
+                    primary: None,
+                    secondary: Some(("Reset Shader Cache".into(), Action::OpenShaderCacheModal)),
+                }
+            }
+        }
+        RowId::SetupPagefile => {
+            let lvl = setup.pagefile_level(hw);
+            if lvl == CheckLevel::Fix {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: format!("Windows Virtual Memory Too Low ({} GB)", hw.commit_gb),
+                    summary: "Your Windows pagefile is manually capped below 48 GB. The game can crash or freeze when loading busy areas. Letting Windows manage it fixes this automatically.".into(),
+                    steps: vec![
+                        "Click Fix Automatically below, then click Yes on the Windows Admin popup.".into(),
+                        "Restart your PC once so Windows applies the new setting.".into(),
+                        "Manual way: click Windows Settings below → Advanced tab → Virtual Memory → Change → check 'Automatically manage paging file size for all drives' → OK → restart PC.".into(),
+                    ],
+                    primary: Some(("Fix Automatically".into(), Action::FixPagefileAuto)),
+                    secondary: Some(("Windows Settings".into(), Action::OpenWindowsPagefile)),
+                }
+            } else if lvl == CheckLevel::Warn {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: format!("Low Free Space on Windows Drive ({} GB)", setup.os_disk_free_gb),
+                    summary: "Your pagefile is System Managed, but your C: drive has less than 20 GB free so Windows may not have room to expand virtual memory while playing.".into(),
+                    steps: vec![
+                        "Free up at least 20–30 GB on your C: drive (empty Recycle Bin, uninstall unused apps, or move big files).".into(),
+                        "Click Rescan once done.".into(),
+                    ],
+                    primary: None,
+                    secondary: Some(("Windows Settings".into(), Action::OpenWindowsPagefile)),
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Windows Virtual Memory Ready".into(),
+                    summary: format!("System managed / sufficient virtual memory ({} GB commit, {} GB RAM).", hw.commit_gb, hw.ram_gb),
+                    steps: vec!["Nothing to do — Windows can expand virtual memory automatically while you play.".into()],
+                    primary: None,
+                    secondary: None,
+                }
+            }
+        }
+        RowId::SetupHags => {
+            let lvl = setup.hags_level(hw);
+            if lvl == CheckLevel::Warn {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "GPU Scheduling (HAGS) Is Off".into(),
+                    summary: "Windows Hardware-Accelerated GPU Scheduling is turned off. NVIDIA requires it for DLSS Frame Generation to run.".into(),
+                    steps: vec![
+                        "Click Fix Automatically below, then click Yes on the Windows Admin popup.".into(),
+                        "Restart your PC once to turn it on.".into(),
+                        "Manual way: click Windows Settings below → turn ON 'Hardware-accelerated GPU scheduling' → restart PC.".into(),
+                    ],
+                    primary: Some(("Fix Automatically".into(), Action::FixHagsEnable)),
+                    secondary: Some(("Windows Settings".into(), Action::OpenWindowsGraphics)),
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "GPU Scheduling (HAGS) Ready".into(),
+                    summary: if hw.vendor == GpuVendor::Nvidia {
+                        "Hardware-Accelerated GPU Scheduling is turned on — ready for DLSS Frame Generation.".into()
+                    } else {
+                        "HAGS is optional on your GPU (Windows default works fine).".into()
+                    },
+                    steps: vec!["Nothing to change here.".into()],
+                    primary: None,
+                    secondary: None,
+                }
+            }
+        }
+        RowId::SetupGameFiles => {
+            let lvl = setup.game_files_level(cfg);
+            if !cfg.game_dir_valid() {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Select Your Game Folder".into(),
+                    summary: "Hurricane doesn't know where your game folder is yet.".into(),
+                    steps: vec![
+                        "Click Browse Folder below.".into(),
+                        "Pick the folder that contains game_scarlett_master.exe and click Select Folder.".into(),
+                    ],
+                    primary: Some(("Browse Folder".into(), Action::BrowseGameDir)),
+                    secondary: None,
+                }
+            } else if !cfg.larp_exe_valid() {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Engine File Missing (bin\\larp-hurricane.exe)".into(),
+                    summary: "Hurricane.exe can't find bin\\larp-hurricane.exe right next to it. This happens if you moved Hurricane.exe out of its folder or antivirus quarantined it.".into(),
+                    steps: vec![
+                        "Keep Hurricane.exe inside the extracted Hurricane folder next to the bin\\ folder.".into(),
+                        "Check Windows Security → Protection history in case it was blocked, or download the update ZIP below and drop it onto this window.".into(),
+                    ],
+                    primary: Some(("Download Update ZIP".into(), Action::OpenReleasePage)),
+                    secondary: Some(("Open Folder".into(), Action::OpenRoot)),
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Game & Engine Files Ready".into(),
+                    summary: "Both game_scarlett_master.exe and bin\\larp-hurricane.exe are verified on disk.".into(),
+                    steps: vec!["You're ready to click PLAY.".into()],
+                    primary: None,
+                    secondary: Some(("Open Folder".into(), Action::OpenRoot)),
+                }
+            }
+        }
+        RowId::SetupGraphicsHealth => {
+            let lvl = setup.graphics_health_level(cfg);
+            if !cfg.risky_shadow_overrides.is_empty() {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Risky Shadow or TAA Setting Active".into(),
+                    summary: format!("Found risky override(s): {}. These can cause dark blocky shadows or broken edges.", cfg.risky_shadow_overrides.join(", ")),
+                    steps: vec![
+                        "Click Reset to Standard below to restore clean console graphics defaults.".into(),
+                        "Your saves, mods, resolution, and upscaler are NOT touched.".into(),
+                    ],
+                    primary: Some(("Reset to Standard".into(), Action::ResetConsoleDefaults)),
+                    secondary: None,
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Shadow & TAA Settings Clean".into(),
+                    summary: "Your settings.ini is using safe standard shadow and TAA defaults.".into(),
+                    steps: vec!["Nothing to change here.".into()],
+                    primary: None,
+                    secondary: None,
+                }
+            }
+        }
+        RowId::SetupControls => {
+            let lvl = setup.controls_level(cfg);
+            if lvl == CheckLevel::Warn {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Native PC Controls (TrueKeys) Missing".into(),
+                    summary: "Native PC Controls are enabled, but bin\\truekeys\\ files are missing.".into(),
+                    steps: vec![
+                        "Click Restore TrueKeys below — Hurricane downloads the missing files automatically.".into(),
+                        "If you're offline, download the latest Hurricane update ZIP and drop it onto this window.".into(),
+                    ],
+                    primary: Some(("Restore TrueKeys".into(), Action::RestoreTrueKeys)),
+                    secondary: Some(("Download Update ZIP".into(), Action::OpenReleasePage)),
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "PC Controls Ready".into(),
+                    summary: "Controls are ready. Both keyboard+mouse and controllers work — just move the mouse or press a controller button in-game to switch.".into(),
+                    steps: vec![
+                        "Press F10 in-game to open settings, or F9 to toggle the FPS counter.".into(),
+                        "If your mouse cursor ever stays visible during gameplay, press F5 once to lock it again.".into(),
+                    ],
+                    primary: None,
+                    secondary: None,
+                }
+            }
+        }
+        RowId::SetupRemappers => {
+            let lvl = setup.remappers_level();
+            if !setup.remappers.is_empty() {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "Controller Remapper Running".into(),
+                    summary: format!("Detected: {}. Running a remapper alongside Hurricane can cause double button presses.", setup.remappers.join(", ")),
+                    steps: vec![
+                        format!("Right-click {} in your Windows system tray (bottom-right near the clock) and click Exit/Close.", setup.remappers.join(" / ")),
+                        "Hurricane supports Xbox, PlayStation, and Nintendo controllers natively — no remapper needed.".into(),
+                        "Click Rescan to confirm.".into(),
+                    ],
+                    primary: Some(("Rescan".into(), Action::RescanPcSetup)),
+                    secondary: None,
+                }
+            } else {
+                SetupGuideInfo {
+                    level: lvl,
+                    title: "No Controller Conflicts".into(),
+                    summary: "No conflicting controller remappers (DS4Windows, reWASD, etc.) are running.".into(),
+                    steps: vec!["If Steam is open and buttons feel double-mapped, turn off Steam Input in Steam → Settings → Controller.".into()],
+                    primary: None,
+                    secondary: None,
+                }
+            }
+        }
+        RowId::SetupDriver => {
+            let lvl = setup.driver_level();
+            SetupGuideInfo {
+                level: lvl,
+                title: format!("{} Graphics Driver", hw.vendor.label()),
+                summary: format!(
+                    "Detected {} ({:.0} GB VRAM){}.",
+                    hw.gpu_name,
+                    hw.vram_gb().round(),
+                    setup.driver_version.as_deref().map_or(String::new(), |v| format!(" — driver {v}"))
+                ),
+                steps: vec![
+                    "Keep your GPU driver up to date for clean shader compilation and stable Frame Generation.".into(),
+                    "After any GPU driver update, click Reset Shader Cache in PC Setup if lighting looks off.".into(),
+                ],
+                primary: None,
+                secondary: Some(("Get GPU Drivers".into(), Action::OpenGpuDriverPage)),
+            }
+        }
+        _ => {
+            let lvl = setup.memory_disk_level(hw);
+            SetupGuideInfo {
+                level: lvl,
+                title: if setup.runtime_missing.is_empty() {
+                    "Memory, Disk & Runtimes".into()
+                } else {
+                    "Missing Core Runtime Files".into()
+                },
+                summary: if setup.runtime_missing.is_empty() {
+                    format!("{} GB RAM ({} GB commit), {} GB free on the Hurricane drive, and all core DLLs verified.", hw.ram_gb, hw.commit_gb, setup.disk_free_gb)
+                } else {
+                    format!("Missing: {}.", setup.runtime_missing.join(", "))
+                },
+                steps: if setup.runtime_missing.is_empty() {
+                    vec!["Keep at least 10 GB free on your Hurricane drive for shader caches and save backups.".into()]
+                } else {
+                    vec![
+                        "Click Download Release below and grab the full Hurricane portable ZIP.".into(),
+                        "Extract its bin\\ folder into your Hurricane folder, then click Rescan.".into(),
+                    ]
+                },
+                primary: (!setup.runtime_missing.is_empty()).then(|| ("Download Release".into(), Action::OpenReleasePage)),
+                secondary: (!setup.runtime_missing.is_empty()).then(|| ("Open Folder".into(), Action::OpenRoot)),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7794,5 +8627,29 @@ mod tests {
         ui.tab = Tab::Credits;
         let cred_hits = canvas.paint(&cfg, &hw, &ui);
         assert!(cred_hits.iter().filter(|h| h.action == Action::OpenSupport).count() >= 2, "sidebar + credits Fluxer links");
+
+        // Every PC Setup row (including missing-shader FIX rows without an auto-fix) must open the guide modal,
+        // and the Reset Shader Cache header button + modal actions must be wired.
+        ui.tab = Tab::Setup;
+        ui.setup_report = crate::setup::PcSetupReport::mock_clean();
+        ui.setup_report.shader_dxil_count = 0;
+        let s_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(s_hits.iter().any(|h| h.action == Action::OpenSetupGuide(RowId::SetupShaders)));
+        assert!(s_hits.iter().any(|h| h.action == Action::OpenShaderCacheModal));
+
+        ui.setup_guide = Some(SetupGuideState {
+            row_id: RowId::SetupShaders,
+            error_note: Some("Sample failure".into()),
+        });
+        let g_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(g_hits.iter().any(|h| h.action == Action::CloseSetupGuide));
+        assert!(g_hits.iter().any(|h| h.action == Action::OpenReleasePage));
+        ui.setup_guide = None;
+
+        ui.shader_cache_modal_open = true;
+        let c_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(c_hits.iter().any(|h| h.action == Action::ClearShaderCache));
+        assert!(c_hits.iter().any(|h| h.action == Action::ClearGameAndDriverCache));
+        assert!(c_hits.iter().any(|h| h.action == Action::CloseShaderCacheModal));
     }
 }

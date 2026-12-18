@@ -71,7 +71,7 @@ fn source_commit() {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
         .collect();
     println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
-    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v97".to_owned());
+    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v98".to_owned());
     println!("cargo:rustc-env=LARP_BUILD_BUILT={build}");
 }
 
@@ -118,7 +118,7 @@ fn embed_icon_and_version() {
     println!("cargo:rustc-link-arg-bin=larp-hurricane={}", res_out.display());
 }
 
-/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v97`)
+/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v98`)
 /// as `BUILD_ID` in `main.rs`.
 fn build_id() {
     println!("cargo:rerun-if-env-changed=HURRICANE_BUILD_ID");
@@ -127,7 +127,7 @@ fn build_id() {
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("LARP_BUILD").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "Hurricane-v97".to_owned());
+        .unwrap_or_else(|| "Hurricane-v98".to_owned());
     println!("cargo:rustc-env=HURRICANE_BUILD_ID={id}");
 }
 

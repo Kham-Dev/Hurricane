@@ -277,7 +277,7 @@ impl HeapStatus {
                 _ => "UNIVERSAL READY".to_owned(),
             },
             HeapStatus::Ok(mb) => format!("NV HEAP: {mb} MiB OK"),
-            HeapStatus::Low(mb) => format!("NV HEAP: {mb} MiB — FIX"),
+            HeapStatus::Low(mb) => format!("NVIDIA Heap: {mb} MiB · Click to Fix"),
             HeapStatus::Unknown => "NV HEAP: DEFAULT".to_owned(),
         }
     }

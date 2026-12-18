@@ -39,8 +39,8 @@ use config::{BUILD_TAG, GraphicsMode, GraphicsPreset, LauncherConfig, restore_pg
 use hw::{HardwareInfo, HeapStatus, detect_hardware, probe_nvidia_heap};
 use render::{
     Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PendingShaderChange, PickerState, RowId, RowKind,
-    Tab, UiState, apply_picker_index, apply_row_action, apply_row_id_action, picker_meta, rows_for_tab_all,
-    rows_for_tab_full,
+    SetupGuideState, Tab, UiState, apply_picker_index, apply_row_action, apply_row_id_action, picker_meta,
+    rows_for_tab_all, rows_for_tab_full,
 };
 use updater::{ApplyResult, CheckOutcome, ReleaseInfo, UpdateState};
 
@@ -85,7 +85,8 @@ fn recommended_nv_heap_mb(vram_mb: u64) -> u32 {
 #[derive(Default)]
 struct AsyncUpdates {
     heap_status: Option<HeapStatus>,
-    setup_fix_result: Option<(String, bool)>,
+    heap_fix_outcome: Option<(HeapStatus, bool)>,
+    setup_fix_result: Option<(String, bool, Option<RowId>)>,
     child_exit: Option<i32>,
     update_check: Option<(CheckOutcome, bool)>,
     update_progress: Option<String>,
@@ -344,10 +345,11 @@ impl App {
 
     fn drain_updates(&mut self) {
         let mut changed = false;
-        let (heap, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done) = {
+        let (heap, heap_fix, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done) = {
             let mut u = self.updates.lock().unwrap_or_else(|e| e.into_inner());
             (
                 u.heap_status.take(),
+                u.heap_fix_outcome.take(),
                 u.setup_fix_result.take(),
                 u.child_exit.take(),
                 u.update_check.take(),
@@ -438,11 +440,47 @@ impl App {
             self.ui.heap_status = h;
             changed = true;
         }
-        if let Some((msg, is_err)) = setup_fix {
+        if let Some((status, ran)) = heap_fix {
+            self.ui.heap_status = status;
+            match status {
+                HeapStatus::Ok(mb) => {
+                    self.ui.status_text = format!("NVIDIA shader heap updated to {mb} MiB — you're all set!");
+                    self.ui.status_is_error = false;
+                    if self.ui.setup_guide.as_ref().is_some_and(|g| g.row_id == RowId::SetupVendorRuntime) {
+                        self.ui.setup_guide = None;
+                    }
+                }
+                _ => {
+                    let note = if ran {
+                        "The automatic fix ran, but NVIDIA's driver profile did not update. Try right-clicking Hurricane.exe → Run as administrator, or follow the steps below."
+                    } else {
+                        "The Windows Admin popup was cancelled or blocked, so nothing was changed. Click Fix Automatically again and choose Yes, or follow the steps below."
+                    };
+                    self.ui.status_text = note.to_owned();
+                    self.ui.status_is_error = ran;
+                    self.ui.setup_guide = Some(SetupGuideState {
+                        row_id: RowId::SetupVendorRuntime,
+                        error_note: Some(note.to_owned()),
+                    });
+                }
+            }
+            changed = true;
+        }
+        if let Some((msg, is_err, row_id)) = setup_fix {
             self.hw = detect_hardware();
             self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
-            self.ui.status_text = msg;
+            self.ui.status_text = msg.clone();
             self.ui.status_is_error = is_err;
+            if let Some(rid) = row_id {
+                if is_err || msg.contains("cancelled") {
+                    self.ui.setup_guide = Some(SetupGuideState {
+                        row_id: rid,
+                        error_note: Some(msg),
+                    });
+                } else if self.ui.setup_guide.as_ref().is_some_and(|g| g.row_id == rid) {
+                    self.ui.setup_guide = None;
+                }
+            }
             changed = true;
         }
         if let Some((outcome, manual)) = upd_check {
@@ -827,19 +865,61 @@ impl App {
                 }
             }
             Action::ClearShaderCache => {
+                self.ui.shader_cache_modal_open = false;
+                self.ui.hover_action = None;
                 if self.ui.running_pid.is_some() {
-                    self.ui.status_text = "Close the running game before clearing shader cache".to_owned();
+                    self.ui.status_text = "Close the running game before resetting the shader cache".to_owned();
                     self.ui.status_is_error = true;
                     self.repaint();
                     return;
                 }
                 match self.cfg.clear_shader_pipeline_cache() {
                     Ok(msg) => {
+                        self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
                         self.ui.status_text = msg;
                         self.ui.status_is_error = false;
                     }
                     Err(e) => {
                         self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::ClearGameAndDriverCache => {
+                self.ui.shader_cache_modal_open = false;
+                self.ui.hover_action = None;
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before resetting the shader cache".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                let game_res = self.cfg.clear_shader_pipeline_cache();
+                let drv_res = setup::clear_gpu_driver_shader_cache(self.hw.vendor);
+                self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
+                match (game_res, drv_res) {
+                    (Ok(_), Ok(rep)) => {
+                        let mb = rep.bytes_removed as f64 / (1024.0 * 1024.0);
+                        let skip_note = if rep.files_skipped > 0 {
+                            format!(" ({} in-use driver file(s) skipped — close other apps if needed)", rep.files_skipped)
+                        } else {
+                            String::new()
+                        };
+                        self.ui.status_text = format!(
+                            "Cleared Hurricane + {} driver shader cache ({} files, {:.1} MB){skip_note}. Saves & settings untouched.",
+                            self.hw.vendor.label(),
+                            rep.files_removed,
+                            mb
+                        );
+                        self.ui.status_is_error = false;
+                    }
+                    (Err(e), _) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                    (Ok(gmsg), Err(e)) => {
+                        self.ui.status_text = format!("{gmsg}; driver cache skipped ({e})");
                         self.ui.status_is_error = true;
                     }
                 }
@@ -942,11 +1022,11 @@ impl App {
                     let vendor = self.hw.vendor;
                     let updates = Arc::clone(&self.updates);
                     std::thread::spawn(move || {
-                        let _ = shell_runas_wait(hwnd_raw as HWND, &exe, &args);
+                        let ran = shell_runas_wait(hwnd_raw as HWND, &exe, &args);
                         let status = probe_nvidia_heap(&exe, vendor);
                         {
                             let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
-                            u.heap_status = Some(status);
+                            u.heap_fix_outcome = Some((status, ran));
                         }
                         unsafe {
                             PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
@@ -1070,10 +1150,16 @@ impl App {
                     &self.ui.setup_report,
                 );
                 self.ui.selected = rows.iter().position(|r| r.id == target_id).unwrap_or(0);
+                self.ui.hover_action = None;
+                self.ui.setup_guide = Some(SetupGuideState {
+                    row_id: target_id,
+                    error_note: None,
+                });
                 self.repaint();
             }
             Action::FixPagefileAuto => {
                 self.run_elevated_setup_fix(
+                    Some(RowId::SetupPagefile),
                     "Hurricane — Automatic Windows Pagefile Fix",
                     "Windows Virtual Memory is currently capped below 48 GB.\n\n\
                      Hurricane can switch your Windows Pagefile to System Managed automatically (one-time Windows Admin prompt), then reboot your PC once to apply.\n\n\
@@ -1081,12 +1167,13 @@ impl App {
                     "--fix-pagefile-auto",
                     "Waiting for Windows Admin prompt to set Virtual Memory to System Managed…",
                     "Windows Virtual Memory set to System Managed — reboot your PC once to apply.",
-                    "Admin prompt cancelled — or click SETTINGS -> Advanced -> Virtual Memory -> System Managed.",
-                    "Could not update Windows Pagefile automatically — click SETTINGS to adjust Virtual Memory manually",
+                    "Admin prompt cancelled — nothing was changed. Try again or use Windows Settings below.",
+                    "Could not update Windows Pagefile automatically — use Windows Settings below to adjust it manually.",
                 );
             }
             Action::FixHagsEnable => {
                 self.run_elevated_setup_fix(
+                    Some(RowId::SetupHags),
                     "Hurricane — Enable GPU Scheduling (HAGS)",
                     "Hardware-Accelerated GPU Scheduling is currently Off (required for NVIDIA DLSS Frame Generation).\n\n\
                      Hurricane can enable it in Windows automatically (one-time Windows Admin prompt), then reboot your PC once to activate.\n\n\
@@ -1094,8 +1181,8 @@ impl App {
                     "--fix-hags-on",
                     "Waiting for Windows Admin prompt to enable GPU Scheduling (HAGS)…",
                     "Hardware-Accelerated GPU Scheduling enabled — reboot your PC once for DLSS Frame Generation.",
-                    "Admin prompt cancelled — or click SETTINGS to open Windows Graphics Settings manually.",
-                    "Could not enable HAGS automatically — click SETTINGS to open Windows Graphics Settings",
+                    "Admin prompt cancelled — nothing was changed. Try again or use Windows Settings below.",
+                    "Could not enable HAGS automatically — use Windows Settings below to turn it on manually.",
                 );
             }
             Action::CleanShaderDefines => {
@@ -1104,12 +1191,83 @@ impl App {
                         self.ui.setup_report = setup::PcSetupReport::scan(&self.cfg, &self.hw);
                         self.ui.status_text = "Removed stale bin\\shader-replace\\shader-replace.defines".to_owned();
                         self.ui.status_is_error = false;
+                        if self.ui.setup_guide.as_ref().is_some_and(|g| g.row_id == RowId::SetupShaders) {
+                            self.ui.setup_guide = None;
+                        }
                     }
                     Err(e) => {
-                        self.ui.status_text = e;
+                        self.ui.status_text = e.clone();
                         self.ui.status_is_error = true;
+                        self.ui.setup_guide = Some(SetupGuideState {
+                            row_id: RowId::SetupShaders,
+                            error_note: Some(e),
+                        });
                     }
                 }
+                self.repaint();
+            }
+            Action::OpenSetupGuide(row_id) => {
+                self.ui.picker = None;
+                self.ui.shader_cache_modal_open = false;
+                self.ui.hover_action = None;
+                self.ui.setup_guide = Some(SetupGuideState {
+                    row_id,
+                    error_note: None,
+                });
+                self.repaint();
+            }
+            Action::CloseSetupGuide => {
+                if self.ui.setup_guide.take().is_some() {
+                    self.ui.hover_action = None;
+                    self.repaint();
+                }
+            }
+            Action::OpenShaderCacheModal => {
+                self.ui.picker = None;
+                self.ui.setup_guide = None;
+                self.ui.hover_action = None;
+                self.ui.shader_cache_modal_open = true;
+                self.repaint();
+            }
+            Action::CloseShaderCacheModal => {
+                if self.ui.shader_cache_modal_open {
+                    self.ui.shader_cache_modal_open = false;
+                    self.ui.hover_action = None;
+                    self.repaint();
+                }
+            }
+            Action::OpenShadersFolder => {
+                let sr = self.cfg.root_dir.join("bin").join("shader-replace");
+                if sr.is_dir() {
+                    shell_open(self.hwnd, &sr);
+                } else {
+                    shell_open(self.hwnd, &self.cfg.root_dir.join("bin"));
+                }
+            }
+            Action::OpenWindowsPagefile => {
+                let _ = std::process::Command::new("rundll32.exe")
+                    .args(["shell32.dll,Control_RunDLL", "sysdm.cpl,,3"])
+                    .spawn();
+                self.ui.status_text = "Opened Windows System Properties — click Settings under Performance → Advanced → Virtual Memory → Change".to_owned();
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::OpenWindowsGraphics => {
+                shell_open_url(self.hwnd, "ms-settings:display-advancedgraphics");
+                self.ui.status_text = "Opened Windows Graphics Settings".to_owned();
+                self.ui.status_is_error = false;
+                self.repaint();
+            }
+            Action::OpenGpuDriverPage => {
+                let url = match self.hw.vendor {
+                    hw::GpuVendor::Amd => "https://www.amd.com/en/support/download/drivers.html",
+                    hw::GpuVendor::Nvidia => "https://www.nvidia.com/en-us/drivers/",
+                    hw::GpuVendor::Intel => "https://www.intel.com/content/www/us/en/download-center/home.html",
+                    hw::GpuVendor::Other => "https://www.amd.com/en/support/download/drivers.html",
+                };
+                shell_open_url(self.hwnd, url);
+                self.ui.status_text = format!("Opened {url}");
+                self.ui.status_is_error = false;
                 self.repaint();
             }
             Action::OpenUpdateTab => {
@@ -1502,6 +1660,7 @@ impl App {
 
     fn run_elevated_setup_fix(
         &mut self,
+        row_id: Option<RowId>,
         prompt_title: &str,
         prompt_body: &str,
         cli_flag: &'static str,
@@ -1540,9 +1699,9 @@ impl App {
         let updates = Arc::clone(&self.updates);
         std::thread::spawn(move || {
             let outcome = match shell_runas_wait_code(hwnd_raw as HWND, &exe, cli_flag) {
-                Some(0) => (ok_msg.to_owned(), false),
-                Some(_) => (fail_msg.to_owned(), true),
-                None => (cancel_msg.to_owned(), false),
+                Some(0) => (ok_msg.to_owned(), false, row_id),
+                Some(_) => (fail_msg.to_owned(), true, row_id),
+                None => (cancel_msg.to_owned(), false, row_id),
             };
             {
                 let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
@@ -2241,7 +2400,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let app = unsafe { &mut *app_ptr };
                 let wheel_delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
                 let step = if wheel_delta > 0 { -3 } else { 3 };
-                if app.ui.pending_shader_warning.is_some() {
+                if app.ui.pending_shader_warning.is_some()
+                    || app.ui.setup_guide.is_some()
+                    || app.ui.shader_cache_modal_open
+                {
                     return 0;
                 }
                 if app.ui.picker.is_some() {
@@ -2259,6 +2421,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if !app_ptr.is_null() {
                 let app = unsafe { &mut *app_ptr };
                 let vk = wparam as u32;
+                if app.ui.setup_guide.is_some() {
+                    if vk == 0x1B {
+                        app.handle_action(Action::CloseSetupGuide);
+                    }
+                    return 0;
+                }
+                if app.ui.shader_cache_modal_open {
+                    if vk == 0x1B {
+                        app.handle_action(Action::CloseShaderCacheModal);
+                    }
+                    return 0;
+                }
                 if app.ui.pending_shader_warning.is_some() {
                     match vk {
                         0x1B => app.handle_action(Action::CancelShaderWarning), // VK_ESCAPE

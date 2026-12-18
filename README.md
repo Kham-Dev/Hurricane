@@ -1,17 +1,17 @@
 <div align="center">
 
 <a href="https://github.com/Kham-Dev/Hurricane/releases/latest">
-  <img src="docs/hurricane-banner.png" alt="Hurricane | Vice v97 — Stability-first PC compatibility build &amp; native Rust launcher by Khameli0n" width="100%" />
+  <img src="docs/hurricane-banner.png" alt="Hurricane | Vice v98 — Stability-first PC compatibility build &amp; native Rust launcher by Khameli0n" width="100%" />
 </a>
 
 <br />
 
-[![Download Hurricane-v97](https://img.shields.io/badge/%E2%96%B6%20DOWNLOAD-HURRICANE--V97-EC4B99?style=for-the-badge)](https://github.com/Kham-Dev/Hurricane/releases/latest)
+[![Download Hurricane-v98](https://img.shields.io/badge/%E2%96%B6%20DOWNLOAD-HURRICANE--V98-EC4B99?style=for-the-badge)](https://github.com/Kham-Dev/Hurricane/releases/latest)
 [![Fluxer Support](https://img.shields.io/badge/FLUXER-SUPPORT-201530?style=for-the-badge)](https://fluxer.gg/q9FQZZRX)
 [![Americas Launcher](https://img.shields.io/badge/AMERICAS_LAUNCHER-READY-F5B041?style=for-the-badge)](https://github.com/isaac-btw/AmericasLauncher/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/LICENSE-GPL--3.0--OR--LATER-170F23?style=for-the-badge)](LICENSE)
 
-[Quick Start](#quick-start) · [Screenshots](#screenshots) · [Highlights](#highlights) · [GPU Support](#gpu--upscaler-support) · [What's New](#whats-new-in-hurricane-v97) · [Hotkeys](#in-game-hotkeys) · [Buy Official](#support-the-official-release) · [Policy](POLICY.md) · [History](#full-release-history) · [Build](#building-from-source) · [Credits](#credits--license)
+[Quick Start](#quick-start) · [Screenshots](#screenshots) · [Highlights](#highlights) · [GPU Support](#gpu--upscaler-support) · [What's New](#whats-new-in-hurricane-v98) · [Hotkeys](#in-game-hotkeys) · [Buy Official](#support-the-official-release) · [Policy](POLICY.md) · [History](#full-release-history) · [Build](#building-from-source) · [Credits](#credits--license)
 
 </div>
 
@@ -30,7 +30,7 @@
   <tr>
     <td valign="top">
       <ol>
-        <li>Download <code>Hurricane-v97-portable-x86_64-v3.zip</code> from <a href="https://github.com/Kham-Dev/Hurricane/releases/latest"><strong>Releases</strong></a> and extract it to its own folder (e.g. <code>C:\Games\Hurricane\</code>).</li>
+        <li>Download <code>Hurricane-v98-portable-x86_64-v3.zip</code> from <a href="https://github.com/Kham-Dev/Hurricane/releases/latest"><strong>Releases</strong></a> and extract it to its own folder (e.g. <code>C:\Games\Hurricane\</code>).</li>
         <li>Open <code>Hurricane.exe</code> (or launch via <a href="https://github.com/isaac-btw/AmericasLauncher/releases"><strong>Americas Launcher</strong></a>).</li>
         <li>Pick <strong>Series S</strong>, <strong>Series X</strong>, or <strong>Custom</strong>, select your game folder, and click <strong>PLAY</strong>.</li>
       </ol>
@@ -38,7 +38,7 @@
     <td valign="top">
       <ul>
         <li><strong>1-Click:</strong> Open <code>Hurricane.exe</code> → <strong>Updates &amp; Saves</strong> → <strong>Update Now</strong>.</li>
-        <li><strong>Drag &amp; Drop:</strong> Drop <code>Hurricane-v97-update-x86_64-v3.zip</code> onto <code>Hurricane.exe</code>.</li>
+        <li><strong>Drag &amp; Drop:</strong> Drop <code>Hurricane-v98-update-x86_64-v3.zip</code> onto <code>Hurricane.exe</code>.</li>
         <li><strong>Manual / v93 crash fix:</strong> Extract the update ZIP and double-click <code>Update-Hurricane.bat</code>.</li>
       </ul>
       <sub>Preserves <code>saves\</code>, <code>data\</code>, <code>cache\</code>, <code>mods\</code>, <code>backups\</code>, <code>hurricane.ini</code>, <code>controls.ini</code>, and <code>bin\truekeys\truekeys.ini</code>.</sub>
@@ -113,22 +113,16 @@
 
 ---
 
-## What's New in Hurricane-v97
+## What's New in Hurricane-v98
 
-- **AMD &amp; Cross-Vendor Runtime Lighting / Stability Fixes (Zero Shader-Cache Rebuild):**
-  - **Auto-Pinned FSR Version (`fsr.rs`, `vendor.rs`):** Automatically pins **FSR 3.1 (`3.1.x`)** on AMD RDNA 2/3 (instead of selecting `4.x` on unsupported cards) and **FSR 4 (`4.x`)** on RX 9000 / RDNA 4, with an optional `LARP_FSR_VERSION` override.
-  - **Cleaner Textures &amp; Reduced Shimmer (`sampler.rs`, `perf_flags.rs`):** Switches `LARP_SECONDARY_MIP_BIAS` from default ON to **opt-in / default OFF** (eliminating up to `-2.0` extra negative LOD bias stacked on top of DLSS/FSR, reducing grain/shimmer on foliage, gravel, and night lights).
-  - **Dropped RT Dispatch Clear &amp; Window-Cull Barrier (`rt.rs`, `descriptor/host.rs`, `draw.rs`, `barriers.rs`, `passes.rs`):** Clears dropped ray-tracing dispatch UAV texture outputs (`0`, or `255` for the 4 distant shadow traces; `LARP_RT_DROP_CLEAR`, default ON) and emits a global UAV barrier after `CS_DistanceWindowEmissivesCulling` (`LARP_WINDOW_CULL_BARRIER`, default ON).
-  - **Descriptor Slot Leak Fix (`draw.rs`):** Adds a `FastMap` spill behind the 256-entry `FedTableSrvCache` front to stop dynamic descriptor slot leaks on busy command lists.
-  - **AMD Frame Generator Reset (`config.rs`):** Resets stale saved `frame_generator = fsr` to `default` during the one-time upgrade reset so AMD installs auto-select Intel XeSS FG when bundled.
-- **English-Only Menus &amp; Top-Right `F9` Mini Bar (`i18n.rs`, `menu.rs`, `painted.rs`):** Locks the `F10` overlay menu and native pause-menu `Exit Game` row/banner to English-only while leaving the game's own language/subtitles untouched, and moves the first `F9` mini performance bar to the **top-right corner** (matching the second `F9` telemetry card).
-- **Pre-Change Shader-Rebuild Warnings &amp; Base-FPS Cap Label (`render.rs`, `main.rs`, `look.rs`, `menu.rs`, `settings.rs`):**
-  - Adds a **Fresh Shader Load Required** confirmation modal (`Apply Change` / `Cancel` / `Esc`) in `Hurricane.exe` **before** switching graphics modes (`Series S` / `Series X`), `Custom` tiers, or `Depth of Field`.
-  - Adds two-step confirmation in `F10` **before** saving `depth_of_field`, `vignette`, `dark_edges`, `heat_haze`, `Console`, or `graphics_quality_preset`.
-  - Annotates numeric `F10` `FPS cap` values with the effective base frame rate while Frame Generation is dividing the gameplay cap (e.g. `60 (30 base)`).
-- **One-Time Standard Graphics Reset (`config.rs`):** On first launch after upgrading, resets graphics/F10 overrides, quality mode, upscaler, FG, HDR, DoF, and FPS cap back to the clean console baseline (`Series X` / `Series S` kept as-is) while preserving autodetected resolution/ultrawide, display mode, controls, mods, and saves (`graphics_reset_migrated_v97 = 1`).
-- **Expanded A/B Env Allowlist (`config.rs`, `manifest.rs`):** Allowlists `LARP_FSR_VERSION`, `LARP_SECONDARY_MIP_BIAS`, `LARP_RT_DROP_CLEAR`, `LARP_WINDOW_CULL_BARRIER`, `LARP_FMA_SPLIT`, `LARP_AMD_FAST_FP`, and `LARP_HEAP_NONUNIFORM`, marking the new runtime switches as `RUNTIME_ONLY` for zero shader-cache invalidation (`103,425 / 103,425` shader cache hits verified in-game).
-- **Fresh PGO Build (`x86-64-v3`):** Rebuilt on `Hurricane-v97` (`47,672` functions, `402,988` blocks, `~12.25T` counts, **`99.99%` count match** — `6` minor CGU hash mismatches / `0.009%` discarded), zero shader-cache rebuild.
+- **Foolproof `PC Setup` Guides &amp; No More Dead `FIX` Badges (`render.rs`, `main.rs`, `hw.rs`):**
+  - Replaces non-clickable red `FIX` / amber `WARN` pills with clickable **`How to Fix ▸`** / **`See Why ▸`** pills, adds a `?` guide button beside every 1-click button, and makes **every `PC Setup` row clickable** to open a plain-English **step-by-step tutorial modal** (tailored to NVIDIA, AMD, and Intel).
+  - Adds clear feedback and **auto-opens the guide modal with an error banner** whenever an automatic Admin fix (`NVIDIA Shader Heap`, `Windows Pagefile`, or `HAGS`) is cancelled or fails to apply — plus direct buttons for **Windows Settings**, **Open Shaders Folder**, **Get GPU Drivers**, and **Download Update ZIP**.
+  - Renames `NVIDIA Shader Cache Profile` → **`NVIDIA Shader Heap (Profile)`** (so it's no longer confused with the NVIDIA Control Panel disk cache size) and changes the top-bar pill to **`NVIDIA Heap: 512 MiB · Click to Fix`** (opens the guide modal before any Admin prompt).
+  - Expands the **Play-tab warning banner** to alert on **any** actionable `PC Setup` issue (NVIDIA shader heap, missing shader files, missing runtime DLLs, or capped pagefile), jumping straight to its guide modal.
+- **1-Click `Reset Shader Cache` Modal for AMD, NVIDIA &amp; Intel (`setup.rs`, `render.rs`, `main.rs`):**
+  - Added right in the **`PC Setup`** header (beside `Rescan`) and on **`Updates & Saves`**. Explains that saves, mods, and settings are never touched, with two safe options: **Reset Game Cache** (clears only Hurricane's `cache\pipelines\` &amp; `cache\shaders\`) and **Full Reset (+ AMD/NVIDIA/GPU Cache)** (also clears `%LOCALAPPDATA%` GPU driver &amp; DirectX shader caches while safely skipping locked files), plus the manual AMD Adrenalin / NVIDIA Control Panel tip.
+- **Unchanged `v97` Engine &amp; Zero Shader-Cache Rebuild:** Zero engine/shader changes vs `Hurricane-v97` (and the one-time `v97` graphics reset does **not** re-run for users already on `v97`). Rebuilt with `Hurricane-v97`'s fresh `12.25T`-count PGO profile (`x86-64-v3`, `47,672` functions).
 
 > [!NOTE]
 > The RDNA 3 1-frame indoor indirect-lighting drop (`#4195`) remains an open upstream issue across forks and is not yet solved by `v97`.
@@ -175,7 +169,10 @@ Full charter: **[POLICY.md](POLICY.md)** · Direct rightsholder contact: `khamci
 ## Full Release History
 
 <details>
-<summary><strong>Expand full release history &amp; core engine architecture (v1 → v96)</strong></summary>
+<summary><strong>Expand full release history &amp; core engine architecture (v1 → v97)</strong></summary>
+
+- **AMD/RT Runtime Fixes, English Menus, Shader Warnings, Standard Reset &amp; Top-Right `F9` Bar (`v97`):**
+  - Auto-pins FSR 3.1 on RDNA 2/3 and FSR 4 on RX 9000 (`LARP_FSR_VERSION`), switches `LARP_SECONDARY_MIP_BIAS` to default OFF, adds `LARP_RT_DROP_CLEAR` (clears dropped RT UAV outputs) and `LARP_WINDOW_CULL_BARRIER` (global UAV barrier after distant window emissives culling), adds `FastMap` spill to `FedTableSrvCache`, resets saved `frame_generator = fsr` to `default` (auto-picking XeSS FG on AMD), locks `F10` and pause `Exit Game` to English-only, moves the first `F9` mini bar to top-right, adds pre-change shader-rebuild warnings in launcher + `F10`, annotates numeric `FPS cap` with `(N base)`, runs a one-time standard graphics reset (`graphics_reset_migrated_v97 = 1`), and ships a fresh PGO build (`47,672` functions, `~12.25T` counts, `99.99%` match, zero shader-cache rebuild).
 
 - **Native Pause-Menu `Exit Game`, Streaming Mode &amp; Fresh PGO (`v96`):**
   - Adds a native-styled **Exit Game** row directly beneath `Settings` in the pause sidebar with full-width bottom `EXIT GAME?` confirmation banner (`LARP_PAUSE_EXIT=0` to disable), restores **Streaming / Recording Mode** and **FPS Counter (F9)** in the `Play` tab 3×2 grid, sets `LARP_THIN_PRIORITY=normal-unthrottled`, fixes `LARP_RECORD_PRIORITY`, removes dead `LARP_REFLEX_SLEEP`, keeps the `v95` rendering pipeline unchanged, and ships a fresh `0`-mismatch PGO build (`47,341` functions, `~13.77T` counts).
@@ -355,7 +352,7 @@ cargo +stable test -p larp-gpu --lib
 cargo +stable test -p larp-hle --lib
 
 # 2. Build the native Hurricane launcher (embeds Hurricane icon + VERSIONINFO)
-$env:LARP_BUILD = "Hurricane-v97"
+$env:LARP_BUILD = "Hurricane-v98"
 $env:RUSTFLAGS  = "-C target-cpu=x86-64-v3"
 cargo +stable build --release -p hurricane-launcher --target-dir target-launcher
 
@@ -372,17 +369,17 @@ Because the runtime exits via `TerminateProcess`, Stage-1 instrumented builds **
 
 ```powershell
 # Stage 1: Instrumented capture build (pass pgo-flush; keep separate target-dir)
-$env:LARP_BUILD = "Hurricane-v97"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-generate=C:\pgo-v97"
-cargo +stable build --release -p larp --features pgo-flush --target-dir C:\pgo-v97\target
+$env:LARP_BUILD = "Hurricane-v98"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-generate=C:\pgo-v98"
+cargo +stable build --release -p larp --features pgo-flush --target-dir C:\pgo-v98\target
 
 # Stage 2: Capture 2-3 min of gameplay, exit cleanly, then merge with stable's llvm-profdata:
-& "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe" merge -o C:\pgo-v97\merged.profdata <path-to-larp-game-*.profraw>
+& "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe" merge -o C:\pgo-v98\merged.profdata <path-to-larp-game-*.profraw>
 
 # Stage 3: Final PGO-optimized release (WITHOUT pgo-flush, same +stable toolchain)
-$env:LARP_BUILD = "Hurricane-v97"
-$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-use=C:\pgo-v97\merged.profdata -C llvm-args=-pgo-warn-missing-function=false"
-cargo +stable build --release -p larp --target-dir C:\pgo-v97\target-use
+$env:LARP_BUILD = "Hurricane-v98"
+$env:RUSTFLAGS  = "-C target-cpu=x86-64-v3 -C profile-use=C:\pgo-v98\merged.profdata -C llvm-args=-pgo-warn-missing-function=false"
+cargo +stable build --release -p larp --target-dir C:\pgo-v98\target-use
 ```
 
 </details>

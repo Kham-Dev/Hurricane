@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v97",
+    _ => "Hurricane-v98",
 };
 
 /// Top-level graphics mode selector shown in the launcher (`Series S` / `Series X` / `Custom`).
