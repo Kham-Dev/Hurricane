@@ -1,5 +1,5 @@
-//! Four of the title's thread groups in one host group (`LARP_PAIR_GROUPS=1`, off by default,
-//! NVIDIA only).
+//! Four of the title's thread groups in one host group (`LARP_PAIR_GROUPS`, on by default
+//! on NVIDIA Wave32 cards; set `LARP_PAIR_GROUPS=0` to disable).
 //!
 //! An RTX 3060 runs at most 16 thread groups a shader core at a time, whatever their size
 //! (measured with a count of the threads in flight: 16 waves in groups of 32 threads, 32 in
@@ -25,16 +25,21 @@ const JOINED: &[(&str, u32)] = &[
 ];
 
 fn setting(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        Some(_) => true,
+    }
 }
 
-/// `LARP_PAIR_GROUPS=1` on an NVIDIA card.
+/// Enabled by default on NVIDIA Wave32 cards (`LARP_PAIR_GROUPS=0` to opt out).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = setting(std::env::var("LARP_PAIR_GROUPS").ok().as_deref());
+        let raw = std::env::var("LARP_PAIR_GROUPS").ok();
+        let asked = setting(raw.as_deref());
         let on = asked && crate::vendor::joins_thread_groups();
-        if asked {
+        if on || raw.is_some() {
             tracing::info!(on, programs = JOINED.len(), "thread groups joined four to a host group (LARP_PAIR_GROUPS)");
         }
         on
@@ -113,11 +118,22 @@ mod tests {
     }
 
     #[test]
-    fn only_the_listed_programs_and_only_when_asked() {
+    fn only_the_listed_programs_and_default_on_with_opt_out() {
         assert_eq!(listed("34fb51b8a0312e82"), Some(4));
         assert_eq!(listed("2dc364df5d3278b8"), None);
-        for (value, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some("true"), false), (Some(" 1 "), true)] {
-            assert_eq!(setting(value), on);
+        for (value, on) in [
+            (None, true),
+            (Some(""), true),
+            (Some("1"), true),
+            (Some(" 1 "), true),
+            (Some("true"), true),
+            (Some("on"), true),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("no"), false),
+        ] {
+            assert_eq!(setting(value), on, "{value:?}");
         }
     }
 }

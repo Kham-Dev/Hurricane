@@ -1,11 +1,11 @@
-//! `LARP_MESH_PACK_HALVES` (off by default; NVIDIA cards alone): the mesh and
-//! pixel stages of a pipeline whose vertices are over what one step of the
+//! `LARP_MESH_PACK_HALVES` (on by default on NVIDIA cards; automatic no-op on AMD/Intel):
+//! the mesh and pixel stages of a pipeline whose vertices are over what one step of the
 //! card's mesh output memory holds are linked with 16-bit attributes two to a
 //! dword, as the console has them (`larp_shader::emit::link_packed_halves`
 //! says what it gains and what stays the same).
 //!
-//! `1`, `on`: the limit measured on Ampere; a number from 8: that many scalars
-//! a vertex; `0`, `off`, anything else: off.
+//! Unset / `1` / `on`: the limit measured on Ampere; a number from 8..=128: that many scalars
+//! a vertex; `0` / `off` / `false` / `no`: off.
 //!
 //! A linked pair is two translations, so it is kept in `mesh-pack-1` beside
 //! the pipeline blobs, by its plain stages' bytes.
@@ -34,23 +34,30 @@ pub(crate) struct Stage<'a> {
 pub(crate) type Pair = (Arc<[u8]>, Arc<[u8]>);
 
 /// The limit a switch value asks for (0: the shader crate's own).
-fn parse(v: &str) -> Option<u32> {
+/// Defaults ON (`Some(0)`) when unset or empty; `0`/`off`/`false`/`no` disables.
+fn parse(value: Option<&str>) -> Option<u32> {
+    let Some(v) = value else {
+        return Some(0);
+    };
     match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(0),
+        "" | "1" | "on" | "true" | "yes" => Some(0),
+        "0" | "off" | "false" | "no" => None,
         v => v.parse().ok().filter(|n| (8..=128).contains(n)),
     }
 }
 
-/// The limit, if pairs are packed at all.
+/// The limit, if pairs are packed at all (default ON on NVIDIA; no-op on AMD/Intel).
 pub(crate) fn limit() -> Option<u32> {
     static LIMIT: OnceLock<Option<u32>> = OnceLock::new();
-    LIMIT
-        .get_or_init(|| {
-            let limit = parse(&std::env::var("LARP_MESH_PACK_HALVES").ok()?)?;
-            tracing::info!(limit, "mesh stages keep 16-bit attributes packed (LARP_MESH_PACK_HALVES)");
-            Some(limit)
-        })
-        .filter(|_| crate::vendor::mesh_output_in_steps())
+    *LIMIT.get_or_init(|| {
+        if !crate::vendor::mesh_output_in_steps() {
+            return None;
+        }
+        let raw = std::env::var("LARP_MESH_PACK_HALVES").ok();
+        let limit = parse(raw.as_deref())?;
+        tracing::info!(limit, "mesh stages keep 16-bit attributes packed (LARP_MESH_PACK_HALVES)");
+        Some(limit)
+    })
 }
 
 fn key(limit: u32, ms: &Stage, ps: &Stage) -> CacheKey {
@@ -135,11 +142,13 @@ mod tests {
 
     #[test]
     fn switch_values() {
-        assert_eq!(parse("1"), Some(0));
-        assert_eq!(parse(" ON "), Some(0));
-        assert_eq!(parse("31"), Some(31));
-        for off in ["", "0", "off", "7", "129", "x"] {
-            assert_eq!(parse(off), None, "{off}");
+        assert_eq!(parse(None), Some(0));
+        assert_eq!(parse(Some("")), Some(0));
+        assert_eq!(parse(Some("1")), Some(0));
+        assert_eq!(parse(Some(" ON ")), Some(0));
+        assert_eq!(parse(Some("31")), Some(31));
+        for off in ["0", "off", "false", "no", "7", "129", "x"] {
+            assert_eq!(parse(Some(off)), None, "{off}");
         }
     }
 
