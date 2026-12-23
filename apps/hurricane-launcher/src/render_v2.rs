@@ -355,6 +355,35 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
 
             // Vendor-specific RT / Latency rows
             if is_nv {
+                let mfg_installed = crate::updater::mfg_unlocker_dll_path(&cfg.root_dir).is_some();
+                items.push(SettingItem::Row(SettingRowSpec {
+                    id: RowId::MfgUnlocker,
+                    title: "MFG Unlocker (RTX 20/30/40)".into(),
+                    badge: Some(if mfg_installed {
+                        ("Installed".into(), H_BADGE_BG, MINT)
+                    } else {
+                        ("SHA-256".into(), H_SKY_BG, H_SKY)
+                    }),
+                    modified: cfg.mfg_unlocker,
+                    widget: if mfg_installed {
+                        ControlWidget::Toggle(cfg.mfg_unlocker)
+                    } else {
+                        ControlWidget::ActionButton {
+                            label: "Install Unlocker".into(),
+                            action: Action::InstallMfgUnlocker,
+                            danger: false,
+                        }
+                    },
+                    insp_desc: if mfg_installed {
+                        "Enables the installed external MFGUnlocker.dll (bin\\mfg\\) for DLSS Multi Frame Generation on RTX 20/30/40 GPUs. RTX 50 cards use native MFG and do not need this.".into()
+                    } else {
+                        "Downloads and SHA-256-verifies MFG-Unlocker 1.7.3 into bin\\mfg\\MFGUnlocker.dll so RTX 20/30 (and RTX 40 3x–6x) GPUs can unlock DLSS Frame Generation.".into()
+                    },
+                    sync_badge: "Next Launch",
+                    storage: "bin\\mfg\\ + menu_style.ini",
+                    applies: "Next Launch",
+                    default_label: "Off".into(),
+                }));
                 items.push(SettingItem::Row(SettingRowSpec {
                     id: RowId::RayReconstruction,
                     title: "Ray Reconstruction".into(),
@@ -482,18 +511,60 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 default_label: "On".into(),
             }));
 
+            let weather_keys = &["varied", "fix", "off"];
+            let weather_val = match cfg.weather_mode.as_str() {
+                "fix" => "Seasonal Fix",
+                "off" => "Game Default",
+                _ => "Varied (Recommended)",
+            };
             items.push(SettingItem::Row(SettingRowSpec {
-                id: RowId::RainFix,
-                title: "Rain visibility fix".into(),
-                badge: None,
-                modified: !cfg.rain_fix,
-                widget: ControlWidget::Toggle(cfg.rain_fix),
-                insp_desc: "Corrects over-bright or smeared rain streaks under PC upscalers (DLSS & FSR). Recommended On.".into(),
-                sync_badge: "Live in F10",
-                storage: "settings.ini [picture]",
-                applies: "Instant (Live in F10)",
-                default_label: "On".into(),
+                id: RowId::WeatherMode,
+                title: "Dynamic weather".into(),
+                badge: if cfg.weather_mode == "varied" {
+                    Some(("Varied".into(), H_SKY_BG, H_SKY))
+                } else {
+                    None
+                },
+                modified: cfg.weather_mode != "varied",
+                widget: ControlWidget::Stepper {
+                    value: weather_val.into(),
+                    index: opt_index(&cfg.weather_mode, weather_keys),
+                    count: weather_keys.len(),
+                    has_picker: false,
+                },
+                insp_desc: "Varied Weather runs dynamic sun, overcast, rain, and storm cycles timed on the in-game clock (missions keep their own weather). Seasonal Fix restores standard chapter progression; Game Default leaves weather untouched.".into(),
+                sync_badge: "Next Launch",
+                storage: "hurricane.ini",
+                applies: "Next Launch",
+                default_label: "Varied (Recommended)".into(),
             }));
+
+            if cfg.weather_mode == "varied" {
+                let var_keys = &["low", "medium", "high", "extreme"];
+                let var_val = match cfg.weather_variance.as_str() {
+                    "low" => "Low",
+                    "medium" => "Medium",
+                    "extreme" => "Extreme",
+                    _ => "High",
+                };
+                items.push(SettingItem::Row(SettingRowSpec {
+                    id: RowId::WeatherVariance,
+                    title: "Weather variance".into(),
+                    badge: None,
+                    modified: cfg.weather_variance != "high",
+                    widget: ControlWidget::Stepper {
+                        value: var_val.into(),
+                        index: opt_index(&cfg.weather_variance, var_keys),
+                        count: var_keys.len(),
+                        has_picker: false,
+                    },
+                    insp_desc: "Controls how frequently Varied Weather shifts between fair spells, overcast skies, showers, and tropical storms.".into(),
+                    sync_badge: "Next Launch",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "High".into(),
+                }));
+            }
 
             items
         }
@@ -504,7 +575,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 .iter()
                 .position(|r| r.eq_ignore_ascii_case(&cfg.resolution))
                 .unwrap_or(0);
-            let fps_keys = &["default", "240", "165", "144", "120", "90", "60", "40"];
+            let fps_keys = &["default", "240", "165", "144", "120", "90", "60", "40", "30"];
             let fps_val = if cfg.frame_rate == "default" {
                 "Unlimited".to_owned()
             } else {
@@ -566,7 +637,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                         count: fps_keys.len(),
                         has_picker: true,
                     },
-                    insp_desc: "Starts Unlimited. Optional display FPS cap (40–240 FPS) that accounts for 2x–6x Frame Generation automatically and never breaks game speed.".into(),
+                    insp_desc: "Starts Unlimited. Optional display FPS cap (30–240 FPS) that accounts for 2x–6x Frame Generation automatically and never breaks game speed.".into(),
                     sync_badge: "FG-Aware",
                     storage: "settings.ini [picture]",
                     applies: "Instant (Live in F10)",
@@ -613,7 +684,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                         count: exp_keys.len(),
                         has_picker: false,
                     },
-                    insp_desc: "Adjusts the title's live gamma curve (10–25; console default is 15 = 2.4). Synced live with F10 -> Brightness (Gamma).".into(),
+                    insp_desc: "Adjusts the title's live gamma curve (0–30; console default is 15 = 2.4). Synced live with F10 -> Brightness (Gamma).".into(),
                     sync_badge: "Live in F10",
                     storage: "settings.ini [picture]",
                     applies: "Instant (Live in F10)",
@@ -719,7 +790,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
         }
 
         SettingsSubTab::Game => {
-            let dens_keys = &["50%", "75%", "100%", "125%", "150%"];
+            let dens_keys = crate::config::DENSITY_CHOICES;
             vec![
                 SettingItem::Group("WORLD SIMULATION & CAMERA"),
                 SettingItem::Row(SettingRowSpec {
@@ -750,7 +821,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                         count: dens_keys.len(),
                         has_picker: false,
                     },
-                    insp_desc: "Controls pedestrian density across the city (50%–150%). Dropping to 75% can lift minimum FPS in heavy beach and downtown areas.".into(),
+                    insp_desc: "Controls pedestrian density across the city (0%–150%). Dropping to 75% can lift minimum FPS in heavy beach and downtown areas.".into(),
                     sync_badge: "Live in F10",
                     storage: "settings.ini [picture]",
                     applies: "Instant (Live in F10)",
@@ -767,7 +838,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                         count: dens_keys.len(),
                         has_picker: false,
                     },
-                    insp_desc: "Controls AI vehicle volume on city streets and highways (50%–150%).".into(),
+                    insp_desc: "Controls AI vehicle volume on city streets and highways (0%–150%).".into(),
                     sync_badge: "Live in F10",
                     storage: "settings.ini [picture]",
                     applies: "Instant (Live in F10)",

@@ -259,8 +259,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER",
+    "LARP_WEATHER_VARIANCE",
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
+    "LARP_VEH_FREELIST_GUARD",
+    "LARP_VEH_REALLOC_FREE",
+    "LARP_VEH_LOCK",
+    "LARP_KEPT_RAM_GATE",
     // A CPU patch of the title's letterbox height: no shader or pipeline changes.
     "LARP_NO_LETTERBOX",
     "LARP_VSYNC",

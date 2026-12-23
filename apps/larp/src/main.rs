@@ -18,6 +18,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod poolfull;
 mod rain;
 mod record_room;
 mod run;
@@ -25,6 +26,8 @@ mod shader;
 mod subrender;
 mod shader_manifest;
 mod translate;
+mod vehfree;
+mod vehlock;
 mod weather;
 
 use std::path::PathBuf;

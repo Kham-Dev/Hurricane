@@ -2905,12 +2905,96 @@ fn kept_budget(figures: Option<crate::cardmem::Figures>, cap: Option<u64>) -> Op
     // room here too drains reusable mips before the ordinary margin (#4993).
     let target = f.base_target();
     let asked = f.used.saturating_add(f.reserve()).saturating_sub(target);
-    Some((kept_limit(target, cap), asked))
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let large = dedicated >= LARGE_CARD_VRAM && kept_large_card_ram_ok();
+    Some((kept_limit_for(target, cap, large, dedicated), asked))
+}
+
+const LARGE_CARD_VRAM: u64 = 20 << 30;
+const TINY_CARD_VRAM: u64 = 7 << 30;
+const KEPT_LARGE_CARD: u64 = 2048 << 20;
+const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
+
+static KEPT_RAM_OK: AtomicBool = AtomicBool::new(false);
+
+fn kept_ram_gate_enabled() -> bool {
+    static GATE: OnceLock<bool> = OnceLock::new();
+    *GATE.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_KEPT_RAM_GATE")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+fn kept_large_card_ram_ok() -> bool {
+    !kept_ram_gate_enabled() || KEPT_RAM_OK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn kept_ram_hysteresis(was_healthy: bool, physical: u64, available: u64, commit: u64) -> bool {
+    let (ram_floor, commit_floor) = if was_healthy { (6 << 30, 256 << 20) } else { (8 << 30, 512 << 20) };
+    physical > 30 << 30 && available >= ram_floor && commit >= commit_floor
+}
+
+/// Samples host RAM/commit outside `MIPS`. One caller owns the sample until published.
+fn sample_kept_ram() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next
+        || kept_cap().is_some()
+        || !kept_ram_gate_enabled()
+        || NEXT.compare_exchange(next, u64::MAX, Acquire, Relaxed).is_err()
+    {
+        return;
+    }
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if dedicated < LARGE_CARD_VRAM {
+        NEXT.store(now + 250, Release);
+        return;
+    }
+    // SAFETY: zeroed status with dwLength initialized, filled by Windows.
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let before = KEPT_RAM_OK.load(Relaxed);
+    let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0
+        && kept_ram_hysteresis(before, memory.ullTotalPhys, memory.ullAvailPhys, memory.ullAvailPageFile);
+    KEPT_RAM_OK.store(ok, Release);
+    NEXT.store(now + 250, Release);
+    if before != ok {
+        tracing::info!(
+            large_kept_limit = ok,
+            physical_mib = memory.ullTotalPhys >> 20,
+            available_mib = memory.ullAvailPhys >> 20,
+            commit_mib = memory.ullAvailPageFile >> 20,
+            "kept mip levels: host memory tier changed"
+        );
+    }
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+fn kept_limit_for(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -> u64 {
+    cap.unwrap_or_else(|| {
+        if large_card {
+            KEPT_LARGE_CARD
+        } else if dedicated != 0 && dedicated < TINY_CARD_VRAM {
+            TINY_CARD_KEPT_LIMIT
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
+}
+
+#[cfg(test)]
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_for(target, cap, false, 0)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -2956,6 +3040,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.load(Relaxed) == frame {
         return false;
     }
+    sample_kept_ram();
     let mut guard = match mips.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -5424,6 +5509,14 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        // Large (>=20 GiB) and tiny (<7 GiB) card tiers + RAM hysteresis.
+        assert_eq!(super::kept_limit_for(14 << 30, None, true, 24 << 30), 2048 << 20);
+        assert_eq!(super::kept_limit_for(14 << 30, Some(512 << 20), true, 24 << 30), 512 << 20);
+        assert_eq!(super::kept_limit_for(4830 << 20, None, false, 6 << 30), 192 << 20);
+        assert!(super::kept_ram_hysteresis(false, 32 << 30, 8 << 30, 512 << 20));
+        assert!(!super::kept_ram_hysteresis(false, 32 << 30, 7 << 30, 512 << 20));
+        assert!(super::kept_ram_hysteresis(true, 32 << 30, 6 << 30, 256 << 20));
+        assert!(!super::kept_ram_hysteresis(true, 16 << 30, 12 << 30, 2 << 30));
     }
 }
 

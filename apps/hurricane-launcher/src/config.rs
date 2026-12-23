@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.3",
+    _ => "Hurricane-v1.1.4",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -407,6 +407,8 @@ pub struct LauncherConfig {
     pub depth_of_field: bool,     // On (console default) | Off (crisper ADS / less FG character wobble)
     pub motion_blur: bool,        // settings.ini [picture] motion_blur
     pub rain_fix: bool,           // settings.ini [picture] rain_fix
+    pub weather_mode: String,     // hurricane.ini: "varied" (default) | "fix" | "off"
+    pub weather_variance: String, // hurricane.ini: "low" | "medium" | "high" (default) | "extreme"
     pub hdr: bool,
     pub hud_placement: String,    // "default" | "centered" | "screen edges"
     pub hud_scale: String,        // "default" | "50%" | "75%" | "100%" | "125%" | "150%"
@@ -711,7 +713,7 @@ impl LauncherConfig {
             });
         let mut frame_rate = pick_one(
             raw_frame_rate,
-            &["default", "240", "165", "144", "120", "90", "60", "40"],
+            &["default", "240", "165", "144", "120", "90", "60", "40", "30", "20"],
             "default",
         );
         let fps_cap_migrated_v88 = true;
@@ -872,11 +874,11 @@ impl LauncherConfig {
             &["default", "75%", "100%", "125%", "150%", "200%"],
             "default",
         );
-        let exposure = pick_one(
-            ini_get(&set_text, "gamma"),
-            &["default", "10", "12", "14", "15", "16", "18", "20", "22", "25"],
-            "default",
-        );
+        let exposure = match ini_get(&set_text, "gamma").map(|s| s.trim().to_owned()) {
+            Some(ref s) if s.eq_ignore_ascii_case("default") => "default".to_owned(),
+            Some(ref s) if s.parse::<u32>().is_ok_and(|v| v <= 30) => s.parse::<u32>().unwrap().to_string(),
+            _ => "default".to_owned(),
+        };
         let first_person = ini_on_off(&set_text, "first_person", false);
         let language = "en".to_owned();
         let legacy_keep_pipelines_was = ini_bool(&kham_text, "keep_graphics_pipelines", false)
@@ -952,6 +954,16 @@ impl LauncherConfig {
         let audio_force_stereo = ini_bool(&kham_text, "audio_force_stereo", false);
         let discord_rpc = ini_bool(&kham_text, "discord_rpc", true);
         let fg_driving_pause = ini_bool(&kham_text, "fg_driving_pause", false);
+        let weather_mode = pick_one(
+            ini_get(&kham_text, "weather_mode"),
+            &["varied", "fix", "off"],
+            "varied",
+        );
+        let weather_variance = pick_one(
+            ini_get(&kham_text, "weather_variance"),
+            &["low", "medium", "high", "extreme"],
+            "high",
+        );
         let diagnostics_mode = ini_bool(&kham_text, "diagnostics_mode", false);
         let dred_mode = ini_bool(&kham_text, "dred_mode", false);
         let pgo_gen_mode = ini_bool(&kham_text, "pgo_gen_mode", false);
@@ -986,6 +998,8 @@ impl LauncherConfig {
             depth_of_field,
             motion_blur,
             rain_fix,
+            weather_mode,
+            weather_variance,
             hdr,
             hud_placement,
             hud_scale,
@@ -2300,6 +2314,7 @@ impl LauncherConfig {
         menu_text = ini_upsert(&menu_text, None, "console", &self.console);
         menu_text = ini_upsert(&menu_text, None, "display_mode", &self.display_mode);
         menu_text = ini_upsert(&menu_text, None, "fg_backend", &self.fg_backend);
+        menu_text = ini_upsert(&menu_text, None, "mfg_unlocker", if self.mfg_unlocker { "1" } else { "0" });
         menu_text = ini_upsert(&menu_text, None, "perf_overlay", &self.perf_overlay);
         fs::write(&menu_path, menu_text).map_err(|e| format!("Failed saving menu_style.ini: {e}"))?;
 
@@ -2323,7 +2338,7 @@ impl LauncherConfig {
             "fsr" => "fsr",
             "xess" => "xess",
             "mvfg" => "mvfg",
-            "auto" => "auto",
+            "auto" | "default" => "default",
             _ if self.is_amd_host => "fsr",
             _ => "dlss",
         };
@@ -2417,6 +2432,8 @@ impl LauncherConfig {
              audio_force_stereo = {}\r\n\
              discord_rpc = {}\r\n\
              fg_driving_pause = {}\r\n\
+             weather_mode = {}\r\n\
+             weather_variance = {}\r\n\
              diagnostics_mode = {}\r\n\
              dred_mode = {}\r\n\
              pgo_gen_mode = {}\r\n\
@@ -2446,6 +2463,8 @@ impl LauncherConfig {
             b01(self.audio_force_stereo),
             b01(self.discord_rpc),
             b01(self.fg_driving_pause),
+            self.weather_mode,
+            self.weather_variance,
             b01(self.diagnostics_mode),
             b01(self.dred_mode),
             b01(self.pgo_gen_mode),
@@ -2855,8 +2874,23 @@ impl LauncherConfig {
         if xess_dir.join("libxess.dll").is_file() {
             cmd.env("LARP_XESS_PATH", &xess_dir);
         }
-        // Built-in Ada/Blackwell MFG unlocking (2x-6x) is automatic on RTX 40/50;
-        // leave LARP_MFG_UNLOCKER unset unless overridden externally.
+        // Pass external MFG Unlocker DLL path when installed and enabled on NVIDIA GPUs
+        // (`streamline::load_mfg_unlocker` expects the full DLL path in `LARP_MFG_UNLOCKER`).
+        if is_nvidia
+            && self.mfg_unlocker
+            && std::env::var_os("LARP_MFG_UNLOCKER").is_none()
+            && let Some(dll) = crate::updater::mfg_unlocker_dll_path(&self.root_dir)
+        {
+            cmd.env("LARP_MFG_UNLOCKER", dll);
+        }
+        // Dynamic weather mode: `varied` (default, built-in varied weather), `fix` (seasonal fix),
+        // or `off` (game default).
+        if std::env::var_os("LARP_WEATHER").is_none() {
+            cmd.env("LARP_WEATHER", &self.weather_mode);
+        }
+        if self.weather_mode == "varied" && std::env::var_os("LARP_WEATHER_VARIANCE").is_none() {
+            cmd.env("LARP_WEATHER_VARIANCE", &self.weather_variance);
+        }
         // Leave LARP_RR unset (saved to settings.ini instead) so F10 -> Upscaling ->
         // Ray reconstruction stays unlocked.
         // Leave LARP_HDR unset (saved to settings.ini `hdr = on/off` instead, applied via
@@ -3244,7 +3278,7 @@ fn b01(v: bool) -> &'static str {
     if v { "1" } else { "0" }
 }
 
-pub const DENSITY_CHOICES: &[&str] = &["0%", "25%", "50%", "75%", "100%", "125%", "150%"];
+pub const DENSITY_CHOICES: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%"];
 
 fn pick_density(val: Option<&str>) -> String {
     let Some(v) = val else {
@@ -3930,7 +3964,7 @@ fn find_scarlett_game_dir(root_dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn test_hw(vendor: GpuVendor, vram_mb: u64, monitor_w: u32, monitor_h: u32) -> HardwareInfo {
+    pub(super) fn test_hw(vendor: GpuVendor, vram_mb: u64, monitor_w: u32, monitor_h: u32) -> HardwareInfo {
         HardwareInfo {
             gpu_name: "Test GPU".into(),
             vendor,
@@ -5386,6 +5420,57 @@ mod truekeys_ini_upgrade_tests {
         fs::write(dst.join("truekeys.ini"), "# hurricane-truekeys-config: 2\r\n[heli : vehicle]\r\nA = JUMP\r\n").unwrap();
         sync_truekeys_dir(&src, &dst);
         assert!(fs::read_to_string(dst.join("truekeys.ini")).unwrap().contains("A = JUMP"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f10_roundtrip_audit_and_weather_mfg_persistence() {
+        let dir = std::env::temp_dir().join(format!("hurricane_v114_audit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data").join(TITLE_ID);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            dir.join("hurricane.ini"),
+            "fps_cap_migrated_v996 = 1\r\nperf_overlay_migrated_v94 = 1\r\ngraphics_reset_migrated_v97 = 1\r\ntruekeys_migrated_v997 = 1\r\nbalanced_clean_v113 = 1\r\n",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("settings.ini"),
+            "[picture]\r\nframe_rate = 30\r\ngamma = 13\r\ncrowd_density = 40%\r\ntraffic_density = 85%\r\nframe_generator = auto\r\n",
+        )
+        .unwrap();
+        fs::write(data_dir.join("menu_style.ini"), "mfg_unlocker = 1\r\n").unwrap();
+
+        let hw = tests::test_hw(GpuVendor::Nvidia, 24_576, 2560, 1440);
+        let mut cfg = LauncherConfig::load(dir.clone(), &hw);
+        assert_eq!(cfg.frame_rate, "30");
+        assert_eq!(cfg.exposure, "13");
+        assert_eq!(cfg.ped_density, "40%");
+        assert_eq!(cfg.vehicle_density, "85%");
+        assert_eq!(cfg.frame_generator, "auto");
+        assert!(cfg.mfg_unlocker);
+        assert_eq!(cfg.weather_mode, "varied");
+        assert_eq!(cfg.weather_variance, "high");
+
+        cfg.weather_mode = "fix".to_owned();
+        cfg.weather_variance = "extreme".to_owned();
+        cfg.save_all().unwrap();
+
+        let saved_settings = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
+        assert!(saved_settings.contains("frame_generator = default"), "{saved_settings}");
+        assert!(saved_settings.contains("frame_rate = 30"), "{saved_settings}");
+        assert!(saved_settings.contains("gamma = 13"), "{saved_settings}");
+        assert!(saved_settings.contains("crowd_density = 40%"), "{saved_settings}");
+        assert!(saved_settings.contains("traffic_density = 85%"), "{saved_settings}");
+
+        let saved_menu = fs::read_to_string(data_dir.join("menu_style.ini")).unwrap();
+        assert!(saved_menu.contains("mfg_unlocker = 1"), "{saved_menu}");
+
+        let reloaded = LauncherConfig::load(dir.clone(), &hw);
+        assert_eq!(reloaded.weather_mode, "fix");
+        assert_eq!(reloaded.weather_variance, "extreme");
+        assert!(reloaded.mfg_unlocker);
+        assert_eq!(reloaded.frame_generator, "auto");
         let _ = fs::remove_dir_all(&dir);
     }
 }

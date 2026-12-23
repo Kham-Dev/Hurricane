@@ -100,6 +100,7 @@ struct AsyncUpdates {
     mod_progress: Option<String>,
     mod_done: Option<Result<String, String>>,
     truekeys_done: Option<(Result<usize, String>, bool)>,
+    mfg_done: Option<Result<PathBuf, String>>,
     shader_events: Vec<shaders::ShaderPrepEvent>,
 }
 
@@ -308,6 +309,19 @@ impl App {
         );
     }
 
+    fn start_mfg_unlocker_install(&mut self) {
+        if self.ui.running_pid.is_some() {
+            self.ui.status_text = "Close the running game before installing MFG Unlocker".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        self.ui.status_text = "Downloading & verifying MFG-Unlocker 1.7.3 (SHA-256)...".to_owned();
+        self.ui.status_is_error = false;
+        self.repaint();
+        spawn_mfg_unlocker_install(self.hwnd, self.cfg.root_dir.clone(), Arc::clone(&self.updates));
+    }
+
     fn start_truekeys_restore(&mut self, manual: bool) {
         if manual {
             if self.ui.running_pid.is_some() {
@@ -388,7 +402,7 @@ impl App {
 
     fn drain_updates(&mut self) {
         let mut changed = false;
-        let (heap, heap_fix, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done, shader_evs) = {
+        let (heap, heap_fix, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done, mfg_done, shader_evs) = {
             let mut u = self.updates.lock().unwrap_or_else(|e| e.into_inner());
             (
                 u.heap_status.take(),
@@ -404,6 +418,7 @@ impl App {
                 u.mod_progress.take(),
                 u.mod_done.take(),
                 u.truekeys_done.take(),
+                u.mfg_done.take(),
                 std::mem::take(&mut u.shader_events),
             )
         };
@@ -526,6 +541,21 @@ impl App {
                 }
                 Err(e) => {
                     self.ui.status_text = format!("Mod install: {e}");
+                    self.ui.status_is_error = true;
+                }
+            }
+            changed = true;
+        }
+        if let Some(res) = mfg_done {
+            match res {
+                Ok(_) => {
+                    self.cfg.mfg_unlocker = true;
+                    let _ = self.cfg.save_all();
+                    self.ui.status_text = "Installed & verified bin\\mfg\\MFGUnlocker.dll — MFG Unlocker enabled".to_owned();
+                    self.ui.status_is_error = false;
+                }
+                Err(e) => {
+                    self.ui.status_text = format!("MFG Unlocker install failed: {e}");
                     self.ui.status_is_error = true;
                 }
             }
@@ -1254,6 +1284,9 @@ impl App {
             }
             Action::RestoreTrueKeys => {
                 self.start_truekeys_restore(true);
+            }
+            Action::InstallMfgUnlocker => {
+                self.start_mfg_unlocker_install();
             }
             Action::ListScroll(delta) => {
                 if delta == 0 || self.canvas.list_max_scroll == 0 {
@@ -2234,6 +2267,20 @@ fn spawn_fix_mod_deps(
             let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
             u.mod_progress = None;
             u.mod_done = Some(res);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_mfg_unlocker_install(hwnd: HWND, root_dir: PathBuf, updates: Arc<Mutex<AsyncUpdates>>) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = updater::download_and_install_mfg_unlocker(&root_dir);
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mfg_done = Some(res);
         }
         unsafe {
             PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);

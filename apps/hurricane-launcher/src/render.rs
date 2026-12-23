@@ -143,6 +143,7 @@ pub enum Action {
     FixMissingModDeps,
     UninstallMod(usize),
     RestoreTrueKeys,
+    InstallMfgUnlocker,
     ListScroll(i32),
     CheckUpdates,
     InstallUpdate,
@@ -281,6 +282,8 @@ pub enum RowId {
     DepthOfField,
     MotionBlur,
     RainFix,
+    WeatherMode,
+    WeatherVariance,
     Hdr,
     HudPlacement,
     HudScale,
@@ -1254,6 +1257,7 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 ("90", "90 FPS", "Display cap (45 base w/ 2x · 30 base w/ 3x)", false),
                 ("60", "60 FPS", "Display cap (30 base w/ 2x FG)", false),
                 ("40", "40 FPS", "40 FPS native · clamps to 60 (30 base) if FG is on", false),
+                ("30", "30 FPS", "30 FPS native · console lock (60 display w/ 2x FG)", false),
             ];
             let cur = vals.iter().position(|(k, _, _, _)| *k == cfg.frame_rate).unwrap_or(0);
             let options = vals
@@ -1650,7 +1654,7 @@ pub fn apply_picker_index(
             cfg.display_mode = if idx == 1 { "windowed" } else { "borderless" }.to_owned();
         }
         RowId::FrameRate => {
-            if let Some(&v) = ["default", "240", "165", "144", "120", "90", "60", "40"].get(idx) {
+            if let Some(&v) = ["default", "240", "165", "144", "120", "90", "60", "40", "30"].get(idx) {
                 cfg.frame_rate = v.to_owned();
             }
         }
@@ -1744,7 +1748,7 @@ pub fn apply_inline_choice(
             }
         }
         RowId::FrameGeneration => {
-            let list: &[&str] = if is_nv || matches!(cfg.frame_generator.as_str(), "mvfg" | "auto") {
+            let list: &[&str] = if is_nv || matches!(cfg.frame_generator.as_str(), "mvfg" | "auto" | "fsr") {
                 &["off", "2x", "3x", "4x", "5x", "6x"]
             } else {
                 &["off", "2x"]
@@ -1767,7 +1771,7 @@ pub fn apply_inline_choice(
             };
             if let Some(&v) = list.get(opt_idx) {
                 cfg.frame_generator = v.to_owned();
-                if !matches!(cfg.frame_generator.as_str(), "mvfg" | "auto")
+                if !matches!(cfg.frame_generator.as_str(), "mvfg" | "auto" | "fsr")
                     && !is_nv
                     && !matches!(cfg.frame_generation.as_str(), "off" | "2x")
                 {
@@ -1824,13 +1828,26 @@ pub fn apply_inline_choice(
             return Ok(Some(msg));
         }
         RowId::PedDensity => {
-            if let Some(&v) = ["50%", "75%", "100%", "125%", "150%"].get(opt_idx) {
+            if let Some(&v) = crate::config::DENSITY_CHOICES.get(opt_idx) {
                 cfg.ped_density = v.to_owned();
             }
         }
         RowId::VehicleDensity => {
-            if let Some(&v) = ["50%", "75%", "100%", "125%", "150%"].get(opt_idx) {
+            if let Some(&v) = crate::config::DENSITY_CHOICES.get(opt_idx) {
                 cfg.vehicle_density = v.to_owned();
+            }
+        }
+        RowId::WeatherMode => {
+            if let Some(&v) = ["varied", "fix", "off"].get(opt_idx) {
+                cfg.weather_mode = v.to_owned();
+                if v != "off" {
+                    cfg.rain_fix = true;
+                }
+            }
+        }
+        RowId::WeatherVariance => {
+            if let Some(&v) = ["low", "medium", "high", "extreme"].get(opt_idx) {
+                cfg.weather_variance = v.to_owned();
             }
         }
         RowId::PreloadThreads => {
@@ -1867,6 +1884,7 @@ pub fn apply_toggle_setting(
         RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::MotionBlur => cfg.motion_blur = !cfg.motion_blur,
         RowId::RainFix => cfg.rain_fix = !cfg.rain_fix,
+        RowId::MfgUnlocker => cfg.mfg_unlocker = !cfg.mfg_unlocker,
         RowId::Hdr => cfg.hdr = !cfg.hdr,
         RowId::InvertY => {
             cfg.invert_y = !cfg.invert_y;
@@ -1971,7 +1989,7 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
             cfg.display_mode = cycle_str(&cfg.display_mode, &["borderless", "windowed"], dir);
         }
         RowId::FrameRate => {
-            cfg.frame_rate = cycle_str(&cfg.frame_rate, &["default", "240", "165", "144", "120", "90", "60", "40"], dir);
+            cfg.frame_rate = cycle_str(&cfg.frame_rate, &["default", "240", "165", "144", "120", "90", "60", "40", "30"], dir);
         }
         RowId::Upscaler => {
             let list: &[&str] = if is_nvidia {
@@ -2062,10 +2080,19 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
             return Ok(Some(msg));
         }
         RowId::PedDensity => {
-            cfg.ped_density = cycle_str(&cfg.ped_density, &["50%", "75%", "100%", "125%", "150%"], dir);
+            cfg.ped_density = cycle_str(&cfg.ped_density, crate::config::DENSITY_CHOICES, dir);
         }
         RowId::VehicleDensity => {
-            cfg.vehicle_density = cycle_str(&cfg.vehicle_density, &["50%", "75%", "100%", "125%", "150%"], dir);
+            cfg.vehicle_density = cycle_str(&cfg.vehicle_density, crate::config::DENSITY_CHOICES, dir);
+        }
+        RowId::WeatherMode => {
+            cfg.weather_mode = cycle_str(&cfg.weather_mode, &["varied", "fix", "off"], dir);
+            if cfg.weather_mode != "off" {
+                cfg.rain_fix = true;
+            }
+        }
+        RowId::WeatherVariance => {
+            cfg.weather_variance = cycle_str(&cfg.weather_variance, &["low", "medium", "high", "extreme"], dir);
         }
         RowId::FirstPerson => cfg.first_person = !cfg.first_person,
         RowId::Language => {
@@ -2144,6 +2171,12 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         RowId::DepthOfField => cfg.depth_of_field = true,
         RowId::MotionBlur => cfg.motion_blur = true,
         RowId::RainFix => cfg.rain_fix = true,
+        RowId::WeatherMode => {
+            cfg.weather_mode = "varied".to_owned();
+            cfg.rain_fix = true;
+        }
+        RowId::WeatherVariance => cfg.weather_variance = "high".to_owned(),
+        RowId::MfgUnlocker => cfg.mfg_unlocker = false,
         RowId::Resolution => cfg.resolution = "default".to_owned(),
         RowId::DisplayMode => cfg.display_mode = "borderless".to_owned(),
         RowId::FrameRate => cfg.frame_rate = "default".to_owned(),
@@ -2215,6 +2248,9 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::DepthOfField,
             RowId::MotionBlur,
             RowId::RainFix,
+            RowId::WeatherMode,
+            RowId::WeatherVariance,
+            RowId::MfgUnlocker,
         ],
         SettingsSubTab::Display => &[
             RowId::Resolution,

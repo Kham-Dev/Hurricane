@@ -466,6 +466,7 @@ pub(crate) fn load_mfg_unlocker() {
             tracing::warn!(path = %path.display(), %error, "MFG Unlocker: could not load the DLL");
         } else {
             MFG_UNLOCKER_LOADED.store(true, Relaxed);
+            crate::mfg::set_external_loaded(true);
             tracing::info!(path = %path.display(), "MFG Unlocker: DLL loaded");
         }
     });
