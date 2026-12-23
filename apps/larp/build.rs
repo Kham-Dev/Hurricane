@@ -71,7 +71,7 @@ fn source_commit() {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
         .collect();
     println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
-    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v1.1.0".to_owned());
+    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v1.1.1".to_owned());
     println!("cargo:rustc-env=LARP_BUILD_BUILT={build}");
 }
 
@@ -118,17 +118,37 @@ fn embed_icon_and_version() {
     println!("cargo:rustc-link-arg-bin=larp-hurricane={}", res_out.display());
 }
 
-/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v1.1.0`)
-/// as `BUILD_ID` in `main.rs`.
+/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v1.1.1`)
+/// as `BUILD_ID` and `HURRICANE_CPU_ARCH` (`znver5`, `x86-64-v3`, or `x86-64`) as `CPU_ARCH_ID` in `main.rs`.
 fn build_id() {
     println!("cargo:rerun-if-env-changed=HURRICANE_BUILD_ID");
     println!("cargo:rerun-if-env-changed=LARP_BUILD");
+    println!("cargo:rerun-if-env-changed=LARP_CPU_ARCH");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     let id = std::env::var("HURRICANE_BUILD_ID")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("LARP_BUILD").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "Hurricane-v1.1.0".to_owned());
+        .unwrap_or_else(|| "Hurricane-v1.1.1".to_owned());
     println!("cargo:rustc-env=HURRICANE_BUILD_ID={id}");
+
+    let arch = std::env::var("LARP_CPU_ARCH")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if flags.contains("target-cpu=znver5") {
+                "znver5".to_owned()
+            } else if flags.contains("target-cpu=x86-64-v3") {
+                "x86-64-v3".to_owned()
+            } else {
+                "x86-64".to_owned()
+            }
+        });
+    println!("cargo:rustc-env=HURRICANE_CPU_ARCH={arch}");
 }
 
 /// A replacement's stage names and dxc's target profiles.

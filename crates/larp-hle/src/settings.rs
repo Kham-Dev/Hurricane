@@ -694,6 +694,15 @@ fn configured_cap_fps(written: Option<f64>) -> u32 {
     }
 }
 
+/// Immediately pushes a live F10 `frame_rate` edit to the GPU frame pacer and
+/// advisor so the cap takes effect on the very next frame even while paused or
+/// before `frame_settings_mgr_needs_update` commits the title block.
+pub(super) fn apply_frame_rate_now(written: Option<f64>) {
+    note_frame_cap(written);
+    let cap = configured_cap_fps(written);
+    larp_gpu::frame::apply_live_fps(Some(cap));
+}
+
 fn title_sync_interval(opts: &[Opt]) -> u32 {
     opts.iter()
         .find(|o| o.def.key == "sync_interval")

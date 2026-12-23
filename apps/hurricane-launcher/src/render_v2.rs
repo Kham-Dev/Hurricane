@@ -3198,7 +3198,11 @@ impl Canvas {
                 self.text(lx0 + s(18.0), ry + s(20.0), BUILD_TAG, (BODY_FACE, px(14.0), 700), WHITE);
                 let bw_tag = self.width(BUILD_TAG, (BODY_FACE, px(14.0), 700));
                 self.text(lx0 + s(18.0) + bw_tag + s(10.0), ry + s(20.0), "Active", (BODY_FACE, px(11.5), 700), MINT);
-                self.text(lx0 + s(18.0), ry + s(40.0), "Fresh PGO engine · AMD stability fixes · Native PC controls · Offline Shader Pre-Loader", (BODY_FACE, px(11.6), 400), H_TEXT_MUTED);
+                let arch_subtitle = format!(
+                    "Fat-LTO {} · AMD UMA & FSR FG fixes · Native PC controls · Offline Shader Pre-Loader",
+                    crate::hw::cpu_arch_label()
+                );
+                self.text(lx0 + s(18.0), ry + s(40.0), &arch_subtitle, (BODY_FACE, px(11.6), 400), H_TEXT_MUTED);
                 ry += row_h;
 
                 for b in cfg.archived_builds.iter().filter(|b| !b.is_active).take(5) {

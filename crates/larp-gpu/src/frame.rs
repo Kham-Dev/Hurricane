@@ -348,7 +348,8 @@ pub fn frame_pacing() -> bool {
 
 impl FrameClock {
     fn timer_at(&mut self, now: Instant) -> &mut Timer {
-        self.timer.get_or_insert_with(|| Timer::new(now, SIXTIETH, 0))
+        let initial = self.configured_fps.filter(|&f| f > 0).map_or(SIXTIETH, interval_of);
+        self.timer.get_or_insert_with(|| Timer::new(now, initial, 0))
     }
 
     fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
@@ -425,14 +426,19 @@ impl FrameClock {
             // sleeping while short polls never busy-spin.
             return SIXTIETH;
         }
-        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
-        // configured 40 FPS at boot and on later display commits (#1023).
-        // The same 60 Hz requests can arrive under a configured cap above 60
-        // (120). Keep that cap instead of falling back to 60 after a commit.
+        // Enforce any explicit user FPS cap even when the title requests 60/120/240 Hz
+        // (e.g. with desiredFPS=60 and sync_interval=1x, the title asks 16_667 us even
+        // when the user picked a 20/30/40 FPS cap). Slower title requests such as a
+        // 30 FPS cutscene under a 60/120 FPS cap are still preserved.
         match (asked_us, self.configured_fps) {
-            (16_667, Some(40)) => Duration::from_micros(25_000),
-            (16_667 | 8_333, Some(fps)) if fps > 60 => interval_of(fps),
             (0, _) => SIXTIETH,
+            (us, Some(fps)) if fps > 0 && fps <= 60 => {
+                Duration::from_micros(u64::from(us)).max(interval_of(fps))
+            }
+            (16_667 | 8_333 | 4_167, Some(fps)) if fps > 60 => interval_of(fps),
+            (us, Some(fps)) if fps > 60 => {
+                Duration::from_micros(u64::from(us)).max(interval_of(fps))
+            }
             (us, _) => Duration::from_micros(u64::from(us)),
         }
     }
@@ -1649,23 +1655,54 @@ mod tests {
         assert!(start > stale);
         assert_eq!(clock.apply_title_interval(16_667, 104), Duration::from_micros(33_333));
         assert_eq!(clock.timer.as_ref().unwrap().clocks[0].start, start);
-        assert_eq!(clock.apply_title_interval(25_000, 105), Duration::from_millis(25));
+        // After the 4-frame commit window, faster title requests (e.g. 25_000 us / 40 FPS)
+        // stay clamped to the active 30 FPS cap, while slower ones (50_000 us / 20 FPS) apply.
+        assert_eq!(clock.apply_title_interval(25_000, 105), Duration::from_micros(33_333));
+        assert_eq!(clock.apply_title_interval(50_000, 106), Duration::from_millis(50));
     }
 
     #[test]
-    fn configured_40_corrects_only_the_reported_interval_at_boot_and_later() {
+    fn configured_fps_cap_enforces_lower_and_higher_caps_over_title_commits() {
+        // 40 FPS cap enforces 25 ms over faster requests (60/120/240 Hz) and preserves slower (30/20 FPS).
         let clock = FrameClock { configured_fps: Some(40), ..Default::default() };
         assert!(clock.timer.is_none());
         assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(8_333, 100), Duration::from_millis(25));
+        assert_eq!(clock.effective_interval_us(4_167, 100), Duration::from_millis(25));
         assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
-        for us in [8_333, 16_666, 20_000, 25_000, 33_333, 50_000] {
+        for us in [25_000, 33_333, 50_000] {
             assert_eq!(clock.effective_interval_us(us, 100), Duration::from_micros(u64::from(us)));
         }
         assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
-        for configured_fps in [None, Some(0), Some(20), Some(30), Some(45), Some(60)] {
+
+        // 20 / 30 / 45 FPS caps stay enforced even when the title asks 16_667 us (60 Hz).
+        assert_eq!(
+            FrameClock { configured_fps: Some(20), ..Default::default() }.effective_interval_us(16_667, 0),
+            interval_of(20)
+        );
+        assert_eq!(
+            FrameClock { configured_fps: Some(30), ..Default::default() }.effective_interval_us(16_667, 0),
+            interval_of(30)
+        );
+        assert_eq!(
+            FrameClock { configured_fps: Some(45), ..Default::default() }.effective_interval_us(16_667, 0),
+            interval_of(45)
+        );
+        // 60 FPS cap enforces 16_667 us even over 120/240 Hz requests.
+        assert_eq!(
+            FrameClock { configured_fps: Some(60), ..Default::default() }.effective_interval_us(4_167, 0),
+            SIXTIETH
+        );
+        // Uncapped (None / Some(0)) keeps SIXTIETH poll threshold.
+        for configured_fps in [None, Some(0)] {
             let clock = FrameClock { configured_fps, ..Default::default() };
             assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }
+        // High caps (>60) also override 240 Hz (4_167 us) commits.
+        assert_eq!(
+            FrameClock { configured_fps: Some(90), ..Default::default() }.effective_interval_us(4_167, 0),
+            interval_of(90)
+        );
     }
 
     #[test]

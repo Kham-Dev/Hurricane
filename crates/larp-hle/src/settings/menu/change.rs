@@ -225,11 +225,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             }.to_owned()
         }
         w @ (When::Now | When::Reset) => {
+            if def.key == "frame_rate" {
+                crate::settings::apply_frame_rate_now(to.map(|i| def.choices[i].value));
+            }
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
         }
-        When::Start(why) => format!("at the next start ({why})"),
+        When::Start(why) => {
+            if def.key == "frame_rate" {
+                crate::settings::apply_frame_rate_now(to.map(|i| def.choices[i].value));
+            }
+            format!("at the next start ({why})")
+        }
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",

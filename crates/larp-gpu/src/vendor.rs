@@ -188,6 +188,8 @@ pub(crate) struct HostPolicy {
     /// and the submission behind it waits for it. Elsewhere it is taken to,
     /// until measured (`LARP_COPY_QUEUE_PARALLEL=0` or `1` overrides).
     pub copy_queue_parallel: bool,
+    /// Zero-copy `GPU_UPLOAD` direct writes for unified-memory AMD APUs (Strix Halo `0x1586`).
+    pub uma_direct_uploads: bool,
     pub tiled_alias_allowed: bool,
     pub whole_buffers: bool,
     pub limit_pager_budget: bool,
@@ -275,6 +277,7 @@ impl HostPolicy {
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
             copy_queue_parallel: copy_queue_parallel(native_nvidia, setting("LARP_COPY_QUEUE_PARALLEL").as_deref()),
+            uma_direct_uploads: amd && device_id == 0x1586,
             tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
@@ -356,6 +359,7 @@ impl HostPolicy {
             (self.cbv_stride_word, "cbv-stride"),
             (self.tiles_after_copies, "tiles-after-copies"),
             (!self.copy_queue_parallel, "one-hardware-queue"),
+            (self.uma_direct_uploads, "uma-direct-uploads"),
             (self.tiled_alias_allowed, "tiled-alias-allowed"),
             (self.whole_buffers, "whole-buffers"),
             (self.limit_pager_budget, "pager-cap"),

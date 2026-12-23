@@ -1826,17 +1826,24 @@ impl Presenting {
         }
         self.reap();
         let mut kept_due = None;
+        let mut dropped_generated = 0u64;
         while let Some((shown, due)) = self.waiting.pop_front() {
             match shown {
                 Shown::Kept => kept_due = Some(due),
                 Shown::Generated(_) => {
+                    dropped_generated += 1;
                     DROPPED.fetch_add(1, Relaxed);
                 }
             }
         }
         wake_pacer();
         if let Some(due) = kept_due {
-            wait_for_picture(due);
+            // Only wait for the pacing deadline when no generated frames were
+            // already dropped; once a generated frame is dropped, cadence is
+            // already broken so stalling the title thread cascades the hitch.
+            if dropped_generated == 0 {
+                wait_for_picture(due);
+            }
             LATE.fetch_add(1, Relaxed);
             tracing::trace!(?due, wake = ?Instant::now(), "FG kept picture claimed by title");
             self.kept(host, true);
@@ -2038,7 +2045,15 @@ fn drop_finished(presenting: &mut Option<Presenting>) {
 fn wait_for_picture(at: Instant) {
     let remaining = at.saturating_duration_since(Instant::now());
     if !remaining.is_zero() {
-        std::thread::sleep(remaining);
+        let spin = fg_spin_margin();
+        if remaining > spin {
+            std::thread::sleep(remaining - spin);
+        }
+        if !spin.is_zero() {
+            while Instant::now() < at {
+                std::hint::spin_loop();
+            }
+        }
     }
 }
 

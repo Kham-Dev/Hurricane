@@ -83,6 +83,12 @@ fn tune_allocator() {
 #[used]
 static BUILD_ID: &str = concat!("HURRICANE-BUILD-ID:", env!("HURRICANE_BUILD_ID"), ";");
 
+/// The build's CPU microarchitecture target (`build.rs` `build_id`), kept in
+/// the executable as `HURRICANE-CPU-ARCH:<arch>;` so the launcher's auto-updater
+/// can match Zen 5 (`znver5`) vs universal (`x86-64-v3`) builds safely.
+#[used]
+static CPU_ARCH_ID: &str = concat!("HURRICANE-CPU-ARCH:", env!("HURRICANE_CPU_ARCH"), ";");
+
 #[derive(Parser)]
 #[command(
     name = "larp-hurricane",
@@ -330,10 +336,11 @@ fn main() -> Result<()> {
         target_feature = "cmpxchg16b",
     ))]
     std::hint::black_box("HURRICANE-CPU:x86-64-v3;");
-    // Logs the whole marker so link-time optimisation cannot drop its text.
+    // Logs the whole markers so link-time optimisation cannot drop their text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
+        arch = std::hint::black_box(CPU_ARCH_ID),
         "hurricane build"
     );
     larp_tracy::thread_name("larp-main");

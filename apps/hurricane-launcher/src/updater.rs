@@ -213,6 +213,7 @@ impl StartupRepairSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallIntegrity {
     pub engine_tag: Option<String>,
+    pub engine_arch: Option<String>,
     pub needs_repair: bool,
     pub reason: Option<String>,
 }
@@ -717,14 +718,22 @@ pub fn clean_release_notes(raw: &str) -> String {
 }
 
 /// Parses GitHub's `/releases/latest` JSON payload into [`ReleaseInfo`],
-/// picking the update/portable `.zip` release asset and extracting patch notes.
-fn release_asset_score(lower_name: &str) -> i32 {
+/// picking the best `.zip` release asset for the host CPU and extracting patch notes.
+fn is_znver5_asset_name(lower_name: &str) -> bool {
+    lower_name.contains("znver5") || lower_name.contains("zen5")
+}
+
+fn release_asset_score(lower_name: &str, prefer_znver5: bool) -> i32 {
     if lower_name.contains("symbols")
         || lower_name.contains("pdb")
         || lower_name.contains("source")
         || lower_name.contains("debug")
         || lower_name.contains("pgo")
     {
+        return -100;
+    }
+    let is_znver5 = is_znver5_asset_name(lower_name);
+    if is_znver5 && !prefer_znver5 {
         return -100;
     }
     let mut score = 0;
@@ -735,6 +744,9 @@ fn release_asset_score(lower_name: &str) -> i32 {
         score += 30;
     } else if lower_name.contains("update") {
         score += 15;
+    }
+    if is_znver5 && prefer_znver5 {
+        score += 40;
     }
     if lower_name.contains("amd-only")
         || lower_name.contains("amd-test")
@@ -748,6 +760,10 @@ fn release_asset_score(lower_name: &str) -> i32 {
 }
 
 pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
+    parse_release_json_for_cpu(json, crate::hw::host_is_znver5())
+}
+
+pub fn parse_release_json_for_cpu(json: &str, prefer_znver5: bool) -> Option<ReleaseInfo> {
     let (tag, _) = find_json_string_after(json, "tag_name", 0)?;
     let html_url = find_json_string_after(json, "html_url", 0)
         .map(|(s, _)| s)
@@ -775,7 +791,10 @@ pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
             .map(|(n, _)| n)
             .unwrap_or_else(|| url.rsplit('/').next().unwrap_or("release.zip").to_owned());
         let size = find_json_u64_after(asset, "size", 0, asset.len()).unwrap_or(0);
-        let score = release_asset_score(&name.to_ascii_lowercase());
+        let score = release_asset_score(&name.to_ascii_lowercase(), prefer_znver5);
+        if score < 0 {
+            continue;
+        }
         let take = match &best {
             None => true,
             Some((prev_score, _, _, prev_size)) => {
@@ -798,11 +817,9 @@ pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
 }
 
 /// Streams `exe` in 64 KiB chunks (with overlap across chunk boundaries) and
-/// extracts the embedded `HURRICANE-BUILD-ID:<tag>;` marker written into
-/// `larp-hurricane.exe`.
-pub fn read_engine_build_tag(exe: &Path) -> Option<String> {
+/// extracts an ASCII marker `<prefix><value>;`.
+fn read_engine_marker(exe: &Path, prefix: &[u8]) -> Option<String> {
     use std::io::Read;
-    const PREFIX: &[u8] = b"HURRICANE-BUILD-ID:";
     const OVERLAP: usize = 80;
     let mut f = File::open(exe).ok()?;
     let mut buf = vec![0u8; 64 * 1024 + OVERLAP];
@@ -814,8 +831,8 @@ pub fn read_engine_build_tag(exe: &Path) -> Option<String> {
         }
         let total = carry + n;
         let hay = &buf[..total];
-        if let Some(pos) = hay.windows(PREFIX.len()).position(|w| w == PREFIX) {
-            let start = pos + PREFIX.len();
+        if let Some(pos) = hay.windows(prefix.len()).position(|w| w == prefix) {
+            let start = pos + prefix.len();
             if let Some(rel_end) = hay[start..].iter().position(|&b| b == b';') {
                 let raw = &hay[start..start + rel_end];
                 if !raw.is_empty() && raw.len() <= 48 && raw.iter().all(|b| b.is_ascii_graphic()) {
@@ -826,6 +843,16 @@ pub fn read_engine_build_tag(exe: &Path) -> Option<String> {
         carry = total.min(OVERLAP);
         buf.copy_within(total - carry..total, 0);
     }
+}
+
+/// Extracts the embedded `HURRICANE-BUILD-ID:<tag>;` marker written into `larp-hurricane.exe`.
+pub fn read_engine_build_tag(exe: &Path) -> Option<String> {
+    read_engine_marker(exe, b"HURRICANE-BUILD-ID:")
+}
+
+/// Extracts the embedded `HURRICANE-CPU-ARCH:<arch>;` marker (`znver5`, `x86-64-v3`, etc.).
+pub fn read_engine_cpu_arch(exe: &Path) -> Option<String> {
+    read_engine_marker(exe, b"HURRICANE-CPU-ARCH:")
 }
 
 /// Checks whether the installed engine binary (`bin\larp-hurricane.exe`),
@@ -848,16 +875,19 @@ pub fn check_install_integrity(
     let Some(exe_path) = exe else {
         return InstallIntegrity {
             engine_tag: None,
+            engine_arch: None,
             needs_repair: true,
             reason: Some("Missing engine binary bin\\larp-hurricane.exe".to_owned()),
         };
     };
 
     let engine_tag = read_engine_build_tag(&exe_path);
+    let engine_arch = read_engine_cpu_arch(&exe_path);
     match engine_tag.as_deref() {
         None => {
             return InstallIntegrity {
                 engine_tag: None,
+                engine_arch,
                 needs_repair: true,
                 reason: Some(format!(
                     "bin\\larp-hurricane.exe does not match {launcher_tag} (unrecognized build)"
@@ -868,6 +898,7 @@ pub fn check_install_integrity(
             if is_newer_tag(etag, launcher_tag) {
                 return InstallIntegrity {
                     engine_tag: Some(etag.to_owned()),
+                    engine_arch,
                     needs_repair: true,
                     reason: Some(format!(
                         "Outdated engine binary ({etag} on disk, launcher is {launcher_tag})"
@@ -875,6 +906,18 @@ pub fn check_install_integrity(
                 };
             }
         }
+    }
+
+    if !crate::hw::host_is_znver5() && engine_arch.as_deref() == Some("znver5") {
+        return InstallIntegrity {
+            engine_tag,
+            engine_arch,
+            needs_repair: true,
+            reason: Some(
+                "Installed engine binary requires an AMD Zen 5 CPU; repair will switch to universal x86-64-v3"
+                    .to_owned(),
+            ),
+        };
     }
 
     let mut missing: Vec<&'static str> = Vec::new();
@@ -918,6 +961,7 @@ pub fn check_install_integrity(
     if !missing.is_empty() {
         return InstallIntegrity {
             engine_tag,
+            engine_arch,
             needs_repair: true,
             reason: Some(format!("Missing required runtime files: {}", missing.join(", "))),
         };
@@ -925,6 +969,7 @@ pub fn check_install_integrity(
 
     InstallIntegrity {
         engine_tag,
+        engine_arch,
         needs_repair: false,
         reason: None,
     }
@@ -1105,10 +1150,11 @@ pub fn auto_repair_local_install(root_dir: &Path, driver_version: Option<&str>) 
     out
 }
 
-pub(crate) fn resolve_install_outcome(
+pub(crate) fn resolve_install_outcome_for_cpu(
     integrity: &InstallIntegrity,
     current_tag: &str,
     remote: Result<Option<ReleaseInfo>, String>,
+    host_is_znver5: bool,
 ) -> CheckOutcome {
     if integrity.needs_repair {
         let reason = integrity
@@ -1132,10 +1178,31 @@ pub(crate) fn resolve_install_outcome(
 
     match remote {
         Ok(Some(rel)) if is_newer_tag(current_tag, &rel.tag) => CheckOutcome::UpdateAvailable(rel),
+        Ok(Some(mut rel))
+            if host_is_znver5
+                && !is_newer_tag(&rel.tag, current_tag)
+                && is_znver5_asset_name(&rel.asset_name.to_ascii_lowercase())
+                && integrity.engine_arch.as_deref() != Some("znver5") =>
+        {
+            rel.notes = format!(
+                "§AMD Zen 5 CPU Detected\n• Upgrading engine binary to native Zen 5 (znver5 / AVX-512) build for your CPU.\n\n{}",
+                rel.notes
+            );
+            CheckOutcome::UpdateAvailable(rel)
+        }
         Ok(Some(rel)) => CheckOutcome::UpToDate(rel.tag),
         Ok(None) => CheckOutcome::UpToDate(current_tag.to_owned()),
         Err(e) => CheckOutcome::Unavailable(e),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_install_outcome(
+    integrity: &InstallIntegrity,
+    current_tag: &str,
+    remote: Result<Option<ReleaseInfo>, String>,
+) -> CheckOutcome {
+    resolve_install_outcome_for_cpu(integrity, current_tag, remote, false)
 }
 
 /// Queries GitHub Releases for a newer Hurricane version and verifies the local
@@ -1146,14 +1213,18 @@ pub fn check_latest_release_for_install(
     vendor: crate::hw::GpuVendor,
 ) -> CheckOutcome {
     let integrity = check_install_integrity(root_dir, current_tag, vendor);
+    let host_znver5 = crate::hw::host_is_znver5();
+    // If core runtime DLLs are missing, pull the full portable x86-64-v3 package first
+    // so every static runtime file is restored; on healthy Zen 5 installs, pull znver5.
+    let prefer_znver5 = host_znver5 && !integrity.needs_repair;
     let remote = match http_get_string(API_URL, 6_000) {
-        Ok((200, body)) => Ok(parse_release_json(&body)),
+        Ok((200, body)) => Ok(parse_release_json_for_cpu(&body, prefer_znver5)),
         Ok((404, _)) => Err("No public GitHub release published yet".to_owned()),
         Ok((403, _)) => Err("GitHub API rate limit reached — try later".to_owned()),
         Ok((code, _)) => Err(format!("GitHub returned HTTP {code}")),
         Err(e) => Err(e),
     };
-    resolve_install_outcome(&integrity, current_tag, remote)
+    resolve_install_outcome_for_cpu(&integrity, current_tag, remote, host_znver5)
 }
 
 /// Queries GitHub Releases for a newer Hurricane version.
@@ -2426,5 +2497,73 @@ mod tests {
         }"#;
         let rel = parse_release_json(sample).expect("parsed");
         assert_eq!(rel.asset_name, "Hurricane-v99.7-Portable-x86_64-v3.zip");
+    }
+
+    #[test]
+    fn znver5_asset_selection_and_same_version_cpu_upgrade() {
+        let sample = r#"{
+            "tag_name": "Hurricane-v1.1.1",
+            "html_url": "https://github.com/Kham-Dev/Hurricane/releases/tag/Hurricane-v1.1.1",
+            "body": "Release notes",
+            "assets": [
+                {
+                    "name": "Hurricane-v1.1.1-portable-x86_64-v3.zip",
+                    "size": 120000000,
+                    "browser_download_url": "https://github.com/Kham-Dev/Hurricane/releases/download/Hurricane-v1.1.1/Hurricane-v1.1.1-portable-x86_64-v3.zip"
+                },
+                {
+                    "name": "Hurricane-v1.1.1-update-x86_64-v3.zip",
+                    "size": 45000000,
+                    "browser_download_url": "https://github.com/Kham-Dev/Hurricane/releases/download/Hurricane-v1.1.1/Hurricane-v1.1.1-update-x86_64-v3.zip"
+                },
+                {
+                    "name": "Hurricane-v1.1.1-update-znver5.zip",
+                    "size": 45000000,
+                    "browser_download_url": "https://github.com/Kham-Dev/Hurricane/releases/download/Hurricane-v1.1.1/Hurricane-v1.1.1-update-znver5.zip"
+                }
+            ]
+        }"#;
+
+        // Non-Zen 5 host strictly ignores znver5 and selects portable x86_64-v3.
+        let v3 = parse_release_json_for_cpu(sample, false).expect("v3");
+        assert_eq!(v3.asset_name, "Hurricane-v1.1.1-portable-x86_64-v3.zip");
+
+        // Zen 5 host prefers update-znver5.zip when install is healthy.
+        let z5 = parse_release_json_for_cpu(sample, true).expect("znver5");
+        assert_eq!(z5.asset_name, "Hurricane-v1.1.1-update-znver5.zip");
+
+        // Healthy Zen 5 host currently on v3 engine gets offered the znver5 upgrade.
+        let on_v3 = InstallIntegrity {
+            engine_tag: Some("Hurricane-v1.1.1".to_owned()),
+            engine_arch: Some("x86-64-v3".to_owned()),
+            needs_repair: false,
+            reason: None,
+        };
+        match resolve_install_outcome_for_cpu(&on_v3, "Hurricane-v1.1.1", Ok(Some(z5.clone())), true) {
+            CheckOutcome::UpdateAvailable(rel) => {
+                assert_eq!(rel.asset_name, "Hurricane-v1.1.1-update-znver5.zip");
+                assert!(rel.notes.contains("Zen 5"));
+            }
+            other => panic!("expected Zen 5 upgrade offer, got {other:?}"),
+        }
+
+        // Once already running the znver5 binary, stays UpToDate (no update loop).
+        let on_z5 = InstallIntegrity {
+            engine_tag: Some("Hurricane-v1.1.1".to_owned()),
+            engine_arch: Some("znver5".to_owned()),
+            needs_repair: false,
+            reason: None,
+        };
+        match resolve_install_outcome_for_cpu(&on_z5, "Hurricane-v1.1.1", Ok(Some(z5)), true) {
+            CheckOutcome::UpToDate(tag) => assert_eq!(tag, "Hurricane-v1.1.1"),
+            other => panic!("expected UpToDate, got {other:?}"),
+        }
+
+        // Marker reader extracts HURRICANE-CPU-ARCH:<arch>; cleanly.
+        let tmp = std::env::temp_dir().join("hurricane_arch_marker_test.bin");
+        fs::write(&tmp, b"padHURRICANE-BUILD-ID:Hurricane-v1.1.1;padHURRICANE-CPU-ARCH:znver5;end").unwrap();
+        assert_eq!(read_engine_build_tag(&tmp).as_deref(), Some("Hurricane-v1.1.1"));
+        assert_eq!(read_engine_cpu_arch(&tmp).as_deref(), Some("znver5"));
+        let _ = fs::remove_file(&tmp);
     }
 }

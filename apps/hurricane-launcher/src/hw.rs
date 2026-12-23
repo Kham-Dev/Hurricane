@@ -302,6 +302,79 @@ pub fn detect_hardware() -> HardwareInfo {
     }
 }
 
+/// Pure predicate for AMD Zen 5+ (`AuthenticAMD`, family >= 0x1A, full OS-enabled
+/// AVX-512 + BF16 + AVX-VNNI ISA matching LLVM `-C target-cpu=znver5`).
+pub(crate) fn is_amd_zen5_cpuid(vendor: &[u8; 12], family: u32, os_isa_ok: bool) -> bool {
+    vendor == b"AuthenticAMD" && family >= 0x1A && os_isa_ok
+}
+
+/// Returns `true` only when the host CPU is AMD Zen 5+ (Family `0x1A`+) AND
+/// Windows/BIOS have enabled the full AVX-512 / BF16 / AVX-VNNI instruction set
+/// required to run `target-cpu=znver5` binaries without illegal instructions.
+pub fn host_is_znver5() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{__cpuid, __cpuid_count};
+            let leaf0 = __cpuid(0);
+            let mut vendor = [0u8; 12];
+            vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+            vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+            vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+            if leaf0.eax < 7 {
+                return false;
+            }
+            let leaf1 = __cpuid(1);
+            let base_family = (leaf1.eax >> 8) & 0xF;
+            let ext_family = (leaf1.eax >> 20) & 0xFF;
+            let family = if base_family == 0xF { base_family + ext_family } else { base_family };
+
+            // `is_x86_feature_detected!` checks both CPUID and OS XCR0 state.
+            let std_isa_ok = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("bmi2")
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512cd")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+                && std::arch::is_x86_feature_detected!("avx512vbmi")
+                && std::arch::is_x86_feature_detected!("avx512vbmi2")
+                && std::arch::is_x86_feature_detected!("avx512bitalg")
+                && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+                && std::arch::is_x86_feature_detected!("avx512ifma")
+                && std::arch::is_x86_feature_detected!("gfni")
+                && std::arch::is_x86_feature_detected!("vaes")
+                && std::arch::is_x86_feature_detected!("vpclmulqdq");
+
+            // Leaf 7 subleaf 0 EAX reports max subleaf; check subleaf 1 for AVX-VNNI (bit 4)
+            // and AVX512_BF16 (bit 5) which LLVM's znver5 target enables.
+            let leaf7_0 = __cpuid_count(7, 0);
+            let ext_isa_ok = if leaf7_0.eax >= 1 {
+                let leaf7_1 = __cpuid_count(7, 1);
+                let avx_vnni = (leaf7_1.eax & (1 << 4)) != 0;
+                let avx512_bf16 = (leaf7_1.eax & (1 << 5)) != 0;
+                avx_vnni && avx512_bf16
+            } else {
+                false
+            };
+
+            is_amd_zen5_cpuid(&vendor, family, std_isa_ok && ext_isa_ok)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+pub fn cpu_arch_label() -> &'static str {
+    if host_is_znver5() { "AMD Zen 5 (znver5)" } else { "Universal (x86-64-v3)" }
+}
+
 fn query_monitor_size() -> (u32, u32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     // SAFETY: read-only primary display dimensions (Per-Monitor V2 DPI aware in main()).
@@ -541,5 +614,18 @@ mod tests {
         let dual = "larp.exe: profile \"Larp (shader heap)\", shader heap 2048 MiB (0x80000000)\nlarp-hurricane.exe: in no profile, shader heap not set (the driver's 512 MiB)\n";
         assert_eq!(parse_nv_profile_for_exe(dual, "larp-hurricane.exe"), HeapStatus::Low(512));
         assert_eq!(parse_nv_profile_for_exe(dual, "larp.exe"), HeapStatus::Ok(2048));
+    }
+
+    #[test]
+    fn amd_zen5_cpuid_gate_strictly_requires_family_1a_and_isa() {
+        assert!(is_amd_zen5_cpuid(b"AuthenticAMD", 0x1A, true));
+        assert!(is_amd_zen5_cpuid(b"AuthenticAMD", 0x1B, true));
+        // Zen 4 (family 0x19) and Zen 3 (0x19) must never be classified as znver5.
+        assert!(!is_amd_zen5_cpuid(b"AuthenticAMD", 0x19, true));
+        assert!(!is_amd_zen5_cpuid(b"AuthenticAMD", 0x17, true));
+        // BIOS/OS-disabled AVX-512 on Zen 5 must fall back to x86-64-v3.
+        assert!(!is_amd_zen5_cpuid(b"AuthenticAMD", 0x1A, false));
+        // Intel must never match even if family/ISA bits were set.
+        assert!(!is_amd_zen5_cpuid(b"GenuineIntel", 0x1A, true));
     }
 }

@@ -90,25 +90,28 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
-/// adapted from upstream#79, @ddxsuperman). Defaults off: with
-/// every decision under the feed's lock, the queued sharded path measured
-/// higher mean/1%-low FPS and lower P95/P99 latency on 6C/12T CPU-bound city
-/// runs, and the sharded writes in place ([`sharded`]) are not scored yet.
-/// Read once.
+/// CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto` or `0|off|false|no`).
+/// Defaults ON for unified-memory AMD APUs (`uma_direct_uploads`), OFF elsewhere.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+    let resolve = || {
+        let default_on = crate::vendor::selected() && crate::vendor::policy().uma_direct_uploads;
+        requested_with_default(std::env::var("LARP_HEAP_DIRECT").ok().as_deref(), default_on)
+    };
+    if crate::vendor::selected() { *ON.get_or_init(resolve) } else { resolve() }
 }
 
+fn requested_with_default(value: Option<&str>, default_on: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        _ => default_on,
+    }
+}
+
+#[cfg(test)]
 fn requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1"
-            || v.eq_ignore_ascii_case("auto")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-    })
+    requested_with_default(value, false)
 }
 
 /// Whether writes in place are decided on the shards' path:

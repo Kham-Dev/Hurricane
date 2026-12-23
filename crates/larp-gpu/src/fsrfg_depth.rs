@@ -219,7 +219,32 @@ void main(uint3 id : SV_DispatchThreadID) {
     float moving_match = smoothstep(0.75, 2.5, mv_len_px);
     float base_weight  = static_match * moving_match;
 
-    // Screen-locked dark shadow stabilization (e.g., player car shadow cast on moving road).
+    // Foreground MV-disocclusion check: for moving static-world pixels (e.g. newly
+    // uncovered asphalt behind a car's low rear diffuser or motorcycle wheel), trace
+    // back to where this patch sat in frame (t - 1). If that spot holds a foreground
+    // object with a strongly different motion vector (e.g. stationary player vehicle
+    // vs fast-moving road) at similar/nearer depth, push `out_depth` slightly deeper
+    // so AMD's `ComputeDisocclusionMask` rejects `prev_color(bumper)` cleanly.
+    float fg_disocc = 0.0;
+    if (write_vectors && base_weight > 0.01 && edge_scale > 0.35) {
+        float2 uv_prev_chk = uv + mv_uv;
+        if (uv_prev_chk.x >= 0.0 && uv_prev_chk.x <= 1.0 && uv_prev_chk.y >= 0.0 && uv_prev_chk.y <= 1.0) {
+            int2 prev_mv_pos = clamp(int2(uv_prev_chk * float2(mv_size)), int2(0, 0), int2(mv_size) - int2(1, 1));
+            float2 mv_at_prev_raw = in_vectors.Load(int3(prev_mv_pos, 0));
+            float2 mv_at_prev_px  = mv_at_prev_raw * (mv_scale / float2(mv_size)) * float2(render_size);
+            float mv_sep_px = length(mv_game_px - mv_at_prev_px);
+
+            int2 prev_d_pos = clamp(int2(uv_prev_chk * float2(render_size)), int2(0, 0), int2(render_size) - int2(1, 1));
+            float d_at_prev = in_depth.Load(int3(prev_d_pos, 0));
+
+            float sep_w   = smoothstep(6.0, 14.0, mv_sep_px);
+            float depth_w = smoothstep(d_prev * 0.85, d_prev * 0.96, d_at_prev) * step(1e-5, d_at_prev);
+            fg_disocc = base_weight * sep_w * depth_w * smoothstep(0.35, 0.75, edge_scale);
+        }
+    }
+
+    // Screen-locked car lighting stabilization (dark daytime shadows AND bright night
+    // underglow/taillight pools cast by a screen-locked vehicle onto moving road).
     float shadow_lock = 0.0;
     if (has_curr_color && has_prev_luma && write_vectors && base_weight > 0.01 && edge_scale > 0.35) {
         float l_prev_here = in_prev_luma.Load(int3(id.xy, 0));
@@ -230,17 +255,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (screen_locked > 0.01) {
             float mismatch = 0.0;
 
-            // Leading / bumper shadow edge: where this road patch came from (`uv + mv`) was brighter.
+            // Leading / bumper edge: where this road patch came from (`uv + mv`) had different lighting.
             float2 uv_prev_mv = uv + mv_uv;
             if (uv_prev_mv.x >= 0.0 && uv_prev_mv.x <= 1.0 && uv_prev_mv.y >= 0.0 && uv_prev_mv.y <= 1.0) {
                 float l_prev_warped = sample_prev_luma_bilinear(uv_prev_mv);
-                float darker_vs_prev = l_prev_warped - l_curr;
-                float thresh_prev = l_curr * 0.25 + 0.020;
-                mismatch = max(mismatch, smoothstep(thresh_prev, thresh_prev * 1.8, darker_vs_prev));
+                float diff_vs_prev = abs(l_prev_warped - l_curr);
+                float thresh_prev = min(l_curr, l_prev_warped) * 0.25 + 0.024;
+                mismatch = max(mismatch, smoothstep(thresh_prev, thresh_prev * 1.8, diff_vs_prev));
             }
 
-            // Trailing shadow edge: check both full step (`uv - mv`) and half step (`uv - 0.5 * mv`)
-            // so shadows near the bottom of the screen (where `uv - mv` falls off-screen) still lock.
+            // Trailing edge: check both full step (`uv - mv`) and half step (`uv - 0.5 * mv`)
+            // so pools near the bottom of the screen (where `uv - mv` falls off-screen) still lock.
             float2 uv_next_full = uv - mv_uv;
             bool full_in = (uv_next_full.x >= 0.0 && uv_next_full.x <= 1.0 && uv_next_full.y >= 0.0 && uv_next_full.y <= 1.0);
             float2 uv_next_mv = full_in ? uv_next_full : (uv - 0.5 * mv_uv);
@@ -250,12 +275,12 @@ void main(uint3 id : SV_DispatchThreadID) {
                 float next_err = abs(l_curr_next - l_prev_next);
                 float next_tol = max(l_curr_next, l_prev_next) * 0.25 + 0.022;
                 float next_locked = 1.0 - smoothstep(next_tol, next_tol * 2.0, next_err);
-                float darker_vs_next = l_curr_next - l_prev_here;
-                float thresh_next = l_prev_here * 0.25 + 0.020;
-                mismatch = max(mismatch, next_locked * smoothstep(thresh_next, thresh_next * 1.8, darker_vs_next));
+                float diff_vs_next = abs(l_curr_next - l_prev_here);
+                float thresh_next = min(l_prev_here, l_curr_next) * 0.25 + 0.024;
+                mismatch = max(mismatch, next_locked * smoothstep(thresh_next, thresh_next * 1.8, diff_vs_next));
             }
 
-            shadow_lock = base_weight * screen_locked * mismatch * smoothstep(0.35, 0.75, edge_scale);
+            shadow_lock = base_weight * screen_locked * mismatch * smoothstep(0.35, 0.75, edge_scale) * (1.0 - fg_disocc);
         }
     }
 
@@ -264,12 +289,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         out_vectors[id.xy] = mv_raw * mv_keep;
     }
 
-    // For normal static road, shift depth to frame (t - 1) (`d_prev`). For screen-locked
-    // car shadows, apply a small reversed-Z nearer bias (`d * shadow_depth_bias`) so AMD's
-    // `ComputeDisocclusionMask` sees a real depth step between the shadow and the newly lit
-    // road behind it (instead of `Z_t(shadow) == Z_{t-1}(road)` -> zero depth diff).
+    // For normal static road, shift depth to frame (t - 1) (`d_prev`); where a foreground
+    // silhouette just uncovered this road pixel (`fg_disocc`), push reversed-Z depth deeper
+    // so AMD's `ComputeDisocclusionMask` rejects `prev_color(bumper)` cleanly. For screen-locked
+    // car shadows/underglow, apply a small nearer bias so AMD sees a clean edge step.
     float alpha = base_weight * mv_keep;
     float d_road = lerp(d, d_prev, alpha);
+    d_road = lerp(d_road, d_road * 0.65, fg_disocc);
     float d_shadow = min(d * shadow_depth_bias, 0.999);
     out_depth[id.xy] = lerp(d_road, d_shadow, shadow_lock);
 }
