@@ -180,20 +180,20 @@ fn preset_short_name(p: GraphicsPreset) -> &'static str {
 
 fn preset_description(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "Low graphics tier on Series S baseline — maximum headroom on 8 GB GPUs & handhelds while keeping safe RT & TAA defaults.",
-        GraphicsPreset::Low => "Medium graphics tier on Series S baseline — smooth frame pacing with balanced shadows, 512×256 water reflections, and 1.0× LOD.",
-        GraphicsPreset::Medium => "High graphics tier on Series X baseline — sharp shadows, 1024×512 water reflections, 1.5× draw/grass LOD, and full 6236 MB pool.",
-        GraphicsPreset::High | GraphicsPreset::Ultra => "Ultra graphics tier on Series X baseline — maximum 2.0× draw/grass LOD, ultra shadows, and 2048×1024 water reflections.",
+        GraphicsPreset::Potato => "Low graphics tier on Series S baseline — maximum headroom on 8 GB GPUs & handhelds while keeping safe console reflections & RT.",
+        GraphicsPreset::Low => "Medium graphics tier on Series S baseline — drops heavy shadow/mirror/tessellation passes to Medium with 1.0× LOD and safe console reflections.",
+        GraphicsPreset::Medium => "Authentic Xbox Series X console standard — full level-4 water & volumetrics, safe console reflections, 1.0× LOD, and fast streaming.",
+        GraphicsPreset::High | GraphicsPreset::Ultra => "Enhanced High PC tier on Series X — 1.5× draw/grass LOD and 1024×512 water reflections while keeping level-4 water/volumetrics & safe reflections.",
         GraphicsPreset::Custom => "Custom mix of in-game F10 and launcher settings. Pick any preset card above to return to a curated tier.",
     }
 }
 
 fn preset_tier_label(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "Low (28 overrides)",
-        GraphicsPreset::Low => "Medium (28 overrides)",
-        GraphicsPreset::Medium => "High (28 overrides)",
-        GraphicsPreset::High | GraphicsPreset::Ultra => "Ultra (28 overrides)",
+        GraphicsPreset::Potato => "Low (Series S)",
+        GraphicsPreset::Low => "Medium (Series S)",
+        GraphicsPreset::Medium => "Xbox Series X Standard",
+        GraphicsPreset::High | GraphicsPreset::Ultra => "High PC (Series X)",
         GraphicsPreset::Custom => "Custom F10",
     }
 }
@@ -1981,13 +1981,13 @@ impl Canvas {
                 ),
                 (
                     "Balanced",
-                    "High · Series X",
+                    "Series X Standard",
                     cfg.graphics_preset == GraphicsPreset::Medium && cfg.graphics_mode != GraphicsMode::Custom,
                     Action::SetGraphicsMode(GraphicsMode::SeriesX),
                 ),
                 (
                     "Quality",
-                    "Ultra · Series X",
+                    "High PC · Series X",
                     cfg.graphics_preset == GraphicsPreset::High,
                     Action::SetCustomTier(GraphicsPreset::High),
                 ),

@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.2",
+    _ => "Hurricane-v1.1.3",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -212,19 +212,29 @@ impl GraphicsPreset {
     }
 
     pub fn expected_override(self, key: &str) -> Option<&'static str> {
-        // Preset tier bindings:
-        // - Max FPS (Potato)      -> low
-        // - Performance (Low)     -> medium
-        // - Balanced (Medium)     -> high
-        // - Quality (High / Ultra)-> ultra
+        // Safe preset tier bindings:
+        // - Max FPS (Potato)   -> low (Series S)
+        // - Performance (Low)  -> medium (Series S; leaves reflection_quality at safe console default)
+        // - Balanced (Medium)  -> None (authentic Xbox Series X standard: full level-4 water/volumetrics,
+        //                         safe low reflections, 1.0x LOD, 5 tex upgrades/frame)
+        // - Quality (High)     -> high PC tier (leaves reflection/volumetrics/water at safe console default)
+        // - Ultra              -> ultra PC tier (leaves reflection/volumetrics/water at safe console default)
         let tier = match self {
             Self::Potato => "low",
             Self::Low => "medium",
-            Self::Medium => "high",
-            Self::High | Self::Ultra => "ultra",
-            Self::Custom => return None,
+            Self::High => "high",
+            Self::Ultra => "ultra",
+            Self::Medium | Self::Custom => return None,
         };
         match key {
+            // Never override reflection_quality (console runs `low`; forcing high/ultra causes
+            // black night-road artifacts).
+            "reflection_quality" => None,
+            // Series X defaults volumetrics & water to level 4 (higher than `ultra = 3`).
+            // Only lower them on Max FPS / Performance; leave at console `default` on Quality/Ultra.
+            "volumetrics_quality" | "water_quality" => {
+                matches!(self, Self::Potato | Self::Low).then_some(tier)
+            }
             "directional_shadow_quality"
             | "local_shadow_quality"
             | "shadow_soft_shadows"
@@ -232,11 +242,8 @@ impl GraphicsPreset {
             | "shadow_grass_shadows"
             | "global_illumination_quality"
             | "lighting_quality"
-            | "reflection_quality"
             | "mirror_quality"
-            | "volumetrics_quality"
             | "volumetrics_lighting_quality"
-            | "water_quality"
             | "particle_quality"
             | "tree_quality"
             | "imposter_quality"
@@ -248,39 +255,38 @@ impl GraphicsPreset {
                 Some(if matches!(self, Self::Potato | Self::Low) { "off" } else { "on" })
             }
             "world_height_shadow_quality" => Some(match self {
-                Self::Potato => "0",
-                Self::Low => "1",
-                Self::Medium => "2",
-                Self::High | Self::Ultra => "3",
-                Self::Custom => unreachable!(),
+                Self::Potato | Self::Low => "0",
+                Self::High => "1",
+                Self::Ultra => "2",
+                Self::Medium | Self::Custom => unreachable!(),
             }),
             "water_reflection_res_x" => Some(match self {
                 Self::Potato => "256",
                 Self::Low => "512",
-                Self::Medium => "1024",
-                Self::High | Self::Ultra => "2048",
-                Self::Custom => unreachable!(),
+                Self::High => "1024",
+                Self::Ultra => "2048",
+                Self::Medium | Self::Custom => unreachable!(),
             }),
             "water_reflection_res_y" => Some(match self {
                 Self::Potato => "128",
                 Self::Low => "256",
-                Self::Medium => "512",
-                Self::High | Self::Ultra => "1024",
-                Self::Custom => unreachable!(),
+                Self::High => "512",
+                Self::Ultra => "1024",
+                Self::Medium | Self::Custom => unreachable!(),
             }),
             "lod_scale" | "grass_lod" => Some(match self {
                 Self::Potato => "0.5",
                 Self::Low => "1",
-                Self::Medium => "1.5",
-                Self::High | Self::Ultra => "2",
-                Self::Custom => unreachable!(),
+                Self::High => "1.5",
+                Self::Ultra => "2",
+                Self::Medium | Self::Custom => unreachable!(),
             }),
             "max_tex_upgrades_per_frame" => Some(match self {
                 Self::Potato => "2",
-                Self::Low => "10",
-                Self::Medium => "20",
-                Self::High | Self::Ultra => "40",
-                Self::Custom => unreachable!(),
+                Self::Low => "5",
+                Self::High => "10",
+                Self::Ultra => "20",
+                Self::Medium | Self::Custom => unreachable!(),
             }),
             _ => None,
         }
@@ -454,6 +460,9 @@ pub struct LauncherConfig {
     /// One-time v99.7 migration flag moving existing installs from TrueKeys to Hurricane's
     /// upgraded Built-in Native PC Controls (users can still opt back into TrueKeys afterward).
     pub truekeys_migrated_v997: bool,
+    /// One-time v1.1.3 migration flag clearing v1.1.2's auto-seeded `high` overrides from
+    /// Balanced (`series-x`) installs back to authentic Xbox Series X console defaults.
+    pub balanced_clean_v113: bool,
     // Mods, Saves, Builds & Cache
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
@@ -907,8 +916,19 @@ impl LauncherConfig {
         let migrated_truekeys_v997 = ini_bool(&kham_text, "truekeys", false);
         let truekeys_enabled = !ini_bool(&kham_text, "truekeys_user_off", false);
         let truekeys_migrated_v997 = true;
+        let balanced_clean_v113_was = ini_bool(&kham_text, "balanced_clean_v113", false);
+        let run_balanced_clean_v113 = has_existing_config
+            && !balanced_clean_v113_was
+            && graphics_mode == GraphicsMode::SeriesX
+            && graphics_preset == GraphicsPreset::Medium
+            && ini_get(&set_text, "reflection_quality").is_some_and(|v| v.eq_ignore_ascii_case("high"))
+            && ini_get(&set_text, "lod_scale").is_some_and(|v| v.trim() == "1.5");
+        let balanced_clean_v113 = true;
         let migrated_flag_missing = has_existing_config
-            && (!fps_cap_migrated_v996_was || !perf_overlay_migrated_v94_was || !truekeys_migrated_v997_was);
+            && (!fps_cap_migrated_v996_was
+                || !perf_overlay_migrated_v94_was
+                || !truekeys_migrated_v997_was
+                || !balanced_clean_v113_was);
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
         let legacy_capture_mode_was = ini_bool(&kham_text, "capture_mode", false);
@@ -1004,6 +1024,7 @@ impl LauncherConfig {
             perf_overlay_migrated_v94,
             graphics_reset_migrated_v97: true,
             truekeys_migrated_v997,
+            balanced_clean_v113,
             mods: Vec::new(),
             has_vice_hook: false,
             has_script_hook_vi: false,
@@ -1024,6 +1045,9 @@ impl LauncherConfig {
         cfg.scan_cache();
         cfg.scan_bindings();
         cfg.scan_xml_clock();
+        if run_balanced_clean_v113 && !run_graphics_reset_v97 {
+            let _ = cfg.reset_graphics_to_console_standard();
+        }
         cfg.scan_console_overrides();
         ensure_truekeys_ini_current(&cfg.root_dir);
         if run_graphics_reset_v97 {
@@ -1251,7 +1275,7 @@ impl LauncherConfig {
                 self.reset_graphics_to_console_standard()?;
                 self.graphics_mode = GraphicsMode::SeriesX;
                 self.save_all()?;
-                Ok("Balanced preset active (Series X · High graphics · Balanced upscaling)".to_owned())
+                Ok("Balanced preset active (Xbox Series X standard · Balanced upscaling)".to_owned())
             }
             GraphicsMode::Custom => {
                 self.save_all()?;
@@ -1390,12 +1414,16 @@ impl LauncherConfig {
         self.graphics_preset = target_preset;
         self.save_all()?;
         self.scan_console_overrides();
-        let tier_name = if target_preset == GraphicsPreset::Low { "Medium" } else { "High" };
+        let tier_name = if target_preset == GraphicsPreset::Low {
+            "Medium (Performance)"
+        } else {
+            "Xbox Series X standard"
+        };
         if reset_count == 0 && !density_changed {
-            Ok(format!("Applied {tier_name} graphics tier cleanly"))
+            Ok(format!("Applied {tier_name} baseline cleanly"))
         } else {
             Ok(format!(
-                "Applied {tier_name} graphics tier and cleared {reset_count} custom override(s) (saves & upscaler kept)"
+                "Applied {tier_name} baseline and cleared {reset_count} custom override(s) (saves & upscaler kept)"
             ))
         }
     }
@@ -2397,7 +2425,8 @@ impl LauncherConfig {
              fps_cap_migrated_v996 = {}\r\n\
              perf_overlay_migrated_v94 = {}\r\n\
              graphics_reset_migrated_v97 = {}\r\n\
-             truekeys_migrated_v997 = {}\r\n",
+             truekeys_migrated_v997 = {}\r\n\
+             balanced_clean_v113 = {}\r\n",
             self.profile.as_ini(),
             self.graphics_mode.as_ini(),
             self.graphics_preset.as_ini(),
@@ -2426,6 +2455,7 @@ impl LauncherConfig {
             b01(self.perf_overlay_migrated_v94),
             b01(self.graphics_reset_migrated_v97),
             b01(self.truekeys_migrated_v997),
+            b01(self.balanced_clean_v113),
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
@@ -2646,13 +2676,11 @@ impl LauncherConfig {
         }
     }
 
-    /// Ensures Performance (`Low` -> Medium) and Balanced (`Medium` -> High) have
-    /// their 28 `[untested]` quality overrides written when upgrading from an older
-    /// `default`-only `settings.ini` without touching Custom F10 setups.
+    /// Ensures Performance (`Low` -> Medium) has its `[untested]` quality overrides
+    /// written when upgrading from an older `default`-only `settings.ini` without touching
+    /// Balanced (authentic Series X `default`) or Custom F10 setups.
     fn sync_unseeded_preset_overrides(&self) -> Result<(), String> {
-        if !matches!(self.graphics_preset, GraphicsPreset::Low | GraphicsPreset::Medium)
-            || self.graphics_mode == GraphicsMode::Custom
-        {
+        if self.graphics_preset != GraphicsPreset::Low || self.graphics_mode == GraphicsMode::Custom {
             return Ok(());
         }
         let set_path = self.data_title_dir().join("settings.ini");
@@ -4707,11 +4735,15 @@ mod tests {
         assert_eq!(custom_cfg.custom_f10_overrides, 0);
         let q_ini = fs::read_to_string(&set_path).unwrap();
         assert_eq!(custom_cfg.upscaler_mode, "quality");
-        assert_eq!(ini_get(&q_ini, "directional_shadow_quality").as_deref(), Some("ultra"));
-        assert_eq!(ini_get(&q_ini, "water_reflection_res_x").as_deref(), Some("2048"));
+        assert_eq!(ini_get(&q_ini, "directional_shadow_quality").as_deref(), Some("high"));
+        assert_eq!(ini_get(&q_ini, "water_reflection_res_x").as_deref(), Some("1024"));
+        // Safe console locks: never break night roads or downgrade level-4 water/volumetrics.
+        assert!(ini_get(&q_ini, "reflection_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&q_ini, "volumetrics_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&q_ini, "water_quality").is_none_or(|v| v == "default"));
 
-        // Performance (Series S) must bind all managed keys to Medium + Performance upscaling;
-        // Balanced (Series X) must bind them to High + Balanced upscaling.
+        // Performance (Series S) must bind safe passes to Medium + Performance upscaling;
+        // Balanced (Series X) must restore authentic Xbox Series X defaults + Balanced upscaling.
         custom_cfg.apply_graphics_mode(GraphicsMode::SeriesS).expect("apply Performance");
         assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Low);
         assert_eq!(custom_cfg.upscaler_mode, "performance");
@@ -4719,10 +4751,11 @@ mod tests {
         let perf_ini = fs::read_to_string(&set_path).unwrap();
         assert_eq!(ini_get(&perf_ini, "upscaler_mode").as_deref(), Some("performance"));
         assert_eq!(ini_get(&perf_ini, "directional_shadow_quality").as_deref(), Some("medium"));
+        assert!(ini_get(&perf_ini, "reflection_quality").is_none_or(|v| v == "default"));
         assert_eq!(ini_get(&perf_ini, "water_reflection_res_x").as_deref(), Some("512"));
         assert_eq!(ini_get(&perf_ini, "lod_scale").as_deref(), Some("1"));
         assert_eq!(ini_get(&perf_ini, "shadow_long_shadows").as_deref(), Some("off"));
-        assert_eq!(ini_get(&perf_ini, "max_tex_upgrades_per_frame").as_deref(), Some("10"));
+        assert_eq!(ini_get(&perf_ini, "max_tex_upgrades_per_frame").as_deref(), Some("5"));
 
         custom_cfg.apply_graphics_mode(GraphicsMode::SeriesX).expect("apply Balanced");
         assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Medium);
@@ -4730,11 +4763,13 @@ mod tests {
         assert_eq!(custom_cfg.custom_f10_overrides, 0);
         let bal_ini = fs::read_to_string(&set_path).unwrap();
         assert_eq!(ini_get(&bal_ini, "upscaler_mode").as_deref(), Some("balanced"));
-        assert_eq!(ini_get(&bal_ini, "directional_shadow_quality").as_deref(), Some("high"));
-        assert_eq!(ini_get(&bal_ini, "water_reflection_res_x").as_deref(), Some("1024"));
-        assert_eq!(ini_get(&bal_ini, "lod_scale").as_deref(), Some("1.5"));
-        assert_eq!(ini_get(&bal_ini, "shadow_long_shadows").as_deref(), Some("on"));
-        assert_eq!(ini_get(&bal_ini, "max_tex_upgrades_per_frame").as_deref(), Some("20"));
+        assert!(ini_get(&bal_ini, "directional_shadow_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "reflection_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "volumetrics_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "water_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "lod_scale").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "shadow_long_shadows").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "max_tex_upgrades_per_frame").is_none_or(|v| v == "default"));
 
         let _ = fs::remove_dir_all(&base);
     }

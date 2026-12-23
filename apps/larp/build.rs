@@ -71,7 +71,7 @@ fn source_commit() {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
         .collect();
     println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
-    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v1.1.2".to_owned());
+    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v1.1.3".to_owned());
     println!("cargo:rustc-env=LARP_BUILD_BUILT={build}");
 }
 
@@ -118,7 +118,7 @@ fn embed_icon_and_version() {
     println!("cargo:rustc-link-arg-bin=larp-hurricane={}", res_out.display());
 }
 
-/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v1.1.2`)
+/// Embeds `HURRICANE_BUILD_ID` (set by release scripts or defaulting to `LARP_BUILD` / `Hurricane-v1.1.3`)
 /// as `BUILD_ID` and `HURRICANE_CPU_ARCH` (`znver5`, `x86-64-v3`, or `x86-64`) as `CPU_ARCH_ID` in `main.rs`.
 fn build_id() {
     println!("cargo:rerun-if-env-changed=HURRICANE_BUILD_ID");
@@ -129,7 +129,7 @@ fn build_id() {
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("LARP_BUILD").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "Hurricane-v1.1.2".to_owned());
+        .unwrap_or_else(|| "Hurricane-v1.1.3".to_owned());
     println!("cargo:rustc-env=HURRICANE_BUILD_ID={id}");
 
     let arch = std::env::var("LARP_CPU_ARCH")
