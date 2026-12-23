@@ -902,6 +902,21 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// title write of the heap takes, a shard's, or the one a submission's
 /// drain takes. Each lock is released before its arenas leave, and they
 /// leave on the release thread.
+/// Retention limits `(max_idle_arenas, idle_ms)` for `SUBMIT_COALESCE.staging`.
+/// Coalesced fed-heap uploads flow through this single pool synchronously inside
+/// `Host::submit` (~33-36 MB/frame, 5-6 × 16 MiB arenas across 2 frames in
+/// flight). Retaining up to 8 arenas for 20 s when free physical RAM is plentiful
+/// avoids synchronous WDDM upload-arena re-allocations (`prep_ms` 40-73 ms
+/// spikes) while still scaling down promptly under low-RAM pressure.
+fn coalesce_staging_limits(avail_phys: Option<u64>) -> (usize, u64) {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match avail_phys {
+        Some(avail) if avail < 2 * GIB => (2, 2_000),
+        Some(avail) if avail < 4 * GIB => (4, 5_000),
+        _ => (8, 20_000),
+    }
+}
+
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let Some(mut released) = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)) else {
         return;
@@ -909,7 +924,11 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     for shard in shards() {
         released.extend(trim_unlocked(shard, |shard| shard.staging.trim(finished, now)).unwrap_or_default());
     }
-    released.extend(trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now)).unwrap_or_default());
+    let (max_idle, idle_ms) = coalesce_staging_limits(crate::host::sample_shadow_ram(true));
+    released.extend(
+        trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim_with_limits(finished, now, max_idle, idle_ms))
+            .unwrap_or_default(),
+    );
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
         // SAFETY: plain queries of live buffers.
@@ -965,6 +984,15 @@ mod trim_tests {
         let held = pool.lock().unwrap();
         assert!(trim_unlocked(&pool, |arenas: &mut Vec<i32>| std::mem::take(arenas)).is_none());
         assert_eq!(*held, [1, 2, 3]);
+    }
+
+    #[test]
+    fn coalesce_staging_limits_scale_down_under_ram_pressure() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(super::coalesce_staging_limits(Some(8 * GIB)), (8, 20_000));
+        assert_eq!(super::coalesce_staging_limits(None), (8, 20_000));
+        assert_eq!(super::coalesce_staging_limits(Some(3 * GIB)), (4, 5_000));
+        assert_eq!(super::coalesce_staging_limits(Some(GIB)), (2, 2_000));
     }
 }
 

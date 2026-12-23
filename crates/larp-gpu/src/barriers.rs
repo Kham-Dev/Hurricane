@@ -414,6 +414,26 @@ pub(crate) fn scoped_barriers() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
 }
 
+/// Like [`bracket`], but transitions only flattened subresource `subresource`
+/// (e.g., subresource 0 for `copyback::buffers::record`, avoiding unnecessary
+/// barriers on untouched mips/slices/planes).
+pub(crate) fn bracket_subresource(
+    texture: &crate::resource::HostTexture,
+    subresource: u32,
+    access: u32,
+) -> Option<[Texture; 2]> {
+    let layout = texture.layout_of(subresource)?;
+    let sub = if texture.shape() == [1, 1, 1] {
+        WHOLE
+    } else {
+        [subresource, 0, 0, 0, 0, 0]
+    };
+    let pair = bracket_range(texture.texture.as_raw(), sub, layout, access)?;
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, 1);
+    Some(pair)
+}
+
 /// Append only the required layout transitions. In particular, layouts()
 /// includes untouched subresources. A synthetic COMMON -> COMMON wait
 /// would impose SyncAfter ALL on the title's next barrier for each of them.
@@ -552,6 +572,77 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
             } else {
                 record(&list7, &[], barriers);
             }
+        }
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// Deduplicated Enhanced buffer barriers ordering prior GPU writes (UAV
+/// shaders, ClearUAV, prior copies) into readback shadow buffers before
+/// `CopyBufferRegion` reads them (`SYNC_COPY` / `ACCESS_COPY_SOURCE`).
+fn copyback_buffer_barriers(
+    compute: bool,
+    sources: impl Iterator<Item = *mut core::ffi::c_void>,
+) -> smallvec::SmallVec<[Buffer; 8]> {
+    let mut barriers = smallvec::SmallVec::<[Buffer; 8]>::new();
+    for src in sources {
+        if !barriers.iter().any(|b| b.resource == src) {
+            barriers.push(card_source(compute, src));
+        }
+    }
+    barriers
+}
+
+/// Records the pre-copy Enhanced barriers for `crate::copyback::behind` in a
+/// single `ID3D12GraphicsCommandList7::Barrier` call: texture layout
+/// transitions (`textures`) and deduplicated readback shadow-buffer barriers
+/// (`buffer_sources`, `UAV|COPY_DEST -> COPY_SOURCE` scoped to `SYNC_COPY`).
+pub(crate) fn record_copyback_before<'a>(
+    list: &ID3D12GraphicsCommandList,
+    textures: &[Texture],
+    buffer_sources: impl Iterator<Item = &'a ID3D12Resource>,
+) {
+    let mut raw_sources = smallvec::SmallVec::<[*mut core::ffi::c_void; 8]>::new();
+    for res in buffer_sources {
+        let raw = res.as_raw();
+        if !raw_sources.contains(&raw) {
+            raw_sources.push(raw);
+        }
+    }
+    if textures.is_empty() && raw_sources.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => {
+            // Helper lists have no HostList or saved title batch.
+            let compute = crate::queues::async_compute()
+                && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let sanitized;
+            let tex_slice = if compute && !textures.is_empty() {
+                sanitized = textures.iter().map(sanitize_compute_texture).collect::<Vec<_>>();
+                sanitized.as_slice()
+            } else {
+                textures
+            };
+            let buf_barriers = copyback_buffer_barriers(compute, raw_sources.into_iter());
+            let mut groups = smallvec::SmallVec::<[D3D12_BARRIER_GROUP; 2]>::new();
+            if !tex_slice.is_empty() {
+                groups.push(D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: tex_slice.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: tex_slice.as_ptr().cast() },
+                });
+            }
+            if !buf_barriers.is_empty() {
+                groups.push(D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: buf_barriers.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buf_barriers.as_ptr().cast() },
+                });
+            }
+            // SAFETY: Texture/Buffer match D3D12_TEXTURE_BARRIER/D3D12_BUFFER_BARRIER;
+            // callers hold all live resources and slices through this Barrier call.
+            unsafe { list7.Barrier(&groups) };
         }
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
@@ -1245,16 +1336,28 @@ impl Read {
     /// Publish adjacent rectangles together to avoid a named-table update,
     /// Arc clone and submission layout lock per mip. The native barriers
     /// and twin actions still use every original entry, in order.
-    fn publish_layouts(&self, mut publish: impl FnMut(usize, [u32; 6], u32, bool)) -> bool {
+    /// Returns the deduplicated indices into `self.copies` whose barriers
+    /// discard contents (`DISCARD` or `LAYOUT_UNDEFINED`), so callers can
+    /// invalidate only those specific textures' twin-sync entries.
+    fn publish_layouts(
+        &self,
+        mut publish: impl FnMut(usize, [u32; 6], u32, bool),
+    ) -> smallvec::SmallVec<[usize; 4]> {
+        let mut discarded = smallvec::SmallVec::<[usize; 4]>::new();
+        let mut note_discard = |idx: usize, is_discard: bool| {
+            if is_discard && !discarded.contains(&idx) {
+                discarded.push(idx);
+            }
+        };
         let mut entries = self.statements();
         let Some((mut at, first, mut written)) = entries.next() else {
-            return false;
+            return discarded;
         };
-        let mut discard = first.discards_contents();
+        note_discard(at, first.discards_contents());
         let mut sub = first.sub;
         let mut layout = first.layout[1];
         for (next_at, next, next_written) in entries {
-            discard |= next.discards_contents();
+            note_discard(next_at, next.discards_contents());
             if at == next_at && layout == next.layout[1] {
                 if sub == next.sub {
                     written |= next_written;
@@ -1270,7 +1373,7 @@ impl Read {
             (at, sub, layout, written) = (next_at, next.sub, next.layout[1], next_written);
         }
         publish(at, sub, layout, written);
-        discard
+        discarded
     }
 
     fn keep(&mut self, g: Global) {
@@ -2295,11 +2398,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
+        let discarded_twins = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
         });
-        if invalidates_twin {
-            list.invalidate_twin_contents();
+        for &at in &discarded_twins {
+            list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);
         }
         if !read.twins.is_empty() {
             list.flush_pending_barriers();
@@ -2335,8 +2438,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        if invalidates_twin {
-            list.invalidate_twin_contents();
+        for &at in &discarded_twins {
+            list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -2954,19 +3057,21 @@ mod tests {
     #[test]
     fn title_dispatches_are_counted_right_before_they_are_recorded() {
         let draw = include_str!("draw.rs").replace("\r\n", "\n");
-        for (name, call, command) in [
-            ("dispatch", "\n        crate::barriers::before_dispatch(list);\n", "list.list.Dispatch("),
+        // A dispatch as made or in parts, and one with joined thread groups.
+        for (name, call, command, times) in [
+            ("dispatch", "\n        crate::barriers::before_dispatch(list);\n", "list.list.Dispatch(", 3),
             (
                 "execute_indirect_resolved",
                 "\n        if kind == DISPATCH {\n            crate::barriers::before_dispatch(list);\n        }\n",
                 "list.list.ExecuteIndirect(",
+                2,
             ),
         ] {
             let (_, tail) = draw.split_once(&format!(" fn {name}(")).unwrap();
             let (body, _) = tail.split_once("\n    }\n").unwrap();
             let (before, after) = body.split_once(call).unwrap_or_else(|| panic!("{name} does not count its dispatches"));
             assert!(!before.contains(command), "{name} records before it counts");
-            assert_eq!(after.matches(command).count(), 2, "{name}");
+            assert_eq!(after.matches(command).count(), times, "{name}");
             // Nothing may bind another pipeline or record in between.
             assert!(!after.contains("self.bind("), "{name}");
         }
@@ -3282,7 +3387,7 @@ mod tests {
         for compute in [false, true] {
             let mut read = Read::default();
             let mut published = Vec::new();
-            assert!(!read.publish_layouts(|_, _, _, _| panic!("empty read")));
+            assert!(read.publish_layouts(|_, _, _, _| panic!("empty read")).is_empty());
             for (at, mip, slice, written) in [
                 (0, 0, 0, false), (0, 1, 0, true), (0, 2, 0, false),
                 (1, 3, 0, false), (1, 3, 0, true), (1, 3, 1, false),
@@ -3294,7 +3399,8 @@ mod tests {
             read.textures[4].flags = BARRIER_FLAG_DISCARD;
             read.textures[7].layout[1] = LAYOUT_COMMON;
             read.prepare_for_list(compute);
-            assert!(read.publish_layouts(|at, sub, layout, write| published.push((at, sub, layout, write))));
+            let discarded = read.publish_layouts(|at, sub, layout, write| published.push((at, sub, layout, write)));
+            assert_eq!(discarded.as_slice(), &[1]);
             assert_eq!(read.textures.len(), 8);
             assert_eq!(published.len(), 4);
             assert_eq!(published[0].1, [0, 3, 0, 1, 0, 1]);
@@ -4152,5 +4258,37 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
+    }
+
+    #[test]
+    fn bracket_subresource_uses_single_subresource_or_whole_for_1x1x1() {
+        let res = 0x3000usize as *mut core::ffi::c_void;
+        // Multi-mip texture: subresource 0 only ([0, 0, 0, 0, 0, 0]) transitions when not COPY_SOURCE.
+        let [to, from] = bracket_range(res, [0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE).unwrap();
+        assert_eq!(to.sub, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(to.layout, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
+        assert_eq!(from.sub, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(from.layout, [LAYOUT_COPY_SOURCE, LAYOUT_RENDER_TARGET]);
+        // Already in COPY_SOURCE: no barrier emitted.
+        assert!(bracket_range(res, [0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE).is_none());
+    }
+
+    #[test]
+    fn copyback_buffer_barriers_deduplicate_and_scope_to_copy_sync() {
+        let a = 0x4000usize as *mut core::ffi::c_void;
+        let b = 0x5000usize as *mut core::ffi::c_void;
+        for (compute, shader_sync) in [(false, SYNC_ALL_SHADING), (true, SYNC_COMPUTE_SHADING)] {
+            let barriers = copyback_buffer_barriers(compute, [a, b, a].into_iter());
+            assert_eq!(barriers.len(), 2);
+            assert_eq!(barriers[0].resource, a);
+            assert_eq!(barriers[1].resource, b);
+            for barrier in &barriers {
+                assert_eq!(barrier.sync, [shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY]);
+                assert_eq!(barrier.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+                assert_eq!(barrier.offset, 0);
+                assert_eq!(barrier.size, u64::MAX);
+            }
+        }
+        assert!(copyback_buffer_barriers(false, std::iter::empty()).is_empty());
     }
 }

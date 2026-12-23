@@ -177,7 +177,9 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
+        // The bytecode a pair is linked to under `LARP_MESH_PACK_HALVES`; off, the names of the
+        // pipelines are those of the build before it (108 of 108 replayed offline).
+        "2917053c6f56e64948bd62d83d45bcdf475bd99cd58d073c5925bb4ba67a6d4f",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -227,7 +229,9 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "a8ced8bbd37691eb4f1119e339b2a460e155f0ce9cf6cd9a94cdfa9030de6ee8",
+        // 34fb51b8a0312e82 is also compiled with `JOINED_GROUPS`, for the program alone.
+        // Without the define its container is the same to the byte.
+        "7a7404dee188226802558c37e5abc1c78538e3bf573f60a00737d680425b4f5d",
     );
 }
 

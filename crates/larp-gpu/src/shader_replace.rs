@@ -71,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -441,6 +441,64 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+
+/// This build's own form of a replacement and the one with thread groups joined, with their
+/// digests set ([`carry_joined`]).
+static CARRIED: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+
+/// Gives the replacement of `34fb51b8a0312e82` as the build compiled it, and the same source
+/// compiled with four of its thread groups in one along y (`crate::pipeline::joined`). The
+/// second is in the program, not in the folder, whose files every install is checked for.
+/// An error if they are not that.
+pub fn carry_joined(own: &[u8], joined: &[u8]) -> Result<(), String> {
+    let [own, joined] = [own, joined].map(with_digest);
+    joined_form(&own, &own, &joined, 4)?;
+    let _ = CARRIED.set([own, joined]);
+    Ok(())
+}
+
+fn with_digest(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    if bytes.len() >= 20 {
+        let digest = larp_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+    }
+    bytes
+}
+
+/// The replacement in use for program `hash` with `groups` of its thread groups in one along
+/// y. An error if the build carries none, or another replacement than its own is in use.
+pub(crate) fn joined(hash: &str, stage: &str, groups: u32) -> Result<&'static [u8], String> {
+    let base = file(hash, stage).ok_or("no replacement in use")?;
+    let [own, form] = CARRIED.get().ok_or("this build carries no joined form")?;
+    joined_form(&base.bytes, own, form, groups)?;
+    Ok(form)
+}
+
+fn joined_form(base: &[u8], own: &[u8], form: &[u8], groups: u32) -> Result<(), String> {
+    if base != own {
+        return Err("another replacement than this build's is in use".to_owned());
+    }
+    let parsed = |bytes| Container::parse(bytes).map_err(|e| e.to_string());
+    let ([x, y, z], joined) = (threads(&parsed(own)?)?, threads(&parsed(form)?)?);
+    if joined != [x, y * groups, z] {
+        return Err(format!("groups of {joined:?} threads, not {groups} of {:?}", [x, y, z]));
+    }
+    if bindings(&parsed(form)?)? != bindings(&parsed(own)?)? {
+        return Err("other bindings than its own form".to_owned());
+    }
+    Ok(())
+}
+
+/// The thread group of a compute container (`PSV0`, from runtime info version 2 on).
+fn threads(c: &Container) -> Result<[u32; 3], String> {
+    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part")?.data;
+    let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    match (word(0), word(40), word(44), word(48)) {
+        (Some(info), Some(x), Some(y), Some(z)) if info >= 48 => Ok([x, y, z]),
+        _ => Err("a PSV0 part without the thread group".to_owned()),
+    }
+}
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());

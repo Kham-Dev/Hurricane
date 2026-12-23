@@ -18399,17 +18399,37 @@ impl HostList {
     }
 
     /// Closes a list left open ([`HostList::close_tail`]) that no recording
-    /// followed in, before its submission takes it. Not with
-    /// `LARP_DEFER_CLOSE`, which keeps lists open for the submission itself.
-    /// Whether it was open.
+    /// followed in, before its submission takes it. Enqueues the native
+    /// `Close()` onto the background closer worker so unused carrier tails do
+    /// not block the submitting thread; `Host::submit` joins the ticket before
+    /// `ExecuteCommandLists`. Not with `LARP_DEFER_CLOSE`, which keeps lists
+    /// open for the submission itself. Whether it was open.
     pub(crate) fn seal_tail(&self) -> bool {
-        !defer_close() && self.close_left_open()
+        if defer_close() {
+            return false;
+        }
+        let mut state = self.close_state();
+        if !matches!(*state, closing::State::Parked) {
+            return false;
+        }
+        self.record_close();
+        if let Some(ticket) = closing::enqueue(&self.list) {
+            *state = closing::State::Closing(ticket);
+        } else {
+            self.close_inline();
+            PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+            *state = closing::State::Closed;
+        }
+        true
     }
 
     /// Closes the list if it was left open ([`HostList::close_tail`], or for
-    /// the submission with `LARP_DEFER_CLOSE`), now. Whether it was.
+    /// the submission with `LARP_DEFER_CLOSE`), now, or joins an in-flight
+    /// background close started by [`HostList::seal_tail`]. Whether it was
+    /// open or still closing.
     pub(crate) fn close_left_open(&self) -> bool {
-        if !self.pending_close() {
+        let needs_finish = matches!(*self.close_state(), closing::State::Parked | closing::State::Closing(_));
+        if !needs_finish {
             return false;
         }
         self.finish_pending_close();
@@ -18453,10 +18473,6 @@ impl HostList {
     fn close_parked_async(&self) {
         let mut state = self.close_state();
         if !matches!(*state, closing::State::Parked) {
-            if matches!(*state, closing::State::Closing(_)) {
-                drop(state);
-                self.finish_pending_close();
-            }
             return;
         }
         self.record_close();
@@ -18774,15 +18790,6 @@ impl HostList {
         self.note_gpu_commands(|| true);
     }
 
-    pub(crate) fn invalidate_twin_contents(&self) {
-        if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
-            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
-        }
-        if self.has_dirty(DIRTY_SYNCED_TWIN) {
-            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-    }
-
     /// Invalidates tracked depth/twin sync proofs touching `tex_raw` while
     /// preserving synchronized proofs of unrelated depth/twin pairs (`LARP_TWIN_VERSIONING`).
     pub(crate) fn invalidate_twin_for(&self, tex_raw: usize) {
@@ -18801,7 +18808,7 @@ impl HostList {
         self.flags.as_ref().map_or_else(twin_versioning, |f| f.twin_versioning)
     }
 
-    fn note_twin_write(&self, dest: usize) {
+    pub(crate) fn note_twin_write(&self, dest: usize) {
         self.note_gpu_commands(|| {
             self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).retain_after_write(dest, self.tracks_twins())
         });

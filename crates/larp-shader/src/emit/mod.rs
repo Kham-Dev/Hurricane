@@ -124,6 +124,7 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+mod packhalves;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
@@ -665,6 +666,49 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
     lower::with_linked_pixel(|| {
         let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+}
+
+fn halves_limit(limit: u32) -> u32 {
+    if limit == 0 { packhalves::LIMIT } else { limit }
+}
+
+/// Whether [`link_packed_halves`] has anything to do for these translations
+/// (cheap: it reads the two signatures).
+pub fn packs_halves(mesh: &[u8], pixel: &[u8], limit: u32) -> Result<bool, ShaderError> {
+    packhalves::over(mesh, pixel, halves_limit(limit))
+}
+
+/// Whether two translations declare their shared attributes alike: not when
+/// only one of them has halves packed.
+pub fn halves_agree(mesh: &[u8], pixel: &[u8]) -> Result<bool, ShaderError> {
+    packhalves::agree(mesh, pixel)
+}
+
+/// The mesh and pixel stages of a pair whose vertices keep more than
+/// `limit` scalars (0: what one step of NVIDIA's output memory holds),
+/// translated again with 16-bit attributes two to a dword ([`packhalves`]):
+/// none if the pair is under it, or packing does not bring it there.
+/// `mesh` and `pixel` are the translations of `original` and
+/// `pixel_original`. The bindings are those of the plain translations.
+pub fn link_packed_halves(
+    (original, mesh, mesh_lean): (&[u8], &[u8], bool),
+    (pixel_original, pixel, pixel_quad, pixel_lean): (&[u8], &[u8], bool, bool),
+    limit: u32,
+) -> Result<Option<(HostShader, HostShader)>, ShaderError> {
+    let limit = halves_limit(limit);
+    let packed = packhalves::plan(original, mesh, pixel_original, pixel, limit)?;
+    if packed.is_empty() {
+        return Ok(None);
+    }
+    let emit = |container: &[u8], quad: bool, lean: bool| {
+        let f = || if quad { translate_quad_masked(container) } else { translate(container) };
+        if lean { with_promote_cbvs_disabled(f) } else { f() }
+    };
+    packhalves::with_packed(&packed, || {
+        let (m, p) = (emit(original, false, mesh_lean)?, emit(pixel_original, pixel_quad, pixel_lean)?);
+        // A mesh stage `link_mesh` had to link has lost its attributes here: left as it was.
+        Ok(packhalves::fed(&m.dxil, &p.dxil)?.then_some((m, p)))
     })
 }
 

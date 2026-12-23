@@ -512,9 +512,22 @@ pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia
 }
 
+/// Joining thread groups (`LARP_PAIR_GROUPS`) is measured on NVIDIA alone, whose waves are the
+/// 32 lanes a joined group of the title's has.
+pub(crate) fn joins_thread_groups() -> bool {
+    emit::host_nvidia() && emit::host_uses_wave32()
+}
+
 /// Graphics shaders on NVIDIA use a runtime-zero CBV row offset (#2811).
 /// Queries the published translator fact so offline/stand-in and live hosts agree.
 pub(crate) fn dynamic_graphics_user_rows() -> bool {
+    emit::host_nvidia()
+}
+
+/// The card reserves a mesh group's output memory by its declared vertices and
+/// the scalars the pixel stage reads, so that size costs in steps
+/// (`crate::meshpack`; measured on Ampere, taken for NVIDIA as a whole).
+pub(crate) fn mesh_output_in_steps() -> bool {
     emit::host_nvidia()
 }
 

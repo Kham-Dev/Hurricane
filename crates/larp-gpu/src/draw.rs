@@ -799,6 +799,13 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// Raw host `ID3D12Resource*` of the currently bound depth texture (`0` if none),
+    /// for per-resource depth-twin invalidation on writable depth draws.
+    depth_tex_raw: usize,
+    /// Whether the most recently prepared graphics pipeline has no replaced
+    /// stages and no UAV image stores (`!replaced && !stores_images`), so
+    /// draws can preserve unrelated `(depth, colour)` twin sync proofs.
+    last_draw_preserves_other_twins: bool,
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
     targets_key: u64,
@@ -7112,6 +7119,8 @@ impl State {
             index,
             targets,
             depth,
+            depth_tex_raw,
+            last_draw_preserves_other_twins,
             targets_key,
             depth_state,
             targets_noted,
@@ -7225,6 +7234,8 @@ impl State {
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
+        *depth_tex_raw = 0;
+        *last_draw_preserves_other_twins = false;
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
@@ -7383,6 +7394,8 @@ impl State {
             index,
             targets,
             depth,
+            depth_tex_raw,
+            last_draw_preserves_other_twins,
             targets_key,
             depth_state,
             targets_noted,
@@ -7519,6 +7532,8 @@ impl State {
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
+        *depth_tex_raw = 0;
+        *last_draw_preserves_other_twins = false;
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
@@ -8083,11 +8098,13 @@ impl State {
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
+        self.depth_tex_raw = 0;
         self.depth_state = DEPTH_WRITE;
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            self.depth_tex_raw = texture.as_raw() as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
@@ -8547,6 +8564,10 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let (p, hidden) = self.quad_pipeline(p);
+        self.last_draw_preserves_other_twins = p.stages.iter().all(|stage| {
+            let shader = stage.translated();
+            !(shader.replaced || shader.stores_images)
+        });
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
@@ -10461,7 +10482,15 @@ impl State {
             list.bump_indirect_epoch();
         }
         crate::barriers::before_dispatch(list);
+        let joined = p.joined.as_ref().and_then(|j| Some((j, j.groups(&p.name, [x, y, z])?)));
         match p.group_base {
+            // SAFETY: an open list with everything set; the joined form has the pipeline's
+            // root signature, and the pipeline is set again after it.
+            _ if let Some((j, [x, y, z])) = joined => unsafe {
+                j.bind(&list.list);
+                list.list.Dispatch(x, y, z);
+                list.list.SetPipelineState(&p.pso);
+            },
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -11292,7 +11321,7 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
-            list.note_gpu_work();
+            self.note_graphics_draw(list);
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
@@ -15402,7 +15431,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            list.note_gpu_work();
+            self.note_graphics_draw(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -15421,6 +15450,26 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// Marks a direct graphics draw (`DrawInstanced`, `DrawIndexedInstanced`,
+    /// `DispatchMesh`) on `list` while preserving `TwinSyncTracker` proofs for
+    /// unrelated depth textures whenever no stage is replaced or writes UAV
+    /// images (`LARP_TWIN_VERSIONING`). Writable DSV binds invalidate only the
+    /// bound depth texture.
+    #[inline]
+    fn note_graphics_draw(&self, list: &HostList) {
+        if !self.last_draw_preserves_other_twins || !crate::host::twin_versioning() {
+            list.note_gpu_work();
+        } else if self.depth != 0 && self.depth_state == DEPTH_WRITE {
+            if self.depth_tex_raw != 0 {
+                list.note_twin_write(self.depth_tex_raw);
+            } else {
+                list.note_gpu_work();
+            }
+        } else {
+            list.note_gpu_commands(|| true);
         }
     }
 
@@ -15584,7 +15633,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
-            list.note_gpu_work();
+            self.note_graphics_draw(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {

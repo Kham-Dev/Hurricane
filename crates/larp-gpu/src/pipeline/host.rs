@@ -1144,6 +1144,8 @@ pub(crate) struct BuiltPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// The form with several of the title's groups in one (`super::joined`).
+    pub(crate) joined: Option<crate::pipeline::joined::Joined>,
 }
 
 /// Runtime metadata belongs to the finished pipeline. The same translation
@@ -1643,6 +1645,28 @@ impl HostPipeline {
                         return None;
                     }
                 }
+            }
+        }
+        if let (Some(ms), [Some(m), Some(p)], [_, (ps, _, masked)]) = (mesh, dxils.as_slice(), stages.as_slice())
+            && crate::meshpack::limit().is_some()
+        {
+            let (first, second) = (translation(ms, false, fallback, lean.of(0))?, translation(ps, *masked, fallback, lean.of(1))?);
+            if !first.replaced && !second.replaced {
+                let packed = crate::meshpack::pair(
+                    super::blobs::dir().map(|d| d.as_path()),
+                    &crate::meshpack::Stage { container: &ms.container, dxil: m, quad: false, lean: lean.of(0), host: &first.host },
+                    &crate::meshpack::Stage { container: &ps.container, dxil: p, quad: *masked, lean: lean.of(1), host: &second.host },
+                );
+                if let Some((m, p)) = packed {
+                    dxils = vec![Some(m), Some(p)];
+                }
+            }
+            // An inline pair is packed already, but not a stage taken from its
+            // container again: the plain pair is built then.
+            if crate::pipeline::inline_v2::trying_pair()
+                && !larp_shader::emit::halves_agree(dxils[0].as_deref()?, dxils[1].as_deref()?).unwrap_or(false)
+            {
+                return None;
             }
         }
         if compute.is_none() && g.is_none() {
@@ -2187,6 +2211,37 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
+            // Before the program's own form, whose cache name is the one noted last.
+            let joined = (!quad && !fallback && lean == LeanStages::None && crate::pipeline::joined::enabled())
+                .then(|| crate::pipeline::joined::listed(&stages[0].0.hash))
+                .flatten()
+                .and_then(|groups| {
+                    let bytes = crate::pipeline::joined::code(stages[0].0, stages[0].0.translated()?, groups)?;
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: a borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    };
+                    let name = super::blobs::name("compute", &root_blob, &[bytes], "");
+                    // SAFETY: the description points at live data; the cached blob
+                    // outlives the call.
+                    let made = super::blobs::pipeline(&name, "compute", |attempt| unsafe {
+                        let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                        attempt.create(PipelineDesc::Compute(&host.device, &desc))
+                    });
+                    match made {
+                        Ok(pso) => {
+                            tracing::debug!(?shaders, groups, "host pipeline: made with joined thread groups");
+                            crate::host::name(&pso, || format!("{shaders:?} joined"));
+                            Some(crate::pipeline::joined::Joined::new(pso, groups))
+                        }
+                        Err(e) => {
+                            tracing::warn!(?shaders, groups, %e, "host pipeline: joined thread groups refused; run as made");
+                            None
+                        }
+                    }
+                });
             let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -2235,6 +2290,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                joined,
             });
         }
         let Some(g) = g else {
@@ -2302,6 +2358,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                joined: None,
             });
         }
 
@@ -2455,6 +2512,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            joined: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

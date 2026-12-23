@@ -151,8 +151,14 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gB, 0.0f), w));
 }
 
+// JOINED_GROUPS: how many of the title's groups are in one, along y (`LARP_PAIR_GROUPS`, the
+// build script). The program knows its threads by SV_DispatchThreadID alone, the same in both.
+#ifndef JOINED_GROUPS
+#define JOINED_GROUPS 1
+#endif
+
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 4 * JOINED_GROUPS, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;

@@ -620,6 +620,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ),
     ("emit/lower.rs", "tls", "MESH_INPUTS", ThreadScope),
     ("emit/lower.rs", "tls", "LINK_PIXEL", ThreadScope),
+    ("emit/packhalves.rs", "tls", "PACKED", ThreadScope),
     ("emit/lower.rs", "tls", "SPLIT_JOINS", ThreadScope),
     ("emit/lower.rs", "tls", "LIVE_QUADS", ThreadScope),
     ("emit/lower.rs", "module", "HOST_MAX_WAVE", Setting("max_wave")),

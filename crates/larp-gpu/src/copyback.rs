@@ -251,23 +251,28 @@ pub(crate) fn behind<'a>(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
+    // `buffers::record` strictly copies subresource 0, so bracket only
+    // subresource 0 instead of transitioning untouched mips/slices/planes.
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
+        if let Some([there, back]) = crate::barriers::bracket_subresource(copy, 0, crate::barriers::ACCESS_COPY_SOURCE) {
             moved.push(Arc::as_ptr(copy) as usize);
+            to.push(there);
+            from.push(back);
         }
-        to.extend(there);
-        from.extend(back);
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
-    // The textures are live (the runs and the work hold them).
-    crate::barriers::record_textures(list, &to);
+    // Emit both texture layout transitions (`to`) and readback shadow-buffer
+    // Enhanced barriers in one `Barrier()` call, then run texture and buffer
+    // readback copies back-to-back before returning textures to their resting
+    // layouts (`from`), eliminating the intermediate `SYNC_COPY -> SYNC_ALL`
+    // barrier stall between texture copies and buffer copies.
+    crate::barriers::record_copyback_before(list, &to, readbacks::sources(&buffer_copies));
     buffers::record(list, &kept);
+    readbacks::record_copies(list, &buffer_copies);
     crate::barriers::record_textures(list, &from);
-    readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);

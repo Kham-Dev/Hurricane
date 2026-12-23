@@ -6376,6 +6376,10 @@ fn record_jobs(
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.gpu().GetGPUVirtualAddress());
         // Materialize inter-build waits only on a hazard, level change or batch limit.
+        let title_scratch: smallvec::SmallVec<[&ID3D12Resource; 8]> = descs
+            .iter()
+            .filter_map(|(_, k, _)| jobs[*k].scratch.as_ref().map(|s| &s.2))
+            .collect();
         let inter_build = std::cell::OnceCell::new();
         let mut batch = (descs.len() > 1)
             .then(|| BuildBatch::configured(ready.rt_host.rt_max_concurrent_builds, serial_builds()));
@@ -6394,9 +6398,8 @@ fn record_jobs(
                 )
             }) {
                 let barriers = inter_build.get_or_init(|| {
-                    let title_scratch = jobs.iter().filter_map(|j| j.scratch.as_ref().map(|s| &s.2));
                     let staged = post.as_ref().and_then(|p| p.staging.as_ref()).map(|s| &s.buffer);
-                    build_barriers(scoped, destinations.clone().chain(staged), title_scratch)
+                    build_barriers(scoped, destinations.clone().chain(staged), title_scratch.iter().copied())
                 });
                 l4.ResourceBarrier(barriers);
             }
@@ -6645,6 +6648,29 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(true, std::iter::empty(), std::iter::empty());
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+        let no_scratch_default = build_barriers(false, std::iter::empty(), std::iter::empty());
+        assert_eq!(no_scratch_default.len(), 1);
+        assert!(is_global(&no_scratch_default[0]));
+    }
+
+    #[test]
+    fn inter_build_barrier_scopes_known_destinations_and_title_scratch() {
+        use super::cpu_overhaul_tests::{warp_buffer_of, warp_device};
+        use windows::core::Interface;
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: inter-build scoped barrier check skipped");
+            return;
+        };
+        let dest = warp_buffer_of(&device, 256).unwrap();
+        let scratch = warp_buffer_of(&device, 256).unwrap();
+        for scoped in [false, true] {
+            let barriers = build_barriers(scoped, std::iter::once(&dest), std::iter::once(&scratch));
+            assert_eq!(barriers.len(), 2);
+            assert!(!is_global(&barriers[0]) && !is_global(&barriers[1]));
+            // SAFETY: UAV barriers borrowing live buffers above.
+            assert_eq!(unsafe { barriers[0].Anonymous.UAV.pResource.as_ref().unwrap().as_raw() }, dest.as_raw());
+            assert_eq!(unsafe { barriers[1].Anonymous.UAV.pResource.as_ref().unwrap().as_raw() }, scratch.as_raw());
+        }
     }
 }
 
@@ -7283,15 +7309,16 @@ fn rt_barriers<'a>(
     if scoped { uav_barriers_or_global(resources) } else { vec![uav_barrier()] }
 }
 
-/// Preserve the existing inter-build destination and private scratch
-/// barriers even when scoping of title scratch is disabled.
+/// Scope inter-build UAV barriers to the exact RT build destinations, postbuild
+/// staging, and title scratch resources (falling back to a global UAV barrier
+/// only if empty or above the 32-resource cap). By the DXR spec,
+/// `BuildRaytracingAccelerationStructure` can only read/write its acceleration
+/// structure destination, scratch buffer, and postbuild info buffer, so known
+/// title scratch resources never require a GPU-wide `pResource = NULL` drain.
 fn build_barriers<'a>(
-    scoped: bool, destinations: impl Iterator<Item = &'a ID3D12Resource>,
-    mut title_scratch: impl Iterator<Item = &'a ID3D12Resource>,
+    _scoped: bool, destinations: impl Iterator<Item = &'a ID3D12Resource>,
+    title_scratch: impl Iterator<Item = &'a ID3D12Resource>,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
-    if !scoped && title_scratch.next().is_some() {
-        return vec![uav_barrier()];
-    }
     uav_barriers_or_global(destinations.chain(title_scratch))
 }
 
@@ -10497,8 +10524,9 @@ mod cpu_overhaul_tests {
         let waits = super::rt_barriers(true, many.iter().chain(many.iter().rev()));
         assert_scoped(&waits, &many.iter().collect::<Vec<_>>());
         assert_scoped(&super::build_barriers(false, [&dest].into_iter(), std::iter::empty()), &[&dest]);
+        assert_scoped(&super::build_barriers(false, [&dest].into_iter(), [&scratch].into_iter()), &[&dest, &scratch]);
         for fallback in [
-            super::build_barriers(false, [&dest].into_iter(), [&scratch].into_iter()),
+            super::build_barriers(false, std::iter::empty(), std::iter::empty()),
             super::rt_barriers(false, [&input].into_iter()),
             super::rt_barriers(true, std::iter::empty()),
         ] {

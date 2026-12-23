@@ -1,0 +1,123 @@
+//! Four of the title's thread groups in one host group (`LARP_PAIR_GROUPS=1`, off by default,
+//! NVIDIA only).
+//!
+//! An RTX 3060 runs at most 16 thread groups a shader core at a time, whatever their size
+//! (measured with a count of the threads in flight: 16 waves in groups of 32 threads, 32 in
+//! groups of 64, 48, all there are places for, from 96 on). A program of 32-thread groups so
+//! leaves two thirds of the places empty while its waves wait for memory, unless its registers
+//! fill the core first.
+//!
+//! A listed program gets a second host pipeline beside its own, with the same root signature:
+//! its replacement compiled once more with larger groups (`apps/larp/build.rs`). A direct
+//! dispatch whose rows the factor divides runs that one; every other (indirect ones, another
+//! count, a custom replacement, a refused pipeline) runs as without the switch.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12PipelineState};
+use windows::core::Interface;
+
+/// The programs joined, by hash, with how many groups along y. Each knows its threads by
+/// `SV_DispatchThreadID` alone and was compared with its own form on an RTX 3060: the same
+/// bits in every output, also for inputs of NaN, infinity and denormals.
+const JOINED: &[(&str, u32)] = &[
+    ("34fb51b8a0312e82", 4), // temporal GI reprojection
+];
+
+fn setting(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `LARP_PAIR_GROUPS=1` on an NVIDIA card.
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = setting(std::env::var("LARP_PAIR_GROUPS").ok().as_deref());
+        let on = asked && crate::vendor::joins_thread_groups();
+        if asked {
+            tracing::info!(on, programs = JOINED.len(), "thread groups joined four to a host group (LARP_PAIR_GROUPS)");
+        }
+        on
+    })
+}
+
+/// How many groups of program `hash` are joined, if it is listed.
+pub(super) fn listed(hash: &str) -> Option<u32> {
+    JOINED.iter().find(|(h, _)| *h == hash).map(|(_, n)| *n)
+}
+
+/// The joined form of a compute pipeline.
+pub(crate) struct Joined {
+    pso: ID3D12PipelineState,
+    /// Its own: the program's pipeline is bound before it.
+    first_bind: super::host::FirstBind,
+    groups: u32,
+    used: AtomicBool,
+}
+
+impl Joined {
+    pub(super) fn new(pso: ID3D12PipelineState, groups: u32) -> Self {
+        Self { pso, first_bind: super::host::FirstBind::default(), groups, used: AtomicBool::new(false) }
+    }
+
+    /// The host groups of a direct dispatch of `count` of the title's groups by `program`, or
+    /// `None` to run it as made. The first one of a program is logged.
+    pub(crate) fn groups(&self, program: &str, count: [u32; 3]) -> Option<[u32; 3]> {
+        let joined = join(self.groups, count)?;
+        if !self.used.load(Relaxed) && !self.used.swap(true, Relaxed) {
+            tracing::info!(program, ?count, groups = self.groups, "joined thread groups: in use (LARP_PAIR_GROUPS)");
+        }
+        Some(joined)
+    }
+
+    /// Sets the joined form, its first time not on two threads at once ([`super::host::FirstBind`]).
+    ///
+    /// # Safety
+    /// `list` is an open list whose compute root signature is the pipeline's.
+    pub(crate) unsafe fn bind(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: the caller's; a live pipeline.
+        self.first_bind.run(self.pso.as_raw() as usize, || unsafe { list.SetPipelineState(&self.pso) });
+    }
+}
+
+/// `[x, y, z]` of the title's groups with `groups` of them in one along y, if that covers each
+/// exactly once. A count in x beyond one host dispatch already runs in parts.
+fn join(groups: u32, [x, y, z]: [u32; 3]) -> Option<[u32; 3]> {
+    (x != 0 && x <= crate::indirect::PART && y != 0 && z != 0 && y.is_multiple_of(groups)).then_some([x, y / groups, z])
+}
+
+/// The joined form's code for `shader`, whose own form is `own`. `None`, said once a program,
+/// if it cannot be had.
+pub(super) fn code(shader: &super::Shader, own: &super::Translated, groups: u32) -> Option<&'static [u8]> {
+    let made = if own.replaced {
+        crate::shader_replace::joined(&shader.hash, shader.stage, groups)
+    } else {
+        Err("its replacement is not in use".to_owned())
+    };
+    made.map_err(|why| tracing::warn!(hash = %shader.hash, groups, "joined thread groups: {why}; run as made")).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dispatch_is_joined_only_if_every_group_runs_once() {
+        for y in 1..400u32 {
+            let joined = join(4, [214, y, 1]);
+            assert_eq!(joined, (y % 4 == 0).then_some([214, y / 4, 1]), "{y}");
+        }
+        for empty in [[0, 4, 1], [214, 0, 1], [214, 4, 0], [crate::indirect::PART + 1, 4, 1]] {
+            assert_eq!(join(4, empty), None);
+        }
+    }
+
+    #[test]
+    fn only_the_listed_programs_and_only_when_asked() {
+        assert_eq!(listed("34fb51b8a0312e82"), Some(4));
+        assert_eq!(listed("2dc364df5d3278b8"), None);
+        for (value, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some("true"), false), (Some(" 1 "), true)] {
+            assert_eq!(setting(value), on);
+        }
+    }
+}

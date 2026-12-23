@@ -313,6 +313,7 @@ pub(super) fn legacy_pass() -> blake3::Hash {
         )
         .replace("pub(crate) mod inline_v2;\n\n", "")
         .replace("pub(crate) mod headroom;\n", "")
+        .replace("pub(crate) mod joined;\n", "")
         .replace(
             "\n/// Whether startup or loading holds the title for pipeline compiles.\npub(crate) fn bulk_building() -> bool {\n    make::bulk_building()\n}\n",
             "",
@@ -724,7 +725,7 @@ fn graphics_stages(shaders: &[Arc<Shader>]) -> Result<Vec<Arc<Shader>>, Reason> 
         });
     }
     // Share the held bytecode, including across attempts with smaller budgets.
-    let dxils = stages
+    let mut dxils = stages
         .iter()
         .map(|s| s.dxil_bytes(false, false).ok_or(Reason::Abi))
         .collect::<Result<Vec<_>, _>>()?;
@@ -736,8 +737,27 @@ fn graphics_stages(shaders: &[Arc<Shader>]) -> Result<Vec<Arc<Shader>>, Reason> 
     {
         return Err(Reason::Link);
     }
+    // `LARP_MESH_PACK_HALVES`: the pair is linked first and its inline forms
+    // made of that; a stage without one goes with it as linked.
+    let mut linked: Vec<Arc<Shader>> = Vec::new();
+    if first.stage == "mesh" && let [ms, ps] = stages[..] && crate::meshpack::limit().is_some() {
+        let stage = |i: usize, s: &'_ Shader| (s.container.clone(), dxils[i].clone());
+        let ((mc, md), (pc, pd)) = (stage(0, ms), stage(1, ps));
+        if let Some((m, p)) = crate::meshpack::pair(
+            blobs::dir().map(|d| d.as_path()),
+            &crate::meshpack::Stage { container: &mc, dxil: &md, quad: false, lean: false, host: &bases[0].host },
+            &crate::meshpack::Stage { container: &pc, dxil: &pd, quad: false, lean: false, host: &bases[1].host },
+        ) {
+            for (i, code) in [m, p].into_iter().enumerate() {
+                let host = HostShader { dxil: code.to_vec(), ..bases[i].host.clone() };
+                linked.push(owned(stages[i], bases[i], host));
+                dxils[i] = code;
+            }
+        }
+    }
+    let carried: Vec<&Arc<Shader>> = if linked.is_empty() { stages.clone() } else { linked.iter().collect() };
     let mut identities = [None, None];
-    select(&stages, candidates, |i, choice| {
+    select(&carried, candidates, |i, choice| {
         let shader = stages[i];
         let t = bases[i];
         let id = *identities[i].get_or_insert_with(|| stage_identity(&shader.container, &t.host, &dxils[i]));

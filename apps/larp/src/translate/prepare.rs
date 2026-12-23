@@ -728,6 +728,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     larp_hle::settings::prepare_options(&settings);
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
+    crate::run::carry_joined_groups();
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     let crash_log = cache_dir.join("prep-crashes.log");
     if pipelines {

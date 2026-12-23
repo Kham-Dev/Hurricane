@@ -3693,11 +3693,23 @@ pub(crate) fn land_needed() {
         NEEDED_ANY.store(false, Release);
         std::mem::take(&mut *jobs)
     };
-    for job in jobs {
-        // Leave unclaimed jobs on the worker queue once the budget is spent.
+    land_jobs(jobs, deadline);
+}
+
+fn land_jobs(mut jobs: Vec<Arc<LoadedJob>>, deadline: Instant) {
+    // A worker can already own the first snapshot. Use its remaining time
+    // to land independent textures before waiting on any of the workers.
+    // Reuse the queue in order and leave unclaimed jobs alone after expiry.
+    jobs.retain(|job| {
         if Instant::now() < deadline && let Some(detile) = job.claim() {
             run_loaded_detile(job.handle, detile);
-        } else if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+            false
+        } else {
+            true
+        }
+    });
+    for job in jobs {
+        if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
             LAND_TIMEOUTS.fetch_add(1, Relaxed);
         }
     }
@@ -5036,15 +5048,29 @@ mod loaded_tests {
         // on the test thread, which may itself have been descheduled.
         assert!(first.landing.waited.load(Relaxed));
         assert!(!second.landing.waited.load(Relaxed));
-        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 3);
-        assert!(queued.cell.lock().unwrap().is_some());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 2);
+        // The third job can land while both earlier jobs are claimed.
+        assert_uploaded(queued.handle, &c);
+        queued.run();
         assert!(take().is_empty());
         run_loaded_detile(first.handle, first_detile);
         assert_uploaded(first.handle, &a);
         run_loaded_detile(second.handle, second_detile);
         assert_uploaded(second.handle, &b);
+    }
+
+    #[test]
+    fn expired_drain_leaves_unclaimed_work_for_the_worker() {
+        let _guard = SERIAL.lock().unwrap();
+        let (queued, hosted) = pending(upload);
+        let before = LAND_TIMEOUTS.load(Relaxed);
+        land_jobs(vec![queued.clone()], Instant::now());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 1);
+        assert!(!queued.landing.waited.load(Relaxed));
+        assert!(queued.cell.lock().unwrap().is_some());
+        assert!(take().is_empty());
         queued.run();
-        assert_uploaded(queued.handle, &c);
+        assert_uploaded(queued.handle, &hosted);
     }
 
     #[test]

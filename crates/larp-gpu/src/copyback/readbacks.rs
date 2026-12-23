@@ -528,8 +528,15 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+/// The card shadow buffers read by `copies`, for pre-copy Enhanced buffer barriers.
+pub(super) fn sources(copies: &[Copy]) -> impl Iterator<Item = &ID3D12Resource> {
+    copies.iter().map(|c| &c.shadow.buffer)
+}
+
+/// Records `CopyBufferRegion` commands for `copies` on `list`. Callers must
+/// emit the pre-copy source barriers (`crate::barriers::record_copyback_before`)
+/// ahead of this call.
+pub(super) fn record_copies(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
@@ -537,7 +544,6 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

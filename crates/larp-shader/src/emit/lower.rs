@@ -3741,6 +3741,16 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// The signature rows of vertex or mesh outputs, or pixel inputs, whose
+/// 16-bit elements go two halves to a dword.
+pub(super) fn packed_rows(io: &StageIo, elements: &[SigElement]) -> Vec<u32> {
+    let packs = match io {
+        StageIo::Ps { .. } => input_packs(io, elements),
+        _ => half_outputs(io, elements).into_iter().filter(|(_, h)| h.0).map(|(r, h)| (r, h.1)).collect(),
+    };
+    packs.into_iter().flat_map(|(a, b)| [Some(a), b]).flatten().map(u32::from).collect()
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -5225,6 +5235,8 @@ impl<'a> Lower<'a> {
                 }
                 self.s.outputs.retain(|e| e.cols != 0);
             }
+            super::packhalves::declare(&mut self.s.outputs);
+            super::packhalves::declare(&mut self.s.inputs);
             self.s.finish()
         };
         Ok(Lowered {
@@ -16200,6 +16212,26 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        // `packhalves`: a flat dword, weighed here. Its plan takes inputs of
+        // the plain perspective mode alone.
+        let eval = match eval {
+            Eval::Mode(mode) if super::packhalves::is_packed(&self.s.inputs[id]) => {
+                if mode != 2 {
+                    return Err("a packed input of another interpolation mode");
+                }
+                let mut ij = [None; 2];
+                for (index, w) in ij.iter_mut().enumerate() {
+                    let x = match self.barycentric(Barycentric::PerspectiveCenter, index as u8) {
+                        Val::I32(x) => x,
+                        Val::Missing(w) => return Err(w),
+                        Val::Bit(_) => unreachable!(),
+                    };
+                    *w = Some(self.as_float(x));
+                }
+                Eval::Weights { p0: true, i: ij[0], j: ij[1] }
+            }
+            eval => eval,
+        };
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -16235,8 +16267,11 @@ impl<'a> Lower<'a> {
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
         let e = &mut self.s.inputs[id];
+        // `packhalves`: the dword of two halves, then the one asked for.
+        let packed = super::packhalves::is_packed(e).then_some(col % 2 == 1);
+        let col = if packed.is_some() { col / 2 } else { col };
         e.usage |= 1 << col;
-        let int = e.comp != 9;
+        let int = packed.is_some() || e.comp != 9;
         let (ty, suffix) = if int {
             (self.s.t.i32, ".i32")
         } else {
@@ -16258,6 +16293,16 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
+        if let Some(high) = packed {
+            let v = if high {
+                let k16 = self.s.m.i32(16);
+                self.s.m.bin(entry, Bin::LShr, v, k16)
+            } else {
+                v
+            };
+            let f32t = self.s.t.f32;
+            return self.s.op(entry, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[v]);
+        }
         if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
@@ -18185,6 +18230,15 @@ impl<'a> Lower<'a> {
         };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
+            // `packhalves`: the console's dword as it is, with its low half.
+            let packed = !primitive && super::packhalves::is_packed(&self.s.outputs[id]);
+            if packed && half != Some(col % 2 == 1) {
+                return Err("a packed output not laid out in pairs");
+            }
+            if packed && half == Some(true) {
+                continue;
+            }
+            let (col, half) = if packed { (col / 2, None) } else { (col, half) };
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
@@ -18201,6 +18255,7 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
+                _ if packed => (".i32", x),
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {

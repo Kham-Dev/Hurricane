@@ -258,6 +258,12 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+/// Lock-free active displayed frame multiplier while XeSS FG generates (1 when off/paused).
+pub(crate) fn active_multiplier() -> u32 {
+    if !presents() { return 1; }
+    SHOWN_EACH.load(Relaxed).max(1)
+}
+
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
 /// GPUs at 2x), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {

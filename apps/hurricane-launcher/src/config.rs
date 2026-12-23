@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.6",
+    _ => "Hurricane-v1.1.7",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -639,6 +639,7 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_SUBMIT_AHEAD_TRANSLATE",
     "LARP_CARRIERS",
     "LARP_CARRIER_SMALL_WORDS",
+    "LARP_CARRIER_RUN_WORDS",
     "LARP_PRELUDE_UPLOADS",
     "LARP_CARD_PRELUDE",
     "LARP_DEFER_CLOSE",
@@ -653,6 +654,9 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_SUBRENDER_SKIP_YIELD",
     "LARP_SUBRENDER_WAVE_BOOST",
     "LARP_SNAPSHOT_SCATTER",
+    "LARP_PAIR_GROUPS",
+    "LARP_MESH_PACK_HALVES",
+    "LARP_SCOPED_BARRIERS",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {

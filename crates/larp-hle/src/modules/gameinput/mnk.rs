@@ -692,9 +692,11 @@ pub(crate) fn aim_settings() -> Option<AimSettings> {
     load_bindings().map(|b| b.aim)
 }
 
-/// Vehicle driving and camera auto-center settings; `None` while mouse and keyboard is off.
+/// Vehicle driving and camera auto-center settings. With mouse and keyboard
+/// off, only what [`controller_vehicle`] keeps.
 pub(crate) fn vehicle_settings() -> Option<VehicleSettings> {
     load_bindings().map(|b| b.vehicle)
+        .or_else(|| controller_bindings().and_then(controller_vehicle))
 }
 
 /// Surgical native-action bridge settings; `None` while mouse and keyboard is off.
@@ -1683,6 +1685,31 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
+/// Only `off` needs the camera hook on a controller (#1751): `on` is the
+/// title's own way, and `auto` waits for mouse motion that never comes.
+fn controller_vehicle(b: &Bindings) -> Option<VehicleSettings> {
+    (b.vehicle.auto_center == AutoCenterMode::Off)
+        .then_some(VehicleSettings { keyboard_driving: false, auto_center: AutoCenterMode::Off })
+}
+
+/// The saved file for controller-only play, which still uses the settings in
+/// it that are not about the keyboard. Never creates one.
+fn controller_bindings() -> Option<&'static Bindings> {
+    static SAVED: OnceLock<Option<Bindings>> = OnceLock::new();
+    SAVED.get_or_init(|| {
+        let (path, exists) = configured_path();
+        if !exists {
+            return None;
+        }
+        saved_bindings(&path)
+    }).as_ref()
+}
+
+/// Reads as [`store`] does, so a line it leaves out does not cost the rest here.
+fn saved_bindings(path: &Path) -> Option<Bindings> {
+    parse_at_startup(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
 
 /// Only the flight layouts cache reserved keys. Refresh an existing
@@ -1910,17 +1937,7 @@ pub fn prompt_mode() -> PromptMode {
     if let Some(b) = load_bindings() {
         return b.prompts;
     }
-    // Controller-only play still uses the saved icon preference. Never create a binding file here.
-    static PAD_PROMPTS: OnceLock<PromptMode> = OnceLock::new();
-    *PAD_PROMPTS.get_or_init(|| {
-        let (path, exists) = configured_path();
-        if !exists {
-            return PromptMode::Auto;
-        }
-        std::fs::read_to_string(path).ok()
-            .and_then(|text| parse(&text).ok())
-            .map_or(PromptMode::Auto, |b| controller_prompts(&b))
-    })
+    controller_bindings().map_or(PromptMode::Auto, controller_prompts)
 }
 
 /// The icon style and the auto-center mode this run started with.
@@ -2141,7 +2158,7 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn vehicle_auto_center_mode() -> AutoCenterMode {
-    load_bindings().map_or_else(AutoCenterMode::default, |b| b.vehicle.auto_center)
+    vehicle_settings().map_or_else(AutoCenterMode::default, |v| v.auto_center)
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
@@ -6436,6 +6453,36 @@ mod tests {
             assert_eq!(controller_prompts(&b), expected);
             assert!(!b.enabled);
         }
+    }
+
+    #[test]
+    fn controller_only_play_keeps_auto_center_off() {
+        for (mode, kept) in [("off", true), ("auto", false), ("on", false)] {
+            let b = parse(&format!("Enabled = 0\nVehicleAutoCenter = {mode}")).unwrap();
+            assert!(!b.enabled);
+            let vehicle = controller_vehicle(&b);
+            assert_eq!(vehicle.is_some(), kept, "{mode}");
+            assert!(vehicle.is_none_or(|v| !v.keyboard_driving && v.auto_center == AutoCenterMode::Off));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_line_does_not_cost_controller_only_play_its_settings() {
+        let path = std::env::temp_dir().join(format!("larp-pad-bindings-{}.ini", std::process::id()));
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            saved_bindings(&path)
+        };
+        let noisy = read("Enabled = 0\nVehicleAutoCenter = off\nnoise\n");
+        let enabled = read("Enabled = maybe\nVehicleAutoCenter = off\n");
+        std::fs::remove_file(&path).unwrap();
+        let noisy = noisy.expect("the readable lines are kept");
+        assert!(!noisy.enabled);
+        let vehicle = controller_vehicle(&noisy).expect("auto-center stays off");
+        assert!(!vehicle.keyboard_driving && vehicle.auto_center == AutoCenterMode::Off);
+        // As at startup, an unreadable `Enabled` keeps nothing.
+        assert!(enabled.is_none());
+        assert!(saved_bindings(&path).is_none());
     }
 
     #[test]

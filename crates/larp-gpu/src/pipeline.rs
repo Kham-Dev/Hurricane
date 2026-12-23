@@ -2834,6 +2834,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 pub(crate) mod headroom;
+pub(crate) mod joined;
 mod make;
 mod manifest;
 

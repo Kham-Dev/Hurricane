@@ -111,6 +111,7 @@ pub fn run(
     larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
     crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
     // Our replacement shaders, before the title starts.
+    carry_joined_groups();
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
@@ -844,6 +845,25 @@ fn truekeys_wanted() -> bool {
         std::env::var("LARP_TRUEKEYS").ok().as_deref().map(str::trim),
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
     )
+}
+
+/// The replacement this build also has with its thread groups joined (`LARP_PAIR_GROUPS`).
+pub(crate) fn carry_joined_groups() {
+    if let Err(why) = carry_joined() {
+        tracing::warn!(why, "joined thread groups: not carried by this build");
+    }
+}
+
+fn carry_joined() -> Result<(), String> {
+    larp_gpu::shader_replace::carry_joined(
+        include_bytes!(concat!(env!("OUT_DIR"), "/own.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/joined.dxil")),
+    )
+}
+
+#[test]
+fn the_build_carries_a_joined_form_of_its_own_replacement() {
+    assert_eq!(carry_joined(), Ok(()));
 }
 
 #[cfg(test)]

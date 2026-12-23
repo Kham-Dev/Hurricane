@@ -172,9 +172,14 @@ mod carriers {
         pub(super) fn from(asked: impl Fn(&str) -> Option<String>) -> Self {
             let number = |name: &str| asked(name).and_then(|v| v.trim().parse::<u64>().ok());
             let d = Self::DEFAULT;
+            let max_words = number("LARP_CARRIER_MAX_WORDS").map_or(d.max_words, |n| n.clamp(CHUNK as u64, 1 << 20));
             Limits {
-                small_words: number("LARP_CARRIER_SMALL_WORDS").map_or(d.small_words, |n| n.min(CHUNK as u64) as usize),
-                max_words: number("LARP_CARRIER_MAX_WORDS").map_or(d.max_words, |n| n.clamp(CHUNK as u64, 1 << 20)),
+                // Allow holding medium recordings (> CHUNK, up to max_words) when
+                // explicitly tuned via LARP_CARRIER_SMALL_WORDS so consecutive
+                // 385..small_words lists stay Slot::Free instead of stranding
+                // adjacent Slot::Tail lists.
+                small_words: number("LARP_CARRIER_SMALL_WORDS").map_or(d.small_words, |n| n.min(max_words) as usize),
+                max_words,
                 max_segments: number("LARP_CARRIER_MAX_SEGMENTS").map_or(d.max_segments, |n| n.clamp(1, 1024) as u32),
                 run_words: number("LARP_CARRIER_RUN_WORDS").map_or(d.run_words, |n| n.max(1)),
             }
@@ -572,6 +577,19 @@ impl Front {
     }
 
     #[inline]
+    /// First-chunk hand-over threshold: when `LARP_CARRIERS` is configured with
+    /// `LARP_CARRIER_SMALL_WORDS > CHUNK`, hold the initial buffer up to
+    /// `small_words` so medium recordings remain `Slot::Free` for submission
+    /// placement. Subsequent chunks of long recordings still stream every `CHUNK`.
+    fn handover_threshold(&self) -> usize {
+        let base = chunk();
+        if !self.handed_any {
+            carriers::hold_limit().map_or(base, |limit| limit.max(base))
+        } else {
+            base
+        }
+    }
+
     fn put<const N: usize>(&mut self, mut command: [u64; N]) {
         const { assert!(N > 0) }
         if self.closed || self.recording.is_none() {
@@ -586,7 +604,7 @@ impl Front {
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.handover_threshold() {
             self.hand_over();
         }
     }
@@ -610,7 +628,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.handover_threshold() {
             self.hand_over();
         }
     }
@@ -2744,7 +2762,7 @@ impl Recording {
             || self.planned.load(Acquire)
             || self.solo.load(Relaxed)
             || self.abandoned.load(Relaxed)
-            || self.handed_words.load(Relaxed) >= carriers::limits().max_words
+            || self.handed_words.load(Relaxed).saturating_add(64) >= carriers::limits().max_words
         {
             Close::Whole
         } else {
@@ -4101,6 +4119,12 @@ impl Batch {
         let mut waits = 0usize;
         let mut tail_boosts = 0usize;
         let incomplete = pending.len();
+        // Kick off async background closes (`HostList::seal_tail`) for unused
+        // open carrier tails immediately so they close on the closer worker in
+        // parallel with remaining translation instead of blocking this thread.
+        for rec in placed.seal.drain(..) {
+            Self::seal(&rec);
+        }
         if !pending.is_empty() || !placed.waits.is_empty() {
             // Immediately elevate any worker already translating an in-flight
             // recording from this batch so it runs in parallel with our inline work.
@@ -9943,8 +9967,13 @@ mod carrier_tests {
         assert!((256..=512).contains(&defaults.small_words));
         assert!(defaults.max_words >= CHUNK as u64 && defaults.max_segments > 1);
         assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", " 256 ")]).small_words, 256);
-        // A longer recording was handed over at its first chunk: none is held past one.
-        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "4096")]).small_words, CHUNK);
+        // Medium recordings (> CHUNK) can be held when explicitly tuned, clamped to max_words.
+        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "4096")]).small_words, 4096);
+        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "99999")]).small_words, Limits::DEFAULT.max_words as usize);
+        assert_eq!(
+            asked(&[("LARP_CARRIER_MAX_WORDS", "2048"), ("LARP_CARRIER_SMALL_WORDS", "4096")]).small_words,
+            2048
+        );
         assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "0")]).small_words, 0);
         assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "many")]).small_words, CHUNK);
         assert_eq!(asked(&[("LARP_CARRIER_MAX_WORDS", "1")]).max_words, CHUNK as u64);

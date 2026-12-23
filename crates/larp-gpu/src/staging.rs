@@ -83,8 +83,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -172,6 +177,13 @@ impl<B> Staging<B> {
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with_limits(finished, now, MAX_IDLE_ARENAS, IDLE_MS)
+    }
+
+    /// Like [`Staging::trim`], with caller-chosen idle arena cap and expiry
+    /// timeout (used by the submit-thread coalesced upload pool to avoid
+    /// synchronous 16 MiB arena thrashing when physical RAM is plentiful).
+    pub(crate) fn trim_with_limits(&mut self, finished: u64, now: u64, max_idle: usize, idle_ms: u64) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -182,7 +194,7 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                if arena.usage.expired_after(finished, now, idle_ms) || idle >= max_idle {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -192,7 +204,7 @@ impl<B> Staging<B> {
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
         }
-        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+        if self.arenas.is_empty() && self.arenas.capacity() > max_idle {
             self.arenas.shrink_to_fit();
         }
         released
@@ -496,5 +508,28 @@ mod tests {
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+    }
+
+    #[test]
+    fn trim_with_limits_retains_larger_working_set_until_custom_timeout() {
+        let mut staging = Staging {
+            arenas: (0..8)
+                .map(|i| Some(Arena {
+                    buffer: i,
+                    data: std::ptr::null_mut(),
+                    used: 0,
+                    usage: Usage { waiting: 0, sent_in: 5, idle_since: Some(1_000) },
+                }))
+                .collect(),
+            current: Some(0),
+            name: "coalesced retention test",
+            made: |_, _| {},
+        };
+        // At 10 s (past default IDLE_MS = 5 s), custom 8-arena / 20 s limit keeps all 7 spares.
+        assert!(staging.trim_with_limits(10, 11_000, 8, 20_000).is_empty());
+        // Tightening cap to 4 immediately trims the 3 excess spares.
+        assert_eq!(staging.trim_with_limits(10, 11_000, 4, 20_000), vec![5, 6, 7]);
+        // Once past the 20 s idle window, the remaining 4 spares expire.
+        assert_eq!(staging.trim_with_limits(10, 21_000, 8, 20_000), vec![1, 2, 3, 4]);
     }
 }
