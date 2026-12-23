@@ -690,6 +690,22 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     applies: "Instant (Live in F10)",
                     default_label: "Default (15)".into(),
                 }),
+                SettingItem::Row(SettingRowSpec {
+                    id: RowId::CaptureMode,
+                    title: "Discord / OBS capture mode".into(),
+                    badge: if cfg.capture_mode {
+                        Some(("Stream Safe".into(), H_SKY_BG, H_SKY))
+                    } else {
+                        None
+                    },
+                    modified: cfg.capture_mode,
+                    widget: ControlWidget::Toggle(cfg.capture_mode),
+                    insp_desc: "Reduces screen-share stutter in Discord & OBS by using DWM Composed Flip and keeping background draw-list workers at normal unthrottled priority so capture and NVENC threads are never starved.".into(),
+                    sync_badge: "Next Launch",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "Off".into(),
+                }),
             ]
         }
 

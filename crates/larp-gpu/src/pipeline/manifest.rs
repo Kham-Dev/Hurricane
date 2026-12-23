@@ -546,7 +546,9 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// without one). Uses the compile-time shader + pipeline code digest so
+/// updates that do not alter shader translation or host PSO layout keep
+/// instant warm boots.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -971,13 +973,7 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+    let exe = pipeline_code_digest();
     // Key the same active shadow variant as the pipeline workers. Without a
     // selected adapter there is no reliable replacement identity to reuse.
     crate::host::host()?;
@@ -1009,11 +1005,17 @@ fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> 
     larp_shader::emit::settings_hash(settings)
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+/// Compile-time digest of every shader-translation and host-pipeline source
+/// file (`larp-shader` + `larp-gpu` pipeline/resource/sampler/cache modules).
+/// Changes automatically whenever shader or PSO translation code changes,
+/// while staying stable across launcher, weather, hook, F10, or version bumps.
+fn pipeline_code_digest() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    hash.update(b"hurricane-pipeline-code-v1\0");
+    hash.update(larp_shader::emit::key::SOURCES_DIGEST.as_bytes());
+    hash.update(b"\0");
+    hash.update(env!("LARP_GPU_PIPELINE_SOURCES_DIGEST").as_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it

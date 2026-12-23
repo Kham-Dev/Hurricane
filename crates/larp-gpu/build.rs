@@ -1,7 +1,61 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
+fn emit_pipeline_sources_digest() {
+    use std::path::{Path, PathBuf};
+
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+
+    // Watch the pipeline directory and every individual file that can affect
+    // translated host PSO descriptions or blob naming.
+    println!("cargo:rerun-if-changed=src/pipeline");
+    for rel in [
+        "Cargo.toml",
+        "src/resource.rs",
+        "src/sampler.rs",
+        "src/shader_cache.rs",
+        "src/shader_replace.rs",
+    ] {
+        println!("cargo:rerun-if-changed={rel}");
+        files.push((rel.to_owned(), root.join(rel)));
+    }
+
+    fn collect_rs(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let rel = format!("{prefix}/{name}");
+            if path.is_dir() {
+                println!("cargo:rerun-if-changed={rel}");
+                collect_rs(&path, &rel, out);
+            } else if name.ends_with(".rs") && rel != "src/pipeline/manifest.rs" {
+                println!("cargo:rerun-if-changed={rel}");
+                out.push((rel, path));
+            }
+        }
+    }
+    collect_rs(&root.join("src/pipeline"), "src/pipeline", &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"larp-gpu-pipeline-sources-v1\0");
+    for (rel, path) in files {
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("failed reading {rel}: {e}"));
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+    println!("cargo:rustc-env=LARP_GPU_PIPELINE_SOURCES_DIGEST={}", hasher.finalize().to_hex());
+}
+
 fn main() {
+    emit_pipeline_sources_digest();
     println!("cargo:rerun-if-changed=d3d12ma");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

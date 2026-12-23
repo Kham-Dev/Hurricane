@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.4",
+    _ => "Hurricane-v1.1.5",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -933,8 +933,7 @@ impl LauncherConfig {
                 || !balanced_clean_v113_was);
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
-        let legacy_capture_mode_was = ini_bool(&kham_text, "capture_mode", false);
-        let capture_mode = false;
+        let capture_mode = ini_bool(&kham_text, "capture_mode", false);
         let reflex_sleep_off = ini_bool(&kham_text, "reflex_sleep_off", true);
         let preload_threads = pick_one(
             ini_get(&kham_text, "preload_threads"),
@@ -1073,7 +1072,6 @@ impl LauncherConfig {
             || migrated_flag_missing
             || vendor_sanitized
             || stale_legacy_keys_in_ini
-            || legacy_capture_mode_was
             || legacy_keep_pipelines_was
         {
             // Persist migrated flags, uncapped `frame_rate = default` (Unlimited),
@@ -2678,13 +2676,18 @@ impl LauncherConfig {
     }
 
     pub(crate) fn borderless_composed_env(&self) -> &'static str {
-        "0"
+        if self.capture_mode { "1" } else { "0" }
     }
 
     pub(crate) fn thin_priority_env(&self) -> Option<&'static str> {
-        // Leave unset in v1.1.0+ so upstream v0.9.0's targeted `LARP_THIN_TAIL_BOOST=1`
-        // boosts only stalled owners instead of elevating every deferred-list worker.
-        None
+        // When Discord/OBS Capture Mode is enabled, keep deferred-list workers at
+        // `normal-unthrottled` priority so they never preempt Discord/OBS capture
+        // or NVENC threads during heavy draw bursts.
+        if self.capture_mode {
+            Some("normal-unthrottled")
+        } else {
+            None
+        }
     }
 
     pub(crate) fn fg_pause_speed_env(&self) -> Option<&'static str> {
@@ -4948,8 +4951,8 @@ mod tests {
     }
 
     #[test]
-    fn retired_capture_mode_and_keep_pipelines_auto_migrate_off_and_gate_by_ram() {
-        let base = std::env::temp_dir().join("hurricane_test_capture_mode_v998");
+    fn capture_mode_toggles_composed_flip_and_normal_worker_priority_and_keep_pipelines_gates_by_ram() {
+        let base = std::env::temp_dir().join("hurricane_test_capture_mode_v115");
         let _ = fs::remove_dir_all(&base);
         let _ = fs::create_dir_all(&base);
         fs::write(
@@ -4958,9 +4961,12 @@ mod tests {
         )
         .unwrap();
         let hw32 = test_hw(GpuVendor::Nvidia, 24_000, 2560, 1440);
-        let cfg = LauncherConfig::load(base.clone(), &hw32);
-        assert!(!cfg.capture_mode);
+        let mut cfg = LauncherConfig::load(base.clone(), &hw32);
+        assert!(cfg.capture_mode);
         assert!(!cfg.keep_graphics_pipelines);
+        assert_eq!(cfg.borderless_composed_env(), "1");
+        assert_eq!(cfg.thin_priority_env(), Some("normal-unthrottled"));
+        cfg.capture_mode = false;
         assert_eq!(cfg.borderless_composed_env(), "0");
         assert_eq!(cfg.thin_priority_env(), None);
         assert!(!LauncherConfig::auto_keep_graphics_pipelines(&hw32));
@@ -4969,7 +4975,7 @@ mod tests {
         hw64.commit_gb = 80;
         assert!(LauncherConfig::auto_keep_graphics_pipelines(&hw64));
         let saved = fs::read_to_string(base.join("hurricane.ini")).unwrap();
-        assert_eq!(ini_get(&saved, "capture_mode").as_deref(), Some("0"));
+        assert_eq!(ini_get(&saved, "capture_mode").as_deref(), Some("1"));
         assert_eq!(ini_get(&saved, "keep_graphics_pipelines").as_deref(), Some("0"));
         let _ = fs::remove_dir_all(&base);
     }

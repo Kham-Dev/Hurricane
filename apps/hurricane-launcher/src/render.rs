@@ -2259,6 +2259,7 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::Hdr,
             RowId::HudScale,
             RowId::Exposure,
+            RowId::CaptureMode,
         ],
         SettingsSubTab::Controls => &[
             RowId::AimSensitivity,

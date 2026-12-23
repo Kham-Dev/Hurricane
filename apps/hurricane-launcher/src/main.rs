@@ -815,17 +815,6 @@ impl App {
                 };
                 picker.focused = idx;
                 let row_id = picker.row_id;
-                if row_id == RowId::Console
-                    && let Some(&preset) = GraphicsPreset::SELECTABLE.get(idx)
-                    && preset != GraphicsPreset::Custom
-                    && preset != self.cfg.graphics_preset
-                {
-                    self.ui.picker = None;
-                    self.ui.hover_action = None;
-                    self.ui.pending_shader_warning = Some(PendingShaderChange::CustomTier(preset));
-                    self.repaint();
-                    return;
-                }
                 match apply_picker_index(row_id, idx, &mut self.cfg, &self.hw) {
                     Ok((close, msg)) => {
                         if let Some(m) = msg {
@@ -1593,12 +1582,6 @@ impl App {
                 if mode == self.cfg.graphics_mode {
                     return;
                 }
-                if mode != GraphicsMode::Custom {
-                    self.ui.pending_shader_warning = Some(PendingShaderChange::GraphicsMode(mode));
-                    self.ui.hover_action = None;
-                    self.repaint();
-                    return;
-                }
                 match self.cfg.apply_graphics_mode(mode) {
                     Ok(msg) => {
                         self.ui.status_text = msg;
@@ -1615,8 +1598,16 @@ impl App {
                 if preset == GraphicsPreset::Custom || preset == self.cfg.graphics_preset {
                     return;
                 }
-                self.ui.pending_shader_warning = Some(PendingShaderChange::CustomTier(preset));
-                self.ui.hover_action = None;
+                match self.cfg.apply_graphics_preset(preset) {
+                    Ok(()) => {
+                        self.ui.status_text = format!("Graphics preset set to {}", preset.label());
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
                 self.repaint();
             }
             Action::CycleSetting(row_id, delta) => {
