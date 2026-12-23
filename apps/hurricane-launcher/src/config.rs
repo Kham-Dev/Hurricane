@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.1",
+    _ => "Hurricane-v1.1.2",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -201,12 +201,28 @@ impl GraphicsPreset {
         }
     }
 
+    pub fn upscaler_mode(self) -> &'static str {
+        match self {
+            Self::Potato | Self::Low => "performance",
+            Self::Medium => "balanced",
+            Self::High => "quality",
+            Self::Ultra => "ultra quality",
+            Self::Custom => "quality",
+        }
+    }
+
     pub fn expected_override(self, key: &str) -> Option<&'static str> {
+        // Preset tier bindings:
+        // - Max FPS (Potato)      -> low
+        // - Performance (Low)     -> medium
+        // - Balanced (Medium)     -> high
+        // - Quality (High / Ultra)-> ultra
         let tier = match self {
             Self::Potato => "low",
-            Self::High => "high",
-            Self::Ultra => "ultra",
-            Self::Low | Self::Medium | Self::Custom => return None,
+            Self::Low => "medium",
+            Self::Medium => "high",
+            Self::High | Self::Ultra => "ultra",
+            Self::Custom => return None,
         };
         match key {
             "directional_shadow_quality"
@@ -229,37 +245,42 @@ impl GraphicsPreset {
             | "subsurface_scatter_quality"
             | "texture_streaming_quality" => Some(tier),
             "shadow_long_shadows" | "shadow_particle_shadows" | "tree_tessellation_enabled" => {
-                Some(if self == Self::Potato { "off" } else { "on" })
+                Some(if matches!(self, Self::Potato | Self::Low) { "off" } else { "on" })
             }
             "world_height_shadow_quality" => Some(match self {
                 Self::Potato => "0",
-                Self::High => "2",
-                Self::Ultra => "3",
-                _ => unreachable!(),
+                Self::Low => "1",
+                Self::Medium => "2",
+                Self::High | Self::Ultra => "3",
+                Self::Custom => unreachable!(),
             }),
             "water_reflection_res_x" => Some(match self {
                 Self::Potato => "256",
-                Self::High => "1024",
-                Self::Ultra => "2048",
-                _ => unreachable!(),
+                Self::Low => "512",
+                Self::Medium => "1024",
+                Self::High | Self::Ultra => "2048",
+                Self::Custom => unreachable!(),
             }),
             "water_reflection_res_y" => Some(match self {
                 Self::Potato => "128",
-                Self::High => "512",
-                Self::Ultra => "1024",
-                _ => unreachable!(),
+                Self::Low => "256",
+                Self::Medium => "512",
+                Self::High | Self::Ultra => "1024",
+                Self::Custom => unreachable!(),
             }),
             "lod_scale" | "grass_lod" => Some(match self {
                 Self::Potato => "0.5",
-                Self::High => "1.5",
-                Self::Ultra => "2",
-                _ => unreachable!(),
+                Self::Low => "1",
+                Self::Medium => "1.5",
+                Self::High | Self::Ultra => "2",
+                Self::Custom => unreachable!(),
             }),
             "max_tex_upgrades_per_frame" => Some(match self {
                 Self::Potato => "2",
-                Self::High => "20",
-                Self::Ultra => "40",
-                _ => unreachable!(),
+                Self::Low => "10",
+                Self::Medium => "20",
+                Self::High | Self::Ultra => "40",
+                Self::Custom => unreachable!(),
             }),
             _ => None,
         }
@@ -1172,8 +1193,12 @@ impl LauncherConfig {
                 }
             }
         }
+        let any_managed_override = GraphicsPreset::MANAGED_UNTESTED_KEYS.iter().any(|&key| {
+            seen.get(key)
+                .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+        });
         if self.graphics_preset == GraphicsPreset::Custom {
-            if quality_mismatches == 0 {
+            if quality_mismatches == 0 && !any_managed_override {
                 self.graphics_preset = if self.console == "series-s" {
                     GraphicsPreset::Low
                 } else {
@@ -1182,11 +1207,14 @@ impl LauncherConfig {
             }
         } else {
             let console_mismatch = self.console != self.graphics_preset.console_for();
-            let missing_expected = GraphicsPreset::MANAGED_UNTESTED_KEYS.iter().any(|&key| {
-                self.graphics_preset.expected_override(key).is_some_and(|exp| {
-                    seen.get(key).is_none_or(|cur| !cur.eq_ignore_ascii_case(exp))
-                })
-            });
+            let enforce_missing = any_managed_override
+                || !matches!(self.graphics_preset, GraphicsPreset::Low | GraphicsPreset::Medium);
+            let missing_expected = enforce_missing
+                && GraphicsPreset::MANAGED_UNTESTED_KEYS.iter().any(|&key| {
+                    self.graphics_preset.expected_override(key).is_some_and(|exp| {
+                        seen.get(key).is_none_or(|cur| !cur.eq_ignore_ascii_case(exp))
+                    })
+                });
             if quality_mismatches > 0 || console_mismatch || missing_expected {
                 self.graphics_preset = GraphicsPreset::Custom;
             }
@@ -1211,17 +1239,19 @@ impl LauncherConfig {
         match mode {
             GraphicsMode::SeriesS => {
                 self.console = "series-s".to_owned();
+                self.upscaler_mode = GraphicsPreset::Low.upscaler_mode().to_owned();
                 self.reset_graphics_to_console_standard()?;
                 self.graphics_mode = GraphicsMode::SeriesS;
                 self.save_all()?;
-                Ok("Graphics set to Series S baseline".to_owned())
+                Ok("Performance preset active (Series S · Medium graphics · Performance upscaling)".to_owned())
             }
             GraphicsMode::SeriesX => {
                 self.console = "series-x".to_owned();
+                self.upscaler_mode = GraphicsPreset::Medium.upscaler_mode().to_owned();
                 self.reset_graphics_to_console_standard()?;
                 self.graphics_mode = GraphicsMode::SeriesX;
                 self.save_all()?;
-                Ok("Graphics set to Series X baseline".to_owned())
+                Ok("Balanced preset active (Series X · High graphics · Balanced upscaling)".to_owned())
             }
             GraphicsMode::Custom => {
                 self.save_all()?;
@@ -1237,6 +1267,7 @@ impl LauncherConfig {
         self.graphics_mode = GraphicsMode::Custom;
         self.graphics_preset = preset;
         self.console = preset.console_for().to_owned();
+        self.upscaler_mode = preset.upscaler_mode().to_owned();
         let (ped, veh) = preset.densities();
         self.ped_density = ped.to_owned();
         self.vehicle_density = veh.to_owned();
@@ -1293,17 +1324,24 @@ impl LauncherConfig {
         Ok(())
     }
 
-    /// Restores all engine/F10 graphics overrides (`taa`, `object_detail_distance`, shadows,
-    /// trees, water, volumetrics, etc.) in `settings.ini` back to `default` (= authentic Xbox
-    /// Series X / Series S console standard) and resets crowd/traffic density to `100%`, while
-    /// keeping display resolution, upscaler, frame generation, HDR, and saves untouched.
+    /// Restores all non-preset engine/F10 graphics overrides in `settings.ini` back to `default`,
+    /// binds Performance (`series-s`) to Medium settings and Balanced (`series-x`) to High settings,
+    /// and resets crowd/traffic density to `100%`, while keeping display resolution, upscaler,
+    /// frame generation, HDR, and saves untouched.
     pub fn reset_graphics_to_console_standard(&mut self) -> Result<String, String> {
-        let set_path = self.data_title_dir().join("settings.ini");
+        let data_dir = self.data_title_dir();
+        let _ = fs::create_dir_all(&data_dir);
+        let set_path = data_dir.join("settings.ini");
+        let target_preset = if self.console == "series-s" {
+            GraphicsPreset::Low
+        } else {
+            GraphicsPreset::Medium
+        };
         let mut reset_count = 0usize;
-        if set_path.is_file() {
-            let mut text = read_text_no_bom(&set_path);
+        let mut text = if set_path.is_file() {
+            let raw = read_text_no_bom(&set_path);
             let mut out_lines: Vec<String> = Vec::new();
-            for line in text.lines() {
+            for line in raw.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty()
                     || trimmed.starts_with(';')
@@ -1328,31 +1366,36 @@ impl LauncherConfig {
                 }
                 out_lines.push(line.to_owned());
             }
-            text = out_lines.join("\r\n") + "\r\n";
-            if ini_get(&text, "texture_detail").is_some_and(|v| {
-                let t = v.trim();
-                !t.is_empty() && !t.eq_ignore_ascii_case("full") && !t.eq_ignore_ascii_case("default")
-            }) {
-                text = ini_upsert(&text, Some("picture"), "texture_detail", "full");
+            out_lines.join("\r\n") + "\r\n"
+        } else {
+            "[picture]\r\n".to_owned()
+        };
+        for &key in GraphicsPreset::MANAGED_UNTESTED_KEYS {
+            if let Some(val) = target_preset.expected_override(key) {
+                text = ini_upsert(&text, Some("untested"), key, val);
             }
-            fs::write(&set_path, text)
-                .map_err(|e| format!("Failed updating settings.ini: {e}"))?;
         }
+        if ini_get(&text, "texture_detail").is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("full") && !t.eq_ignore_ascii_case("default")
+        }) {
+            text = ini_upsert(&text, Some("picture"), "texture_detail", "full");
+        }
+        fs::write(&set_path, text)
+            .map_err(|e| format!("Failed updating settings.ini: {e}"))?;
+        self.texture_detail = "full".to_owned();
         let density_changed = self.ped_density != "100%" || self.vehicle_density != "100%";
         self.ped_density = "100%".to_owned();
         self.vehicle_density = "100%".to_owned();
-        self.graphics_preset = if self.console == "series-s" {
-            GraphicsPreset::Low
-        } else {
-            GraphicsPreset::Medium
-        };
+        self.graphics_preset = target_preset;
         self.save_all()?;
         self.scan_console_overrides();
+        let tier_name = if target_preset == GraphicsPreset::Low { "Medium" } else { "High" };
         if reset_count == 0 && !density_changed {
-            Ok("Already on authentic Xbox Series X / Series S standard settings".to_owned())
+            Ok(format!("Applied {tier_name} graphics tier cleanly"))
         } else {
             Ok(format!(
-                "Restored {reset_count} override(s) to authentic Xbox Series X / Series S defaults (saves & upscaler kept)"
+                "Applied {tier_name} graphics tier and cleared {reset_count} custom override(s) (saves & upscaler kept)"
             ))
         }
     }
@@ -2603,10 +2646,40 @@ impl LauncherConfig {
         }
     }
 
+    /// Ensures Performance (`Low` -> Medium) and Balanced (`Medium` -> High) have
+    /// their 28 `[untested]` quality overrides written when upgrading from an older
+    /// `default`-only `settings.ini` without touching Custom F10 setups.
+    fn sync_unseeded_preset_overrides(&self) -> Result<(), String> {
+        if !matches!(self.graphics_preset, GraphicsPreset::Low | GraphicsPreset::Medium)
+            || self.graphics_mode == GraphicsMode::Custom
+        {
+            return Ok(());
+        }
+        let set_path = self.data_title_dir().join("settings.ini");
+        if !set_path.is_file() {
+            return Ok(());
+        }
+        let mut text = read_text_no_bom(&set_path);
+        let any_managed = GraphicsPreset::MANAGED_UNTESTED_KEYS.iter().any(|&key| {
+            ini_get(&text, key)
+                .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+        });
+        if any_managed {
+            return Ok(());
+        }
+        for &key in GraphicsPreset::MANAGED_UNTESTED_KEYS {
+            if let Some(val) = self.graphics_preset.expected_override(key) {
+                text = ini_upsert(&text, Some("untested"), key, val);
+            }
+        }
+        fs::write(&set_path, text).map_err(|e| format!("Failed syncing preset overrides: {e}"))
+    }
+
     /// Spawns `bin\larp-hurricane.exe` with the exact tuned Hurricane environment and logs to `logs\play.log`.
     /// Returns `(Child, swapped_pgo_binary)` so the watcher restores `larp-hurricane.exe` when PGO-Gen ends.
     pub fn spawn_game(&self, hw: &HardwareInfo) -> Result<(Child, bool), String> {
         self.save_all()?;
+        let _ = self.sync_unseeded_preset_overrides();
         let target_xml_limit = if self.frame_rate == "default"
             || self.frame_rate.parse::<u32>().is_ok_and(|n| n > 120)
         {
@@ -4398,7 +4471,7 @@ mod tests {
         assert_eq!(cfg.custom_f10_overrides, 2);
 
         let msg = cfg.reset_graphics_to_console_standard().expect("reset");
-        assert!(msg.contains("2 override(s)"), "got: {msg}");
+        assert!(msg.contains("2 custom override(s)"), "got: {msg}");
         assert_eq!(cfg.custom_f10_overrides, 0);
         assert_eq!(cfg.ped_density, "100%");
         let after = fs::read_to_string(data_dir.join("settings.ini")).unwrap();
@@ -4632,6 +4705,36 @@ mod tests {
         custom_cfg.apply_graphics_preset(GraphicsPreset::High).expect("apply High");
         assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::High);
         assert_eq!(custom_cfg.custom_f10_overrides, 0);
+        let q_ini = fs::read_to_string(&set_path).unwrap();
+        assert_eq!(custom_cfg.upscaler_mode, "quality");
+        assert_eq!(ini_get(&q_ini, "directional_shadow_quality").as_deref(), Some("ultra"));
+        assert_eq!(ini_get(&q_ini, "water_reflection_res_x").as_deref(), Some("2048"));
+
+        // Performance (Series S) must bind all managed keys to Medium + Performance upscaling;
+        // Balanced (Series X) must bind them to High + Balanced upscaling.
+        custom_cfg.apply_graphics_mode(GraphicsMode::SeriesS).expect("apply Performance");
+        assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Low);
+        assert_eq!(custom_cfg.upscaler_mode, "performance");
+        assert_eq!(custom_cfg.custom_f10_overrides, 0);
+        let perf_ini = fs::read_to_string(&set_path).unwrap();
+        assert_eq!(ini_get(&perf_ini, "upscaler_mode").as_deref(), Some("performance"));
+        assert_eq!(ini_get(&perf_ini, "directional_shadow_quality").as_deref(), Some("medium"));
+        assert_eq!(ini_get(&perf_ini, "water_reflection_res_x").as_deref(), Some("512"));
+        assert_eq!(ini_get(&perf_ini, "lod_scale").as_deref(), Some("1"));
+        assert_eq!(ini_get(&perf_ini, "shadow_long_shadows").as_deref(), Some("off"));
+        assert_eq!(ini_get(&perf_ini, "max_tex_upgrades_per_frame").as_deref(), Some("10"));
+
+        custom_cfg.apply_graphics_mode(GraphicsMode::SeriesX).expect("apply Balanced");
+        assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Medium);
+        assert_eq!(custom_cfg.upscaler_mode, "balanced");
+        assert_eq!(custom_cfg.custom_f10_overrides, 0);
+        let bal_ini = fs::read_to_string(&set_path).unwrap();
+        assert_eq!(ini_get(&bal_ini, "upscaler_mode").as_deref(), Some("balanced"));
+        assert_eq!(ini_get(&bal_ini, "directional_shadow_quality").as_deref(), Some("high"));
+        assert_eq!(ini_get(&bal_ini, "water_reflection_res_x").as_deref(), Some("1024"));
+        assert_eq!(ini_get(&bal_ini, "lod_scale").as_deref(), Some("1.5"));
+        assert_eq!(ini_get(&bal_ini, "shadow_long_shadows").as_deref(), Some("on"));
+        assert_eq!(ini_get(&bal_ini, "max_tex_upgrades_per_frame").as_deref(), Some("20"));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4850,7 +4953,7 @@ mod tests {
         let saved_set = read_text_no_bom(&data_dir.join("settings.ini"));
         assert_eq!(ini_get(&saved_set, "frame_generator").as_deref(), Some("fsr"));
         assert_eq!(ini_get(&saved_set, "language"), None);
-        assert_eq!(ini_get(&saved_set, "global_illumination_quality").as_deref(), Some("default"));
+        assert_eq!(ini_get(&saved_set, "global_illumination_quality").as_deref(), Some("medium"));
         assert_eq!(ini_get(&saved_set, "resolution").as_deref(), Some("3440x1440"));
 
         // Subsequent edits (including an explicit optional FPS cap) must survive reload once migrated.

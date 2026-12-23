@@ -180,12 +180,21 @@ fn preset_short_name(p: GraphicsPreset) -> &'static str {
 
 fn preset_description(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "Maximum headroom on 8 GB cards & handhelds. Lightens world/water load while keeping safe RT & TAA defaults.",
-        GraphicsPreset::Low => "Authentic Xbox Series S baseline tuned for 8–10 GB GPUs with smooth frame pacing and zero stutter.",
-        GraphicsPreset::Medium => "Authentic Xbox Series X console standard with Hurricane's RT Medium baseline — clean visuals and full 6236 MB stream pool.",
-        GraphicsPreset::High => "Enhanced PC fidelity on top of Series X — sharper water reflections (1024×512), 1.5× draw/grass LOD, and richer streets.",
-        GraphicsPreset::Ultra => "Maximum PC draw distance (2×), ultra shadows, and 2048×1024 water reflections for 16–24 GB GPUs.",
+        GraphicsPreset::Potato => "Low graphics tier on Series S baseline — maximum headroom on 8 GB GPUs & handhelds while keeping safe RT & TAA defaults.",
+        GraphicsPreset::Low => "Medium graphics tier on Series S baseline — smooth frame pacing with balanced shadows, 512×256 water reflections, and 1.0× LOD.",
+        GraphicsPreset::Medium => "High graphics tier on Series X baseline — sharp shadows, 1024×512 water reflections, 1.5× draw/grass LOD, and full 6236 MB pool.",
+        GraphicsPreset::High | GraphicsPreset::Ultra => "Ultra graphics tier on Series X baseline — maximum 2.0× draw/grass LOD, ultra shadows, and 2048×1024 water reflections.",
         GraphicsPreset::Custom => "Custom mix of in-game F10 and launcher settings. Pick any preset card above to return to a curated tier.",
+    }
+}
+
+fn preset_tier_label(p: GraphicsPreset) -> &'static str {
+    match p {
+        GraphicsPreset::Potato => "Low (28 overrides)",
+        GraphicsPreset::Low => "Medium (28 overrides)",
+        GraphicsPreset::Medium => "High (28 overrides)",
+        GraphicsPreset::High | GraphicsPreset::Ultra => "Ultra (28 overrides)",
+        GraphicsPreset::Custom => "Custom F10",
     }
 }
 
@@ -1592,12 +1601,20 @@ impl Canvas {
         let fmid = (foot_y0 + fh) * 0.5;
         let fpad = s(22.0);
 
-        // Footer Left Block 1: Hurricane v99.7 [PGO] + Check for updates
+        // Footer Left Block 1: Hurricane v1.1.2 [ZEN 5 | x64-v3] + Check for updates
         let ver_txt = format!("Hurricane {}", short_version_tag(BUILD_TAG));
         let v_font = (BODY_FACE, px(13.0), 700);
         let vw = self.width(&ver_txt, v_font);
+        static ARCH_BADGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        let arch_badge = *ARCH_BADGE.get_or_init(|| {
+            if crate::updater::read_engine_cpu_arch(&cfg.bin_larp_exe()).as_deref() == Some("znver5") {
+                "ZEN 5"
+            } else {
+                "x64-v3"
+            }
+        });
         let pgo_font = (BODY_FACE, px(10.0), 700);
-        let pgo_w = self.width("PGO", pgo_font) + s(12.0);
+        let pgo_w = self.width(arch_badge, pgo_font) + s(12.0);
         let upd_sub = match &ui.update_state {
             crate::updater::UpdateState::Available(r) => format!("Update ready: {}", r.tag),
             crate::updater::UpdateState::Checking => "Checking GitHub...".to_owned(),
@@ -1612,7 +1629,7 @@ impl Canvas {
         let pgo_x0 = fpad + vw + s(7.0);
         self.rounded_rect(pgo_x0, fmid - s(18.5), pgo_x0 + pgo_w, fmid - s(1.5), s(5.0), MINT_BG, 1.0);
         self.rounded_outline(pgo_x0, fmid - s(18.5), pgo_x0 + pgo_w, fmid - s(1.5), s(5.0), one, H_MINT_BDR, 1.0);
-        self.text_center(pgo_x0 + pgo_w * 0.5, fmid - s(10.0), "PGO", pgo_font, MINT);
+        self.text_center(pgo_x0 + pgo_w * 0.5, fmid - s(10.0), arch_badge, pgo_font, MINT);
         let upd_col = if upd_avail { MINT } else if upd_hov { PEACH } else { H_TEXT_MUTED };
         self.text(fpad, fmid + s(10.5), &upd_sub, sub_font, upd_col);
         if !blocked {
@@ -1948,30 +1965,35 @@ impl Canvas {
 
             // 5 Slanted (-9deg) Vice Preset Cards: Max FPS | Performance | Balanced | Quality | Custom
             let gap = s(11.0);
-            let p_h = s(56.0);
-            let presets: [(&str, bool, Action); 5] = [
+            let p_h = s(58.0);
+            let presets: [(&str, &str, bool, Action); 5] = [
                 (
                     "Max FPS",
+                    "Low · Series S",
                     cfg.graphics_preset == GraphicsPreset::Potato,
                     Action::SetCustomTier(GraphicsPreset::Potato),
                 ),
                 (
                     "Performance",
+                    "Medium · Series S",
                     cfg.graphics_preset == GraphicsPreset::Low && cfg.graphics_mode != GraphicsMode::Custom,
                     Action::SetGraphicsMode(GraphicsMode::SeriesS),
                 ),
                 (
                     "Balanced",
+                    "High · Series X",
                     cfg.graphics_preset == GraphicsPreset::Medium && cfg.graphics_mode != GraphicsMode::Custom,
                     Action::SetGraphicsMode(GraphicsMode::SeriesX),
                 ),
                 (
                     "Quality",
+                    "Ultra · Series X",
                     cfg.graphics_preset == GraphicsPreset::High,
                     Action::SetCustomTier(GraphicsPreset::High),
                 ),
                 (
                     "Custom",
+                    "Custom F10",
                     matches!(cfg.graphics_preset, GraphicsPreset::Custom | GraphicsPreset::Ultra)
                         || (cfg.graphics_mode == GraphicsMode::Custom
                             && matches!(cfg.graphics_preset, GraphicsPreset::Low | GraphicsPreset::Medium)),
@@ -1981,7 +2003,8 @@ impl Canvas {
             let card_pad = s(4.0);
             let pw = (lx1 - lx0 - card_pad * 2.0 - gap * 4.0) / 5.0;
             let pt_font = (BODY_FACE, px(13.2), 700);
-            for (i, &(label, active, act)) in presets.iter().enumerate() {
+            let ps_font = (BODY_FACE, px(10.0), 500);
+            for (i, &(label, sub, active, act)) in presets.iter().enumerate() {
                 let px0 = lx0 + card_pad + i as f32 * (pw + gap);
                 let px1 = px0 + pw;
                 let hov = !blocked && ui.hover_action == Some(act);
@@ -1999,8 +2022,11 @@ impl Canvas {
                 let wm_a = if active { 0.14 } else { 0.08 };
                 self.draw_swirl_watermark(px1 - s(17.0), cy + p_h * 0.5, s(13.0), wm_col, wm_a);
 
-                let lfit = self.fitted(label, pt_font, (pw - s(22.0)).max(s(40.0)));
-                self.text(px0 + s(13.0), cy + p_h * 0.5, &lfit, pt_font, if active { SELECT_INK } else { H_TEXT_ROW });
+                let text_w = (pw - s(22.0)).max(s(40.0));
+                let lfit = self.fitted(label, pt_font, text_w);
+                let sfit = self.fitted(sub, ps_font, text_w);
+                self.text(px0 + s(13.0), cy + p_h * 0.36, &lfit, pt_font, if active { SELECT_INK } else { H_TEXT_ROW });
+                self.text(px0 + s(13.0), cy + p_h * 0.69, &sfit, ps_font, if active { SELECT_INK } else { H_TEXT_MUTED });
                 if !blocked {
                     hits.push(HitRect { x0: px0, y0: cy, x1: px1, y1: cy + p_h, action: act, row_idx: None });
                 }
@@ -2459,7 +2485,8 @@ impl Canvas {
             let desc_font = (BODY_FACE, px(12.2), 400);
             let dlines = self.wrap(p_desc, desc_font, iw - s(32.0));
             let dl_n = dlines.len().min(3);
-            let summary_rows: [(&str, String); 5] = [
+            let summary_rows: [(&str, String); 6] = [
+                ("Graphics tier", preset_tier_label(cfg.graphics_preset).into()),
                 ("Upscaling", format!("{} · {}", cfg.upscaler.to_ascii_uppercase(), title_case(&cfg.upscaler_mode))),
                 ("Frame generation", if cfg.frame_generation == "off" { "Off".into() } else { cfg.frame_generation.to_ascii_uppercase() }),
                 ("Texture detail", title_case(&cfg.texture_detail)),
