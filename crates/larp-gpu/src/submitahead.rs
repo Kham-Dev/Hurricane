@@ -55,7 +55,10 @@ fn opted_value(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether `LARP_SUBMIT_AHEAD` is active (opt-in, default off).
+///
+/// Leaving this off by default preserves direct lowest-latency submission and full
+/// CPU-bound throughput; set `LARP_SUBMIT_AHEAD=1` to opt in.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -67,6 +70,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
+            threads = crate::host::effective_frame_threads(),
             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );

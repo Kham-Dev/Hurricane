@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = concat!(include_str!("transfer.hlsl"), r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> ui_plane : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
@@ -61,8 +62,7 @@ float4 correct_scene(Corner c) : SV_Target {
     }
     return col;
 }
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+float4 convert_ui(float4 col) {
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -78,7 +78,28 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+float4 texel(Corner c) : SV_Target {
+    return convert_ui(plane.Sample(stretch, c.uv));
+}
+float4 composite_pair(Corner c) : SV_Target {
+    float4 scene = plane.Sample(stretch, c.uv);
+    float4 ui = convert_ui(ui_plane.Sample(stretch, c.uv));
+    return float4(ui.rgb + scene.rgb * (1.0 - ui.a), ui.a + scene.a * (1.0 - ui.a));
+}
 "#);
+
+/// `LARP_PRESENT_ONE` (default ON; `0`/`off` to disable): composites scene + 1 UI plane
+/// into the swap-chain back buffer in a single render pass instead of CopyResource + blend.
+pub(crate) fn present_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::env_default_on("LARP_PRESENT_ONE", "single-pass scene + UI present");
+        if on {
+            tracing::info!("present planes: single-pass scene + UI composite enabled (LARP_PRESENT_ONE=1)");
+        }
+        on
+    })
+}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -119,7 +140,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -211,7 +232,11 @@ impl Pass {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         // The regular scene and UI shaders contain no correction math or branch.
-        let entry = if kind == PassKind::Corrected { s!("correct_scene") } else { s!("texel") };
+        let entry = match kind {
+            PassKind::Corrected => s!("correct_scene"),
+            PassKind::CompositePair => s!("composite_pair"),
+            PassKind::Scene | PassKind::Overlay => s!("texel"),
+        };
         let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let blend = kind == PassKind::Overlay;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
@@ -260,6 +285,7 @@ enum PassKind {
     Scene,
     Overlay,
     Corrected,
+    CompositePair,
 }
 
 impl Layer {
@@ -284,6 +310,73 @@ pub(crate) enum Layer {
 /// over what `back` holds, scenes replace it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
+/// Records a single-pass composite of `scene` (t0) and `overlay` (t1) directly into `back`,
+/// replacing a full-screen `CopyResource` + extra barrier + blended draw (`LARP_PRESENT_ONE`).
+pub(crate) fn record_pair(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    scene: &ID3D12Resource,
+    scene_format: DXGI_FORMAT,
+    overlay: &ID3D12Resource,
+    overlay_format: DXGI_FORMAT,
+) -> bool {
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, PassKind::CompositePair) else { return false };
+    let slot = pass.next.fetch_add(2, Ordering::Relaxed) % (VIEWS - 1);
+    let make_view = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: fmt,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
+    let hdr = crate::hdr::hdr_active();
+    let flags: u32 = if hdr { 2 } else { 0 };
+    let constants = [crate::hdr::paper_white().to_bits(), flags, 0.0f32.to_bits()];
+    // SAFETY: an open list, two adjacent heap slots, live textures & pipeline.
+    unsafe {
+        host.device.CreateShaderResourceView(scene, Some(&make_view(scene_format)), cpu0);
+        host.device.CreateShaderResourceView(overlay, Some(&make_view(overlay_format)), cpu1);
+        crate::shows::wrote(cpu0, Some(scene), "as a single-pass scene plane");
+        crate::shows::wrote(cpu1, Some(overlay), "as a single-pass overlay plane");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT {
+            left: 0,
+            top: 0,
+            right: size[0] as i32,
+            bottom: size[1] as i32,
+        }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !USED.load(Ordering::Relaxed) && !USED.swap(true, Ordering::Relaxed) {
+        tracing::info!(?size, "present planes: single-pass scene + UI composite active (heartbeat)");
+    }
+    true
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,

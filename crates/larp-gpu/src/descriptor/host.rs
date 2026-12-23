@@ -58,7 +58,7 @@ impl KeptResource {
 /// first bind is recorded. Only live primary depth views need a second
 /// twin. A missing description selects plane zero.
 pub(crate) fn has_registered_depth_plane_uav(resource: usize) -> bool {
-    let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = super::VIEWS.read().unwrap_or_else(|e| e.into_inner());
     views.by_resource.get(&resource).is_some_and(|indices| {
         indices.iter().any(|&i| {
             let view = &views.list[i as usize].0;
@@ -6036,7 +6036,7 @@ mod tests {
             return;
         }
         let slot = WriteReady::default();
-        let [i, generation] = VIEWS.lock().unwrap().entry(View::Unordered(100, 200, None));
+        let [i, generation] = VIEWS.write().unwrap().entry(View::Unordered(100, 200, None));
         assert!(has_registered_depth_plane_uav(100));
         assert!(!has_registered_depth_plane_uav(200));
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -6066,7 +6066,7 @@ mod tests {
             }
             start.wait();
             forget(200);
-            let [new_i, next] = VIEWS.lock().unwrap().entry(View::Shader(300, None));
+            let [new_i, next] = VIEWS.write().unwrap().entry(View::Shader(300, None));
             assert!(!has_registered_depth_plane_uav(100));
             assert!(!has_registered_depth_plane_uav(300));
             start.wait();
@@ -6078,7 +6078,7 @@ mod tests {
             forget(300);
             assert!(!view_alive(new_i, next));
         });
-        let mut views = VIEWS.lock().unwrap();
+        let mut views = VIEWS.write().unwrap();
         let [old, v] = views.entry_kept(View::Constant(16, 16), 1);
         assert_eq!(view_alive(old, v), fast_write_enabled());
         views.entry_kept(View::Constant(32, 16), 1);

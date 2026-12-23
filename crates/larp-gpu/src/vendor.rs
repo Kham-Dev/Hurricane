@@ -261,7 +261,8 @@ impl HostPolicy {
             } else {
                 SamplerPriming::Disabled
             },
-            compute_run_limit: if nvidia_wine {
+            // Off unless asked for. The hangs it is for (#111) are reported on Windows too.
+            compute_run_limit: if vendor == Vendor::Nvidia {
                 setting("LARP_COMPUTE_RUN").and_then(|v| v.trim().parse().ok()).unwrap_or(0)
             } else {
                 0
@@ -968,14 +969,14 @@ mod tests {
     }
 
     #[test]
-    fn compute_runs_are_unlimited_unless_enabled_on_nvidia_wine() {
+    fn compute_runs_are_unlimited_unless_enabled_on_nvidia() {
         for vendor in [Vendor::Nvidia, Vendor::Amd] {
             for wine in [true, false] {
                 for (value, limit) in [(None, 0), (Some(" 64 "), 64), (Some("0"), 0), (Some("-1"), 0), (Some("many"), 0)] {
                     let p = HostPolicy::detect(vendor, 0, "", wine, || None, |key| {
                         value.filter(|_| key == "LARP_COMPUTE_RUN").map(str::to_owned).ok_or(VarError::NotPresent)
                     });
-                    assert_eq!(p.compute_run_limit, if vendor == Vendor::Nvidia && wine { limit } else { 0 });
+                    assert_eq!(p.compute_run_limit, if vendor == Vendor::Nvidia { limit } else { 0 });
                 }
             }
         }

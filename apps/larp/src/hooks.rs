@@ -1451,7 +1451,12 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 #[repr(align(64))]
-struct BlockGate(std::sync::RwLock<()>);
+struct BlockGate {
+    lock: std::sync::RwLock<()>,
+    /// Even when idle, odd while an exclusive setter holds `lock`.
+    /// Lets readers take a zero-contention MESI-Shared fast path once `written()` is set.
+    seq: std::sync::atomic::AtomicU64,
+}
 
 pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
@@ -1472,7 +1477,12 @@ impl GlobalTableGate {
     pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            blocks: [const {
+                BlockGate {
+                    lock: std::sync::RwLock::new(()),
+                    seq: std::sync::atomic::AtomicU64::new(0),
+                }
+            }; 64],
         }
     }
 
@@ -1484,18 +1494,28 @@ impl GlobalTableGate {
         drain: impl FnOnce() -> D,
         bind: impl FnOnce() -> R,
     ) -> R {
+        use std::sync::atomic::Ordering;
         let stripe = index % self.blocks.len();
-        let gate = &self.blocks[stripe].0;
+        let block = &self.blocks[stripe];
+        let gate = &block.lock;
         let bit = 1u64 << stripe;
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
         }
-        // A setter can set the byte before returning. Its write unlock
-        // publishes the table to this read lock. Never cache a
-        // positive result across calls: the same byte is reused every frame.
-        // Once set it stays set until the title drains recording, so the
-        // address-only bind itself needs neither lock.
+        // Lock-free seqlock fast path: if no writer is active on this stripe
+        // (`s1` even), `written()` is already true, and `seq` stayed unchanged
+        // across the Acquire fence, any prior setter's Release published the
+        // table and no concurrent setter started during the probe.
+        let s1 = block.seq.load(Ordering::Acquire);
+        if s1 & 1 == 0 && written() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if block.seq.load(Ordering::Relaxed) == s1 {
+                return bind();
+            }
+        }
+        // Slow fallback when a writer is active or `written()` is not yet set:
+        // take the read lock to serialize with any in-flight setter.
         let probe = gate.read().unwrap_or_else(|e| e.into_inner());
         let ready = written();
         drop(probe);
@@ -1512,6 +1532,9 @@ impl GlobalTableGate {
             return bind();
         }
         let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        // Mark stripe busy (odd) and publish globally before `bind()` can set `written()`.
+        block.seq.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let drained = writer.as_ref().map(|_| drain());
         let (watched, sets) = GLOBAL_TABLE_SETS.get();
         if watched == index {
@@ -1520,6 +1543,8 @@ impl GlobalTableGate {
         GLOBAL_TABLE_INSIDE.set(inside | bit);
         let result = bind();
         GLOBAL_TABLE_INSIDE.set(inside);
+        // Publish completed table writes (even) before releasing the stripe lock.
+        block.seq.fetch_add(1, Ordering::Release);
         drop(drained);
         drop(exclusive);
         drop(writer);
@@ -1614,13 +1639,13 @@ mod global_table_tests {
         let never_drain = || panic!("unexpected second drain");
         gate.bind(1, || false, || (), || {
             gate.bind(2, || false, never_drain, || {
-                assert!(gate.blocks[1].0.try_read().is_err());
-                assert!(gate.blocks[2].0.try_read().is_err());
+                assert!(gate.blocks[1].lock.try_read().is_err());
+                assert!(gate.blocks[2].lock.try_read().is_err());
                 gate.bind(1, || panic!("already held"), never_drain, || ());
                 std::thread::scope(|scope| {
                     scope.spawn(|| gate.bind(3, || true, never_drain, || {
                         assert!(gate.writer.try_lock().is_err());
-                        assert!(gate.blocks[3].0.try_write().is_ok());
+                        assert!(gate.blocks[3].lock.try_write().is_ok());
                     }));
                 });
             });
@@ -3957,6 +3982,60 @@ mod backbuffer_budget_tests {
             }
         }
     }
+}
+
+/// Switches shadow-map downsampling from compute depth-twin copies to native raster depth
+/// rendering on retail build 1.0.2.1 (~350 MB VRAM saved, but alters console compute shadow
+/// filtering). Opt-in only (`LARP_SHADOW_RASTER=1`) so authentic Series X / PS5-Pro compute
+/// shadows remain intact by default.
+pub fn shadow_maps_by_drawing(blake3_hex: &str, base: usize, image_len: usize) {
+    if !matches!(
+        std::env::var("LARP_SHADOW_RASTER").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "ON" | "true" | "TRUE")
+    ) {
+        return;
+    }
+    if !WATCHDOG_BUILD.eq_ignore_ascii_case(blake3_hex) {
+        return;
+    }
+    const EDITS: &[(usize, &[u8], &[u8])] = &[
+        (
+            0x0106_534f,
+            &[
+                0xb8, 0xc1, 0x00, 0x00, 0x00, 0xb9, 0x21, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc8, 0x66, 0x41, 0xc7,
+                0x47, 0x12, 0x00, 0x00, 0x66, 0x41, 0x89, 0x4f, 0x14, 0x66, 0x41, 0xc7, 0x47, 0x16, 0x00, 0x10,
+            ],
+            &[
+                0x75, 0x11, 0x41, 0xc7, 0x47, 0x12, 0x00, 0x00, 0x21, 0x00, 0x66, 0x41, 0xc7, 0x47, 0x16, 0x00,
+                0x10, 0xeb, 0x0d, 0x41, 0x83, 0x4f, 0x12, 0xff, 0x66, 0x41, 0x83, 0x4f, 0x16, 0xff, 0x66, 0x90,
+            ],
+        ),
+        (
+            0x00cb_fe81,
+            &[0x40, 0x88, 0x2d, 0xf8, 0xfc, 0x7d, 0x07],
+            &[0xc6, 0x05, 0xf8, 0xfc, 0x7d, 0x07, 0x00],
+        ),
+    ];
+    for &(rva, old, _) in EDITS {
+        if rva + old.len() > image_len {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "hook: shadow raster out of image bounds");
+            return;
+        }
+        // SAFETY: mapped title image verified within bounds before execution.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) };
+        if found != old {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "hook: shadow raster bytes did not match; skipped");
+            return;
+        }
+    }
+    for &(rva, old, new) in EDITS {
+        // SAFETY: both sites verified above before title execution.
+        if let Err(e) = unsafe { larp_loader::patch(base + rva, old, new) } {
+            tracing::warn!(rva = format_args!("{rva:#x}"), error = %e, "hook: shadow raster patch failed");
+            return;
+        }
+    }
+    tracing::info!("hook: shadow-map raster downsample active (LARP_SHADOW_RASTER=1)");
 }
 
 #[cfg(test)]

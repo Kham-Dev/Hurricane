@@ -17,11 +17,18 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12PipelineState};
 use windows::core::Interface;
 
-/// The programs joined, by hash, with how many groups along y. Each knows its threads by
-/// `SV_DispatchThreadID` alone and was compared with its own form on an RTX 3060: the same
-/// bits in every output, also for inputs of NaN, infinity and denormals.
-const JOINED: &[(&str, u32)] = &[
-    ("34fb51b8a0312e82", 4), // temporal GI reprojection
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Direct dispatch joined along Y (e.g. 4x `34fb51b8a0312e82`).
+    DirectY,
+    /// Indirect 1D tile-list dispatch packed 2x along Z (`2dc364df5d3278b8`, `940c2635dc1312f4`).
+    IndirectX2,
+}
+
+const JOINED: &[(&str, u32, Mode)] = &[
+    ("34fb51b8a0312e82", 4, Mode::DirectY),    // temporal GI reprojection
+    ("2dc364df5d3278b8", 2, Mode::IndirectX2), // GI FinalGather primary (indirect tile list)
+    ("940c2635dc1312f4", 2, Mode::IndirectX2), // GI FinalGather SSS/translucent (indirect tile list)
 ];
 
 fn setting(value: Option<&str>) -> bool {
@@ -46,9 +53,9 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// How many groups of program `hash` are joined, if it is listed.
-pub(super) fn listed(hash: &str) -> Option<u32> {
-    JOINED.iter().find(|(h, _)| *h == hash).map(|(_, n)| *n)
+/// How many groups of program `hash` are joined and by which dispatch mode.
+pub(super) fn listed(hash: &str) -> Option<(u32, Mode)> {
+    JOINED.iter().find(|(h, _, _)| *h == hash).map(|(_, n, mode)| (*n, *mode))
 }
 
 /// The joined form of a compute pipeline.
@@ -57,22 +64,42 @@ pub(crate) struct Joined {
     /// Its own: the program's pipeline is bound before it.
     first_bind: super::host::FirstBind,
     groups: u32,
+    mode: Mode,
     used: AtomicBool,
 }
 
 impl Joined {
-    pub(super) fn new(pso: ID3D12PipelineState, groups: u32) -> Self {
-        Self { pso, first_bind: super::host::FirstBind::default(), groups, used: AtomicBool::new(false) }
+    pub(super) fn new(pso: ID3D12PipelineState, groups: u32, mode: Mode) -> Self {
+        Self { pso, first_bind: super::host::FirstBind::default(), groups, mode, used: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn is_indirect_x2(&self) -> bool {
+        self.mode == Mode::IndirectX2
     }
 
     /// The host groups of a direct dispatch of `count` of the title's groups by `program`, or
     /// `None` to run it as made. The first one of a program is logged.
     pub(crate) fn groups(&self, program: &str, count: [u32; 3]) -> Option<[u32; 3]> {
+        if self.mode != Mode::DirectY {
+            return None;
+        }
         let joined = join(self.groups, count)?;
         if !self.used.load(Relaxed) && !self.used.swap(true, Relaxed) {
             tracing::info!(program, ?count, groups = self.groups, "joined thread groups: in use (LARP_PAIR_GROUPS)");
         }
         Some(joined)
+    }
+
+    /// Logs first use for an indirect 2x packed dispatch and binds its PSO.
+    ///
+    /// # Safety
+    /// `list` is an open list whose compute root signature is the pipeline's.
+    pub(crate) unsafe fn bind_indirect(&self, list: &ID3D12GraphicsCommandList, program: &str) {
+        if !self.used.load(Relaxed) && !self.used.swap(true, Relaxed) {
+            tracing::info!(program, groups = self.groups, "joined indirect GI thread groups: in use (LARP_PAIR_GROUPS)");
+        }
+        // SAFETY: caller guarantees open list & matching root signature.
+        unsafe { self.bind(list) };
     }
 
     /// Sets the joined form, its first time not on two threads at once ([`super::host::FirstBind`]).
@@ -93,7 +120,7 @@ fn join(groups: u32, [x, y, z]: [u32; 3]) -> Option<[u32; 3]> {
 
 /// The joined form's code for `shader`, whose own form is `own`. `None`, said once a program,
 /// if it cannot be had.
-pub(super) fn code(shader: &super::Shader, own: &super::Translated, groups: u32) -> Option<&'static [u8]> {
+pub(super) fn code(shader: &super::Shader, own: &super::Translated, groups: u32) -> Option<Vec<u8>> {
     let made = if own.replaced {
         crate::shader_replace::joined(&shader.hash, shader.stage, groups)
     } else {
@@ -119,8 +146,10 @@ mod tests {
 
     #[test]
     fn only_the_listed_programs_and_default_on_with_opt_out() {
-        assert_eq!(listed("34fb51b8a0312e82"), Some(4));
-        assert_eq!(listed("2dc364df5d3278b8"), None);
+        assert_eq!(listed("34fb51b8a0312e82"), Some((4, Mode::DirectY)));
+        assert_eq!(listed("2dc364df5d3278b8"), Some((2, Mode::IndirectX2)));
+        assert_eq!(listed("940c2635dc1312f4"), Some((2, Mode::IndirectX2)));
+        assert_eq!(listed("deadbeef00000000"), None);
         for (value, on) in [
             (None, true),
             (Some(""), true),

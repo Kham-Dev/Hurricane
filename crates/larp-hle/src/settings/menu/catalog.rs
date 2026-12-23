@@ -179,22 +179,30 @@ macro_rules! options {
 }
 
 options! {
-    IMAGE("Image quality") {
+    IMAGE("Upscaling & sharpness") {
         "upscaler" => row("Upscaling",
             "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU."),
         "upscaler_mode" => row("Upscaling mode",
             "Lower modes render fewer pixels for more FPS. Native renders at full resolution.")
             .when(|v| v("upscaler") > 0.0),
+        "dlss_preset" => row("DLSS model preset",
+            "Switches the DLSS Super Resolution model live. Auto picks K on Quality/Balanced and M on Performance. Presets L and M need RTX 40/50 for full speed.")
+            .when(|v| v("upscaler") == 1.0),
         "upscaler_sharpening" => row("Sharpness",
             "Raise it for crisper detail. Too high adds bright halos around edges.")
             .slider().when(|v| v("upscaler") > 0.0),
         "upscaler_sharpener" => row("Sharpening filter",
-            "RCAS and NIS work with DLSS and FSR. CAS needs DLSS.")
+            "AMD CAS (default on DLSS) adds crisp micro-contrast without halos. RCAS and NIS also work with FSR.")
             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
+        "upscaler_cable_aa" => row("Cable anti-aliasing",
+            "On restores crisp power lines and fences at upscaled resolutions. Boost strengthens thin distant wires at lower render scales.")
+            .when(|v| v("upscaler") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
+        "adaptive_vrs" => row("Adaptive VRS",
+            "Shades flat low-detail tiles at half rate while keeping hair, skin, text and glass at full rate. Boosts GPU-limited cards."),
     }
-    SMOOTHNESS("Smoothness and response") {
+    SMOOTHNESS("Frame generation & pacing") {
         "frame_generation" => row("Frame generation",
             "Adds frames for smoother motion. Needs DLSS, FSR or XeSS upscaling. It adds input delay, so turn it on \
              when the game already runs at 40 FPS or more."),
@@ -202,13 +210,15 @@ options! {
             "DLSS works on RTX 40/50 (or RTX 20/30 unlocked). FSR gives 2x and automatically switches to built-in MVFG \
              for 3x-6x. XeSS applies after a restart.")
             .when(|v| v("frame_generation") > 0.0),
+        "frame_rate" => row("Frame rate limit",
+            "Optional FPS cap (default Unlimited). A steady lower limit can feel smoother than a higher frame rate that jumps around."),
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
+        "frame_pacing" => row("Smooth frame pacing",
+            "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay."),
         "frame_warp" => row("Reflex Frame Warp",
             "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS \
              frame generation or with frame generation off."),
-        "frame_pacing" => row("Smooth frame pacing",
-            "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay."),
     }
     DETAIL("Detail") {
         "texture_detail" => row("Texture quality",
@@ -247,8 +257,6 @@ options! {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
         "resolution" => row("Resolution",
             "Output size of the game window and back buffers. Takes effect on the next start."),
-        "frame_rate" => row("Frame rate limit",
-            "Optional FPS cap (default Unlimited). A steady lower limit can feel smoother than a higher frame rate that jumps around."),
     }
     BRIGHTNESS("Brightness and HDR") {
         "gamma" => row("Gamma", "Higher values look darker.").slider().when(|v| v("hdr") == 0.0),
@@ -430,8 +438,8 @@ options! {
         "deepsurface_quality" => row("Snow, mud and sand",
             "Quality of surfaces that change shape, such as snow, mud and sand."),
         "map_msaa" => row("Smooth map edges", "Uses multiple samples per pixel to smooth edges on the map."),
-        "vrs_enabled" => row("Variable-rate shading",
-            "Lets the GPU shade different parts of the picture at different levels of detail."),
+        "vrs_enabled" => row("Engine VRS (legacy)",
+            "The console engine's original VRS toggle. Use Adaptive VRS on the Graphics tab instead."),
         "async_compute_enabled" => row("Asynchronous compute",
             "Lets the game send calculations to a separate GPU queue."),
         "transfer_queues_enabled" => row("Transfer queues", "Lets the game use separate queues for data transfers."),
@@ -481,6 +489,10 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         },
         ("resolution", _) => return text.replace('x', "×").into(),
         ("frame_rate", "unlimited") => "Unlimited",
+        ("dlss_preset", "j") => "Preset J",
+        ("dlss_preset", "k") => "Preset K",
+        ("dlss_preset", "l") => "Preset L",
+        ("dlss_preset", "m") => "Preset M",
         ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} nits").into(),
         ("first_person_fov" | "frame_warp_reach", _) => return format!("{text}°").into(),
         (_, "dlss") => "DLSS",
@@ -639,6 +651,7 @@ mod tests {
         for (key, parent, shown_when_on) in [
             ("upscaler_mode", "upscaler", true),
             ("upscaler_sharpening", "upscaler", true),
+            ("upscaler_cable_aa", "upscaler", true),
             ("scaling_mode", "upscaler", false),
             ("frame_generator", "frame_generation", true),
             ("gamma", "hdr", false),

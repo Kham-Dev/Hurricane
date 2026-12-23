@@ -535,6 +535,7 @@ impl Config {
         let mut features = vec![console.to_owned(), format!("{w}x{h}")];
         if self.rr {
             features.push("ray_reconstruction".into());
+            features.push(format!("rr_preset={}", crate::dlss::preset_name(crate::rr::preset())));
         }
         if self.neural {
             features.push("neural_rendering".into());
@@ -545,7 +546,7 @@ impl Config {
         if self.warp {
             features.push("frame_warp".into());
         }
-        if let Some(preset) = &self.preset {
+        if !self.rr && let Some(preset) = &self.preset {
             features.push(format!("dlss_preset={preset}"));
         }
         if self.heavy_preset(arch) {

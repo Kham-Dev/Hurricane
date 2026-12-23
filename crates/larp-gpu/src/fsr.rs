@@ -687,6 +687,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     if result.0 == ffx::OK && let Some((src, strength, mode)) = external {
                         crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
                     }
+                    if result.0 == ffx::OK && crate::coarse::enabled() {
+                        if crate::coarse::make_map(list, host[OUTPUT], title.render) {
+                            state.after_foreign(list);
+                        }
+                    }
                     Some(result)
                 } else {
                     runtime.missed();

@@ -11,9 +11,10 @@
 //! - Tracks every installed file in `mods\mods-manifest.json` for clean uninstall
 //!   while protecting shared runtime DLLs still imported by remaining mods.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::updater::{find_json_string_after, http_download_file, http_get_string, sha256_file_hex};
 use crate::zipio;
@@ -27,6 +28,7 @@ pub const MODS_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Kham-Dev/Hurricane/main/mods-catalog.json";
 
 const MANIFEST_FILE: &str = "mods-manifest.json";
+const INSTALLERS_DIR: &str = "mod-installers";
 
 /// Known proxy / injector / graphics-interposer DLLs that MUST NEVER be placed
 /// into `mods\` because Hurricane loads `.asi` / runtime DLLs natively.
@@ -117,6 +119,9 @@ pub struct InstalledModRecord {
     pub primary_file: String,
     pub catalog_id: Option<String>,
     pub files: Vec<String>,
+    /// Subfolder name under `<root>\mod-installers\` when installed via a batch installer package
+    /// (`Install.bat` / `Uninstall.bat`), so `Remove` invokes `Uninstall.bat` cleanly.
+    pub installer_dir: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -440,9 +445,13 @@ pub fn is_mod_drop(path: &Path) -> bool {
                 return false;
             };
             let mut has_mod_payload = false;
+            let mut has_install_bat = false;
+            let mut has_uninstall_bat = false;
+            let mut has_setup_dir = false;
             for raw in entries {
                 let norm = raw.replace('\\', "/").to_ascii_lowercase();
-                let base = norm.rsplit('/').next().unwrap_or("");
+                let trimmed = norm.trim_matches('/');
+                let base = trimmed.rsplit('/').next().unwrap_or("");
                 if matches!(
                     base,
                     "hurricane.exe"
@@ -459,8 +468,21 @@ pub fn is_mod_drop(path: &Path) -> bool {
                 {
                     has_mod_payload = true;
                 }
+                let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() <= 2 {
+                    if base == "install.bat" {
+                        has_install_bat = true;
+                    } else if base == "uninstall.bat" {
+                        has_uninstall_bat = true;
+                    }
+                }
+                if segs.first().copied() == Some("setup")
+                    || (segs.len() >= 2 && segs[1] == "setup")
+                {
+                    has_setup_dir = true;
+                }
             }
-            return has_mod_payload;
+            return has_mod_payload || (has_install_bat && (has_uninstall_bat || has_setup_dir));
         }
         return false;
     }
@@ -469,7 +491,10 @@ pub fn is_mod_drop(path: &Path) -> bool {
         let mut found_mod = false;
         let mut found_hurricane = false;
         scan_drop_dir(path, 0, &mut found_mod, &mut found_hurricane);
-        return found_mod && !found_hurricane;
+        if found_hurricane {
+            return false;
+        }
+        return found_mod || detect_installer_dir(path).is_some();
     }
     false
 }
@@ -856,6 +881,462 @@ fn collect_missing_deps(root_dir: &Path, installed_rel: &[String], declared_requ
         .collect()
 }
 
+// ============================================================================
+// Generic Batch-Installer Mod Packages (`Install.bat` / `Uninstall.bat`)
+// ============================================================================
+
+fn strip_trailing_version(mut s: &str) -> &str {
+    loop {
+        let Some(sep_idx) = s.rfind(['-', '_', ' ']) else {
+            break;
+        };
+        if sep_idx == 0 {
+            break;
+        }
+        let tail = &s[sep_idx + 1..];
+        let is_v_tag = (tail.starts_with('v') || tail.starts_with('V'))
+            && tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            && tail[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.');
+        let is_dotted_num = tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && tail.contains('.')
+            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if is_v_tag || is_dotted_num {
+            s = &s[..sep_idx];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Produces a stable, filesystem-safe folder slug under `mod-installers\` so updates to
+/// the same installer package overwrite in place rather than leaving duplicate folders.
+pub fn installer_slug(raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    let without_ext = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".zip") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let base = strip_trailing_version(without_ext);
+    let mut out = String::with_capacity(base.len().min(64));
+    let mut prev_dash = false;
+    for ch in base.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch == '_' {
+            if !out.is_empty() && !prev_dash {
+                out.push('_');
+                prev_dash = true;
+            }
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean = out.trim_matches(['-', '_']).to_owned();
+    if clean.is_empty() {
+        "mod-installer".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Detects a batch-installer mod package after unwrapping any single top-level wrapper folder.
+/// Requires `Install.bat` (case-insensitive) alongside either a `setup\` folder or `Uninstall.bat`
+/// so plain `.asi` release archives with a helper `install.bat` keep using direct `mods\` installs.
+fn detect_installer_dir(dir: &Path) -> Option<(PathBuf, String)> {
+    let root = unwrap_single_root_dir(dir);
+    let install_bat = find_child_file_ci(&root, "Install.bat")?;
+    let has_setup = find_child_dir_ci(&root, "setup").is_some();
+    let has_uninstall = find_child_file_ci(&root, "Uninstall.bat").is_some();
+    if !has_setup && !has_uninstall {
+        return None;
+    }
+    let bat_name = install_bat
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Install.bat")
+        .to_owned();
+    Some((root, bat_name))
+}
+
+/// Rejects installer archives that try to bundle or overwrite protected game/launcher binaries.
+fn validate_installer_safety(dir: &Path, depth: usize) -> Result<(), String> {
+    if depth > 12 {
+        return Ok(());
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            validate_installer_safety(&p, depth + 1)?;
+        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            let low = name.to_ascii_lowercase();
+            if FORBIDDEN_FILENAMES.iter().any(|&f| f == low) {
+                return Err(format!(
+                    "Refusing installer archive containing protected executable ({name})."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// Copies an installer package directory intact into `dst`, overwriting updated package files
+/// while preserving any existing user backup/state directories inside `dst`.
+fn copy_dir_all_intact(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+    let rd = fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if low == "__macosx" || low == ".git" {
+            continue;
+        }
+        let target = dst.join(name);
+        if p.is_dir() {
+            copy_dir_all_intact(&p, &target)?;
+        } else if p.is_file() {
+            fs::copy(&p, &target).map_err(|e| format!("Failed copying {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_missing_deps_in_tree_inner(dir: &Path, depth: usize, needed: &mut Vec<String>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if p.is_dir() {
+            if matches!(low.as_str(), "python" | "__macosx" | ".git" | "sdk" | "docs" | "doc") {
+                continue;
+            }
+            collect_missing_deps_in_tree_inner(&p, depth + 1, needed);
+        } else if p.is_file() && (low.ends_with(".asi") || low.ends_with(".dll")) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if size == 0 || size > 32 * 1024 * 1024 {
+                continue;
+            }
+            for dep in required_runtime_deps(&p) {
+                if !needed.iter().any(|d| d == &dep) {
+                    needed.push(dep);
+                }
+            }
+        }
+    }
+}
+
+fn collect_missing_deps_in_tree(
+    root_dir: &Path,
+    dir: &Path,
+    declared_requires: &[String],
+) -> Vec<String> {
+    let mods_dir = root_dir.join("mods");
+    let mut needed = Vec::new();
+    for dep in declared_requires {
+        let low = dep.to_ascii_lowercase();
+        if runtime_dll_for_dep(&low).is_some() && !needed.iter().any(|d| d == &low) {
+            needed.push(low);
+        }
+    }
+    collect_missing_deps_in_tree_inner(dir, 0, &mut needed);
+    needed
+        .into_iter()
+        .filter(|dep| runtime_dll_for_dep(dep).is_some_and(|dll| !mods_dir.join(dll).is_file()))
+        .collect()
+}
+
+fn collect_package_mod_filenames(dir: &Path, depth: usize, out: &mut HashSet<String>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if p.is_dir() {
+            if matches!(
+                low.as_str(),
+                "python" | "tools" | "vicerpf" | "sdk" | "docs" | "doc" | "other-names" | "reshade" | "vise" | "__macosx" | ".git"
+            ) {
+                continue;
+            }
+            collect_package_mod_filenames(&p, depth + 1, out);
+        } else if p.is_file() && (low.ends_with(".asi") || is_standalone_mod_dll(&low)) {
+            out.insert(low);
+        }
+    }
+}
+
+type ModFileSig = (String, u64, Option<SystemTime>);
+
+fn snapshot_mods_dir(mods_dir: &Path) -> HashMap<String, ModFileSig> {
+    let mut map = HashMap::new();
+    let Ok(rd) = fs::read_dir(mods_dir) else {
+        return map;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if !low.ends_with(".asi") && !is_standalone_mod_dll(&low) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta.and_then(|m| m.modified().ok());
+        map.insert(low, (name.to_owned(), len, mtime));
+    }
+    map
+}
+
+fn run_batch_script_interactive(
+    installer_dir: &Path,
+    script_name: &str,
+    root_dir: &Path,
+) -> Result<i32, String> {
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.args(["/c", script_name])
+        .current_dir(installer_dir)
+        .env("HURRICANE_ROOT", root_dir)
+        .env("HURRICANE_MODS_DIR", root_dir.join("mods"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Failed launching {script_name}: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+struct InstallerPackageMeta<'a> {
+    display_name: &'a str,
+    slug_source: &'a str,
+    catalog_id: Option<&'a str>,
+    version: &'a str,
+    primary_hint: Option<&'a str>,
+    declared_requires: &'a [String],
+}
+
+fn install_installer_package_with_runner<F, R>(
+    root_dir: &Path,
+    pkg_root: &Path,
+    install_bat: &str,
+    meta: InstallerPackageMeta<'_>,
+    catalog: &[CatalogMod],
+    visited: &mut HashSet<String>,
+    on_progress: &mut F,
+    mut runner: R,
+) -> Result<ModInstallOutcome, String>
+where
+    F: FnMut(String),
+    R: FnMut(&Path, &str, &Path) -> Result<i32, String>,
+{
+    validate_installer_safety(pkg_root, 0)?;
+
+    let mods_dir = root_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Cannot create mods\\ folder: {e}"))?;
+
+    let slug = installer_slug(meta.slug_source);
+    let installer_dir = root_dir.join(INSTALLERS_DIR).join(&slug);
+    if !is_same_dir(pkg_root, &installer_dir) {
+        on_progress(format!("Unpacking {} into {INSTALLERS_DIR}\\{slug}\\...", meta.display_name));
+        copy_dir_all_intact(pkg_root, &installer_dir)?;
+    }
+
+    // 1. Pre-install missing PE32+ runtime deps (e.g. ViceHook.dll) before Install.bat runs.
+    let mut installed_deps = Vec::new();
+    let mut missing_deps = Vec::new();
+    let pre_needed = collect_missing_deps_in_tree(root_dir, &installer_dir, meta.declared_requires);
+    for dep in pre_needed {
+        on_progress(format!(
+            "Detected missing {} — auto-installing before running installer...",
+            runtime_label(&dep)
+        ));
+        match install_catalog_mod_inner(root_dir, catalog, &dep, true, visited, on_progress) {
+            Ok(_) => installed_deps.push(runtime_label(&dep).to_owned()),
+            Err(_) => missing_deps.push(dep),
+        }
+    }
+
+    // 2. Snapshot mods\ and run Install.bat interactively in its own console window.
+    let prior_files: HashSet<String> = load_manifest(root_dir)
+        .into_iter()
+        .filter(|r| {
+            r.installer_dir
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&slug))
+        })
+        .flat_map(|r| r.files.into_iter())
+        .map(|f| {
+            Path::new(&f)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&f)
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let mut pkg_mod_names = HashSet::new();
+    collect_package_mod_filenames(&installer_dir, 0, &mut pkg_mod_names);
+
+    let before = snapshot_mods_dir(&mods_dir);
+    on_progress(format!(
+        "Running {} installer — follow the console window...",
+        meta.display_name
+    ));
+    let exit_code = runner(&installer_dir, install_bat, root_dir)?;
+    let after = snapshot_mods_dir(&mods_dir);
+
+    let mut installed_files = Vec::new();
+    for (low, (orig_name, len, mtime)) in &after {
+        let changed_or_new = match before.get(low) {
+            None => true,
+            Some((_, prev_len, prev_mtime)) => prev_len != len || prev_mtime != mtime,
+        };
+        let belongs_to_pkg =
+            exit_code == 0 && (pkg_mod_names.contains(low) || prior_files.contains(low));
+        if changed_or_new || belongs_to_pkg {
+            installed_files.push(orig_name.clone());
+        }
+    }
+    installed_files.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+
+    // 3. Re-check PE imports on newly installed files (in case Install.bat extracted/built an .asi).
+    let post_needed = collect_missing_deps(root_dir, &installed_files, &[]);
+    for dep in post_needed {
+        on_progress(format!(
+            "Detected missing {} — auto-installing...",
+            runtime_label(&dep)
+        ));
+        match install_catalog_mod_inner(root_dir, catalog, &dep, true, visited, on_progress) {
+            Ok(_) => {
+                let lbl = runtime_label(&dep).to_owned();
+                if !installed_deps.iter().any(|d| d == &lbl) {
+                    installed_deps.push(lbl);
+                }
+            }
+            Err(_) => {
+                if !missing_deps.iter().any(|m| m.eq_ignore_ascii_case(&dep)) {
+                    missing_deps.push(dep);
+                }
+            }
+        }
+    }
+
+    if installed_files.is_empty() {
+        if exit_code != 0 {
+            return Err(format!(
+                "{} installer exited with code {exit_code} before installing files into mods\\ (package kept in {INSTALLERS_DIR}\\{slug}\\)",
+                meta.display_name
+            ));
+        }
+        return Ok(ModInstallOutcome {
+            message: format!(
+                "Finished {} installer — no new .asi/.dll detected in mods\\ (kept in {INSTALLERS_DIR}\\{slug}\\ for Uninstall.bat)",
+                meta.display_name
+            ),
+        });
+    }
+
+    let primary = pick_primary_file(&installed_files, meta.primary_hint);
+    let rec_name = if meta.catalog_id.is_some() {
+        meta.display_name.to_owned()
+    } else {
+        Path::new(&primary)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(meta.display_name)
+            .to_owned()
+    };
+    let rec = InstalledModRecord {
+        id: meta
+            .catalog_id
+            .map(|s| s.to_owned())
+            .unwrap_or_else(|| slug.clone()),
+        name: rec_name,
+        version: meta.version.to_owned(),
+        primary_file: primary.clone(),
+        catalog_id: meta.catalog_id.map(|s| s.to_owned()),
+        files: installed_files.clone(),
+        installer_dir: Some(slug.clone()),
+    };
+    upsert_manifest_record(root_dir, rec);
+
+    let has_uninstall = find_child_file_ci(&installer_dir, "Uninstall.bat").is_some();
+    let dep_note = if !installed_deps.is_empty() {
+        format!(" · auto-installed {}", installed_deps.join(", "))
+    } else if !missing_deps.is_empty() {
+        format!(
+            " · missing {} (click Fix Missing Deps)",
+            missing_deps
+                .iter()
+                .map(|d| runtime_label(d))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let uninstall_note = if has_uninstall {
+        " · Remove runs Uninstall.bat"
+    } else {
+        ""
+    };
+    let exit_note = if exit_code != 0 {
+        format!(" (installer exited {exit_code})")
+    } else {
+        String::new()
+    };
+    Ok(ModInstallOutcome {
+        message: format!(
+            "Installed {primary} ({} file(s)){dep_note}{uninstall_note}{exit_note}",
+            installed_files.len()
+        ),
+    })
+}
+
 /// Installs a mod from the verified catalog (SHA-256 checked), automatically resolving
 /// and installing any missing declared or PE-imported runtime dependencies.
 pub fn install_catalog_mod<F: FnMut(String)>(
@@ -942,6 +1423,33 @@ fn install_catalog_mod_inner<F: FnMut(String)>(
 
         on_progress(format!("Extracting {item_name}..."));
         zipio::extract_zip_to_dir(&zip_path, &stage_dir)?;
+        if !dependency_only
+            && let Some((pkg_root, install_bat)) = detect_installer_dir(&stage_dir)
+        {
+            let mut outcome = install_installer_package_with_runner(
+                root_dir,
+                &pkg_root,
+                &install_bat,
+                InstallerPackageMeta {
+                    display_name: &item.name,
+                    slug_source: &item.id,
+                    catalog_id: Some(&item.id),
+                    version: &item.version,
+                    primary_hint: (!item.primary_file.is_empty()).then_some(item.primary_file.as_str()),
+                    declared_requires: &item.requires,
+                },
+                catalog,
+                visited,
+                on_progress,
+                run_batch_script_interactive,
+            )?;
+            if !installed_deps.is_empty() && !outcome.message.contains("auto-installed") {
+                outcome
+                    .message
+                    .push_str(&format!(" · auto-installed {}", installed_deps.join(", ")));
+            }
+            return Ok(outcome);
+        }
         let files = install_stage_dir_to_mods(&stage_dir, root_dir, item.is_runtime, dependency_only)?;
 
         // 3. Verify PE imports on newly installed files for any undeclared runtime deps.
@@ -967,6 +1475,7 @@ fn install_catalog_mod_inner<F: FnMut(String)>(
             primary_file: primary,
             catalog_id: Some(item.id.clone()),
             files: files.clone(),
+            installer_dir: None,
         };
         upsert_manifest_record(root_dir, rec);
 
@@ -995,12 +1504,34 @@ fn install_catalog_mod_inner<F: FnMut(String)>(
 
 /// Installs a local mod from a dropped or picked `.zip`, `.asi`, `.dll`, or folder,
 /// then inspects PE32+ imports to auto-install missing `ViceHook.dll` / `ScriptHookVI.dll`.
+/// Archives or folders packaged with `Install.bat` (+ `setup\` or `Uninstall.bat`) are unpacked
+/// intact under `mod-installers\<slug>\` and run interactively so `Uninstall.bat` stays preserved.
 pub fn install_local_mod<F: FnMut(String)>(
     root_dir: &Path,
     picked: &Path,
     catalog: &[CatalogMod],
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<ModInstallOutcome, String> {
+    install_local_mod_with_runner(
+        root_dir,
+        picked,
+        catalog,
+        on_progress,
+        run_batch_script_interactive,
+    )
+}
+
+fn install_local_mod_with_runner<F, R>(
+    root_dir: &Path,
+    picked: &Path,
+    catalog: &[CatalogMod],
+    mut on_progress: F,
+    runner: R,
+) -> Result<ModInstallOutcome, String>
+where
+    F: FnMut(String),
+    R: FnMut(&Path, &str, &Path) -> Result<i32, String>,
+{
     let mods_dir = root_dir.join("mods");
     fs::create_dir_all(&mods_dir)
         .map_err(|e| format!("Cannot create mods\\ folder: {e}"))?;
@@ -1014,6 +1545,26 @@ pub fn install_local_mod<F: FnMut(String)>(
     let mut is_runtime_install = false;
 
     if picked.is_dir() {
+        if let Some((pkg_root, install_bat)) = detect_installer_dir(picked) {
+            let mut visited = HashSet::new();
+            return install_installer_package_with_runner(
+                root_dir,
+                &pkg_root,
+                &install_bat,
+                InstallerPackageMeta {
+                    display_name: &display_name,
+                    slug_source: &display_name,
+                    catalog_id: None,
+                    version: "installer",
+                    primary_hint: None,
+                    declared_requires: &[],
+                },
+                catalog,
+                &mut visited,
+                &mut on_progress,
+                runner,
+            );
+        }
         on_progress(format!("Installing folder {display_name}..."));
         installed = install_stage_dir_to_mods(picked, root_dir, false, false)?;
     } else if picked.is_file() {
@@ -1038,10 +1589,34 @@ pub fn install_local_mod<F: FnMut(String)>(
             fs::create_dir_all(&tmp_dir)
                 .map_err(|e| format!("Cannot create temp folder: {e}"))?;
             on_progress(format!("Extracting {display_name}..."));
-            let res = (|| -> Result<Vec<String>, String> {
-                zipio::extract_zip_to_dir(picked, &tmp_dir)?;
-                install_stage_dir_to_mods(&tmp_dir, root_dir, false, false)
-            })();
+            let extract_res = zipio::extract_zip_to_dir(picked, &tmp_dir);
+            if let Err(e) = extract_res {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+            if let Some((pkg_root, install_bat)) = detect_installer_dir(&tmp_dir) {
+                let mut visited = HashSet::new();
+                let res = install_installer_package_with_runner(
+                    root_dir,
+                    &pkg_root,
+                    &install_bat,
+                    InstallerPackageMeta {
+                        display_name: &display_name,
+                        slug_source: &display_name,
+                        catalog_id: None,
+                        version: "installer",
+                        primary_hint: None,
+                        declared_requires: &[],
+                    },
+                    catalog,
+                    &mut visited,
+                    &mut on_progress,
+                    runner,
+                );
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return res;
+            }
+            let res = install_stage_dir_to_mods(&tmp_dir, root_dir, false, false);
             let _ = fs::remove_dir_all(&tmp_dir);
             installed = res?;
         } else if low.ends_with(".asi") || low.ends_with(".dll") {
@@ -1089,6 +1664,7 @@ pub fn install_local_mod<F: FnMut(String)>(
         primary_file: primary.clone(),
         catalog_id: None,
         files: installed.clone(),
+        installer_dir: None,
     };
     if !is_runtime_install || !installed.is_empty() {
         upsert_manifest_record(root_dir, rec);
@@ -1156,7 +1732,37 @@ pub fn install_missing_deps<F: FnMut(String)>(
 /// Cleanly uninstalls a mod by its filename (e.g. `Kerosene.asi`), removing all files
 /// tracked in `mods-manifest.json` while never removing shared runtime DLLs (`ViceHook.dll`,
 /// `ScriptHookVI.dll`) if another mod still depends on them.
+/// When the mod was installed from a batch installer package (`Install.bat` / `Uninstall.bat`),
+/// invokes its preserved `Uninstall.bat` interactively instead of blindly deleting `.asi` files.
 pub fn uninstall_mod(root_dir: &Path, mod_name: &str) -> Result<String, String> {
+    uninstall_mod_with_progress(root_dir, mod_name, |_| {})
+}
+
+/// Same as [`uninstall_mod`], reporting live progress updates while an interactive
+/// `Uninstall.bat` runs on a background thread.
+pub fn uninstall_mod_with_progress<F: FnMut(String)>(
+    root_dir: &Path,
+    mod_name: &str,
+    on_progress: F,
+) -> Result<String, String> {
+    uninstall_mod_with_progress_and_runner(
+        root_dir,
+        mod_name,
+        on_progress,
+        run_batch_script_interactive,
+    )
+}
+
+fn uninstall_mod_with_progress_and_runner<F, R>(
+    root_dir: &Path,
+    mod_name: &str,
+    mut on_progress: F,
+    mut runner: R,
+) -> Result<String, String>
+where
+    F: FnMut(String),
+    R: FnMut(&Path, &str, &Path) -> Result<i32, String>,
+{
     let mods_dir = root_dir.join("mods");
     let mut records = load_manifest(root_dir);
     let mut removed_count = 0usize;
@@ -1171,6 +1777,97 @@ pub fn uninstall_mod(root_dir: &Path, mod_name: &str) -> Result<String, String> 
                         .is_some_and(|n| n.eq_ignore_ascii_case(mod_name))
             })
     });
+
+    if let Some(idx) = rec_idx
+        && let Some(slug) = records[idx].installer_dir.clone()
+    {
+        let rec = records[idx].clone();
+        let installer_dir = root_dir.join(INSTALLERS_DIR).join(&slug);
+        let Some(uninstall_bat) = find_child_file_ci(&installer_dir, "Uninstall.bat") else {
+            return Err(format!(
+                "{} was installed by an installer package, but {INSTALLERS_DIR}\\{slug}\\Uninstall.bat is missing — re-drop the mod archive to restore it before removing.",
+                rec.name
+            ));
+        };
+        let uninst_name = uninstall_bat
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Uninstall.bat")
+            .to_owned();
+
+        // Collect all non-runtime relative paths owned by this installer package.
+        let mut owned_files: Vec<String> = rec
+            .files
+            .iter()
+            .filter(|rel| {
+                let base = Path::new(rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                !is_runtime_dll_name(base)
+            })
+            .cloned()
+            .collect();
+        if !owned_files.iter().any(|f| f.eq_ignore_ascii_case(mod_name))
+            && !is_runtime_dll_name(mod_name)
+        {
+            owned_files.push(mod_name.to_owned());
+        }
+
+        // If any tracked file was toggled off (`.disabled`), temporarily restore its active name
+        // so `Uninstall.bat` finds and removes the exact file it installed.
+        let mut temporarily_reenabled: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for rel in &owned_files {
+            let active = mods_dir.join(rel);
+            let disabled = mods_dir.join(format!("{rel}.disabled"));
+            if !active.is_file() && disabled.is_file() && fs::rename(&disabled, &active).is_ok() {
+                temporarily_reenabled.push((active, disabled));
+            }
+        }
+
+        on_progress(format!(
+            "Running {} uninstaller — follow the console window...",
+            rec.name
+        ));
+        let exit_code = match runner(&installer_dir, &uninst_name, root_dir) {
+            Ok(code) => code,
+            Err(e) => {
+                for (active, disabled) in &temporarily_reenabled {
+                    if active.is_file() && !disabled.exists() {
+                        let _ = fs::rename(active, disabled);
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        let still_present = owned_files.iter().any(|rel| {
+            mods_dir.join(rel).is_file() || mods_dir.join(format!("{rel}.disabled")).is_file()
+        });
+        if still_present {
+            for (active, disabled) in &temporarily_reenabled {
+                if active.is_file() && !disabled.exists() {
+                    let _ = fs::rename(active, disabled);
+                }
+            }
+            return Err(format!(
+                "{} is still present in mods\\ after {uninst_name} (exit code {exit_code}) — cancelled or incomplete; nothing was force-deleted.",
+                rec.name
+            ));
+        }
+
+        records.remove(idx);
+        let _ = save_manifest(root_dir, &records);
+        if exit_code == 0 {
+            let _ = fs::remove_dir_all(&installer_dir);
+            let _ = fs::remove_dir(root_dir.join(INSTALLERS_DIR));
+            return Ok(format!("Uninstalled {} via {uninst_name}", rec.name));
+        }
+        return Ok(format!(
+            "Removed {} ({uninst_name} exited with code {exit_code})",
+            rec.name
+        ));
+    }
 
     if let Some(idx) = rec_idx {
         let rec = records.remove(idx);
@@ -1293,7 +1990,13 @@ pub fn save_manifest(root_dir: &Path, records: &[InstalledModRecord]) -> Result<
 fn upsert_manifest_record(root_dir: &Path, rec: InstalledModRecord) {
     let mut records = load_manifest(root_dir);
     records.retain(|r| {
-        !r.id.eq_ignore_ascii_case(&rec.id)
+        let same_installer = rec.installer_dir.as_deref().is_some_and(|slug| {
+            r.installer_dir
+                .as_deref()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(slug))
+        });
+        !same_installer
+            && !r.id.eq_ignore_ascii_case(&rec.id)
             && !r.primary_file.eq_ignore_ascii_case(&rec.primary_file)
     });
     records.push(rec);
@@ -1329,6 +2032,9 @@ fn serialize_manifest_json(records: &[InstalledModRecord]) -> String {
         ));
         if let Some(cid) = &r.catalog_id {
             out.push_str(&format!("      \"catalog_id\": \"{}\",\n", escape_json_str(cid)));
+        }
+        if let Some(idir) = &r.installer_dir {
+            out.push_str(&format!("      \"installer_dir\": \"{}\",\n", escape_json_str(idir)));
         }
         out.push_str("      \"files\": [");
         for (fi, f) in r.files.iter().enumerate() {
@@ -1491,6 +2197,9 @@ pub fn parse_manifest_json(src: &str) -> Vec<InstalledModRecord> {
             .map(|(s, _)| s)
             .unwrap_or_default();
         let catalog_id = find_json_string_after(obj, "catalog_id", 0).map(|(s, _)| s);
+        let installer_dir = find_json_string_after(obj, "installer_dir", 0)
+            .map(|(s, _)| s)
+            .filter(|s| !s.is_empty());
         let files = find_json_string_array(obj, "files");
         out.push(InstalledModRecord {
             id,
@@ -1499,6 +2208,7 @@ pub fn parse_manifest_json(src: &str) -> Vec<InstalledModRecord> {
             primary_file,
             catalog_id,
             files,
+            installer_dir,
         });
     }
     out
@@ -2166,6 +2876,7 @@ mod tests {
             primary_file: "Kerosene.asi".to_owned(),
             catalog_id: Some("kerosene".to_owned()),
             files: vec!["Kerosene.asi".to_owned(), "Kerosene/settings.json".to_owned()],
+            installer_dir: None,
         };
         save_manifest(&root, &[rec.clone()]).unwrap();
         let loaded = load_manifest(&root);
@@ -2314,5 +3025,183 @@ mod tests {
         assert!(mods_dir.join("ScriptHookVI.dll").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installer_slug_normalizes_and_strips_version_suffix() {
+        assert_eq!(installer_slug("CustomPack-v1.2.3.zip"), "custompack");
+        assert_eq!(installer_slug("Sample_Pack_0.9.4.zip"), "sample_pack");
+        assert_eq!(installer_slug("My Mod v2"), "my-mod");
+        assert_eq!(installer_slug("Pack-A-1.0"), "pack-a");
+        assert_eq!(installer_slug("v1.0.zip"), "v1-0");
+        assert_eq!(installer_slug("..."), "mod-installer");
+    }
+
+    #[test]
+    fn is_mod_drop_detects_installer_zip_and_dir_and_rejects_hurricane_exe() {
+        let base = std::env::temp_dir().join(format!("hurricane_inst_drop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Installer archive with NO top-level .asi (only Install.bat + setup/ + Uninstall.bat)
+        let pkg_dir = base.join("pkg").join("SampleInstaller-v1.0");
+        fs::create_dir_all(pkg_dir.join("setup")).unwrap();
+        fs::write(pkg_dir.join("Install.bat"), b"@echo off\r\n").unwrap();
+        fs::write(pkg_dir.join("Uninstall.bat"), b"@echo off\r\n").unwrap();
+        fs::write(pkg_dir.join("setup").join("setup.py"), b"# setup\n").unwrap();
+
+        let pkg_zip = base.join("SampleInstaller-v1.0.zip");
+        zipio::create_zip_from_dir(&base.join("pkg"), &pkg_zip).unwrap();
+
+        assert!(is_mod_drop(&pkg_zip));
+        assert!(is_mod_drop(&base.join("pkg")));
+        assert!(is_mod_drop(&pkg_dir));
+        assert!(detect_installer_dir(&base.join("pkg")).is_some());
+
+        // Plain archive with only install.bat (no setup/ and no Uninstall.bat) is NOT an installer pkg
+        let plain_dir = base.join("plain");
+        fs::create_dir_all(plain_dir.join("bin")).unwrap();
+        fs::write(plain_dir.join("install.bat"), b"@echo off\r\n").unwrap();
+        fs::write(plain_dir.join("bin").join("ViceHook.dll"), b"vh").unwrap();
+        assert!(detect_installer_dir(&plain_dir).is_none());
+
+        // Installer archive sneaking Hurricane.exe MUST be rejected as a mod drop
+        let bad_dir = base.join("bad_pkg");
+        fs::create_dir_all(bad_dir.join("setup")).unwrap();
+        fs::write(bad_dir.join("Install.bat"), b"@echo off\r\n").unwrap();
+        fs::write(bad_dir.join("Hurricane.exe"), b"nope").unwrap();
+        let bad_zip = base.join("BadInstaller.zip");
+        zipio::create_zip_from_dir(&bad_dir, &bad_zip).unwrap();
+        assert!(!is_mod_drop(&bad_zip));
+        assert!(!is_mod_drop(&bad_dir));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_round_trip_preserves_installer_dir() {
+        let root = std::env::temp_dir().join(format!("hurricane_inst_manifest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let rec = InstalledModRecord {
+            id: "sample-pack".to_owned(),
+            name: "SamplePlugin".to_owned(),
+            version: "installer".to_owned(),
+            primary_file: "SamplePlugin.asi".to_owned(),
+            catalog_id: None,
+            files: vec!["SamplePlugin.asi".to_owned()],
+            installer_dir: Some("sample-pack".to_owned()),
+        };
+        save_manifest(&root, &[rec.clone()]).unwrap();
+        let loaded = load_manifest(&root);
+        assert_eq!(loaded, vec![rec]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installer_package_extracts_intact_tracks_diff_and_runs_uninstaller() {
+        let base = std::env::temp_dir().join(format!("hurricane_inst_lifecycle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(mods_dir.join("Unrelated.asi"), b"other").unwrap();
+
+        // Build an installer .zip containing Install.bat, Uninstall.bat, setup/recipe/pack.rpf, and mods/SamplePlugin.asi
+        let src_pkg = base.join("src").join("SamplePack-v1.0");
+        fs::create_dir_all(src_pkg.join("setup").join("recipe")).unwrap();
+        fs::create_dir_all(src_pkg.join("mods")).unwrap();
+        fs::write(src_pkg.join("Install.bat"), b"@echo off\r\n").unwrap();
+        fs::write(src_pkg.join("Uninstall.bat"), b"@echo off\r\n").unwrap();
+        fs::write(src_pkg.join("setup").join("recipe").join("patch.rpf"), b"rpf-recipe").unwrap();
+        let pe = build_synthetic_pe64(&["ViceHook.dll", "KERNEL32.dll"]);
+        fs::write(src_pkg.join("mods").join("SamplePlugin.asi"), &pe).unwrap();
+        let pkg_zip = base.join("SamplePack-v1.0.zip");
+        zipio::create_zip_from_dir(&base.join("src"), &pkg_zip).unwrap();
+
+        // 1. Install via injectable runner (simulates Install.bat copying SamplePlugin.asi into mods\)
+        let mut ran_script = String::new();
+        let outcome = install_local_mod_with_runner(
+            &root,
+            &pkg_zip,
+            &[],
+            |_| {},
+            |installer_dir, script, r| {
+                ran_script = script.to_owned();
+                assert!(installer_dir.join("Uninstall.bat").is_file());
+                assert!(installer_dir.join("setup").join("recipe").join("patch.rpf").is_file());
+                fs::copy(
+                    installer_dir.join("mods").join("SamplePlugin.asi"),
+                    r.join("mods").join("SamplePlugin.asi"),
+                )
+                .unwrap();
+                Ok(0)
+            },
+        )
+        .unwrap();
+        assert_eq!(ran_script, "Install.bat");
+        assert!(outcome.message.contains("SamplePlugin.asi"));
+        assert!(outcome.message.contains("Uninstall.bat"));
+
+        let saved_installer = root.join(INSTALLERS_DIR).join("samplepack");
+        assert!(saved_installer.join("Uninstall.bat").is_file());
+        let manifest = load_manifest(&root);
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].primary_file, "SamplePlugin.asi");
+        assert_eq!(manifest[0].files, vec!["SamplePlugin.asi"]);
+        assert_eq!(manifest[0].installer_dir.as_deref(), Some("samplepack"));
+
+        // 2. Disable SamplePlugin.asi and simulate a CANCELLED Uninstall.bat -> must keep manifest & restore .disabled
+        fs::rename(
+            mods_dir.join("SamplePlugin.asi"),
+            mods_dir.join("SamplePlugin.asi.disabled"),
+        )
+        .unwrap();
+        let cancel_err = uninstall_mod_with_progress_and_runner(
+            &root,
+            "SamplePlugin.asi",
+            |_| {},
+            |_, script, r| {
+                assert_eq!(script, "Uninstall.bat");
+                // Temporarily re-enabled so Uninstall.bat can see it
+                assert!(r.join("mods").join("SamplePlugin.asi").is_file());
+                Ok(1)
+            },
+        );
+        assert!(cancel_err.is_err());
+        assert!(mods_dir.join("SamplePlugin.asi.disabled").is_file());
+        assert_eq!(load_manifest(&root).len(), 1);
+        assert!(saved_installer.join("Uninstall.bat").is_file());
+
+        // 3. Simulate successful Uninstall.bat -> removes manifest entry & installer folder, keeps ViceHook.dll & Unrelated.asi
+        let ok_msg = uninstall_mod_with_progress_and_runner(
+            &root,
+            "SamplePlugin.asi",
+            |_| {},
+            |_, script, r| {
+                assert_eq!(script, "Uninstall.bat");
+                fs::remove_file(r.join("mods").join("SamplePlugin.asi")).unwrap();
+                Ok(0)
+            },
+        )
+        .unwrap();
+        assert!(ok_msg.contains("Uninstall.bat"));
+        assert!(!mods_dir.join("SamplePlugin.asi").exists());
+        assert!(!mods_dir.join("SamplePlugin.asi.disabled").exists());
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("Unrelated.asi").is_file());
+        assert!(load_manifest(&root).is_empty());
+        assert!(!saved_installer.exists());
+
+        // 4. Rejects installer package bundling protected executable
+        let evil_pkg = base.join("evil_pkg");
+        fs::create_dir_all(evil_pkg.join("setup")).unwrap();
+        fs::write(evil_pkg.join("Install.bat"), b"@echo off\r\n").unwrap();
+        fs::write(evil_pkg.join("game_scarlett_master.exe"), b"evil").unwrap();
+        let evil_res = install_local_mod_with_runner(&root, &evil_pkg, &[], |_| {}, |_, _, _| Ok(0));
+        assert!(evil_res.is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

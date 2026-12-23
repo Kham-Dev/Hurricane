@@ -134,11 +134,6 @@ float3 view_ray(uint2 pixel) {
 }
 
 void scene(uint3 id) {
-    if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
-    }
     if ((flags & 2u) != 0u) {
         float bias;
         if ((flags & 4u) != 0u) {
@@ -157,7 +152,15 @@ void scene(uint3 id) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+    bool unwritten = !any(normal_texel.rgb) && !any(albedo) && !any(specular);
+    if ((flags & 1u) != 0u) {
+        uint2 hit_size;
+        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        float d = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        // Use a finite FP16 miss for sky and out-of-range/invalid rays.
+        hit_out[id.xy] = (unwritten || !isfinite(d) || d < 0.0) ? 65504.0 : min(d, 65504.0);
+    }
+    if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);

@@ -36,7 +36,16 @@ impl Policy {
     }
 
     fn select(self, rr: bool, title: bool, fallback: bool) -> Source {
-        if title && self.title_allowed() {
+        // NVIDIA DLSS §3.15: Transformer SR models (J/K/L/M) handle motion & thin
+        // detail better without FSR's reactive mask forcing history rejection.
+        // Keep Auto enabled for Ray Reconstruction (title then luminance fallback)
+        // and allow forcing Title on SR via LARP_DLSS_BIAS_MASK=title.
+        let use_title = match self {
+            Self::Title => title,
+            Self::Auto => rr && title,
+            Self::Disabled | Self::Fallback => false,
+        };
+        if use_title {
             Source::Title
         } else if rr && fallback && matches!(self, Self::Auto | Self::Fallback) {
             Source::Luminance
@@ -52,7 +61,11 @@ fn policy() -> Policy {
 }
 
 pub(super) fn use_title() -> bool {
-    policy().title_allowed()
+    match policy() {
+        Policy::Title => true,
+        Policy::Auto => crate::rr::ready(),
+        Policy::Disabled | Policy::Fallback => false,
+    }
 }
 
 pub(super) fn for_dispatch(
@@ -80,15 +93,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_uses_the_title_then_rr_luminance() {
+    fn default_skips_sr_title_mask_and_keeps_rr_title_then_luminance() {
         for setting in ["", "1", "auto", "unexpected"] {
             let mode = Policy::parse(setting);
-            for rr in [false, true] {
-                assert_eq!(mode.select(rr, true, true), Source::Title);
-                assert_eq!(mode.select(rr, false, false), Source::None);
-            }
-            assert_eq!(mode.select(true, false, true), Source::Luminance);
+            assert_eq!(mode.select(false, true, true), Source::None);
+            assert_eq!(mode.select(false, true, false), Source::None);
             assert_eq!(mode.select(false, false, true), Source::None);
+            assert_eq!(mode.select(true, true, true), Source::Title);
+            assert_eq!(mode.select(true, false, true), Source::Luminance);
+            assert_eq!(mode.select(true, false, false), Source::None);
         }
     }
 

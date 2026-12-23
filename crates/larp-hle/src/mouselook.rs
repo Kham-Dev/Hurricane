@@ -33,6 +33,19 @@ pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+// Opt-in scope precision (`LARP_SCOPE_PRECISION=1`): scales 1:1 mouse aiming
+// to match optical scope vertical FOV without altering the title's camera.
+const VIEWPORT_CALL: usize = 0x04a2_4896;
+const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
+const FRAME_FOV: usize = 0x50;
+const SCOPE_FOV_START: f32 = 22.0;
+const SCOPE_FOV_FULL: f32 = 18.0;
+const REFERENCE_FOV: f32 = 50.0;
+const FOV_MAX_AGE_US: u64 = 100_000;
+static SCOPE_FOV_BITS: AtomicU32 = AtomicU32::new(0);
+static SCOPE_FOV_AT: AtomicU64 = AtomicU64::new(0);
+static SCOPE_AIMING: AtomicBool = AtomicBool::new(false);
+static SCOPE_PRECISION: AtomicBool = AtomicBool::new(false);
 /// The engine's millisecond clock (u32), as `look_pull` reads it.
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
@@ -226,6 +239,50 @@ pub fn install_for(blake3_hex: &str, base: usize) {
 ///
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
+/// Called by the keyboard/mouse poll, which knows the live aim binding.
+pub(crate) fn set_scope_aiming(aiming: bool) {
+    SCOPE_AIMING.store(aiming, Ordering::Relaxed);
+}
+
+/// Keeps movement at the centre of the screen matched as the optical FOV narrows.
+fn scope_scale(title_scale: f32, fov: f32, aiming: bool) -> f32 {
+    if !aiming || !(1.0..SCOPE_FOV_START).contains(&fov) {
+        return title_scale;
+    }
+    let half_tan = |degrees: f32| (degrees.to_radians() * 0.5).tan();
+    let ratio = (half_tan(fov) / half_tan(REFERENCE_FOV)).clamp(0.02, 1.0);
+    let weight = ((SCOPE_FOV_START - fov) / (SCOPE_FOV_START - SCOPE_FOV_FULL)).clamp(0.0, 1.0);
+    title_scale.min(1.0 + (ratio - 1.0) * weight)
+}
+
+fn current_scope_fov() -> Option<f32> {
+    let at = SCOPE_FOV_AT.load(Ordering::Acquire);
+    if at == 0 || now_us().saturating_sub(at) > FOV_MAX_AGE_US {
+        return None;
+    }
+    let fov = f32::from_bits(SCOPE_FOV_BITS.load(Ordering::Relaxed));
+    (fov.is_finite() && (1.0..130.0).contains(&fov)).then_some(fov)
+}
+
+fn scope_precision_requested() -> bool {
+    matches!(
+        std::env::var("LARP_SCOPE_PRECISION").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+unsafe extern "C" fn viewport_from_frame(regs: *mut Regs) {
+    let frame = unsafe { (*regs).rdx } as usize;
+    if frame < 0x1_0000 {
+        return;
+    }
+    let fov = unsafe { ((frame + FRAME_FOV) as *const f32).read_unaligned() };
+    if fov.is_finite() && (1.0..130.0).contains(&fov) {
+        SCOPE_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+        SCOPE_FOV_AT.store(now_us(), Ordering::Release);
+    }
+}
+
 pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
@@ -248,6 +305,16 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 invert_y,
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
+            if scope_precision_requested() {
+                // SAFETY: the caller's promise; `redirect_call` checks the call first.
+                match unsafe { callhook::redirect_call(base + VIEWPORT_CALL, base + VIEWPORT_FROM_FRAME, viewport_from_frame) } {
+                    Ok(()) => {
+                        SCOPE_PRECISION.store(true, Ordering::Release);
+                        tracing::info!("mouse aiming: scope precision on (LARP_SCOPE_PRECISION=1)");
+                    }
+                    Err(error) => tracing::warn!(%error, "mouse aiming: scope precision off, camera FOV unavailable"),
+                }
+            }
             start_raw_input_thread();
             // SAFETY: as this function.
             if menus {
@@ -323,7 +390,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let (mut sx, mut sy) = (zoom(0x30), zoom(0x34));
+    if SCOPE_PRECISION.load(Ordering::Acquire)
+        && SCOPE_AIMING.load(Ordering::Relaxed)
+        && let Some(fov) = current_scope_fov()
+    {
+        sx = scope_scale(sx, fov, true);
+        sy = scope_scale(sy, fov, true);
+    }
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
     let (dx, dy) = take_delta(block as usize, now_ms, scale);

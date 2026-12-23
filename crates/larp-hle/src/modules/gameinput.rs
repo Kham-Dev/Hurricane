@@ -137,6 +137,16 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+
+    /// The d-pad and stick directions held, a bit each.
+    fn directions(&self) -> u32 {
+        let axis = |v: f32, low: u32| if v < 0.0 { low } else if v > 0.0 { low << 1 } else { 0 };
+        self.buttons & (UP | DOWN | LEFT | RIGHT)
+            | axis(self.left_x, 1 << 16)
+            | axis(self.left_y, 1 << 18)
+            | axis(self.right_x, 1 << 20)
+            | axis(self.right_y, 1 << 22)
+    }
 }
 
 /// The kind of device the player used last, for live auto-switching prompts
@@ -2168,6 +2178,8 @@ struct State {
     aircraft_pad: AircraftPadRouting,
     slots: [Slot; DEVICES],
     taps: taps::Taps,
+    /// What the keys held at the last poll ([`PadState::directions`]).
+    key_directions: u32,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -2225,6 +2237,7 @@ impl Hub {
                 aircraft_pad: Default::default(),
                 slots: Default::default(),
                 taps: Default::default(),
+                key_directions: 0,
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -2482,13 +2495,9 @@ impl State {
         if !pad_pressed && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
-        // Compare the title's keys after F10 and pipeline filtering, before
-        // storing this poll. A retained virtual pad tap is not a new key.
-        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
-            Some(Value::Keys(keys)) => keys.as_slice(),
-            _ => &[],
-        };
-        menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+        // Before the taps: a retained virtual pad tap is not a new press.
+        let directions = typed.directions();
+        menumouse::on_keys(directions, std::mem::replace(&mut self.key_directions, directions));
         let typed = self.taps.poll(typed, retain_taps, now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);

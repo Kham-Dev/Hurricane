@@ -442,19 +442,24 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// This build's own form of a replacement and the one with thread groups joined, with their
-/// digests set ([`carry_joined`]).
-static CARRIED: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+/// This build's own forms of replacements and their joined-thread-group variants (`carry_joined`).
+static CARRIED: std::sync::Mutex<Vec<(String, [Vec<u8>; 2])>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `own` and `joined` compiled variants for `hash` (`groups` joined along y or z).
+pub fn carry_joined_for(hash: &str, own: &[u8], joined: &[u8], groups: u32) -> Result<(), String> {
+    let [own, joined] = [own, joined].map(with_digest);
+    joined_form(&own, &own, &joined, groups)?;
+    let mut g = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.iter().any(|(h, _)| h == hash) {
+        g.push((hash.to_owned(), [own, joined]));
+    }
+    Ok(())
+}
 
 /// Gives the replacement of `34fb51b8a0312e82` as the build compiled it, and the same source
-/// compiled with four of its thread groups in one along y (`crate::pipeline::joined`). The
-/// second is in the program, not in the folder, whose files every install is checked for.
-/// An error if they are not that.
+/// compiled with four of its thread groups in one along y (`crate::pipeline::joined`).
 pub fn carry_joined(own: &[u8], joined: &[u8]) -> Result<(), String> {
-    let [own, joined] = [own, joined].map(with_digest);
-    joined_form(&own, &own, &joined, 4)?;
-    let _ = CARRIED.set([own, joined]);
-    Ok(())
+    carry_joined_for("34fb51b8a0312e82", own, joined, 4)
 }
 
 fn with_digest(bytes: &[u8]) -> Vec<u8> {
@@ -466,13 +471,16 @@ fn with_digest(bytes: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The replacement in use for program `hash` with `groups` of its thread groups in one along
-/// y. An error if the build carries none, or another replacement than its own is in use.
-pub(crate) fn joined(hash: &str, stage: &str, groups: u32) -> Result<&'static [u8], String> {
+/// The replacement in use for program `hash` with `groups` of its thread groups in one.
+pub(crate) fn joined(hash: &str, stage: &str, groups: u32) -> Result<Vec<u8>, String> {
     let base = file(hash, stage).ok_or("no replacement in use")?;
-    let [own, form] = CARRIED.get().ok_or("this build carries no joined form")?;
+    let g = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, [own, form]) = g
+        .iter()
+        .find(|(h, _)| h == hash)
+        .ok_or("this build carries no joined form")?;
     joined_form(&base.bytes, own, form, groups)?;
-    Ok(form)
+    Ok(form.clone())
 }
 
 fn joined_form(base: &[u8], own: &[u8], form: &[u8], groups: u32) -> Result<(), String> {
@@ -481,7 +489,7 @@ fn joined_form(base: &[u8], own: &[u8], form: &[u8], groups: u32) -> Result<(), 
     }
     let parsed = |bytes| Container::parse(bytes).map_err(|e| e.to_string());
     let ([x, y, z], joined) = (threads(&parsed(own)?)?, threads(&parsed(form)?)?);
-    if joined != [x, y * groups, z] {
+    if joined != [x, y * groups, z] && joined != [x, y, z * groups] {
         return Err(format!("groups of {joined:?} threads, not {groups} of {:?}", [x, y, z]));
     }
     if bindings(&parsed(form)?)? != bindings(&parsed(own)?)? {

@@ -296,7 +296,7 @@ pub fn run(
     // DLSS 5 / Neural Rendering is disabled in Hurricane (no nr-session.lock needed).
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
+    larp_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -497,6 +497,7 @@ pub fn run(
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::shadow_maps_by_drawing(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
@@ -855,9 +856,23 @@ pub(crate) fn carry_joined_groups() {
 }
 
 fn carry_joined() -> Result<(), String> {
-    larp_gpu::shader_replace::carry_joined(
+    larp_gpu::shader_replace::carry_joined_for(
+        "34fb51b8a0312e82",
         include_bytes!(concat!(env!("OUT_DIR"), "/own.dxil")),
         include_bytes!(concat!(env!("OUT_DIR"), "/joined.dxil")),
+        4,
+    )?;
+    larp_gpu::shader_replace::carry_joined_for(
+        "2dc364df5d3278b8",
+        include_bytes!(concat!(env!("OUT_DIR"), "/own_gi0.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/joined_gi0.dxil")),
+        2,
+    )?;
+    larp_gpu::shader_replace::carry_joined_for(
+        "940c2635dc1312f4",
+        include_bytes!(concat!(env!("OUT_DIR"), "/own_gi1.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/joined_gi1.dxil")),
+        2,
     )
 }
 

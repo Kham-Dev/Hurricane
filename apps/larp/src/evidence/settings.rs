@@ -43,6 +43,20 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
         Target::Sharpening if t.eq_ignore_ascii_case("off") => Some(0.0),
         Target::Sharpening => num().filter(|v| (0.0..=1.0).contains(v)),
         Target::Sharpener if matches!(t, "0" | "1" | "2") => num(),
+        Target::DlssPreset => match t.to_ascii_lowercase().as_str() {
+            "0" | "auto" | "default" => Some(0.0),
+            "10" | "j" => Some(10.0),
+            "11" | "k" => Some(11.0),
+            "12" | "l" => Some(12.0),
+            "13" | "m" => Some(13.0),
+            _ => None,
+        },
+        Target::CableAa => match t.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some(0.0),
+            "1" | "on" | "true" => Some(1.0),
+            "2" | "boost" => Some(2.0),
+            _ => None,
+        },
         Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(t).map(f64::from),
         Target::FrameGeneration => match t {
             "0" => Some(0.0),
@@ -61,6 +75,7 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
         | Target::ScreenEffect(_)
         | Target::Hdr
         | Target::FramePacing
+        | Target::AdaptiveVrs
         | Target::AnisotropicFiltering
         | Target::FullReflections => {
             match t.to_ascii_lowercase().as_str() {

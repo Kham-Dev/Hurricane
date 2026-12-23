@@ -41,6 +41,9 @@ pub enum Target {
     /// Adaptive pacing of the title's blocking flips
     /// (`larp_gpu::frame::set_frame_pacing`): 0 off, 1 on (default).
     FramePacing,
+    /// Adaptive Variable Rate Shading (`larp_gpu::coarse::set_enabled`):
+    /// 0 off (default), 1 on.
+    AdaptiveVrs,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -48,8 +51,14 @@ pub enum Target {
     /// to 1.
     Sharpening,
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
-    /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA NIS.
+    /// 0 AMD RCAS, 1 AMD CAS (default), 2 NVIDIA NIS.
     Sharpener,
+    /// DLSS Super Resolution model preset (`larp_gpu::dlss::ask_sr_preset`):
+    /// 0 auto (by mode), 10 J, 11 K, 12 L, 13 M.
+    DlssPreset,
+    /// Upscaler-aware anti-aliasing for overhead cables and wires
+    /// (`larp_gpu::dlss::ask_cable_aa`): 0 off, 1 on (default), 2 boost.
+    CableAa,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
     /// DLSS 5 neural rendering on the finished picture
@@ -171,11 +180,14 @@ impl Target {
             Target::NeuralRenderingSkinDetail => Some("auto"),
             Target::NeuralRenderingAutoMask => Some("on"),
             Target::NeuralRenderingPreset => Some("auto"),
-            Target::Sharpener => Some("rcas"),
+            Target::Sharpener => Some("cas"),
+            Target::DlssPreset => Some("auto"),
+            Target::CableAa => Some("on"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FramePacing => Some("on"),
+            Target::AdaptiveVrs => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -211,9 +223,12 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::FramePacing
+            | Target::AdaptiveVrs
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::DlssPreset
+            | Target::CableAa
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
@@ -798,6 +813,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_PACING"),
     },
     Setting {
+        key: "adaptive_vrs",
+        page: Page::Picture,
+        label: "Adaptive VRS",
+        about: "Shades flat, low-detail tiles at half rate (hair, skin and glass stay full rate). Off by default; boosts GPU-limited cards.",
+        target: Target::AdaptiveVrs,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_ADAPTIVE_VRS"),
+    },
+    Setting {
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
@@ -825,10 +850,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_UPSCALER_SCALE"),
     },
     Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS model preset",
+        about: "DLSS Super Resolution model preset: Auto (K on Quality/Balanced, M on Performance), J, K, L or M. Switches live.",
+        target: Target::DlssPreset,
+        choices: &[
+            c("auto", 0.0),
+            c("j", 10.0),
+            c("k", 11.0),
+            c("l", 12.0),
+            c("m", 13.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening strength for the upscaled picture (off to 1.0): RCAS or NIS with DLSS and FSR, CAS with DLSS only.",
+        about: "Sharpening strength for the upscaled picture (off to 1.0): CAS, RCAS or NIS with DLSS; RCAS or NIS with FSR.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -850,11 +891,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpener",
         page: Page::Picture,
         label: "Sharpening filter",
-        about: "RCAS (default) or NIS with DLSS and FSR. CAS requires DLSS. Switches live.",
+        about: "AMD CAS (default on DLSS), AMD RCAS, or NVIDIA NIS. RCAS and NIS also work with FSR. Switches live.",
         target: Target::Sharpener,
         choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
+    },
+    Setting {
+        key: "upscaler_cable_aa",
+        page: Page::Picture,
+        label: "Cable anti-aliasing",
+        about: "Adjusts cable anti-aliasing to the output scale and breaks up repeating dither patterns. Boost strengthens thin distant wires when upscaling. Off leaves the game unchanged.",
+        target: Target::CableAa,
+        choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
+        when: When::Now,
+        env: Some("LARP_CABLE_AA"),
     },
     Setting {
         key: "ray_reconstruction",

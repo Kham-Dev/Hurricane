@@ -299,6 +299,13 @@ enum Command {
     },
 }
 
+impl Command {
+    /// Whether this starts the title: only `run` with `--execute` does.
+    fn starts_title(&self) -> bool {
+        matches!(self, Command::Run { execute: true, .. })
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -314,6 +321,13 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    let cli = Cli::try_parse();
+    // Reserve the 32-bit graphics heap cushion (<4 GB) before the logging
+    // thread, mods, title image, or GPU drivers can fragment low VA space.
+    let low_memory = cli
+        .as_ref()
+        .is_ok_and(|cli| cli.command.starts_title())
+        .then(larp_hle::modules::xmem::reserve_low4g_cushion);
     larp_gpu::overlay::set_version(header::build_name());
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -346,9 +360,12 @@ fn main() -> Result<()> {
         arch = std::hint::black_box(CPU_ARCH_ID),
         "hurricane build"
     );
+    if let Some(low_memory) = low_memory {
+        low_memory.log("at startup");
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    let cli = cli.unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });

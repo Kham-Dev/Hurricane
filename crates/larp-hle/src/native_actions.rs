@@ -541,6 +541,8 @@ struct EngineState {
     /// Cached control indices populated once controls exist.
     controls_ptr: u64,
     layout_seat: Option<Seat>,
+    // Unlike controls_ptr and wanted, this survives an unreadable header.
+    layout_table: Option<(usize, u64)>,
     logged_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
@@ -561,6 +563,20 @@ struct EngineState {
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
     sources_registered: bool,
+}
+
+impl EngineState {
+    fn observe_layout_table(&mut self, world: bool, header: Option<(usize, u64)>) {
+        if !world {
+            self.layout_table = None;
+            self.logged_layouts = [None; 3];
+        } else if let Some(table) = header
+            && self.layout_table != Some(table)
+        {
+            self.layout_table = Some(table);
+            self.logged_layouts = [None; 3];
+        }
+    }
 }
 
 fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
@@ -764,7 +780,9 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK_FN);
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
-            let changed = update_control_indices(base as u64, &mut st, layout_seat);
+            let header = controls_header(base as u64);
+            st.observe_layout_table(world, header);
+            let changed = update_control_indices(header, &mut st, layout_seat);
             let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
             let (context, matched_ctl) = scan.stick;
             let previous = trigger_context();
@@ -790,11 +808,11 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 );
             }
             let patch_native = cfg.enabled && subscribed;
-            if changed {
+            if changed && layout_seat.is_none() {
                 LAYOUT.store(0, Ordering::Release);
             }
             if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
-                if let Some((count, cptr)) = controls_header(base as u64) {
+                if let Some((count, cptr)) = header {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
                     if let Some(seat) = layout_seat {
                         let layout = read_layout(base as u64, count, cptr, &st, &candidates);
@@ -921,8 +939,8 @@ unsafe fn control_enabled(cptr: u64, count: usize, ctl: u16) -> bool {
 
 /// Slot and layout membership is constant while the control table and context
 /// stay the same. Only mapping activation needs to be polled after that.
-unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<Seat>) -> bool {
-    let (count, cptr) = unsafe { controls_header(base) }.unwrap_or_default();
+unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineState, seat: Option<Seat>) -> bool {
+    let (count, cptr) = header.unwrap_or_default();
     if st.controls_ptr == cptr && st.wanted.len() == count && st.layout_seat == seat {
         return false;
     }

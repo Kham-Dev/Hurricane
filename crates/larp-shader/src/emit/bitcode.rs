@@ -637,6 +637,41 @@ impl Module {
         self.wave_uniform = Some((on, nvidia));
     }
 
+    #[cfg(test)]
+    /// Evaluate a straight-line scalar expression with the input phis supplied as bits.
+    /// Used to test the actual emitted cable threshold over many pixels without a GPU.
+    pub(super) fn eval_scalar(&self, output: V, values: &mut Vec<u32>) -> u32 {
+        let V::Inst(last) = output else { panic!("expected an instruction") };
+        for inst in &self.insts[values.len()..=last as usize] {
+            let read = |v| match v {
+                V::Inst(i) => values[i as usize],
+                _ => self
+                    .f32_value(v)
+                    .map(f32::to_bits)
+                    .unwrap_or_else(|| self.int_value(v).unwrap() as u32),
+            };
+            let float = |v| f32::from_bits(read(v));
+            let fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+            let bits = match inst.op {
+                Op::Bin(Bin::Mul, a, b) if fp => (float(a) * float(b)).to_bits(),
+                Op::Bin(Bin::Add, a, b) if fp => (float(a) + float(b)).to_bits(),
+                Op::Bin(Bin::Mul, a, b) => read(a).wrapping_mul(read(b)),
+                Op::Bin(Bin::Add, a, b) => read(a).wrapping_add(read(b)),
+                Op::Bin(Bin::LShr, a, b) => read(a) >> read(b),
+                Op::Bin(Bin::Xor, a, b) => read(a) ^ read(b),
+                Op::Bin(Bin::And, a, b) => read(a) & read(b),
+                Op::Cast(Cast::FpToUi, a) => float(a) as u32,
+                Op::Cast(Cast::UiToFp, a) => (read(a) as f32).to_bits(),
+                Op::Cast(Cast::Bitcast, a) => read(a),
+                Op::Cmp(pred::NE, a, b) => u32::from(read(a) != read(b)),
+                Op::Select(c, t, f) => read(if read(c) != 0 { t } else { f }),
+                _ => panic!("unsupported scalar operation {:?}", inst.op),
+            };
+            values.push(bits);
+        }
+        values[last as usize]
+    }
+
     /// Proves `v >= 0.0` (possibly `+Inf`, never negative and never `NaN`).
     pub(crate) fn is_nonneg_not_nan(&self, v: V, depth: u32) -> bool {
         if let Some(x) = self.f32_value(v) {

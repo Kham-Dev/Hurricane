@@ -2366,6 +2366,41 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     coalesce_batches(batches, coalesce_list_barriers(), |batch| batch.record(list));
 }
 
+/// `LARP_DEPTH_STOPS` (default ON; set `0`/`off` to disable): drops title barrier calls
+/// whose sole entries transition depth slices from `DEPTH_STENCIL_WRITE` to `DEPTH_STENCIL_WRITE`
+/// with no layout/access change or flags. The title emits these between shadow-map faces,
+/// draining the GPU unnecessarily since D3D12 already orders depth writes in list order.
+fn depth_stops_elided() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::env_default_on("LARP_DEPTH_STOPS", "elide depth-write to depth-write barriers");
+        if on {
+            tracing::info!("barriers: depth-write to depth-write barrier elision enabled (LARP_DEPTH_STOPS=1)");
+        }
+        on
+    })
+}
+
+fn pure_depth_write_to_write(globals: &[Global], textures: &[Texture]) -> bool {
+    if !globals.is_empty() || textures.is_empty() {
+        return false;
+    }
+    textures.iter().all(|t| {
+        t.flags == 0
+            && t.layout == [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE]
+            && t.sync == [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL]
+            && t.access == [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE]
+    })
+}
+
+fn note_depth_stop_elided() {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let calls = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if calls == 1 || calls % 20_000 == 0 {
+        tracing::info!(calls, "barriers: elided depth-write to depth-write shadow-face barriers (LARP_DEPTH_STOPS)");
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -2422,21 +2457,28 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
-                list.note_barriers(&read.kept, &read.textures);
+            if read.twins.is_empty()
+                && depth_stops_elided()
+                && pure_depth_write_to_write(&read.kept, &read.textures)
+            {
+                note_depth_stop_elided();
             } else {
-                list.note_gpu_barrier_work();
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                if read.twins.is_empty() {
+                    list.note_barriers(&read.kept, &read.textures);
+                } else {
+                    list.note_gpu_barrier_work();
+                }
+                list.bump_indirect_epoch();
+                if read.twins.is_empty() && coalesce_list_barriers() {
+                    list.queue_barriers(&read.kept, &read.textures);
+                } else {
+                    record(&list.list7, &read.kept, &read.textures);
+                }
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
             }
-            list.bump_indirect_epoch();
-            if read.twins.is_empty() && coalesce_list_barriers() {
-                list.queue_barriers(&read.kept, &read.textures);
-            } else {
-                record(&list.list7, &read.kept, &read.textures);
-            }
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
         }
         for &at in &discarded_twins {
             list.invalidate_twin_for(read.copies[at].texture.as_raw() as usize);

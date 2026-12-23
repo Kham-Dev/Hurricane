@@ -309,6 +309,32 @@ impl App {
         );
     }
 
+    fn start_uninstall_mod(&mut self, mod_name: String) {
+        if self.ui.running_pid.is_some() {
+            self.ui.status_text = "Close the running game before removing mods".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        if self.ui.mod_busy.is_some() {
+            self.ui.status_text = "A mod action is already in progress — please wait".to_owned();
+            self.ui.status_is_error = true;
+            self.repaint();
+            return;
+        }
+        let msg = format!("Running uninstaller for {mod_name}...");
+        self.ui.mod_busy = Some(msg.clone());
+        self.ui.status_text = msg;
+        self.ui.status_is_error = false;
+        self.repaint();
+        spawn_uninstall_mod(
+            self.hwnd,
+            self.cfg.root_dir.clone(),
+            mod_name,
+            Arc::clone(&self.updates),
+        );
+    }
+
     fn start_mfg_unlocker_install(&mut self) {
         if self.ui.running_pid.is_some() {
             self.ui.status_text = "Close the running game before installing MFG Unlocker".to_owned();
@@ -540,7 +566,7 @@ impl App {
                     self.ui.status_is_error = false;
                 }
                 Err(e) => {
-                    self.ui.status_text = format!("Mod install: {e}");
+                    self.ui.status_text = format!("Mods: {e}");
                     self.ui.status_is_error = true;
                 }
             }
@@ -1255,20 +1281,30 @@ impl App {
                     self.repaint();
                     return;
                 }
+                if self.ui.mod_busy.is_some() {
+                    self.ui.status_text = "A mod action is already in progress — please wait".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
                 if let Some(entry) = self.cfg.mods.get(idx) {
                     let mod_name = entry.name.clone();
-                    match mods::uninstall_mod(&self.cfg.root_dir, &mod_name) {
-                        Ok(msg) => {
-                            self.cfg.scan_mods();
-                            self.ui.status_text = msg;
-                            self.ui.status_is_error = false;
+                    if entry.installer_dir.is_some() {
+                        self.start_uninstall_mod(mod_name);
+                    } else {
+                        match mods::uninstall_mod(&self.cfg.root_dir, &mod_name) {
+                            Ok(msg) => {
+                                self.cfg.scan_mods();
+                                self.ui.status_text = msg;
+                                self.ui.status_is_error = false;
+                            }
+                            Err(e) => {
+                                self.ui.status_text = e;
+                                self.ui.status_is_error = true;
+                            }
                         }
-                        Err(e) => {
-                            self.ui.status_text = e;
-                            self.ui.status_is_error = true;
-                        }
+                        self.repaint();
                     }
-                    self.repaint();
                 }
             }
             Action::RestoreTrueKeys => {
@@ -2246,6 +2282,34 @@ fn spawn_fix_mod_deps(
     let hwnd_raw = hwnd as usize;
     std::thread::spawn(move || {
         let res = mods::install_missing_deps(&root_dir, &catalog, &missing, |msg| {
+            {
+                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                u.mod_progress = Some(msg);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+            }
+        });
+        {
+            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+            u.mod_progress = None;
+            u.mod_done = Some(res);
+        }
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+        }
+    });
+}
+
+fn spawn_uninstall_mod(
+    hwnd: HWND,
+    root_dir: PathBuf,
+    mod_name: String,
+    updates: Arc<Mutex<AsyncUpdates>>,
+) {
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let res = mods::uninstall_mod_with_progress(&root_dir, &mod_name, |msg| {
             {
                 let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
                 u.mod_progress = Some(msg);

@@ -6278,6 +6278,37 @@ fn record_twin_copy(
             && (range[2]..range[2] + range[3]).contains(&slice)
     };
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
+    // Direct stencil plane-to-texture copy without staging buffer or extra transitions
+    // (`LARP_TWIN_DIRECT`, default ON; set `LARP_TWIN_DIRECT=0` to use staging buffer).
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    if *DIRECT.get_or_init(|| {
+        let on = crate::perf_flags::env_default_on("LARP_TWIN_DIRECT", "direct stencil twin CopyTextureRegion");
+        if on {
+            tracing::info!("depth twins: direct stencil CopyTextureRegion enabled (LARP_TWIN_DIRECT=1)");
+        }
+        on
+    }) {
+        static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !USED.load(Ordering::Relaxed) && !USED.swap(true, Ordering::Relaxed) {
+            tracing::info!(planes, "depth twins: direct stencil copy active (heartbeat)");
+        }
+        for i in 0..planes {
+            if selected(i as usize) {
+                // SAFETY: an open list and two live textures, whole subresources of matching stencil/R8 size.
+                unsafe {
+                    list.CopyTextureRegion(
+                        &subresource(to, first_to + i),
+                        0,
+                        0,
+                        0,
+                        &subresource(from, first_from + i),
+                        None,
+                    );
+                }
+            }
+        }
+        return true;
+    }
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
         pResource: unsafe { std::mem::transmute_copy(through) },
@@ -21993,6 +22024,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    gate: crate::frame::GateStats,
     adaptive_wait_us: u64,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
@@ -22022,6 +22054,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            gate: Default::default(),
             adaptive_wait_us: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
@@ -22037,6 +22070,7 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        self.gate.report();
         let mut times = std::mem::take(&mut self.intervals);
         let adaptive_wait_us = std::mem::take(&mut self.adaptive_wait_us);
         if times.len() >= 2 {
@@ -22068,8 +22102,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
-        let now = std::time::Instant::now();
+    fn frame(&mut self, hwnd: HWND, now: std::time::Instant) {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
         #[cfg(feature = "diagnostics")]
@@ -22180,8 +22213,8 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::list::thin_frame(now);
-        crate::overlay::perf::frame();
+        crate::list::thin_frame(std::time::Instant::now());
+        crate::overlay::perf::frame(now);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -22631,6 +22664,8 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        mut gate: Option<crate::frame::Gate>,
+        order: &mut Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -22672,6 +22707,7 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let _reflex = crate::reflex::present_prepare();
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
@@ -22698,6 +22734,7 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            gate = None;
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
@@ -22764,7 +22801,7 @@ impl Host {
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             crate::frame::hold_to_vblanks(None);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, std::time::Instant::now());
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -22817,7 +22854,6 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
@@ -22844,26 +22880,62 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let single_pass = over.len() == 1
+                && !xefg
+                && !diagnostic_capture
+                && sl_warped.is_none()
+                && direct_warped.is_none()
+                && crate::planes::present_one();
+            let (mut read, mut unread) = crate::barriers::bracket(
+                shown,
+                if single_pass {
+                    crate::barriers::ACCESS_SHADER_RESOURCE
+                } else {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                },
+            );
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.CopyResource(&back, copy_src);
-            if let Some(ref w) = sl_warped {
-                copy.hold(Box::new(w.clone()));
-            }
-            if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
-                    copy.hold(Box::new(inputs));
-                }
-            }
-            if drawn {
+            if single_pass {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                for plane in &over {
-                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, crate::planes::Layer::Overlay);
+                let ok = crate::planes::record_pair(
+                    self,
+                    list,
+                    &back,
+                    size,
+                    format,
+                    copy_src,
+                    format,
+                    &over[0].0.texture,
+                    over[0].1,
+                );
+                if !ok {
+                    // Fallback: transition back to COPY_DEST and use two-step path.
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(&back, copy_src);
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    crate::planes::record(self, list, &back, size, format, &over[0].0.texture, over[0].1, crate::planes::Layer::Overlay);
+                }
+            } else {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&back, copy_src);
+                if let Some(ref w) = sl_warped {
+                    copy.hold(Box::new(w.clone()));
+                }
+                if xefg {
+                    if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                        copy.hold(Box::new(inputs));
+                    }
+                }
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, crate::planes::Layer::Overlay);
+                    }
                 }
             }
 
@@ -22923,28 +22995,34 @@ impl Host {
                 let hdr_paper_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
                 let _ = photo.send(crate::capture::photo::PhotoFrame { buffer, footprint, hdr_paper_white });
             }
+            let entry;
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
-                if xefg {
-                    crate::xefg::before_present();
-                }
                 let (base, flags) = present_params();
                 let held = present_vblanks(p.hwnd, base, flags, xefg);
                 let sync_interval = vblanks::effective_sync(base, held);
+                let arrival = gate.filter(|_| held <= 1).and_then(|g| g.wait(order));
+                let called = std::time::Instant::now();
+                if xefg {
+                    crate::xefg::before_present();
+                }
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::antilag::frame_type(false);
                 crate::reflex::present_call_begin(reflex_frame);
                 let hr = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    entry = std::time::Instant::now();
                     p.swap_chain.Present(sync_interval, flags)
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                if let Some(arrival) = arrival {
+                    arrival.finish(entry, hr.0 == 0, &mut p.meter.gate);
+                }
                 if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
                     drain_flips(&p.swap_chain, held);
                 }
@@ -22955,7 +23033,15 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            // Streamline DLSS FG owns presentation pacing inside `Present()`. Measure
+            // post-Present so the F9 overlay and play.log reflect true paced frame spacing
+            // instead of noisy pre-Present CPU arrival jitter; keep `entry` for non-FG cadence.
+            let shown_at = if crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss) {
+                std::time::Instant::now()
+            } else {
+                entry
+            };
+            p.meter.frame(p.hwnd, shown_at);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -25126,6 +25212,112 @@ struct Fit {
     monitor: isize,
 }
 
+/// `LARP_INDEPENDENT_FLIP` (default ON; `0`/`off` to disable): promotes the exact-size
+/// borderless fullscreen window to `HWND_TOPMOST` while foregrounded (dropping cleanly on
+/// Alt-Tab via `WM_ACTIVATE`), and checks for stray overlay/taskbar Z-order theft during the
+/// first 30 seconds so Windows DWM enters true Independent Flip instead of compositing.
+fn independent_flip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::env_default_on("LARP_INDEPENDENT_FLIP", "independent flip borderless");
+        if on {
+            tracing::info!("display mode: independent flip borderless enabled (LARP_INDEPENDENT_FLIP=1)");
+        }
+        on
+    })
+}
+
+const ABOVE_TIMER: usize = 0x4C46;
+static ABOVE_LOOKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ABOVE_RAISES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn watch_above(hwnd: HWND) {
+    if ABOVE_LOOKS.load(Ordering::Relaxed) > 0 {
+        // SAFETY: a timer on the caller's own window; set again, it replaces itself.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), ABOVE_TIMER, 1000, Some(above_timer)) };
+    }
+}
+
+unsafe extern "system" fn above_timer(hwnd: HWND, _message: u32, id: usize, _time: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{KillTimer, WS_EX_TOPMOST};
+    let topmost = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|w| w.hwnd == hwnd.0 as usize && w.topmost);
+    let (looks, raises) = (ABOVE_LOOKS.load(Ordering::Relaxed), ABOVE_RAISES.load(Ordering::Relaxed));
+    // SAFETY: the shown window, on its own thread; Z-order only.
+    unsafe {
+        if !topmost || looks == 0 || raises == 0 {
+            let _ = KillTimer(Some(hwnd), id);
+            return;
+        }
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
+        ABOVE_LOOKS.store(looks - 1, Ordering::Relaxed);
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            tracing::info!("display mode: independent flip restored topmost on focus");
+            return;
+        }
+        let Some(class) = foreign_above(hwnd) else { return };
+        ABOVE_RAISES.store(raises - 1, Ordering::Relaxed);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        tracing::info!(over = %class, left = raises - 1, "display mode: independent flip raised above stray overlay");
+    }
+}
+
+fn foreign_above(hwnd: HWND) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetClassNameW, GetWindow};
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    const DWMWA_CLOAKED: u32 = 14;
+    // SAFETY: plain queries; a window gone meanwhile simply fails the call.
+    unsafe {
+        let mut ours = RECT::default();
+        GetWindowRect(hwnd, &mut ours).ok()?;
+        let mut at = hwnd;
+        for _ in 0..1000 {
+            at = GetWindow(at, GW_HWNDPREV).ok()?;
+            let (mut process, mut place, mut cloaked) = (0u32, RECT::default(), 0u32);
+            GetWindowThreadProcessId(at, Some(&mut process));
+            if process != std::process::id()
+                && IsWindowVisible(at).as_bool()
+                && GetWindowRect(at, &mut place).is_ok()
+                && place.left <= ours.right
+                && place.right >= ours.left
+                && place.top <= ours.bottom
+                && place.bottom >= ours.top
+                && (DwmGetWindowAttribute(at, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) < 0 || cloaked == 0)
+            {
+                let mut name = [0u16; 64];
+                let n = GetClassNameW(at, &mut name).max(0) as usize;
+                return Some(String::from_utf16_lossy(&name[..n]));
+            }
+        }
+        None
+    }
+}
+
 /// Sizes the frameless `hwnd` to the swap chain's aspect inside the monitor
 /// it is on, with the black backdrop over the rest of the monitor when that
 /// leaves bars; `None` if the monitor is not known. On the window's thread.
@@ -25179,7 +25371,8 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         // or when letterboxed smaller than the monitor over a full-screen black backdrop,
         // Windows Shell leaves the taskbar on top unless promoted to HWND_TOPMOST while active
         // (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let topmost = short || letterboxed;
+        let flip = !wine && !composed && independent_flip();
+        let topmost = short || letterboxed || flip;
         // Topmost only while the game is the foreground window: placed from
         // the background (startup after the user switched away, or a settings
         // change), a topmost game and backdrop would cover the app in use and
@@ -25218,6 +25411,11 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         } else {
             hide_backdrop();
         }
+        if flip {
+            ABOVE_LOOKS.store(30, Ordering::Relaxed);
+            ABOVE_RAISES.store(3, Ordering::Relaxed);
+            watch_above(hwnd);
+        }
         tracing::info!(
             left = m.left + ox,
             top = m.top + oy,
@@ -25225,6 +25423,7 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
             height = borderless_h,
             letterboxed,
             topmost,
+            independent_flip = flip,
             foreground,
             "display mode: borderless fullscreen active"
         );

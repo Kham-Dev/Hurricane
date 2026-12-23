@@ -208,11 +208,21 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
     return max(0.0f, acc);
 }
 
+#ifdef JOINED_GROUPS
+[WaveSize(32)]
+[numthreads(8, 4, 2)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    // Two vertically adjacent 8x4 title groups per 64-thread host CTA (2 Wave32 waves).
+    const uint pairBase = (gid.x + ud[1].z) << 1u;
+    const uint groupId  = (pairBase & ~3u) | ((pairBase & 2u) >> 1u) | (gtid.z << 1u);
+#else
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
     const uint groupId = gid.x + ud[1].z;
+#endif
     const uint t1Base  = (ud[1].y >> 5u) << 2u;
 
     // 1. Load main CBV, full-res viewport dimensions, and resolve tile list 1 pixel coordinate.

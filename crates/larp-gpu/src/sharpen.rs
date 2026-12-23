@@ -73,8 +73,8 @@ impl Mode {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Which sharpening filter is selected (`Mode::Rcas` by default).
-static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
+/// Which sharpening filter is selected (`Mode::Cas` by default for crisp micro-contrast).
+static MODE: AtomicU32 = AtomicU32::new(Mode::Cas as u32);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {

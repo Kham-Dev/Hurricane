@@ -2669,6 +2669,44 @@ struct Store {
     looked: Option<(u64, u64)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Peak non-texture VRAM over recent 60-frame windows (`LARP_KEPT_NEED`).
+    others: Others,
+}
+
+const OTHERS_RUNS: usize = 8;
+const OTHERS_RUN: u64 = 60;
+const KEPT_NEED_SLACK: u64 = 64 << 20;
+
+#[derive(Default)]
+struct Others([(u64, u64); OTHERS_RUNS]);
+
+impl Others {
+    fn look(&mut self, frame: u64, bytes: u64) -> u64 {
+        let run = frame / OTHERS_RUN;
+        let slot = &mut self.0[run as usize % OTHERS_RUNS];
+        *slot = (run, if slot.0 == run { slot.1.max(bytes) } else { bytes });
+        let recent = |&&(at, _): &&(u64, u64)| at <= run && run - at < OTHERS_RUNS as u64;
+        self.0.iter().filter(recent).map(|&(_, most)| most).max().unwrap_or(bytes)
+    }
+}
+
+/// `LARP_KEPT_NEED` (default ON; `0`/`off` to disable): evict kept textures only
+/// when non-texture VRAM + incoming slack actually pressure budget, instead of
+/// draining the entire kept cache to hold an empty 1/16 reserve on 8-12 GB cards.
+fn kept_by_need() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::env_default_on("LARP_KEPT_NEED", "need-based kept texture eviction");
+        if on {
+            tracing::info!("kept mip levels: need-based VRAM retention enabled (LARP_KEPT_NEED=1)");
+        }
+        on
+    })
+}
+
+fn needed_room(budget: u64, others: u64, slack: u64, taken: u64, going: u64) -> u64 {
+    let ours = budget.saturating_sub(others).saturating_sub(slack);
+    taken.saturating_sub(going).saturating_sub(ours)
 }
 
 #[test]
@@ -2824,7 +2862,16 @@ impl Store {
         } else {
             0
         };
-        let mut short = kept_deficit(asked, going, holes);
+        let mut short = if kept_by_need()
+            && let Some(f) = crate::cardmem::pressure_figures(figures)
+            && let Some([heaps, taken]) = crate::texheap::bytes()
+        {
+            let non_tex = f.used.saturating_sub(heaps);
+            let peak_others = self.others.look(frame, non_tex);
+            needed_room(f.base_target(), peak_others, KEPT_NEED_SLACK, taken, going)
+        } else {
+            kept_deficit(asked, going, holes)
+        };
         while short > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             short = short.saturating_sub(bytes);

@@ -151,9 +151,10 @@ fn build_id() {
     println!("cargo:rustc-env=HURRICANE_CPU_ARCH={arch}");
 }
 
-/// The replacement the program also carries with its thread groups joined
-/// (`JOINED_GROUPS`; `LARP_PAIR_GROUPS`, `larp-gpu` `pipeline::joined`).
+/// Replacements compiled with joined thread groups (`JOINED_GROUPS`; `LARP_PAIR_GROUPS`).
 const JOINED: &str = "34fb51b8a0312e82.compute";
+const JOINED_GI0: &str = "2dc364df5d3278b8.compute";
+const JOINED_GI1: &str = "940c2635dc1312f4.compute";
 
 /// A replacement's stage names and dxc's target profiles.
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
@@ -353,10 +354,16 @@ fn replacements() {
     }
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let joined = sources.join(format!("{JOINED}.hlsl"));
+    let joined_gi0 = sources.join(format!("{JOINED_GI0}.hlsl"));
+    let joined_gi1 = sources.join(format!("{JOINED_GI1}.hlsl"));
     // Not in the folder: a release's is checked against a fixed list.
     jobs.push((joined.as_path(), cargo_out.join("joined.dxil"), "cs_6_6", &["-O3", "-DJOINED_GROUPS=4"]));
+    jobs.push((joined_gi0.as_path(), cargo_out.join("joined_gi0.dxil"), "cs_6_6", &["-O3", "-DJOINED_GROUPS=2"]));
+    jobs.push((joined_gi1.as_path(), cargo_out.join("joined_gi1.dxil"), "cs_6_6", &["-O3", "-DJOINED_GROUPS=2"]));
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     std::fs::copy(out.join(format!("{JOINED}.dxil")), cargo_out.join("own.dxil")).expect("copy the joined program's own form");
+    std::fs::copy(out.join(format!("{JOINED_GI0}.dxil")), cargo_out.join("own_gi0.dxil")).expect("copy GI0 own form");
+    std::fs::copy(out.join(format!("{JOINED_GI1}.dxil")), cargo_out.join("own_gi1.dxil")).expect("copy GI1 own form");
     stage_replacements(&out, &built);
 }

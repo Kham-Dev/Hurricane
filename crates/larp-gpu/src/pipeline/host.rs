@@ -1146,6 +1146,8 @@ pub(crate) struct BuiltPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
     /// The form with several of the title's groups in one (`super::joined`).
     pub(crate) joined: Option<crate::pipeline::joined::Joined>,
+    /// Cached Adaptive VRS eligibility (`crate::coarse`).
+    pub(crate) coarse: std::sync::OnceLock<u8>,
 }
 
 /// Runtime metadata belongs to the finished pipeline. The same translation
@@ -2215,7 +2217,7 @@ impl HostPipeline {
             let joined = (!quad && !fallback && lean == LeanStages::None && crate::pipeline::joined::enabled())
                 .then(|| crate::pipeline::joined::listed(&stages[0].0.hash))
                 .flatten()
-                .and_then(|groups| {
+                .and_then(|(groups, mode)| {
                     let bytes = crate::pipeline::joined::code(stages[0].0, stages[0].0.translated()?, groups)?;
                     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                         // SAFETY: a borrowed pointer the description never releases.
@@ -2223,7 +2225,7 @@ impl HostPipeline {
                         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
                         ..Default::default()
                     };
-                    let name = super::blobs::name("compute", &root_blob, &[bytes], "");
+                    let name = super::blobs::name("compute", &root_blob, &[&bytes], "");
                     // SAFETY: the description points at live data; the cached blob
                     // outlives the call.
                     let made = super::blobs::pipeline(&name, "compute", |attempt| unsafe {
@@ -2232,12 +2234,12 @@ impl HostPipeline {
                     });
                     match made {
                         Ok(pso) => {
-                            tracing::debug!(?shaders, groups, "host pipeline: made with joined thread groups");
+                            tracing::debug!(?shaders, groups, ?mode, "host pipeline: made with joined thread groups");
                             crate::host::name(&pso, || format!("{shaders:?} joined"));
-                            Some(crate::pipeline::joined::Joined::new(pso, groups))
+                            Some(crate::pipeline::joined::Joined::new(pso, groups, mode))
                         }
                         Err(e) => {
-                            tracing::warn!(?shaders, groups, %e, "host pipeline: joined thread groups refused; run as made");
+                            tracing::warn!(?shaders, groups, ?mode, %e, "host pipeline: joined thread groups refused; run as made");
                             None
                         }
                     }
@@ -2291,6 +2293,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 joined,
+                coarse: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -2359,6 +2362,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 joined: None,
+                coarse: std::sync::OnceLock::new(),
             });
         }
 
@@ -2513,6 +2517,7 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             joined: None,
+            coarse: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

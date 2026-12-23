@@ -439,6 +439,19 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
 
             items.push(SettingItem::Group("DETAIL & POST-PROCESSING"));
 
+            items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::AdaptiveVrs,
+                title: "Adaptive VRS (Tier 2)".into(),
+                badge: Some(("RTX / RDNA".into(), H_SKY_BG, H_SKY)),
+                modified: cfg.adaptive_vrs,
+                widget: ControlWidget::Toggle(cfg.adaptive_vrs),
+                insp_desc: "Dynamically lowers shading rate on low-contrast background tiles while keeping HUD, characters, and sharp edges at full 1×1 rate. Works on both NVIDIA RTX and AMD RDNA 2/3/4 with zero shader rebuilds.".into(),
+                sync_badge: "Live in F10",
+                storage: "settings.ini [picture]",
+                applies: "Instant (Live in F10)",
+                default_label: "Off".into(),
+            }));
+
             let t_keys = &["full", "1 level down", "2 levels down"];
             let t_val = match cfg.texture_detail.as_str() {
                 "1 level down" => "High (-1 mip)",
@@ -693,6 +706,22 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     default_label: "Default (15)".into(),
                 }),
                 SettingItem::Row(SettingRowSpec {
+                    id: RowId::IndependentFlip,
+                    title: "Borderless Independent Flip".into(),
+                    badge: if cfg.independent_flip && !cfg.capture_mode {
+                        Some(("Low Latency".into(), H_SKY_BG, H_SKY))
+                    } else {
+                        None
+                    },
+                    modified: !cfg.independent_flip,
+                    widget: ControlWidget::Toggle(cfg.independent_flip),
+                    insp_desc: "Promotes exact-size Borderless windows above overlays while focused so Windows DWM bypasses composition for lower display latency and smoother VRR. Automatically disabled when Discord / OBS capture mode is on.".into(),
+                    sync_badge: "Next Launch",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "On".into(),
+                }),
+                SettingItem::Row(SettingRowSpec {
                     id: RowId::CaptureMode,
                     title: "Discord / OBS capture mode".into(),
                     badge: if cfg.capture_mode {
@@ -801,6 +830,30 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     storage: "bindings.ini",
                     applies: "Next Launch",
                     default_label: "Auto-Detect".into(),
+                }),
+                SettingItem::Row(SettingRowSpec {
+                    id: RowId::ScopePrecision,
+                    title: "Scoped mouse precision".into(),
+                    badge: None,
+                    modified: cfg.scope_precision,
+                    widget: ControlWidget::Toggle(cfg.scope_precision),
+                    insp_desc: "Scales mouse aim sensitivity automatically when zoomed through sniper and weapon scopes so fine micro-adjustments stay controlled.".into(),
+                    sync_badge: "Controls",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "Off".into(),
+                }),
+                SettingItem::Row(SettingRowSpec {
+                    id: RowId::KbmEnabled,
+                    title: "Keyboard & Mouse controls".into(),
+                    badge: None,
+                    modified: !cfg.kbm_enabled,
+                    widget: ControlWidget::Toggle(cfg.kbm_enabled),
+                    insp_desc: "Enables built-in PC keyboard and mouse controls. Turn Off if you play strictly on a controller and want zero keyboard/mouse interference.".into(),
+                    sync_badge: "Controls",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "On".into(),
                 }),
                 SettingItem::Group("ACTIVE KEYBINDINGS (REBIND LIVE IN F10)"),
                 SettingItem::KeybindsGrid,
@@ -999,7 +1052,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     },
                     insp_desc: "VRAM pool reserved for recently streamed texture mips. Auto dynamically scales to your GPU's DXGI budget.".into(),
                     sync_badge: "VRAM-Aware",
-                    storage: "LARP_KEPT_MIPS_MB",
+                    storage: "hurricane.ini",
                     applies: "Next Launch",
                     default_label: "Auto (VRAM)".into(),
                 }),
@@ -1011,7 +1064,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     widget: ControlWidget::Toggle(cfg.fg_driving_pause),
                     insp_desc: "Optional guard that suspends Frame Generation during extreme high-speed driving whips. Leave Off for continuous FG smoothness.".into(),
                     sync_badge: "Optional",
-                    storage: "LARP_FG_PAUSE_SPEED",
+                    storage: "hurricane.ini",
                     applies: "Next Launch",
                     default_label: "Off".into(),
                 }),

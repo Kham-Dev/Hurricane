@@ -266,6 +266,7 @@ pub enum RowId {
     ControlsMode,
     PerfOverlay,
     CaptureMode,
+    IndependentFlip,
     AdvancedInfo,
     // Graphics (clean essential rows)
     Resolution,
@@ -279,6 +280,7 @@ pub enum RowId {
     FrameGeneration,
     FrameGenerator,
     NvidiaReflex,
+    AdaptiveVrs,
     DepthOfField,
     MotionBlur,
     RainFix,
@@ -293,6 +295,8 @@ pub enum RowId {
     InvertY,
     VehicleAutoCenter,
     PromptIcons,
+    ScopePrecision,
+    KbmEnabled,
     ConsoleTarget,
     PedDensity,
     VehicleDensity,
@@ -1881,6 +1885,7 @@ pub fn apply_toggle_setting(
     match id {
         RowId::RayReconstruction => cfg.ray_reconstruction = !cfg.ray_reconstruction,
         RowId::AntiLag2 => cfg.amd_anti_lag2 = !cfg.amd_anti_lag2,
+        RowId::AdaptiveVrs => cfg.adaptive_vrs = !cfg.adaptive_vrs,
         RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::MotionBlur => cfg.motion_blur = !cfg.motion_blur,
         RowId::RainFix => cfg.rain_fix = !cfg.rain_fix,
@@ -1890,6 +1895,8 @@ pub fn apply_toggle_setting(
             cfg.invert_y = !cfg.invert_y;
             cfg.bindings_dirty = true;
         }
+        RowId::ScopePrecision => cfg.scope_precision = !cfg.scope_precision,
+        RowId::KbmEnabled => cfg.kbm_enabled = !cfg.kbm_enabled,
         RowId::FirstPerson => cfg.first_person = !cfg.first_person,
         RowId::SkipIntro => cfg.skip_intro = !cfg.skip_intro,
         RowId::AudioForceStereo => cfg.audio_force_stereo = !cfg.audio_force_stereo,
@@ -1897,6 +1904,7 @@ pub fn apply_toggle_setting(
         RowId::KeepGraphicsPipelines => cfg.keep_graphics_pipelines = !cfg.keep_graphics_pipelines,
         RowId::FgDrivingPause => cfg.fg_driving_pause = !cfg.fg_driving_pause,
         RowId::CaptureMode => cfg.capture_mode = !cfg.capture_mode,
+        RowId::IndependentFlip => cfg.independent_flip = !cfg.independent_flip,
         RowId::DiscordRpc => cfg.discord_rpc = !cfg.discord_rpc,
         RowId::DiagnosticsMode if cfg.admin_tools_enabled() => cfg.diagnostics_mode = !cfg.diagnostics_mode,
         RowId::DredMode if cfg.admin_tools_enabled() => cfg.dred_mode = !cfg.dred_mode,
@@ -1976,6 +1984,7 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
         RowId::SkipIntro => cfg.skip_intro = !cfg.skip_intro,
         RowId::AdvancedInfo => cfg.advanced_info = !cfg.advanced_info,
         RowId::CaptureMode => cfg.capture_mode = !cfg.capture_mode,
+        RowId::IndependentFlip => cfg.independent_flip = !cfg.independent_flip,
         RowId::PerfOverlay => {
             cfg.perf_overlay = cycle_str(&cfg.perf_overlay, &["0", "mini", "1"], dir);
         }
@@ -2074,6 +2083,8 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
             cfg.prompt_icons = cycle_str(&cfg.prompt_icons, &["auto", "keys", "xbox", "playstation"], dir);
             cfg.bindings_dirty = true;
         }
+        RowId::ScopePrecision => cfg.scope_precision = !cfg.scope_precision,
+        RowId::KbmEnabled => cfg.kbm_enabled = !cfg.kbm_enabled,
         RowId::ConsoleTarget => {
             let mode = if cfg.console == "series-x" { GraphicsMode::SeriesS } else { GraphicsMode::SeriesX };
             let msg = cfg.apply_graphics_mode(mode)?;
@@ -2111,6 +2122,7 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
         RowId::RainFix => cfg.rain_fix = !cfg.rain_fix,
         RowId::MfgUnlocker => cfg.mfg_unlocker = !cfg.mfg_unlocker,
         RowId::RayReconstruction => cfg.ray_reconstruction = !cfg.ray_reconstruction,
+        RowId::AdaptiveVrs => cfg.adaptive_vrs = !cfg.adaptive_vrs,
         RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::Hdr => cfg.hdr = !cfg.hdr,
         RowId::PreloadThreads => {
@@ -2168,6 +2180,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         RowId::RayReconstruction => cfg.ray_reconstruction = false,
         RowId::NvidiaReflex => cfg.reflex = "boost".to_owned(),
         RowId::AntiLag2 => cfg.amd_anti_lag2 = true,
+        RowId::AdaptiveVrs => cfg.adaptive_vrs = false,
         RowId::DepthOfField => cfg.depth_of_field = true,
         RowId::MotionBlur => cfg.motion_blur = true,
         RowId::RainFix => cfg.rain_fix = true,
@@ -2203,6 +2216,8 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
             cfg.prompt_icons = "auto".to_owned();
             cfg.bindings_dirty = true;
         }
+        RowId::ScopePrecision => cfg.scope_precision = false,
+        RowId::KbmEnabled => cfg.kbm_enabled = true,
         RowId::ConsoleTarget => {
             let msg = cfg.apply_graphics_mode(GraphicsMode::SeriesX)?;
             return Ok(Some(msg));
@@ -2215,6 +2230,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         RowId::SkipIntro => cfg.skip_intro = true,
         RowId::PerfOverlay => cfg.perf_overlay = "0".to_owned(),
         RowId::CaptureMode => cfg.capture_mode = false,
+        RowId::IndependentFlip => cfg.independent_flip = true,
         RowId::DiscordRpc => cfg.discord_rpc = true,
         RowId::PreloadThreads => cfg.preload_threads = "medium".to_owned(),
         RowId::KeptMips => cfg.kept_mips_override = "auto".to_owned(),
@@ -2245,6 +2261,7 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::RayReconstruction,
             RowId::NvidiaReflex,
             RowId::AntiLag2,
+            RowId::AdaptiveVrs,
             RowId::DepthOfField,
             RowId::MotionBlur,
             RowId::RainFix,
@@ -2259,6 +2276,7 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::Hdr,
             RowId::HudScale,
             RowId::Exposure,
+            RowId::IndependentFlip,
             RowId::CaptureMode,
         ],
         SettingsSubTab::Controls => &[
@@ -2266,6 +2284,8 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::InvertY,
             RowId::VehicleAutoCenter,
             RowId::PromptIcons,
+            RowId::ScopePrecision,
+            RowId::KbmEnabled,
         ],
         SettingsSubTab::Game => &[
             RowId::PedDensity,
@@ -3421,9 +3441,9 @@ impl Canvas {
         self.text_center((rt_x0 + rt_x1) * 0.5, dmid, &rt_txt, btn_font, if cfg.has_vice_hook || cfg.has_script_hook_vi { MINT } else { LILAC });
 
         let droom = (rt_x0 - x0 - s(28.0)).max(s(120.0));
-        let dt_fit = self.fitted("Drag & Drop Any Mod (.ZIP / .ASI / .DLL) Here — or Click to Browse", bold_font, droom);
+        let dt_fit = self.fitted("Drag & Drop Any Mod (.ZIP / .ASI / .DLL / Installer Folder) — or Click to Browse", bold_font, droom);
         let ds_fit = self.fitted(
-            "Unpacks safely into mods\\ · Strips proxy DLLs · Auto-checks ViceHook & ScriptHookVI PE imports",
+            "Installs .asi/.dll mods & Install.bat packages · Strips proxy DLLs · Auto-checks ViceHook & ScriptHookVI imports",
             body_font,
             droom,
         );
@@ -3527,6 +3547,14 @@ impl Canvas {
 
                 let dep_line = if !m.missing_deps.is_empty() {
                     format!("Missing runtime: {} — click Fix Missing Deps above", m.missing_deps.join(", "))
+                } else if m.installer_dir.is_some() {
+                    let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
+                    let deps = if m.required_deps.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} present · ", m.required_deps.join(", "))
+                    };
+                    format!("{ver}Installer package · {deps}Remove runs Uninstall.bat")
                 } else if !m.required_deps.is_empty() {
                     let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
                     format!("{ver}Verified PE import: {} present in mods\\", m.required_deps.join(", "))
@@ -5322,6 +5350,7 @@ mod tests {
                 required_deps: vec!["vicehook".into()],
                 missing_deps: Vec::new(),
                 version: Some("v1.0".into()),
+                installer_dir: None,
             });
             cfg.has_vice_hook = true;
         }
@@ -5686,6 +5715,7 @@ mod tests {
             required_deps: vec!["vicehook".into()],
             missing_deps: vec!["vicehook".into()],
             version: Some("v0.13.1-alpha".into()),
+            installer_dir: None,
         });
         let mut ui = UiState::new(&cfg, &hw);
         let mut canvas = Canvas::new(BASE_W, BASE_H).expect("canvas");

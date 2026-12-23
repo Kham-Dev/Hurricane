@@ -60,6 +60,7 @@ const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
 const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
+const VEH_TYPE_BICYCLE: u32 = 8;
 
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -406,6 +407,19 @@ pub(crate) fn in_world() -> bool {
     base != 0 && in_play(base)
 }
 
+/// The seat [`seat`] found last is the driver's of a bicycle.
+static ON_BICYCLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player rides a bicycle, as of the last [`seat`]. It is steered
+/// from the driver's seat, but pedalled with the left stick, not RT (#2653).
+pub(crate) fn on_bicycle() -> bool {
+    ON_BICYCLE.load(Ordering::Relaxed)
+}
+
+fn is_bicycle(seat: Seat, veh_type: Option<u32>) -> bool {
+    seat == Seat::Driver && veh_type == Some(VEH_TYPE_BICYCLE)
+}
+
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
@@ -439,6 +453,7 @@ pub fn seat() -> Seat {
             }
         }
     };
+    ON_BICYCLE.store(is_bicycle(seat, veh_type), Ordering::Relaxed);
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
@@ -891,6 +906,11 @@ mod tests {
         for land in [0, 2, 7, 8, 12, 13] {
             assert_eq!(classify_driver_seat(Some(land), || unreachable!()), Seat::Driver);
         }
+        for other in [None, Some(0), Some(7), Some(12)] {
+            assert!(!is_bicycle(Seat::Driver, other));
+        }
+        assert!(is_bicycle(Seat::Driver, Some(8)));
+        assert!(!is_bicycle(Seat::Passenger, Some(8)));
         assert_eq!(classify_driver_seat(None, || unreachable!()), Seat::Driver);
         assert_eq!(classify_driver_seat(Some(99), || unreachable!()), Seat::Driver);
     }

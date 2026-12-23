@@ -341,6 +341,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" | "nis" => Some(2.0),
             _ => None,
         },
+        // DLSS Super Resolution preset: auto (0), J (10), K (11), L (12), M (13).
+        Target::DlssPreset => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "auto" | "default" => Some(0.0),
+            "10" | "j" => Some(10.0),
+            "11" | "k" => Some(11.0),
+            "12" | "l" => Some(12.0),
+            "13" | "m" => Some(13.0),
+            _ => None,
+        },
+        // Upscaler-aware cable anti-aliasing: off (0), on (1) or boost (2).
+        Target::CableAa => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some(0.0),
+            "1" | "on" | "true" => Some(1.0),
+            "2" | "boost" => Some(2.0),
+            _ => None,
+        },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // `frame_warp` is intentionally settings-only (`env: None`).
@@ -373,6 +389,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::ScreenEffect(_)
         | Target::Hdr
         | Target::FramePacing
+        | Target::AdaptiveVrs
         | Target::AnisotropicFiltering
         | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
@@ -472,13 +489,16 @@ fn ours(def: &Setting, value: Option<f64>) {
         )),
         Target::FrameWarpReach => larp_gpu::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FramePacing => larp_gpu::frame::set_frame_pacing(value.is_none_or(|v| v != 0.0)),
+        Target::AdaptiveVrs => larp_gpu::coarse::set_enabled(value.is_some_and(|v| v != 0.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
-        Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(1.0) as u32),
+        Target::DlssPreset => larp_gpu::dlss::ask_sr_preset(value.unwrap_or(0.0) as u32),
+        Target::CableAa => larp_gpu::dlss::ask_cable_aa(value.unwrap_or(1.0) as u8),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         // DLSS 5 / Neural Rendering is intentionally disabled in Hurricane.
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(Some(false)),
@@ -554,6 +574,8 @@ fn ours_status(def: &Setting) -> String {
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::DlssPreset => larp_gpu::dlss::active_preset()
+            .map_or_else(String::new, |p| format!("Active DLSS SR preset: {p}.")),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::NeuralRendering
@@ -584,6 +606,8 @@ fn ours_status(def: &Setting) -> String {
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::FramePacing
+        | Target::AdaptiveVrs
+        | Target::CableAa
         | Target::TextureSharpness
         | Target::AnisotropicFiltering
         | Target::FullReflections
@@ -1159,9 +1183,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::FramePacing
+        | Target::AdaptiveVrs
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::DlssPreset
+            | Target::CableAa
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
@@ -1219,9 +1246,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::FramePacing
+        | Target::AdaptiveVrs
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::DlssPreset
+            | Target::CableAa
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
@@ -2356,10 +2386,10 @@ mod tests {
     }
 
     #[test]
-    fn sharpener_accepts_nis_and_keeps_rcas_default() {
+    fn sharpener_accepts_nis_and_keeps_cas_default() {
         let def = SETTINGS.iter().find(|d| d.target == Target::Sharpener).unwrap();
         assert_eq!(parse(def, "default"), Some(None));
-        assert_eq!(def.target.layer_default(), Some("rcas"));
+        assert_eq!(def.target.layer_default(), Some("cas"));
         assert_eq!(parse(def, "rcas"), Some(Some(0)));
         assert_eq!(parse(def, "cas"), Some(Some(1)));
         assert_eq!(parse(def, "NIS"), Some(Some(2)));

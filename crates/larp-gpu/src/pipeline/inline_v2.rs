@@ -139,7 +139,8 @@ fn exclude(bytes: &[u8], hash: &str, stage: &str, base: &HostShader, c: &mut Cen
             || inline_cs::tagged(u.root)
             || matches!(u.root,RootType::Other(t)
             if t==emit::USER_VIEW_ADDRESS || t==emit::USER_VIEW_ADDRESS+1
-                || t==emit::USER_MEMORY_BASE || t==emit::USER_QUAD_MASK)
+                || t==emit::USER_MEMORY_BASE || t==emit::USER_QUAD_MASK
+                || t==emit::USER_CABLE_AA_SCALE || t==emit::USER_CABLE_AA_DITHER)
     };
     let checks = [
         (

@@ -50,6 +50,8 @@ fn clamp_source(parts: u32) -> String {
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint RUN = {RUN}u;\n\
          static const uint PART = {PART}u;\n\
+         static const uint PACK_PART = {PACK_PART}u;\n\
+         static const uint PACK_X2 = {PACK_X2}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
         PART_BYTES / 4
     )
@@ -345,6 +347,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
+            if ((has_count & PACK_X2) != 0u) {
+                uint host_total = groups.x >> 1u;
+                for (uint part = 0; part < SPLIT; part++) {
+                    uint before = part * PACK_PART;
+                    uint x = host_total > before ? min(host_total - before, PACK_PART) : 0u;
+                    uint at = dst_at + part * PART_WORDS;
+                    dst_args[at] = x;
+                    dst_args[at + 1u] = groups.y;
+                    dst_args[at + 2u] = groups.z;
+                }
+                return;
+            }
             for (uint part = 0; part < SPLIT; part++) {
                 uint before = part * PART;
                 uint x = groups.x > before ? min(groups.x - before, PART) : 0u;
@@ -572,6 +586,9 @@ pub(crate) const BUDGET: u32 = 1 << 27;
 pub(crate) const SPLIT: u32 = 6;
 /// Per-axis limit shared by direct compute dispatches and indirect records.
 pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+/// Even per-part host-group limit for 2x packed indirect dispatches so every
+/// split boundary aligns to 4 title groups (131,068 title groups per part).
+pub(crate) const PACK_PART: u32 = PART & !1;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
@@ -806,11 +823,19 @@ pub(crate) fn bound_run(
 const IN_PARTS: u32 = 4;
 /// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
 const FINAL_GATHER: u32 = if cfg!(feature = "diagnostics") { 64 } else { 0 };
+/// Bit 8: pack 2 title groups per host group (`PACK_PART` host groups per part).
+const PACK_X2: u32 = 256;
 
 /// Split scratch reservations must always use IN_PARTS, including on a
 /// hoist hit. Keep unrelated clamp flags out of these two recording paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SplitFlags(u32);
+
+impl SplitFlags {
+    pub(crate) const fn with_pack_x2(self) -> Self {
+        Self(self.0 | PACK_X2)
+    }
+}
 
 fn split_flags(hash: &str) -> SplitFlags {
     SplitFlags(if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {

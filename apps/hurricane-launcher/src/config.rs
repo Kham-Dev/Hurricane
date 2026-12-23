@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.7",
+    _ => "Hurricane-v1.1.8",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -425,6 +425,7 @@ pub struct ModEntry {
     pub required_deps: Vec<String>,
     pub missing_deps: Vec<String>,
     pub version: Option<String>,
+    pub installer_dir: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +457,10 @@ pub struct LauncherConfig {
     pub skip_intro: bool,
     pub advanced_info: bool, // false = simple everyday UI (default), true = unlocks Advanced tab + technical details
     pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing and worker priority (keeps exact borderless + VRR)
+    pub adaptive_vrs: bool,     // Adaptive Tier 2 VRS on flat tiles (settings.ini [picture] adaptive_vrs; OFF by default)
+    pub independent_flip: bool, // Borderless Independent Flip topmost Z-order (hurricane.ini; ON by default)
+    pub scope_precision: bool,  // FOV-scaled optical scope mouse aim (hurricane.ini; OFF by default)
+    pub kbm_enabled: bool,      // Enable keyboard & mouse input (hurricane.ini; ON by default; OFF = controller-only)
     // Graphics
     pub resolution: String,         // "default" | "1920x1080" | "2560x1440" | ...
     pub ultrawide_virtual_hud: bool, // Experimental LARP_EXPERIMENTAL_VIRTUAL_HUD=1 (Series X 3440x1440 / 5120x1440)
@@ -657,6 +662,19 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_PAIR_GROUPS",
     "LARP_MESH_PACK_HALVES",
     "LARP_SCOPED_BARRIERS",
+    "LARP_PRESENT_GATE",
+    "LARP_TWIN_DIRECT",
+    "LARP_DEPTH_STOPS",
+    "LARP_KEPT_NEED",
+    "LARP_PRESENT_ONE",
+    "LARP_INDEPENDENT_FLIP",
+    "LARP_SHADOW_RASTER",
+    "LARP_ADAPTIVE_VRS",
+    "LARP_SCOPE_PRECISION",
+    "LARP_CABLE_AA",
+    "LARP_DLSS_JITTER_32",
+    "LARP_DLSS_BIAS_MASK",
+    "LARP_RR_PRESET",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {
@@ -954,6 +972,7 @@ impl LauncherConfig {
         let depth_of_field = ini_on_off(&set_text, "depth_of_field", true);
         let motion_blur = ini_on_off(&set_text, "motion_blur", true);
         let rain_fix = ini_on_off(&set_text, "rain_fix", true);
+        let adaptive_vrs = ini_on_off(&set_text, "adaptive_vrs", false);
         let reflex = pick_one(
             ini_get(&set_text, "reflex"),
             &["default", "off", "on", "boost"],
@@ -1025,6 +1044,9 @@ impl LauncherConfig {
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
         let capture_mode = ini_bool(&kham_text, "capture_mode", false);
+        let independent_flip = ini_bool(&kham_text, "independent_flip", true);
+        let scope_precision = ini_bool(&kham_text, "scope_precision", false);
+        let kbm_enabled = ini_bool(&kham_text, "kbm_enabled", true);
         let reflex_sleep_off = ini_bool(&kham_text, "reflex_sleep_off", true);
         let preload_threads = pick_one(
             ini_get(&kham_text, "preload_threads"),
@@ -1069,6 +1091,10 @@ impl LauncherConfig {
             skip_intro,
             advanced_info,
             capture_mode,
+            independent_flip,
+            adaptive_vrs,
+            scope_precision,
+            kbm_enabled,
             resolution,
             ultrawide_virtual_hud,
             display_mode,
@@ -1189,6 +1215,7 @@ impl LauncherConfig {
         "depth_of_field",
         "motion_blur",
         "rain_fix",
+        "adaptive_vrs",
         "hdr",
         "crowd_density",
         "traffic_density",
@@ -1218,6 +1245,9 @@ impl LauncherConfig {
         "panel_scale",
         "upscaler_sharpening",
         "upscaler_sharpener",
+        "dlss_preset",
+        "upscaler_cable_aa",
+        "adaptive_vrs",
         "exposure",
         "gamma",
         "hdr_paper_white",
@@ -2333,11 +2363,20 @@ impl LauncherConfig {
                 })
                 .cloned()
                 .collect();
-            let version = manifest
-                .iter()
-                .find(|r| r.primary_file.eq_ignore_ascii_case(&name))
+            let matched_rec = manifest.iter().find(|r| {
+                r.primary_file.eq_ignore_ascii_case(&name)
+                    || r.files.iter().any(|f| {
+                        f.eq_ignore_ascii_case(&name)
+                            || Path::new(f)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                    })
+            });
+            let version = matched_rec
                 .map(|r| r.version.clone())
-                .filter(|v| !v.is_empty() && v != "local");
+                .filter(|v| !v.is_empty() && v != "local" && v != "installer");
+            let installer_dir = matched_rec.and_then(|r| r.installer_dir.clone());
             self.mods.push(ModEntry {
                 name,
                 path,
@@ -2345,6 +2384,7 @@ impl LauncherConfig {
                 required_deps,
                 missing_deps,
                 version,
+                installer_dir,
             });
         }
         self.mods.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
@@ -2484,6 +2524,12 @@ impl LauncherConfig {
             "rain_fix",
             if self.rain_fix { "on" } else { "off" },
         );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "adaptive_vrs",
+            if self.adaptive_vrs { "on" } else { "off" },
+        );
         set_text = ini_upsert(&set_text, Some("picture"), "panel_scale", &self.hud_scale);
         set_text = ini_upsert(&set_text, Some("picture"), "gamma", &self.exposure);
         set_text = ini_upsert(
@@ -2511,6 +2557,9 @@ impl LauncherConfig {
              skip_intro = {}\r\n\
              advanced_info = {}\r\n\
              capture_mode = {}\r\n\
+             independent_flip = {}\r\n\
+             scope_precision = {}\r\n\
+             kbm_enabled = {}\r\n\
              reflex_sleep_off = {}\r\n\
              preload_threads = {}\r\n\
              feed_direct = {}\r\n\
@@ -2542,6 +2591,9 @@ impl LauncherConfig {
             b01(self.skip_intro),
             b01(self.advanced_info),
             b01(self.capture_mode),
+            b01(self.independent_flip),
+            b01(self.scope_precision),
+            b01(self.kbm_enabled),
             b01(self.reflex_sleep_off),
             self.preload_threads,
             b01(self.feed_direct),
@@ -2898,6 +2950,17 @@ impl LauncherConfig {
             // Always use exact borderless (`0`) for hardware Independent Flip / lowest latency.
             .env("LARP_BORDERLESS_COMPOSED", self.borderless_composed_env())
             .env("LARP_TRUEKEYS", if self.truekeys_enabled { "1" } else { "0" });
+        if std::env::var_os("LARP_INDEPENDENT_FLIP").is_none()
+            && (!self.independent_flip || self.capture_mode)
+        {
+            cmd.env("LARP_INDEPENDENT_FLIP", "0");
+        }
+        if std::env::var_os("LARP_SCOPE_PRECISION").is_none() && self.scope_precision {
+            cmd.env("LARP_SCOPE_PRECISION", "1");
+        }
+        if std::env::var_os("LARP_MNK").is_none() && !self.kbm_enabled {
+            cmd.env("LARP_MNK", "0");
+        }
         // Leave LARP_PROMPTS unset so larp defaults to `auto` with live controller <-> M&K
         // prompt switching AND keeps F10 -> Controls -> Button icons unlocked for live edits.
         // Leave upstream v0.9.0's tuned engine/threading/DirectStorage defaults unset
@@ -5055,6 +5118,7 @@ mod tests {
             required_deps: Vec::new(),
             missing_deps: Vec::new(),
             version: None,
+            installer_dir: None,
         });
         assert_eq!(cfg_3440.ultrawide_launch_env(&hw_3440), None);
 

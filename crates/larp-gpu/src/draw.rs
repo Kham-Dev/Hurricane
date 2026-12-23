@@ -8405,8 +8405,8 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_CABLE_AA_DITHER, USER_CABLE_AA_SCALE, USER_GROUP_BASE, USER_MEMORY_BASE,
+            USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -8415,6 +8415,13 @@ impl State {
         // Added to the row of every other user-data read (`USER_ZERO`).
         if kind == USER_ZERO {
             return 0;
+        }
+        // Upscaler-aware Phone-Wire AA scale and deferred IGN dither threshold.
+        if kind == USER_CABLE_AA_SCALE {
+            return crate::dlss::cable_aa_words().0;
+        }
+        if kind == USER_CABLE_AA_DITHER {
+            return crate::dlss::cable_aa_words().1;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
@@ -15432,11 +15439,11 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             self.note_graphics_draw(list);
-            // SAFETY: an open list with everything set.
-            unsafe {
+            let vrs_p = crate::coarse::enabled().then(|| Self::direct_pipeline(self.pipeline as This, false)).flatten();
+            crate::coarse::run(&list.list7, vrs_p, self.viewports.first(), || unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
-            };
+            });
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -15634,8 +15641,10 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             self.note_graphics_draw(list);
-            // SAFETY: an open list with everything set.
-            unsafe {
+            let vrs_p = (!expand_rects && crate::coarse::enabled())
+                .then(|| Self::direct_pipeline(self.pipeline as This, false))
+                .flatten();
+            crate::coarse::run(&list.list7, vrs_p, self.viewports.first(), || unsafe {
                 if expand_rects {
                     list.list.DrawInstanced(
                         crate::indirect::expand_rect_vertices(indices),
@@ -15647,7 +15656,7 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
-            };
+            });
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -15949,6 +15958,13 @@ impl State {
         }
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let indirect_joined = parts
+            .and_then(|_| p.joined.as_ref().filter(|j| j.is_indirect_x2()));
+        let split_flags = if indirect_joined.is_some() {
+            p.indirect.split_flags.with_pack_x2()
+        } else {
+            p.indirect.split_flags
+        };
         let writes_buffers = p.indirect.writes_buffers;
         let guard = parts.is_none() && kind == DISPATCH && max != 0
             && crate::indirect::guard_enabled()
@@ -16016,7 +16032,7 @@ impl State {
                 }
             } else if hoist
                 && let Some((buffer, at, recorded)) = crate::indirect::bound_run(
-                    list, (&args.buffer, offset), args.id(), parts.map(|_| p.indirect.split_flags),
+                    list, (&args.buffer, offset), args.id(), parts.map(|_| split_flags),
                     !writes_buffers, &mut run,
                 )
             {
@@ -16027,7 +16043,7 @@ impl State {
                 Some((Some(buffer), at, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
+                crate::indirect::bound_split(list, (&args.buffer, offset), split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if guard {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
@@ -16163,10 +16179,20 @@ impl State {
             // dispatches and cannot change any root argument. Restoring
             // the one modified word makes the original Sent image exact.
             let known_zero = hoist && self.sent.known_zero(param, dword);
+            let (part_stride, part_count) = if let Some(j) = indirect_joined {
+                // SAFETY: compute pipeline & root signature already bound by `self.bind`.
+                unsafe { j.bind_indirect(&list.list, &p.name) };
+                self.host_pipeline = 0;
+                let max_groups = u64::from(active_parts) * u64::from(crate::indirect::PART);
+                let needed = max_groups.div_ceil(u64::from(crate::indirect::PACK_PART) * 2) as u32;
+                (crate::indirect::PACK_PART, needed.clamp(1, crate::indirect::SPLIT))
+            } else {
+                (crate::indirect::PART, active_parts)
+            };
             unsafe {
-                for part in 0..active_parts {
+                for part in 0..part_count {
                     if part != 0 || !known_zero {
-                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                        list.list.SetComputeRoot32BitConstant(param, part * part_stride, dword);
                     }
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);

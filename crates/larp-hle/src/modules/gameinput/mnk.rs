@@ -2627,6 +2627,7 @@ struct GameplayControls {
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
     aircraft_native_yaw: bool,
+    bicycle: bool,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2741,7 +2742,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving_buttons && lean_key(vk))
+            !(driving_buttons && lean_key(vk) && !(gameplay_controls.bicycle && bit == A))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2822,10 +2823,10 @@ fn eval_pad(
     }
 
     if driving {
-        // W / S are gas / brake, Shift / Ctrl lean (left stick Y).
-        // VehicleAim is handled separately from the brake. Cinematic cameras
-        // keep the original triggers for the speed prompts.
-        if cinematic {
+        let mut pedal = 0.0;
+        // Speed prompts and radial categories use literal LT/RT. Keep W/S
+        // available in both contexts without converting mouse clicks to fire.
+        if cinematic || radial_wheel {
             if vehicle_actions != 0 {
                 let (mapped, _, _) = gameplay_controls.route(vehicle_actions, 0.0, 0.0);
                 buttons |= mapped;
@@ -2840,19 +2841,24 @@ fn eval_pad(
             });
             let gas = b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && vehicle_held(vk));
             let firing = b.axes[1].iter().copied().any(|vk| is_mouse_button(vk) && vehicle_held(vk));
-            if !radial_wheel && firing {
+            if firing {
                 vehicle_actions |= RIGHT_SHOULDER;
             }
-            // Keep explicit pad keys in other contexts (radial / quick nav).
+            // Keep explicit pad keys during Quick Navigation.
             if driving_shortcuts {
                 vehicle_actions |= buttons & (Y | RIGHT_SHOULDER);
                 buttons &= !(Y | RIGHT_SHOULDER);
             }
+            let throttle = f32::from(u8::from(gas)).max(move_up);
             let (mapped, lt, rt) = gameplay_controls.route(
                 vehicle_actions,
                 f32::from(u8::from(brake)).max(move_down),
-                f32::from(u8::from(gas)).max(move_up),
+                if gameplay_controls.bicycle { 0.0 } else { throttle },
             );
+            // The title pedals with the left stick; tapping A goes faster.
+            if gameplay_controls.bicycle {
+                pedal = throttle;
+            }
             buttons |= mapped;
             left_trigger = lt;
             right_trigger = rt;
@@ -2870,6 +2876,8 @@ fn eval_pad(
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
         left_y = if cinematic && lean == 0.0 {
             move_up - move_down
+        } else if lean == 0.0 {
+            pedal
         } else {
             lean
         };
@@ -2935,7 +2943,10 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         }
         return None;
     }
-    let b = load_bindings()?;
+    let Some(b) = load_bindings() else {
+        crate::mouselook::set_scope_aiming(false);
+        return None;
+    };
     let b = b.as_ref();
     let mut m = mouse();
     // SAFETY: plain Win32 queries.
@@ -2943,6 +2954,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
+        crate::mouselook::set_scope_aiming(false);
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
@@ -3014,6 +3026,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
     let aiming = b.axes[0].iter().copied().any(&held);
+    crate::mouselook::set_scope_aiming(
+        native_eligible && aiming && actual_seat == Seat::None && !radial_wheel && !true_cinematic && !rs_mouse,
+    );
     let camera_locked = in_world && !unlocked && !radial_wheel
         && (context == StickContext::Minigame
             || (actual_seat == Seat::None && !aiming && !true_cinematic
@@ -3100,6 +3115,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let mut gameplay_controls = GameplayControls::default();
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
         && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
+    gameplay_controls.bicycle = seat == Seat::Driver && crate::vehicle::on_bicycle();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
@@ -4926,6 +4942,25 @@ mod tests {
     }
 
     #[test]
+    fn only_keys_bound_to_a_direction_move_the_map() {
+        let directions = |ini: &str, vk: u8| {
+            let (b, keys) = (parse(ini).unwrap(), [ks(vk)]);
+            eval_pad(
+                &b, |k| key_held(&keys, k), &keys, Seat::None, false, false, UiMode::Map,
+                PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            ).directions()
+        };
+        // E is d-pad right.
+        let moves = [b'W', b'A', b'S', b'D', b'I', b'J', b'K', b'L', b'E', 0x25, 0x26, 0x28];
+        let all = moves.iter().fold(0, |all, &vk| all | directions(DEFAULT_BINDINGS_INI, vk));
+        assert_eq!(all.count_ones(), 12, "a bit for each direction");
+        for vk in [0x20, 0xA0, 0xA2, 0x0D, b'C', b'F', b'R', b'Q', b'V', 0x09, 0x1B] {
+            assert_eq!(directions(DEFAULT_BINDINGS_INI, vk), 0, "{vk:#x}");
+        }
+        assert_ne!(directions("DpadUp = Space", 0x20), 0);
+    }
+
+    #[test]
     fn sprint_taps_release_a_shared_key_before_layout_routing() {
         let b = parse("MoveUp = W\nSprint = Shift\nSprintMode = tap\nA = Shift, Enter\nX = Shift\n").unwrap();
         let mut sprint = Sprint::default();
@@ -5346,6 +5381,24 @@ mod tests {
                 assert_eq!(caps.driving_label(layout.source(6)), Some(6));
             }
         }
+    }
+
+    #[test]
+    fn bicycles_pedal_with_w_and_brake_with_s() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let ride = |bicycle, keys: &[KeyState]| eval_pad(
+            &b, |vk| key_held(keys, vk), keys, Seat::Driver, false, false, UiMode::None,
+            PadState::default(), 0, [0.0; 2], GameplayControls { bicycle, ..Default::default() },
+        );
+        let w = ride(true, &[ks(b'W')]);
+        assert_eq!((w.right_trigger, w.left_y), (0.0, 1.0));
+        let s = ride(true, &[ks(b'S')]);
+        assert_eq!((s.left_trigger, s.left_y), (1.0, 0.0));
+        // Shift is A on foot: tapping it pedals faster.
+        assert_eq!(ride(true, &[ks(b'W'), ks(0xA0)]).buttons & A, A);
+        let motorbike = ride(false, &[ks(b'W'), ks(0xA0)]);
+        assert_eq!((motorbike.right_trigger, motorbike.buttons & A), (1.0, 0));
+        assert_eq!(ride(false, &[ks(b'W')]).left_y, 0.0);
     }
 
     #[test]

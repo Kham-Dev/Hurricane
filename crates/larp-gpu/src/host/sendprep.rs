@@ -63,12 +63,30 @@ fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -
 const MAX_TRIES: usize = 4;
 
 /// The switch's value, read once.
+///
+/// When `LARP_SUBMIT_AHEAD` is active, splitting submissions into multiple
+/// groups on `larp-submit-ahead` doubles queue submission overhead without
+/// overlapping the title thread; automatically disable unless explicitly asked.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
+        let raw = std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default();
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let m = match trimmed.as_str() {
+            "0" | "off" | "false" | "no" => OFF,
             "report" => REPORT,
+            "1" | "on" | "true" | "yes" | "live" => LIVE,
+            "" => {
+                if crate::submitahead::on() {
+                    tracing::info!(
+                        "send as prepared: auto-disabled while LARP_SUBMIT_AHEAD is active \
+                         (set LARP_SEND_AS_PREPARED=1 to force)"
+                    );
+                    OFF
+                } else {
+                    LIVE
+                }
+            }
             _ => LIVE,
         };
         if m != OFF {

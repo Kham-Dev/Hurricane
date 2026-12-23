@@ -1645,12 +1645,12 @@ pub(crate) fn submit_end_before_pace() {
 }
 
 /// Publish the frame for Streamline and Frame Warp before preparing the picture.
-pub(crate) fn present_prepare() -> u64 {
-    let Some(api) = api() else { return 0 };
+pub(crate) fn present_prepare() -> PresentFrame {
+    let Some(api) = api() else { return PresentFrame(0) };
     let mut frames = frames();
     let frame = frames.present_prepare(number, &mut |frame, kind| mark(api, frame, kind));
     PRESENTING.store(frame, Relaxed);
-    frame
+    PresentFrame(frame)
 }
 
 pub(crate) fn present_call_begin(frame: u64) {
@@ -1666,11 +1666,15 @@ pub(crate) fn present_call_end(frame: u64) {
 }
 
 /// Retire the frame even when preparation returned without a DXGI call.
-pub(crate) fn present_finish(frame: u64) {
-    crate::antilag::end_of_frame();
-    PRESENTING.store(0, Relaxed);
-    if frame != 0 && let Some(api) = api() {
-        frames().present_finish(frame, &mut |frame, kind| mark(api, frame, kind));
+pub(crate) struct PresentFrame(u64);
+
+impl Drop for PresentFrame {
+    fn drop(&mut self) {
+        crate::antilag::end_of_frame();
+        PRESENTING.store(0, Relaxed);
+        if self.0 != 0 && let Some(api) = api() {
+            frames().present_finish(self.0, &mut |frame, kind| mark(api, frame, kind));
+        }
     }
 }
 

@@ -15,11 +15,11 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::dlss::FFX_HDR;
 use crate::host::HostList;
 
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
-const FFX_HDR: u32 = 1 << 0;
 const GIVE_UP_AFTER: u64 = 30;
 
 // Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
@@ -146,12 +146,13 @@ pub fn status() -> String {
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
     }
+    let hint = crate::dlss::preset_name(preset());
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
     if used > 0 {
-        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        format!("RR preset {hint} requested ({used} upscalings, {fell} SR fallbacks).")
     } else {
-        "On (waiting for G-buffer pass).".to_owned()
+        format!("RR preset {hint} requested (waiting for G-buffer pass).")
     }
 }
 
@@ -180,19 +181,11 @@ pub(crate) fn preset() -> u32 {
 fn preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
     let trimmed = raw.trim().to_ascii_lowercase();
     let requested = match trimmed.as_str() {
-        "default" => return (0, None),
-        "a" => 1,
-        "b" => 2,
-        "c" => 3,
-        "d" => 4,
-        "e" => PRESET_E,
-        "f" | "" => PRESET_F,
-        "g" => 7,
-        "j" => 10,
-        "k" => 11,
-        "l" => 12,
-        "m" => 13,
-        _ => PRESET_F,
+        "d" | "4" => 4,
+        "e" | "5" => PRESET_E,
+        "f" | "6" | "auto" | "" => PRESET_F,
+        // NGX 310.9.16 removed A–C. G–O are reserved, including SR presets.
+        _ => return (0, None),
     };
     if requested != PRESET_F {
         return (requested, None);
@@ -851,7 +844,7 @@ mod tests {
                 assert_eq!(preset_for(raw, false, || Some(version)), (6, None));
             }
         }
-        for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 11)] {
+        for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 0), ("A", 0), ("g", 0), ("4", 4)] {
             assert_eq!(preset_for(raw, false, || panic!("no probe needed")), (hint, None));
         }
     }

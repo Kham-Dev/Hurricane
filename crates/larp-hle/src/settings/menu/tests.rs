@@ -562,10 +562,12 @@ fn resolution_is_editable_in_f10_and_frame_rate_defaults_unlimited() {
         "Resolution must be an editable Stepper when LARP_RESOLUTION is unset: {:?}",
         res_row.control
     );
-    let fps_row = v.rows.iter().find_map(|r| match r {
+    s.menu.page = Tab::ALL.iter().position(|&t| t == Tab::Graphics).unwrap();
+    let g = view::build(&mut s);
+    let fps_row = g.rows.iter().find_map(|r| match r {
         Row::Setting(st) if st.label == "Frame rate limit" => Some(st),
         _ => None,
-    }).expect("Frame rate limit row missing on Display tab");
+    }).expect("Frame rate limit row missing on Graphics tab");
     assert!(
         matches!(&fps_row.control, Control::Stepper { value, .. } if value == "Unlimited"),
         "Default frame_rate must display as Unlimited in F10: {:?}",

@@ -801,7 +801,7 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     live: Some(&LIVE_VIEWS),
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
@@ -1000,7 +1000,7 @@ fn shape_lookup(shape: &Shape) -> ShapeFound {
 fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let n = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
+    let n = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
     cache_shape(shape, h, n);
     Some(n)
 }
@@ -1261,7 +1261,7 @@ fn words_for(mut view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// The view descriptor is already normalized. Only the record uses the
@@ -1297,7 +1297,7 @@ fn words_for_placed_normalized(view: &View) -> [u32; 2] {
             return placed_words(n, address);
         }
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(canonical())
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(canonical())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1311,7 +1311,7 @@ fn words_for_placed_normalized(view: &View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1894,7 +1894,7 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
 /// can outlive its view and already name an unrelated resource. Only the
 /// primary resource owns the copy shown by the descriptor.
 pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+    VIEWS.read().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
 }
 
 impl Views {
@@ -1919,7 +1919,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1958,14 +1958,45 @@ pub(crate) fn forget(resource: usize) {
     stage::retire_released(&staged);
 }
 
+/// Thread-local direct-mapped cache for [`view_at`] table lookups, validated
+/// against [`ENDED_COUNT`]. Any view revocation in `forget` or `free_ownerless`
+/// increments `ENDED_COUNT` under `VIEWS.write()`, immediately invalidating
+/// stale TLS entries without taking any lock on the common read path.
+const VIEW_TLS_SLOTS: usize = 64;
+thread_local! {
+    static VIEW_TLS: std::cell::RefCell<Option<Box<[Option<(u32, u32, u64, View)>; VIEW_TLS_SLOTS]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            use std::sync::atomic::Ordering;
+            let ended_before = ENDED_COUNT.load(Ordering::Acquire);
+            let slot = (i as usize) & (VIEW_TLS_SLOTS - 1);
+            if let Some(cached) = VIEW_TLS.with_borrow(|tls| {
+                let table = tls.as_ref()?;
+                let (ci, cg, ce, view) = table[slot].as_ref()?;
+                (*ci == i && *cg == generation && *ce == ended_before).then(|| view.clone())
+            }) {
+                return Some(cached);
+            }
+            let found = {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())
+            };
+            if let Some(ref view) = found
+                && ENDED_COUNT.load(Ordering::Acquire) == ended_before
+            {
+                VIEW_TLS.with_borrow_mut(|tls| {
+                    let table = tls.get_or_insert_with(|| Box::new([const { None }; VIEW_TLS_SLOTS]));
+                    table[slot] = Some((i, generation, ended_before, view.clone()));
+                });
+            }
+            found
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -3382,7 +3413,7 @@ mod placed_view_tests {
             }
             _ => unreachable!(),
         }
-        VIEWS.lock().unwrap().entry(view)
+        VIEWS.write().unwrap().entry(view)
     }
 
     #[test]
@@ -3462,7 +3493,7 @@ mod placed_view_tests {
                 crate::frame::wait(std::ptr::null(), 0, 0, std::ptr::null(), 2, std::ptr::null_mut());
             }
         }
-        VIEWS.lock().unwrap().shapes = SHAPES;
+        VIEWS.write().unwrap().shapes = SHAPES;
         assert_eq!(compare(placed_sample(false, false, BASE, 20), false), 0);
         assert_eq!(compare(placed_sample(true, true, 0x10000, 21), false), 0);
     }

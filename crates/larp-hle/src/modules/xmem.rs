@@ -108,18 +108,47 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// The title's 32-bit graphics heap (`XMemVirtualAlloc` of this size).
+const TITLE_LOW_HEAP: usize = 185 * MIB;
+
+/// What the cushion tries to take, in MiB, the biggest first.
+const CUSHION_MB: [usize; 4] = [512, 384, 256, 192];
+const _: () = assert!(CUSHION_MB[CUSHION_MB.len() - 1] * MIB >= TITLE_LOW_HEAP + 2 * MIB);
+
 /// Keep a contiguous range available for the title's 185 MiB graphics heap
-/// during device creation. Driver cache mappings can otherwise fragment the
-/// low 4 GiB even on a machine with ample RAM (DriifterSelf, upstream #736).
+/// during device creation. Mods, the title's image and driver cache mappings
+/// can otherwise fragment the low 4 GiB even on a machine with ample RAM.
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 
+/// Outcome of [`reserve_low4g_cushion`], logged once tracing is initialized.
+#[must_use]
+pub struct CushionResult(Option<Option<usize>>);
+
+impl CushionResult {
+    /// `when`: "at startup" or "before device creation".
+    pub fn log(&self, when: &str) {
+        match self.0 {
+            None => {}
+            Some(Some(mb)) => tracing::info!(
+                mb,
+                "xmem: reserved low address space for 32-bit title allocations {when}"
+            ),
+            Some(None) => tracing::warn!(
+                "xmem: could not reserve low address space {when}"
+            ),
+        }
+    }
+}
+
 /// A private reservation only. It has no commit charge or GPU bookkeeping.
-pub fn reserve_low4g_cushion() {
+/// Called first in `main()` before logging/mods/drivers, and again before
+/// device creation (which is a no-op once held).
+pub fn reserve_low4g_cushion() -> CushionResult {
     let mut held = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
     if held.is_some() {
-        return;
+        return CushionResult(None);
     }
-    for mb in [512, 384, 256] {
+    for mb in CUSHION_MB {
         if let Ok(at) = host_alloc(
             std::ptr::null_mut(),
             mb * MIB,
@@ -129,14 +158,10 @@ pub fn reserve_low4g_cushion() {
             0,
         ) {
             *held = Some(at as usize);
-            tracing::info!(
-                mb,
-                "xmem: reserved low address space for 32-bit title allocations"
-            );
-            return;
+            return CushionResult(Some(Some(mb)));
         }
     }
-    tracing::warn!("xmem: could not reserve low address space before device creation");
+    CushionResult(Some(None))
 }
 
 fn host_alloc(
