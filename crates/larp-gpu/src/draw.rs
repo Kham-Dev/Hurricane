@@ -2687,9 +2687,9 @@ struct PromotedStageEntry {
 
 impl PromotedStageEntry {
     #[inline]
-    fn matches_tables(&self, roots: &[Root], table_slots: &[SlotTable], transient_fill_gen: u64) -> bool {
+    fn matches_tables(&self, roots: &[Root], table_slots: &[SlotTable]) -> bool {
         for snap in &self.tables[..usize::from(self.table_count)] {
-            let Some(now) = snapshot_table_slot(roots, table_slots, snap.slot, transient_fill_gen) else {
+            let Some(now) = snapshot_table_slot(roots, table_slots, snap.slot) else {
                 return false;
             };
             if now != *snap {
@@ -2807,7 +2807,6 @@ fn snapshot_table_slot(
     roots: &[Root],
     table_slots: &[SlotTable],
     slot: u8,
-    transient_fill_gen: u64,
 ) -> Option<PromotedTableSnapshot> {
     let idx = usize::from(slot);
     let &Root::Table(table_addr) = roots.get(idx)? else {
@@ -2823,7 +2822,7 @@ fn snapshot_table_slot(
             persistent: false,
             persistent_idx: 0,
             table_addr,
-            version: transient_fill_gen,
+            version: st.transient_gen,
         }),
         Described::Persistent(i) => Some(PromotedTableSnapshot {
             slot,
@@ -2840,11 +2839,10 @@ fn snapshot_promoted_slots(
     slots: &[u8],
     roots: &[Root],
     table_slots: &[SlotTable],
-    transient_fill_gen: u64,
 ) -> Option<([PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES], u8)> {
     let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
     for (i, &slot) in slots.iter().enumerate() {
-        tables[i] = snapshot_table_slot(roots, table_slots, slot, transient_fill_gen)?;
+        tables[i] = snapshot_table_slot(roots, table_slots, slot)?;
     }
     Some((tables, slots.len() as u8))
 }
@@ -2854,7 +2852,7 @@ fn snapshot_promoted_slots(
 /// could be kept, but for what it writes.
 #[cold]
 fn could_keep_promoted(slots: Option<&[u8]>, roots: &[Root], table_slots: &[SlotTable]) -> bool {
-    slots.is_some_and(|slots| snapshot_promoted_slots(slots, roots, table_slots, 0).is_some())
+    slots.is_some_and(|slots| snapshot_promoted_slots(slots, roots, table_slots).is_some())
 }
 
 #[cfg(test)]
@@ -2877,7 +2875,7 @@ fn collect_promoted_table_slots(
         if count >= PROMOTED_STAGE_MAX_TABLES {
             return false;
         }
-        let Some(snap) = snapshot_table_slot(roots, table_slots, slot, 0) else {
+        let Some(snap) = snapshot_table_slot(roots, table_slots, slot) else {
             return false;
         };
         out[count] = snap;
@@ -2985,7 +2983,7 @@ impl PromotedStageCache {
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
                 && (!entry.tracks_indirect_epoch || entry.indirect_epoch == indirect_epoch)
-                && entry.matches_tables(roots, table_slots, self.transient_fill_gen)
+                && entry.matches_tables(roots, table_slots)
             {
                 set.mru = way_idx as u8;
                 return Some((set_idx, way_idx));
@@ -3010,7 +3008,7 @@ impl PromotedStageCache {
                     && entry.stage_ptr == stage_ptr
                     && entry.pso_raw == pso_raw
                     && entry.compute == compute
-                    && entry.matches_tables(roots, table_slots, self.transient_fill_gen)
+                    && entry.matches_tables(roots, table_slots)
             })
         })
     }
@@ -3662,9 +3660,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -4016,6 +4013,8 @@ impl Demand {
 struct SlotTable {
     table: u64,
     described: Described,
+    transient_gen: u64,
+    transient_bytes: u32,
     used: bool,
     built: Box<Built>,
 }
@@ -4032,6 +4031,8 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.transient_gen = 0;
+        self.transient_bytes = 0;
         // A gap or a slot already emptied by tables_done has no Built
         // storage to reset. Its binding above must still be forgotten.
         self.reuse();
@@ -7214,9 +7215,7 @@ impl State {
             indirect_args_pin,
             indirect_count_pin,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -7875,27 +7874,46 @@ impl State {
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let s = slot as usize;
-        if self.flags.unified && let Some(layout) = noted {
-            // A refill through another root (even the other bind point)
-            // can replace just part of a standing table. Keep its carry
-            // candidate, but require a new striped snapshot on next use.
-            let mut end = None;
+        let transient_fill = noted.map(|layout| {
+            let cache = &mut self.promoted_stage_cache;
+            cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
+            if cache.transient_fill_gen == 0 {
+                cache.bump_generation();
+                cache.transient_fill_gen = 1;
+            }
+            let fill_gen = cache.transient_fill_gen;
+            let bytes = if layout >= 0x10000 {
+                crate::tablefill::transient_slots(layout)
+                    .map_or(u32::MAX, |n| u32::from(n).saturating_mul(32))
+            } else {
+                u32::MAX
+            };
+            (layout, fill_gen, bytes, handle.saturating_add(u64::from(bytes)))
+        });
+        if let Some((_, fill_gen, _, new_end)) = transient_fill {
+            // A ring refill through another root (even the other bind point) can
+            // overwrite part of an earlier bound transient table. Bump only the
+            // overlapping slots' `transient_gen` (and drop unified standing
+            // builds when `self.flags.unified`) so disjoint transient binds do
+            // not wipe unrelated cached promoted stages.
+            let unified = self.flags.unified;
             for (bp, slots) in self.table_slots.iter_mut().enumerate() {
                 for (index, old) in slots.iter_mut().enumerate() {
                     if (bp, index) == (usize::from(compute), s)
                         || !matches!(old.described, Described::Transient(_))
-                        // Both transient counts are u16. Reject distant tables
-                        // from the inline fields before following the Built box.
-                        || old.table.abs_diff(handle) >= u64::from(u16::MAX) * 32
-                        || end.is_some_and(|end| old.table >= end)
-                        || !old.built.made
-                        || handle >= old.table.saturating_add(u64::from(old.built.count) * 32)
                     {
                         continue;
                     }
-                    let end = *end.get_or_insert_with(|| crate::tablefill::transient_slots(layout)
-                        .map_or(u64::MAX, |n| handle.saturating_add(u64::from(n) * 32)));
-                    if old.table < end {
+                    let old_end = old.table.saturating_add(u64::from(old.transient_bytes));
+                    if old.table < new_end && handle < old_end {
+                        old.transient_gen = fill_gen;
+                    }
+                    if unified
+                        && old.built.made
+                        && old.table.abs_diff(handle) < u64::from(u16::MAX) * 32
+                        && old.table < new_end
+                        && handle < old.table.saturating_add(u64::from(old.built.count) * 32)
+                    {
                         old.built.prior = true;
                         old.built.made = false;
                     }
@@ -7908,23 +7926,18 @@ impl State {
         }
         let at = &mut slots[s];
         at.used = true;
-        if let Some(layout) = noted {
+        if let Some((layout, fill_gen, bytes, _)) = transient_fill {
             // Preserve an existing standing/prior transient list across
             // redundant set_table calls without an intervening draw or after
             // an intervening persistent/unfilled bind at the same root slot.
             at.built.prior |= at.built.made;
-            // A ring refill can overwrite a table still bound through any
-            // other slot, including the other graphics/compute root set.
-            // StagedMemo is keyed by record and carried words within its
-            // scope, so its answers are independent of the ring address.
-            let cache = &mut self.promoted_stage_cache;
-            cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
-            if cache.transient_fill_gen == 0 {
-                cache.bump_generation();
-            }
+            at.transient_gen = fill_gen;
+            at.transient_bytes = bytes;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
             at.built.prior |= at.built.made;
+            at.transient_gen = 0;
+            at.transient_bytes = 0;
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
@@ -9073,9 +9086,7 @@ impl State {
                     .map(PromotedHit::Address);
                 if cached_promoted_slot.is_none()
                     && let Some(slots) = stage.promoted_slots()
-                    && let Some((tables, table_count)) = snapshot_promoted_slots(
-                        slots, roots, table_slots, self.promoted_stage_cache.transient_fill_gen,
-                    )
+                    && let Some((tables, table_count)) = snapshot_promoted_slots(slots, roots, table_slots)
                 {
                     let pending = PendingStage::new(epoch, tables, table_count);
                     if let Some(views) = p.view_uses.get(stage_index).and_then(|v| v.content())
@@ -19258,11 +19269,11 @@ mod tests {
         let missed = |cache: &PromotedStageCache, stage, pso, compute, roots: &[Root], slots: &[SlotTable]| {
             cache.missed_for_epoch(stage, pso, compute, roots, slots)
         };
-        let slots = [SlotTable { table: 0x1000, described: Described::Transient(8), ..Default::default() }];
+        let mut slots = [SlotTable { table: 0x1000, described: Described::Transient(8), ..Default::default() }];
         let roots = [Root::Table(0x1000)];
         assert!(!missed(&cache, 5, 6, true, &roots, &slots), "nothing kept");
         let epoch = cache.begin_stage(PromotedStageEpoch { list_id: 1, ..Default::default() });
-        let (tables, n) = snapshot_promoted_slots(&[0], &roots, &slots, cache.transient_fill_gen).unwrap();
+        let (tables, n) = snapshot_promoted_slots(&[0], &roots, &slots).unwrap();
         let pending = PendingStage::new(epoch, tables, n);
         assert!(cache.finish(&pending, 0, 5, 6, true, epoch.texture_writes, epoch.stage_moved, None));
         assert!(cache.lookup(5, 6, true, &roots, &slots).is_some());
@@ -19272,7 +19283,7 @@ mod tests {
         assert!(!missed(&cache, 5, 7, true, &roots, &slots), "another pipeline");
         assert!(!missed(&cache, 5, 6, false, &roots, &slots), "a draw's");
         // A fill since: the tables are others too, so not the epoch alone.
-        cache.transient_fill_gen += 1;
+        slots[0].transient_gen += 1;
         assert!(!missed(&cache, 5, 6, true, &roots, &slots));
     }
 
@@ -21432,7 +21443,7 @@ mod promoted_stage_cache_tests {
         fn pending(&self) -> PendingStage {
             let cache = &self.state.promoted_stage_cache;
             let (tables, n) = snapshot_promoted_slots(
-                &[0], &self.state.graphics, &self.state.table_slots[0], cache.transient_fill_gen,
+                &[0], &self.state.graphics, &self.state.table_slots[0],
             ).unwrap();
             PendingStage::new(cache.epoch, tables, n)
         }
@@ -21686,7 +21697,7 @@ mod promoted_stage_cache_tests {
                 let bundle = (!bundle.entries.is_empty()).then_some(&bundle);
                 let old = collect_promoted_table_slots(&srvs, &table, bundle, &cbvs, roots, tables);
                 let new = promoted_slots(&srvs, &table, bundle, &cbvs)
-                    .and_then(|slots| snapshot_promoted_slots(&slots, roots, tables, 0));
+                    .and_then(|slots| snapshot_promoted_slots(&slots, roots, tables));
                 assert_eq!(new, old);
                 assert_eq!(new.is_some(), distinct <= PROMOTED_STAGE_MAX_TABLES as u32);
             }
@@ -21720,7 +21731,7 @@ mod promoted_stage_cache_tests {
     ) -> PromotedTableSnapshot {
         let roots = if compute { &state.compute } else { &state.graphics };
         let table_slots = &state.table_slots[usize::from(compute)];
-        let snap = snapshot_table_slot(roots, table_slots, slot, state.promoted_stage_cache.transient_fill_gen).expect("described table slot");
+        let snap = snapshot_table_slot(roots, table_slots, slot).expect("described table slot");
         let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
         tables[0] = snap;
         let cache = &mut state.promoted_stage_cache;
@@ -21774,7 +21785,7 @@ mod promoted_stage_cache_tests {
 
         // Undescribed table (Described::None) must never be snapshot/cached.
         state.set_table_noted(false, 0, 0x1000, None);
-        assert!(snapshot_table_slot(&state.graphics, &state.table_slots[0], 0, state.promoted_stage_cache.transient_fill_gen).is_none());
+        assert!(snapshot_table_slot(&state.graphics, &state.table_slots[0], 0).is_none());
 
         // Transient fill A at 0x2000 -> insert & hit.
         state.set_table_noted(false, 0, 0x2000, Some(0xAA));
@@ -22171,7 +22182,7 @@ mod promoted_stage_cache_tests {
         {
             return (state.promoted_stage_cache.entry(set, way).args[0].value, true, false);
         }
-        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0, state.promoted_stage_cache.transient_fill_gen).expect("described table slot");
+        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0).expect("described table slot");
         let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
         tables[0] = snap;
         let mut pending = PendingStage::new(epoch, tables, 1);
@@ -22489,7 +22500,7 @@ mod promoted_stage_cache_tests {
         let mut state = State::default();
         state.set_table_noted(false, 0, 0x2000, Some(0xAA));
         let epoch = make_epoch();
-        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0, state.promoted_stage_cache.transient_fill_gen).unwrap();
+        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0).unwrap();
         let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
         tables[0] = snap;
         let pending = PendingStage::new(epoch, tables, 1);
@@ -22685,9 +22696,7 @@ mod promoted_stage_cache_tests {
         let base = make_epoch();
         state.promoted_stage_cache.sync_epoch(base);
 
-        let snap = snapshot_table_slot(
-            &state.graphics, &state.table_slots[0], 0, state.promoted_stage_cache.transient_fill_gen,
-        ).unwrap();
+        let snap = snapshot_table_slot(&state.graphics, &state.table_slots[0], 0).unwrap();
         let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
         tables[0] = snap;
 

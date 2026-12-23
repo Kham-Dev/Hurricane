@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.5",
+    _ => "Hurricane-v1.1.6",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -103,10 +103,16 @@ impl GraphicsPreset {
     /// Engine/F10 `[untested]` keys managed by PC quality presets.
     /// Verified verbatim against `crates/larp-game/src/settings.rs`.
     pub const MANAGED_UNTESTED_KEYS: &[&str] = &[
+        "bvh_quality",
+        "rt_directional_shadows",
+        "rt_lod_light_shadows",
+        "rt_dynamic_shadows",
         "directional_shadow_quality",
         "local_shadow_quality",
         "shadow_soft_shadows",
+        "directional_screen_space_shadow_quality",
         "shadow_alpha_shadow_quality",
+        "shadow_alpha_tinted_shadows",
         "shadow_grass_shadows",
         "shadow_long_shadows",
         "shadow_particle_shadows",
@@ -114,10 +120,15 @@ impl GraphicsPreset {
         "global_illumination_quality",
         "lighting_quality",
         "reflection_quality",
+        "full_reflections",
         "mirror_quality",
         "volumetrics_quality",
         "volumetrics_lighting_quality",
+        "volumetrics_raymarch_resolution_unclamped",
         "water_quality",
+        "water_lighting_quality",
+        "water_simulation_quality",
+        "water_surface_wave_sim_quality",
         "water_reflection_res_x",
         "water_reflection_res_y",
         "particle_quality",
@@ -125,8 +136,25 @@ impl GraphicsPreset {
         "tree_tessellation_enabled",
         "imposter_quality",
         "tessellation",
+        "texture_quality",
         "pom_quality",
         "subsurface_scatter_quality",
+        "async_compute_enabled",
+        "damage_models_enabled",
+        "decal_quality",
+        "decoration_resolution_shift",
+        "deepsurface_quality",
+        "fur_display_quality",
+        "hair_gpu_memory_budget",
+        "hair_simulation_quality",
+        "ped_max_texture_quality",
+        "ped_prop_max_texture_quality",
+        "vehicle_max_texture_quality",
+        "vehicle_hd_count",
+        "weapon_max_texture_quality",
+        "map_msaa",
+        "vrs_enabled",
+        "timecycle_quality",
         "lod_scale",
         "grass_lod",
         "texture_streaming_quality",
@@ -150,7 +178,7 @@ impl GraphicsPreset {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
-            "ultra" => Some(Self::Ultra),
+            "ultra" | "ps5-pro" | "pro" => Some(Self::Ultra),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -162,7 +190,7 @@ impl GraphicsPreset {
             Self::Low => "Low (Series S)",
             Self::Medium => "Medium (Series X)",
             Self::High => "High",
-            Self::Ultra => "Ultra",
+            Self::Ultra => "PS5 Pro",
             Self::Custom => "Custom (F10)",
         }
     }
@@ -173,7 +201,7 @@ impl GraphicsPreset {
             Self::Low => "Low (Series S)",
             Self::Medium => "Medium (Series X)",
             Self::High => "High (PC Enhanced)",
-            Self::Ultra => "Ultra (Max Quality)",
+            Self::Ultra => "PS5 Pro (Series X)",
             Self::Custom => "Custom (F10 Tweaked)",
         }
     }
@@ -188,9 +216,8 @@ impl GraphicsPreset {
     pub fn densities(self) -> (&'static str, &'static str) {
         match self {
             Self::Potato => ("50%", "50%"),
-            Self::Low | Self::Medium | Self::Custom => ("100%", "100%"),
+            Self::Low | Self::Medium | Self::Ultra | Self::Custom => ("100%", "100%"),
             Self::High => ("125%", "125%"),
-            Self::Ultra => ("150%", "150%"),
         }
     }
 
@@ -205,9 +232,7 @@ impl GraphicsPreset {
         match self {
             Self::Potato | Self::Low => "performance",
             Self::Medium => "balanced",
-            Self::High => "quality",
-            Self::Ultra => "ultra quality",
-            Self::Custom => "quality",
+            Self::High | Self::Ultra | Self::Custom => "quality",
         }
     }
 
@@ -218,20 +243,69 @@ impl GraphicsPreset {
         // - Balanced (Medium)  -> None (authentic Xbox Series X standard: full level-4 water/volumetrics,
         //                         safe low reflections, 1.0x LOD, 5 tex upgrades/frame)
         // - Quality (High)     -> high PC tier (leaves reflection/volumetrics/water at safe console default)
-        // - Ultra              -> ultra PC tier (leaves reflection/volumetrics/water at safe console default)
+        // - PS5 Pro (Ultra)    -> curated 48-key PS5 Pro detail profile on Series X
+        if self == Self::Ultra {
+            return match key {
+                "bvh_quality"
+                | "reflection_quality"
+                | "ped_max_texture_quality"
+                | "ped_prop_max_texture_quality"
+                | "vehicle_max_texture_quality" => Some("ultra"),
+                "rt_directional_shadows" => Some("low"),
+                "volumetrics_lighting_quality" | "timecycle_quality" => Some("medium"),
+                "global_illumination_quality"
+                | "mirror_quality"
+                | "directional_shadow_quality"
+                | "local_shadow_quality"
+                | "shadow_soft_shadows"
+                | "lighting_quality"
+                | "particle_quality"
+                | "subsurface_scatter_quality"
+                | "tessellation"
+                | "texture_quality"
+                | "volumetrics_quality"
+                | "water_quality"
+                | "decal_quality"
+                | "deepsurface_quality"
+                | "fur_display_quality"
+                | "hair_gpu_memory_budget"
+                | "hair_simulation_quality"
+                | "texture_streaming_quality"
+                | "pom_quality"
+                | "shadow_alpha_shadow_quality"
+                | "shadow_grass_shadows"
+                | "water_lighting_quality"
+                | "water_simulation_quality"
+                | "water_surface_wave_sim_quality"
+                | "weapon_max_texture_quality" => Some("high"),
+                "rt_lod_light_shadows"
+                | "rt_dynamic_shadows"
+                | "full_reflections"
+                | "async_compute_enabled"
+                | "damage_models_enabled"
+                | "shadow_alpha_tinted_shadows"
+                | "shadow_long_shadows"
+                | "shadow_particle_shadows"
+                | "volumetrics_raymarch_resolution_unclamped"
+                | "map_msaa" => Some("on"),
+                "tree_tessellation_enabled" | "vrs_enabled" => Some("off"),
+                "directional_screen_space_shadow_quality" | "vehicle_hd_count" => Some("2"),
+                "decoration_resolution_shift" => Some("0"),
+                _ => None,
+            };
+        }
         let tier = match self {
             Self::Potato => "low",
             Self::Low => "medium",
             Self::High => "high",
-            Self::Ultra => "ultra",
-            Self::Medium | Self::Custom => return None,
+            Self::Medium | Self::Custom | Self::Ultra => return None,
         };
         match key {
-            // Never override reflection_quality (console runs `low`; forcing high/ultra causes
-            // black night-road artifacts).
+            // Never override reflection_quality on standard presets (console runs `low`;
+            // forcing high/ultra without RR can cause night-road artifacts).
             "reflection_quality" => None,
             // Series X defaults volumetrics & water to level 4 (higher than `ultra = 3`).
-            // Only lower them on Max FPS / Performance; leave at console `default` on Quality/Ultra.
+            // Only lower them on Max FPS / Performance; leave at console `default` on Quality.
             "volumetrics_quality" | "water_quality" => {
                 matches!(self, Self::Potato | Self::Low).then_some(tier)
             }
@@ -257,36 +331,31 @@ impl GraphicsPreset {
             "world_height_shadow_quality" => Some(match self {
                 Self::Potato | Self::Low => "0",
                 Self::High => "1",
-                Self::Ultra => "2",
-                Self::Medium | Self::Custom => unreachable!(),
+                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
             }),
             "water_reflection_res_x" => Some(match self {
                 Self::Potato => "256",
                 Self::Low => "512",
                 Self::High => "1024",
-                Self::Ultra => "2048",
-                Self::Medium | Self::Custom => unreachable!(),
+                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
             }),
             "water_reflection_res_y" => Some(match self {
                 Self::Potato => "128",
                 Self::Low => "256",
                 Self::High => "512",
-                Self::Ultra => "1024",
-                Self::Medium | Self::Custom => unreachable!(),
+                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
             }),
             "lod_scale" | "grass_lod" => Some(match self {
                 Self::Potato => "0.5",
                 Self::Low => "1",
                 Self::High => "1.5",
-                Self::Ultra => "2",
-                Self::Medium | Self::Custom => unreachable!(),
+                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
             }),
             "max_tex_upgrades_per_frame" => Some(match self {
                 Self::Potato => "2",
                 Self::Low => "5",
                 Self::High => "10",
-                Self::Ultra => "20",
-                Self::Medium | Self::Custom => unreachable!(),
+                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
             }),
             _ => None,
         }
@@ -566,6 +635,24 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_TEXTURE_AT_CACHE",
     "LARP_RECORD_PRIORITY",
     "LARP_DEFER_LISTS",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_SUBMIT_AHEAD_TRANSLATE",
+    "LARP_CARRIERS",
+    "LARP_CARRIER_SMALL_WORDS",
+    "LARP_PRELUDE_UPLOADS",
+    "LARP_CARD_PRELUDE",
+    "LARP_DEFER_CLOSE",
+    "LARP_THIN_CAP_16T",
+    "LARP_THIN_BACKGROUND_MAX",
+    "LARP_THIN_BACKGROUND_PHASE",
+    "LARP_THIN_SPIN_US",
+    "LARP_SL_BUFFERS",
+    "LARP_SL_REFLEX_SLEEP",
+    "LARP_PROMOTED_CONTENT_REPLAY",
+    "LARP_LOG_HITCH_DETAIL",
+    "LARP_SUBRENDER_SKIP_YIELD",
+    "LARP_SUBRENDER_WAVE_BOOST",
+    "LARP_SNAPSHOT_SCATTER",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {
@@ -1215,7 +1302,7 @@ impl LauncherConfig {
                             risky.push("taa=0 with FSR/DLSS".to_owned());
                         }
                         "directional_screen_space_shadow_quality" => {
-                            if val.parse::<f32>().is_ok_and(|n| n > 0.0) {
+                            if !matches_preset && val.parse::<f32>().is_ok_and(|n| n > 0.0) {
                                 risky.push(format!("{key}={val}"));
                             }
                         }
@@ -1346,8 +1433,9 @@ impl LauncherConfig {
             "rt_directional_shadows",
             "rt_local_shadows",
         ] {
-            if ini_get(&set_text, risky_key)
-                .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+            if preset.expected_override(risky_key).is_none()
+                && ini_get(&set_text, risky_key)
+                    .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
             {
                 let sec = if risky_key == "taa" { Some("picture") } else { Some("untested") };
                 set_text = ini_upsert(&set_text, sec, risky_key, "default");
@@ -2680,14 +2768,12 @@ impl LauncherConfig {
     }
 
     pub(crate) fn thin_priority_env(&self) -> Option<&'static str> {
-        // When Discord/OBS Capture Mode is enabled, keep deferred-list workers at
-        // `normal-unthrottled` priority so they never preempt Discord/OBS capture
-        // or NVENC threads during heavy draw bursts.
-        if self.capture_mode {
-            Some("normal-unthrottled")
-        } else {
-            None
-        }
+        // Keep deferred-list translators on their default `Demand` priority +
+        // `TailBoost` straggler rescue even when Capture Mode is ON: `Demand`
+        // already stays NORMAL whenever the submit thread is not stalled,
+        // whereas forcing `normal-unthrottled` disables both demand boost and
+        // `TailBoost` and causes 30–45 ms `thin_wait` hitches on hybrid CPUs.
+        None
     }
 
     pub(crate) fn fg_pause_speed_env(&self) -> Option<&'static str> {
@@ -4740,10 +4826,12 @@ mod tests {
                 "rt_directional_shadows",
                 "rt_local_shadows",
             ] {
-                assert!(
-                    ini_get(&ini, risky).is_none_or(|v| v.eq_ignore_ascii_case("default")),
-                    "Preset {preset:?} touched forbidden key {risky}"
-                );
+                if preset.expected_override(risky).is_none() {
+                    assert!(
+                        ini_get(&ini, risky).is_none_or(|v| v.eq_ignore_ascii_case("default")),
+                        "Preset {preset:?} touched forbidden key {risky}"
+                    );
+                }
             }
 
             let reloaded = LauncherConfig::load(base.clone(), &hw);
@@ -4794,12 +4882,31 @@ mod tests {
         assert_eq!(ini_get(&perf_ini, "shadow_long_shadows").as_deref(), Some("off"));
         assert_eq!(ini_get(&perf_ini, "max_tex_upgrades_per_frame").as_deref(), Some("5"));
 
+        // PS5 Pro preset writes all 48 curated Pro detail keys cleanly with 0 drift & 0 risky warnings,
+        // and switching back to Balanced resets them cleanly to `default`.
+        custom_cfg.apply_graphics_preset(GraphicsPreset::Ultra).expect("apply PS5 Pro");
+        assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Ultra);
+        assert_eq!(custom_cfg.custom_f10_overrides, 0);
+        assert!(custom_cfg.risky_shadow_overrides.is_empty());
+        let pro_ini = fs::read_to_string(&set_path).unwrap();
+        assert_eq!(ini_get(&pro_ini, "bvh_quality").as_deref(), Some("ultra"));
+        assert_eq!(ini_get(&pro_ini, "reflection_quality").as_deref(), Some("ultra"));
+        assert_eq!(ini_get(&pro_ini, "full_reflections").as_deref(), Some("on"));
+        assert_eq!(ini_get(&pro_ini, "vrs_enabled").as_deref(), Some("off"));
+        assert_eq!(ini_get(&pro_ini, "ped_max_texture_quality").as_deref(), Some("ultra"));
+        assert_eq!(ini_get(&pro_ini, "directional_screen_space_shadow_quality").as_deref(), Some("2"));
+        assert_eq!(custom_cfg.ped_density, "100%");
+        assert_eq!(custom_cfg.vehicle_density, "100%");
+
         custom_cfg.apply_graphics_mode(GraphicsMode::SeriesX).expect("apply Balanced");
         assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Medium);
         assert_eq!(custom_cfg.upscaler_mode, "balanced");
         assert_eq!(custom_cfg.custom_f10_overrides, 0);
         let bal_ini = fs::read_to_string(&set_path).unwrap();
         assert_eq!(ini_get(&bal_ini, "upscaler_mode").as_deref(), Some("balanced"));
+        assert!(ini_get(&bal_ini, "bvh_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "full_reflections").is_none_or(|v| v == "default"));
+        assert!(ini_get(&bal_ini, "vrs_enabled").is_none_or(|v| v == "default"));
         assert!(ini_get(&bal_ini, "directional_shadow_quality").is_none_or(|v| v == "default"));
         assert!(ini_get(&bal_ini, "reflection_quality").is_none_or(|v| v == "default"));
         assert!(ini_get(&bal_ini, "volumetrics_quality").is_none_or(|v| v == "default"));
@@ -4965,7 +5072,7 @@ mod tests {
         assert!(cfg.capture_mode);
         assert!(!cfg.keep_graphics_pipelines);
         assert_eq!(cfg.borderless_composed_env(), "1");
-        assert_eq!(cfg.thin_priority_env(), Some("normal-unthrottled"));
+        assert_eq!(cfg.thin_priority_env(), None);
         cfg.capture_mode = false;
         assert_eq!(cfg.borderless_composed_env(), "0");
         assert_eq!(cfg.thin_priority_env(), None);

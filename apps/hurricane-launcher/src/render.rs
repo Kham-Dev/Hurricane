@@ -1103,8 +1103,8 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                             None,
                         ),
                         GraphicsPreset::Ultra => (
-                            "Series X + Ultra world/shadows · 2048×1024 water · 2× draw & grass · 150% traffic",
-                            None,
+                            "PS5 Pro detail profile on Series X · Ultra RT BVH & full reflections · RT shadows · Ultra textures · VRS off",
+                            Some("PS5 PRO".to_owned()),
                         ),
                         GraphicsPreset::Custom => unreachable!(),
                     };

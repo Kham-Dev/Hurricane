@@ -509,6 +509,12 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::script_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     if fault.ExceptionCode == EXCEPTION_BREAKPOINT
         // SAFETY: the faulting thread's context for this exception.
         && crate::frame_batch_take::recover(fault, unsafe { &mut *(*info).ContextRecord })
@@ -1060,6 +1066,48 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    if let Some(counts) = crate::script_guard::counts() {
+        line(fixed!(256, "  {counts}").as_str());
+    }
+    if let Some(read) = crate::script_report::empty_read(record, context) {
+        let mut text: Text<256> = "  script".into();
+        let _ = match read.script {
+            Some((id, at)) => write!(text, " {id:#010x} at {at:#x}, stack"),
+            None => write!(text, " unknown, stack"),
+        };
+        for slot in read.stack {
+            let _ = match slot {
+                Some(value) => write!(text, " {value:#x}"),
+                None => write!(text, " unreadable"),
+            };
+        }
+        line(text.as_str());
+        if let Some((kind, slot, args)) = read.method {
+            line(fixed!(128, "  script called method {kind:#x} slot {slot}, {args} arguments, on no object").as_str());
+        }
+        if read.callers[0].is_some() {
+            let mut text: Text<256> = "  script called from".into();
+            for (id, at) in read.callers.into_iter().flatten() {
+                let _ = write!(text, " {id:#010x} at {at:#x},");
+            }
+            line(text.as_str().trim_end_matches(','));
+        }
+        if let Some(code) = read.code {
+            let mut text: Text<400> = "  script code up to there: ".into();
+            for byte in code {
+                let _ = write!(text, "{byte:02x}");
+            }
+            line(text.as_str());
+        }
+        // The published count stops at 16. The whole title's queue, not this script's.
+        match read.backlog {
+            Some((waiting, ms)) => {
+                let more = if waiting >= 16 { " or more" } else { "" };
+                line(fixed!(128, "  storage reads queued in the title: {waiting}{more}, oldest for {ms} ms").as_str());
+            }
+            None => line("  storage reads queued in the title: unknown"),
+        }
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {

@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use config::{BUILD_TAG, GraphicsMode, GraphicsPreset, LauncherConfig, restore_pgo_binary};
+use config::{BUILD_TAG, GraphicsPreset, LauncherConfig, restore_pgo_binary};
 use hw::{HardwareInfo, HeapStatus, detect_hardware, probe_nvidia_heap};
 use render::{
     Action, BASE_H, BASE_W, Canvas, HitRect, PICKER_VISIBLE_ROWS, PendingShaderChange, PickerState, RowId, RowKind,

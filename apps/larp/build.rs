@@ -71,7 +71,7 @@ fn source_commit() {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
         .collect();
     println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
-    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v1.1.5".to_owned());
+    let build = std::env::var("LARP_BUILD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Hurricane-v1.1.6".to_owned());
     println!("cargo:rustc-env=LARP_BUILD_BUILT={build}");
 }
 

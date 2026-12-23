@@ -173,7 +173,7 @@ fn preset_short_name(p: GraphicsPreset) -> &'static str {
         GraphicsPreset::Low => "Performance",
         GraphicsPreset::Medium => "Balanced",
         GraphicsPreset::High => "Quality",
-        GraphicsPreset::Ultra => "Quality+",
+        GraphicsPreset::Ultra => "PS5 Pro",
         GraphicsPreset::Custom => "Custom",
     }
 }
@@ -183,7 +183,8 @@ fn preset_description(p: GraphicsPreset) -> &'static str {
         GraphicsPreset::Potato => "Low graphics tier on Series S baseline — maximum headroom on 8 GB GPUs & handhelds while keeping safe console reflections & RT.",
         GraphicsPreset::Low => "Medium graphics tier on Series S baseline — drops heavy shadow/mirror/tessellation passes to Medium with 1.0× LOD and safe console reflections.",
         GraphicsPreset::Medium => "Authentic Xbox Series X console standard — full level-4 water & volumetrics, safe console reflections, 1.0× LOD, and fast streaming.",
-        GraphicsPreset::High | GraphicsPreset::Ultra => "Enhanced High PC tier on Series X — 1.5× draw/grass LOD and 1024×512 water reflections while keeping level-4 water/volumetrics & safe reflections.",
+        GraphicsPreset::High => "Enhanced High PC tier on Series X — 1.5× draw/grass LOD and 1024×512 water reflections while keeping level-4 water/volumetrics & safe reflections.",
+        GraphicsPreset::Ultra => "PS5 Pro detail profile on Series X — Ultra RT BVH, full-detail reflections, RT moving/distant shadows, Ultra character/vehicle textures, and VRS off at 100% density.",
         GraphicsPreset::Custom => "Custom mix of in-game F10 and launcher settings. Pick any preset card above to return to a curated tier.",
     }
 }
@@ -193,7 +194,8 @@ fn preset_tier_label(p: GraphicsPreset) -> &'static str {
         GraphicsPreset::Potato => "Low (Series S)",
         GraphicsPreset::Low => "Medium (Series S)",
         GraphicsPreset::Medium => "Xbox Series X Standard",
-        GraphicsPreset::High | GraphicsPreset::Ultra => "High PC (Series X)",
+        GraphicsPreset::High => "High PC (Series X)",
+        GraphicsPreset::Ultra => "PS5 Pro (Series X)",
         GraphicsPreset::Custom => "Custom F10",
     }
 }
@@ -2050,10 +2052,10 @@ impl Canvas {
             self.text(lx0 + s(2.0) + pw_pre, cy + s(12.0), &gpu_fit, h_font, PEACH);
             cy += s(36.0);
 
-            // 5 Slanted (-9deg) Vice Preset Cards: Max FPS | Performance | Balanced | Quality | Custom
-            let gap = s(11.0);
+            // 6 Slanted (-9deg) Vice Preset Cards: Max FPS | Performance | Balanced | Quality | PS5 Pro | Custom
+            let gap = s(9.0);
             let p_h = s(58.0);
-            let presets: [(&str, &str, bool, Action); 5] = [
+            let presets: [(&str, &str, bool, Action); 6] = [
                 (
                     "Max FPS",
                     "Low · Series S",
@@ -2062,35 +2064,41 @@ impl Canvas {
                 ),
                 (
                     "Performance",
-                    "Medium · Series S",
+                    "Med · Series S",
                     cfg.graphics_preset == GraphicsPreset::Low && cfg.graphics_mode != GraphicsMode::Custom,
                     Action::SetGraphicsMode(GraphicsMode::SeriesS),
                 ),
                 (
                     "Balanced",
-                    "Series X Standard",
+                    "Series X Std",
                     cfg.graphics_preset == GraphicsPreset::Medium && cfg.graphics_mode != GraphicsMode::Custom,
                     Action::SetGraphicsMode(GraphicsMode::SeriesX),
                 ),
                 (
                     "Quality",
-                    "High PC · Series X",
+                    "High · Series X",
                     cfg.graphics_preset == GraphicsPreset::High,
                     Action::SetCustomTier(GraphicsPreset::High),
                 ),
                 (
+                    "PS5 Pro",
+                    "Pro · Series X",
+                    cfg.graphics_preset == GraphicsPreset::Ultra,
+                    Action::SetCustomTier(GraphicsPreset::Ultra),
+                ),
+                (
                     "Custom",
                     "Custom F10",
-                    matches!(cfg.graphics_preset, GraphicsPreset::Custom | GraphicsPreset::Ultra)
+                    cfg.graphics_preset == GraphicsPreset::Custom
                         || (cfg.graphics_mode == GraphicsMode::Custom
                             && matches!(cfg.graphics_preset, GraphicsPreset::Low | GraphicsPreset::Medium)),
                     Action::SetGraphicsMode(GraphicsMode::Custom),
                 ),
             ];
             let card_pad = s(4.0);
-            let pw = (lx1 - lx0 - card_pad * 2.0 - gap * 4.0) / 5.0;
-            let pt_font = (BODY_FACE, px(13.2), 700);
-            let ps_font = (BODY_FACE, px(10.0), 500);
+            let pw = (lx1 - lx0 - card_pad * 2.0 - gap * 5.0) / 6.0;
+            let pt_font = (BODY_FACE, px(12.2), 700);
+            let ps_font = (BODY_FACE, px(9.5), 500);
             for (i, &(label, sub, active, act)) in presets.iter().enumerate() {
                 let px0 = lx0 + card_pad + i as f32 * (pw + gap);
                 let px1 = px0 + pw;
@@ -2578,7 +2586,7 @@ impl Canvas {
                 ("Frame generation", if cfg.frame_generation == "off" { "Off".into() } else { cfg.frame_generation.to_ascii_uppercase() }),
                 ("Texture detail", title_case(&cfg.texture_detail)),
                 ("Crowds & traffic", format!("{} / {}", cfg.ped_density, cfg.vehicle_density)),
-                ("RT baseline", "Hurricane RT Medium".into()),
+                ("RT baseline", if cfg.graphics_preset == GraphicsPreset::Ultra { "PS5 Pro RT Ultra".into() } else { "Hurricane RT Medium".into() }),
             ];
             let card_h = s(78.0) + dl_n as f32 * s(19.0) + summary_rows.len() as f32 * s(23.0);
             self.h_card(insp_x0, iy, insp_x1, iy + card_h, s(12.0), one);

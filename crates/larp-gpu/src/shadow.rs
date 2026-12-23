@@ -1517,12 +1517,14 @@ fn peek_batch(
     batches.front().cloned()
 }
 
-/// Keep the original frame-bound workers. Extra workers on hybrids must be
-/// free to run on the background processors that justified growing the pool.
+/// Keep every `wide_for_each` worker bound to the frame/P-core mask on hybrid
+/// CPUs: `wide_for_each` joins all workers inside `Host::submit`, so an unbound
+/// worker landing on an E-core behind DirectStorage stalls the entire submit.
+/// On uniform CPUs (e.g. Ryzen / Zen 5), `cpus.frame == cpus.unbound` already.
 fn wide_worker_counts(cpus: crate::host::WorkerCpus) -> (usize, usize) {
     let count = |logical: usize| (logical / 4).clamp(2, 6);
     let bound = count(cpus.frame);
-    (bound, count(cpus.unbound))
+    (bound, bound)
 }
 
 fn workers() -> &'static Workers {
@@ -2350,19 +2352,20 @@ fn let_go_idle_with<T>(
     // RAM floor gate. Never hold a window lock across the system query.
     let have_windows = !loose.read().unwrap_or_else(|e| e.into_inner()).is_empty();
     let available = sample(have_windows);
-    if !have_windows {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(available);
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.
-    let candidates: Vec<_> = {
+    // Registered buffers also add weak entries to CARDED, so keep
+    // pruning it even when there are no loose windows to check.
+    let candidates: Vec<_> = if have_windows {
         let map = loose.read().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .filter(|(_, s)| Arc::strong_count(s) == 1 && pre_idle(s, idle_ms))
             .map(|(key, _)| *key)
             .collect()
+    } else {
+        Vec::new()
     };
     let gone: Vec<_> = if candidates.is_empty() {
         Vec::new()
@@ -2393,6 +2396,9 @@ fn let_go_idle_with<T>(
 
 fn retire_idle(gone: Vec<Arc<Shadow>>) {
     let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    for s in &gone {
+        crate::descriptor::stage::changed(s.start, s.start.saturating_add(s.len));
+    }
     crate::host::trail(|| {
         format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
     });
@@ -4211,10 +4217,12 @@ impl Shadow {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
             let plain = |(a, b)| {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 self.copy(a, b)
             };
@@ -6250,9 +6258,43 @@ pub(crate) fn try_find_with_span(
                     return Ok(Some((shadow.clone(), from, until, entry.end)));
                 }
                 if let Some(object) = &entry.object && object.in_class() {
-                    return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
+                    // `Object::leave()` bumps `stage::buffer_seq()`, invalidating
+                    // `Memo` before the mirrored replacement copy is queried.
+                    let until = next_start_above(&map, address);
+                    return Ok(Some((shadow.clone(), from, until, entry.end)));
                 }
             }
+        } else {
+            // Loose-window fast path: pass the held `BUFFERS` read guard directly
+            // into `missed()` (eliminating a second `BUFFERS.read()` + BTreeMap
+            // walk) and return the gap span clamped to the 4 MiB window grid and
+            // neighboring registered buffers so `Memo::find_ref` range-caches hits.
+            let next_buf = next_start_above(&map, address);
+            let mut prev_buf_end = 0u64;
+            let mut crossing = false;
+            for (_, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+                if e.end > address {
+                    crossing = true;
+                    break;
+                }
+                prev_buf_end = prev_buf_end.max(e.end);
+            }
+            let found = missed(map, address, end, len);
+            return Ok(found.map(|s| {
+                let grid_lo = address & !(WINDOW - 1);
+                let grid_hi = grid_lo.saturating_add(WINDOW);
+                if crossing || end > grid_hi {
+                    return (s, address, address.saturating_add(1), end);
+                }
+                let win_start = s.start;
+                let win_end = s.start.saturating_add(s.len);
+                let from = win_start.max(prev_buf_end).max(grid_lo).min(address);
+                let limit = win_end.min(next_buf).min(grid_hi);
+                if limit <= address || end > limit {
+                    return (s, address, address.saturating_add(1), end);
+                }
+                (s, from, limit, limit)
+            }));
         }
     }
     // Cold path: materialize shadow or resolve loose window (exact-only span).
@@ -8238,15 +8280,20 @@ mod idle_sweep_tests {
     }
 
     #[test]
-    fn empty_sweep_still_refreshes_the_ram_gate_without_a_lock() {
+    fn empty_window_sweep_refreshes_the_ram_gate_and_prunes_dead_cards() {
         let loose = RwLock::new(BTreeMap::<_, Arc<()>>::new());
+        let live = Arc::new(());
+        let dead = Arc::new(());
+        let carded = Mutex::new(vec![Arc::downgrade(&dead), Arc::downgrade(&live)]);
+        drop(dead);
         let mut sampled = false;
         let_go_idle_from(
             &loose,
-            &Mutex::new(Vec::new()),
+            &carded,
             |have_windows| {
                 assert!(!have_windows);
                 assert!(loose.try_write().is_ok());
+                assert!(carded.try_lock().is_ok());
                 sampled = true;
                 None
             },
@@ -8254,6 +8301,9 @@ mod idle_sweep_tests {
             |_| panic!("retired an empty batch"),
         );
         assert!(sampled);
+        let cards = carded.lock().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].ptr_eq(&Arc::downgrade(&live)));
     }
 
     #[test]
@@ -9010,20 +9060,20 @@ mod wide_pool_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
-    fn wide_hybrid_workers_expand_beyond_the_frame_mask() {
+    fn wide_hybrid_workers_stay_bound_to_the_frame_mask() {
         use crate::host::WorkerCpus;
-        for (frame, background, available, bound, total) in [
-            (8, 16, 24, 2, 6),
-            (8, 16, 12, 2, 3),
-            (12, 8, 20, 3, 5),
-            (16, 8, 24, 4, 6),
-            (8, 0, 8, 2, 2),
-            (12, 0, 12, 3, 3),
-            (16, 0, 16, 4, 4),
-            (8, 0, 16, 2, 2),
+        for (frame, background, available, bound) in [
+            (8, 16, 24, 2),
+            (8, 16, 12, 2),
+            (12, 8, 20, 3),
+            (16, 8, 24, 4),
+            (8, 0, 8, 2),
+            (12, 0, 12, 3),
+            (16, 0, 16, 4),
+            (8, 0, 16, 2),
         ] {
             let cpus = WorkerCpus::new(frame, background, available);
-            assert_eq!(super::wide_worker_counts(cpus), (bound, total));
+            assert_eq!(super::wide_worker_counts(cpus), (bound, bound));
         }
     }
 

@@ -2187,20 +2187,36 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
-            return;
-        };
-        let start = at as usize;
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if start >= end {
+        self.release_many(std::iter::once((first, n)));
+    }
+
+    /// Gives back multiple `(first, n)` dynamic slot grants under a single
+    /// allocator lock acquisition.
+    pub(crate) fn release_many(&self, ranges: impl Iterator<Item = (u32, u32)>) {
+        let mut valid: smallvec::SmallVec<[(usize, usize); 16]> = smallvec::SmallVec::new();
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(self.dynamic_base) else {
+                continue;
+            };
+            let start = at as usize;
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if start < end {
+                valid.push((start, end));
+            }
+        }
+        if valid.is_empty() {
             return;
         }
+        let mut old: smallvec::SmallVec<[KeptResource; 16]> = smallvec::SmallVec::new();
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
-        let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
-        guard.clear_range_count(start, end);
+        for &(start, end) in &valid {
+            old.extend(guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept));
+            guard.clear_range_count(start, end);
+        }
         drop(guard);
         for resource in old {
             resource.retire();

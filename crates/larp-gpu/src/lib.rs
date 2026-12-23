@@ -124,7 +124,8 @@ mod renderopt;
 mod rt;
 mod sampler;
 pub use sampler::{
-    ask_aniso16, ask_texture_sharpness, parse_texture_sharpness, sampler_options, with_asked_samplers,
+    ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,
+    upscaler_bias_is_whole, with_asked_samplers,
 };
 pub mod shader_cache;
 pub mod shader_replace;
@@ -147,6 +148,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+pub use stall::notices_from;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
 pub mod streamed;

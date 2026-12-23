@@ -137,6 +137,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_SPIN_US",
     "LARP_THIN_BACKGROUND_MAX",
     "LARP_THIN_BACKGROUND_PHASE",
+    "LARP_STREAM_SCORE",
+    "LARP_DSTORAGE_SHIELD",
+    "LARP_DSTORAGE_WAKE_ONE",
+    "LARP_STREAM_SPEED_RULE",
     "LARP_THIN_ADAPTIVE_SHED",
     "LARP_THIN_EARLY_LARGE",
     "LARP_STAGE_QUICK_META",
@@ -201,6 +205,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WARM_SIBLINGS",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
+    "LARP_SNAPSHOT_WIPE",
+    "LARP_SNAPSHOT_SCATTER",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
     "LARP_PREPARE_FORCE_PIPELINES",
@@ -452,6 +458,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PAUSE_EXIT",
     "LARP_BORDERLESS_COMPOSED",
     "LARP_MFG_STREAMLINE_MOST",
+    // Recovery from faults in the title's scripts (`larp-loader`).
+    "LARP_SCRIPT_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1452,6 +1460,7 @@ mod tests {
             "LARP_DSTORAGE_ZLIB_ROTATE",
             "LARP_FRAME_BATCH_POOL",
             "LARP_FRAME_BATCH_RECOVERY",
+            "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER",
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",
@@ -1491,6 +1500,10 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_THIN_CAP_16T",
+            "LARP_STREAM_SCORE",
+            "LARP_DSTORAGE_SHIELD",
+            "LARP_DSTORAGE_WAKE_ONE",
+            "LARP_STREAM_SPEED_RULE",
             "LARP_THIN_ADAPTIVE_SHED",
             "LARP_THIN_TAIL_BOOST",
             "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
@@ -1499,7 +1512,7 @@ mod tests {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-            for value in ["0", "off", "false", "no", "1", "4", "50"] {
+            for value in ["0", "off", "false", "no", "1", "4", "50", "title", "soft", "force"] {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());

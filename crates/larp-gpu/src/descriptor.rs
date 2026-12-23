@@ -520,13 +520,42 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+    release_dynamic_batch(&[(heap, first, n)]);
+}
+
+/// Gives back a list's dynamic slot grants while locking `SHADER_HEAPS` once
+/// and each distinct `HostHeap` allocator once.
+pub(crate) fn release_dynamic_batch(grants: &[(usize, u32, u32)]) {
+    if grants.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read();
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    let first_heap = grants[0].0;
+    if grants.iter().all(|&(h, _, _)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(host) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            host.release_many(grants.iter().map(|&(_, first, n)| (first, n)));
+        }
+        return;
+    }
+    let mut seen: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    for &(heap, _, _) in grants {
+        if seen.contains(&heap) {
+            continue;
+        }
+        seen.push(heap);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_many(
+                grants.iter().filter(|&&(h, _, _)| h == heap).map(|&(_, first, n)| (first, n)),
+            );
+        }
     }
 }
 

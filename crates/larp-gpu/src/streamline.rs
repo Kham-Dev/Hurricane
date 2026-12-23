@@ -483,10 +483,12 @@ pub(crate) fn mfg_unlocker_resident() -> bool {
 /// The DLSS INT8 proxy DLL was loaded with its frame-generation hook enabled.
 static DLSS_INT8_FG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a non-native DLSS-G unlocker (MFG Unlocker or DLSS INT8 FG proxy)
-/// is resident in this process. Native RTX 40/50 DLSS-G returns false.
+/// Whether a non-native DLSS-G unlocker (external MFG Unlocker, DLSS INT8 FG
+/// proxy, or Hurricane's built-in Ada MFG gate patch) is active in this
+/// process. Native RTX 40 2x and RTX 50 DLSS-G return false.
 pub(crate) fn dlss_fg_unlocker_active() -> bool {
-    mfg_unlocker_resident() || DLSS_INT8_FG_LOADED.load(Relaxed)
+    let built_in = crate::mfg::enabled() && crate::mfg::effective_max_generated(1) > 1;
+    mfg_unlocker_resident() || DLSS_INT8_FG_LOADED.load(Relaxed) || built_in
 }
 
 fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
