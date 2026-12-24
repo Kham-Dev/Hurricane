@@ -14,6 +14,7 @@ pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 pub mod dstorage;
+pub mod events;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
@@ -51,6 +52,8 @@ pub(crate) fn all() -> Vec<HleModule> {
         apu::module(),
         media::module(),
         dstorage::module(),
+        events::module(),
+        events::user32_module(),
         files::module(),
         lifecycle::module(),
         net::module(),

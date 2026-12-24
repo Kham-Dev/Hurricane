@@ -2268,7 +2268,11 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
-    crate::descriptor::stage::sweep();
+    // When late submissions + deferred sweep are active, `lander()` runs this
+    // off the serial submit thread (`sweepfree::run_captured`).
+    if !late() || !sweepfree::enabled() {
+        crate::descriptor::stage::sweep();
+    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -5528,15 +5532,21 @@ mod closing {
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER.get_or_init(|| {
-            // Opt-in until matched route benchmarks and the visual gate confirm it.
-            let on = std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
+            // Default ON so parked carrier tails (`HostList::seal_tail`) close
+            // off the submit thread instead of blocking `Batch::finish`.
+            let on = !std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+            });
             tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
             if !on {
                 return None;
             }
             let closer = Arc::new(Closer::new());
             let worker = closer.clone();
-            std::thread::Builder::new().name("larp-close".into()).spawn(move || worker.worker(native)).ok()?;
+            std::thread::Builder::new().name("larp-close".into()).spawn(move || {
+                frame_thread();
+                worker.worker(native);
+            }).ok()?;
             Some(closer)
         }).as_deref()
     }
@@ -12322,6 +12332,9 @@ fn lander() {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        if sweepfree::enabled() {
+            sweepfree::run_captured(crate::descriptor::stage::sweep);
+        }
     }
 }
 
@@ -13170,7 +13183,7 @@ fn uploads_first<T>(lists: &mut Vec<T>, uploads: Vec<T>) {
 /// within one buffer needs it in both copy states at once.
 fn prelude_destination(send: &crate::shadow::OwnedSend, all: bool, tiles_after_copies: bool) -> bool {
     send.upload != send.copy.buffer
-        && prelude_takes(heap_type(&send.copy.buffer), send.copy.direct_lease().is_some(), all, tiles_after_copies)
+        && prelude_takes(send.copy.heap_type(), send.copy.direct_lease().is_some(), all, tiles_after_copies)
 }
 
 /// Prepends `prefix` to `target` (preserving relative order in both) and
@@ -17030,10 +17043,14 @@ impl Host {
         let mut copies = SUBMIT_COPIES.take();
         prepare_copies(runs, late, &mut copies);
         crate::submitzones::to(crate::submitzones::Place::Blocked);
+        let mut pre_wait_us = 0u64;
         if !late {
+            let t0 = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            pre_wait_us += t0.elapsed().as_micros() as u64;
         } else if let Some(why) = late_blocked(&copies) {
             sendprep::blocked();
+            let t0 = std::time::Instant::now();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
@@ -17045,6 +17062,7 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+            pre_wait_us += t0.elapsed().as_micros() as u64;
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
@@ -17053,7 +17071,9 @@ impl Host {
             // both queues once per reset, under the submission lock, before
             // touching descriptors or starting this submission. No pool,
             // view or slot lock is held while waiting for the relay.
+            let t0 = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            pre_wait_us += t0.elapsed().as_micros() as u64;
             if let Some(keys) = crate::poolheap::reset_views() {
                 let slots = crate::descriptor::unmake_reset_views(&keys);
                 tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
@@ -17073,13 +17093,14 @@ impl Host {
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
             let waiting = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            let wait_us = waiting.elapsed().as_micros() as u64;
+            pre_wait_us += wait_us;
             #[cfg(feature = "diagnostics")]
             {
                 READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                READ_SETTLES[7].fetch_add(wait_us, Ordering::Relaxed);
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -17130,7 +17151,7 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
-        note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
+        note_hitch_us(HITCH_PRE_PREP, ((started - locked).as_micros() as u64).saturating_sub(pre_wait_us));
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -20543,7 +20564,7 @@ impl HostList {
                         continue;
                     }
                     copies.begin(len);
-                    batch.title_written();
+                    batch.title_written_range(dst, len);
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     let read = crate::safecopy::step();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -20887,10 +20908,50 @@ impl Batch {
         }
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first.
+    /// Before a step that writes title memory at unknown addresses: pending
+    /// refreshes are done first.
     fn title_written(&mut self) {
         self.flush();
+    }
+
+    /// Before a `Step::Copy` writes `[dst, dst + len)` in title memory: flush
+    /// only pending refreshes that actually overlap `[dst, dst + len)` so
+    /// unrelated copies stay gathered for one parallel `wide_for_each` pass.
+    fn title_written_range(&mut self, dst: usize, len: usize) {
+        if len == 0 || self.refreshes.is_empty() {
+            return;
+        }
+        let dst_end = dst.saturating_add(len);
+        let overlaps = |r: &Gathered| {
+            (r.from < r.to && r.from < dst_end && r.to > dst)
+                || r.exact.iter().any(|&(a, b)| a < dst_end && b > dst)
+        };
+        let mut first_hit = None;
+        let mut hits = 0usize;
+        for (i, r) in self.refreshes.iter().enumerate() {
+            if overlaps(r) {
+                if first_hit.is_none() {
+                    first_hit = Some(i);
+                }
+                hits += 1;
+                if hits > 1 {
+                    break;
+                }
+            }
+        }
+        match hits {
+            0 => {}
+            1 => {
+                let key = std::sync::Arc::as_ptr(&self.refreshes[first_hit.unwrap()].shadow) as usize;
+                if let Some(gathered) = take_indexed(&mut self.refreshes, &mut self.index, key, |moved| {
+                    std::sync::Arc::as_ptr(&moved.shadow) as usize
+                }) {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
+                    Self::update::<false>(gathered, &PREPARING[1]);
+                }
+            }
+            _ => self.flush(),
+        }
     }
 
     fn flush(&mut self) {

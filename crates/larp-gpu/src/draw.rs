@@ -8549,8 +8549,9 @@ impl State {
     }
 
     /// Brings the host list up to date for a non-indexed draw or mesh dispatch,
-    /// returning the resolved pipeline's rectangle mode to avoid a second lookup.
-    fn prepare_for(&mut self, list: &HostList, mesh: bool) -> Option<crate::pipeline::host::RectMode> {
+    /// returning the resolved pipeline so callers reuse it (e.g. for VRS) without
+    /// a second pipeline lookup.
+    fn prepare_for<'p>(&mut self, list: &HostList, mesh: bool) -> Option<&'p HostPipeline> {
         let p = Self::direct_pipeline(self.pipeline as This, mesh)?;
         self.prepare_with(
             list,
@@ -8559,7 +8560,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             PrepPath::Direct,
         )
-        .then_some(p.rects)
+        .then_some(p)
     }
 
     /// Binds a pipeline the caller has already resolved and checked for the
@@ -15504,7 +15505,7 @@ impl State {
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
-        let rect_mode = prepared.unwrap_or(crate::pipeline::host::RectMode::None);
+        let rect_mode = prepared.map_or(crate::pipeline::host::RectMode::None, |p| p.rects);
         let cpu_rects = ready && self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
         let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
@@ -15539,7 +15540,7 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             self.note_graphics_draw(list);
-            let vrs_p = crate::coarse::enabled().then(|| Self::direct_pipeline(self.pipeline as This, false)).flatten();
+            let vrs_p = crate::coarse::enabled().then_some(prepared).flatten();
             crate::coarse::run(&list.list7, vrs_p, self.viewports.first(), || unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -15725,9 +15726,9 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     PrepPath::Direct,
                 )
-                .then_some(expand_rects),
+                .then_some((pipeline, expand_rects)),
         };
-        if let Some(expand_rects) = prepared {
+        if let Some((pipeline, expand_rects)) = prepared {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -15741,9 +15742,7 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             self.note_graphics_draw(list);
-            let vrs_p = (!expand_rects && crate::coarse::enabled())
-                .then(|| Self::direct_pipeline(self.pipeline as This, false))
-                .flatten();
+            let vrs_p = (!expand_rects && crate::coarse::enabled()).then_some(pipeline);
             crate::coarse::run(&list.list7, vrs_p, self.viewports.first(), || unsafe {
                 if expand_rects {
                     list.list.DrawInstanced(

@@ -489,6 +489,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         },
         ("resolution", _) => return text.replace('x', "×").into(),
         ("frame_rate", "unlimited") => "Unlimited",
+        ("dlss_preset", "e") => "Preset E",
         ("dlss_preset", "j") => "Preset J",
         ("dlss_preset", "k") => "Preset K",
         ("dlss_preset", "l") => "Preset L",

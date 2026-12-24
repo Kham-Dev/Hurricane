@@ -91,6 +91,8 @@ pub(crate) struct Shadow {
     /// The copy's end in `buffer` and its creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
+    /// The copy's host heap type, asked of the host once ([`Shadow::heap_type`]).
+    heap_type: std::sync::OnceLock<Option<windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE>>,
     data: *mut u8,
     /// GPU addresses of the copy and its backing resource. They differ
     /// only when the copy occupies a nonzero direct slab slice.
@@ -1401,8 +1403,15 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads kept for [`wide`] / [`wide_for_each`]: pending batches in FIFO
 /// order, and the condvar that wakes sleeping workers.
+struct WideQueues {
+    /// Critical-path `Host::submit` batches (always drained ahead of background).
+    foreground: std::collections::VecDeque<Arc<dyn WideTask>>,
+    /// Off-critical-path `larp-relay` copy-back batches (`WIDE_BEHIND`).
+    background: std::collections::VecDeque<Arc<dyn WideTask>>,
+}
+
 struct Workers {
-    batches: Mutex<std::collections::VecDeque<Arc<dyn WideTask>>>,
+    batches: Mutex<WideQueues>,
     more: std::sync::Condvar,
 }
 
@@ -1501,16 +1510,16 @@ impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch
     }
 }
 
-#[cfg(feature = "diagnostics")]
 thread_local! {
-    /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
+    /// This thread's calls of [`wide`] belong to the background relay side
+    /// (`larp-relay`), kept behind foreground `Host::submit` batches and never
+    /// stolen by a foreground submitter ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The calling thread's calls of [`wide`] are counted apart from the
-/// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+/// The calling thread's calls of [`wide`] run in the background queue behind
+/// foreground `Host::submit` batches (the thread that lands flights).
 pub(crate) fn wide_behind() {
-    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
@@ -1528,15 +1537,21 @@ pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// Peeks the first non-exhausted batch in `batches`, popping any exhausted head
-/// batches in O(1) amortized time.
-fn peek_batch(
+fn peek_deque(
     batches: &mut std::collections::VecDeque<Arc<dyn WideTask>>,
 ) -> Option<Arc<dyn WideTask>> {
     while batches.front().is_some_and(|b| b.exhausted()) {
         batches.pop_front();
     }
     batches.front().cloned()
+}
+
+/// Peeks the first non-exhausted batch: always drains foreground `Host::submit`
+/// batches first, and only falls back to background `larp-relay` batches when
+/// `allow_background` is true.
+fn peek_batch(queues: &mut WideQueues, allow_background: bool) -> Option<Arc<dyn WideTask>> {
+    peek_deque(&mut queues.foreground)
+        .or_else(|| allow_background.then(|| peek_deque(&mut queues.background)).flatten())
 }
 
 /// Keep every `wide_for_each` worker bound to the frame/P-core mask on hybrid
@@ -1553,7 +1568,10 @@ fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        batches: Mutex::new(std::collections::VecDeque::new()),
+        batches: Mutex::new(WideQueues {
+            foreground: std::collections::VecDeque::new(),
+            background: std::collections::VecDeque::new(),
+        }),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -1569,7 +1587,7 @@ fn workers() -> &'static Workers {
                         let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(batch) = peek_batch(&mut batches) {
+                            if let Some(batch) = peek_batch(&mut batches, true) {
                                 break batch;
                             }
                             batches = workers.more.wait(batches).unwrap_or_else(|e| e.into_inner());
@@ -1597,7 +1615,6 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
         }
         return;
     }
-    #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1605,11 +1622,18 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let workers = workers();
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
-    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
+    {
+        let mut queues = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
+        if behind {
+            queues.background.push_back(task.clone());
+        } else {
+            queues.foreground.push_back(task.clone());
+        }
+    }
     workers.more.notify_all();
 
     while batch.remaining.load(Ordering::Acquire) > 0 {
-        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
+        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()), behind);
         let Some(head) = next else {
             break;
         };
@@ -2760,6 +2784,16 @@ impl Shadow {
         })
     }
 
+    /// The copy's D3D12 heap type (`None` for reserved resources), cached once
+    /// per copy so `small_send` never queries COM `GetHeapProperties` per upload.
+    pub(crate) fn heap_type(&self) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE> {
+        *self.heap_type.get_or_init(|| {
+            let mut heap = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a plain query of a live resource.
+            unsafe { self.buffer.GetHeapProperties(Some(&mut heap), None) }.ok().map(|()| heap.Type)
+        })
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         Shadow::new_with_tracking(buffer, data, gpu, start, len, true)
     }
@@ -2784,6 +2818,7 @@ impl Shadow {
         Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
+            heap_type: std::sync::OnceLock::new(),
             data,
             gpu,
             buffer_gpu: gpu,
@@ -3643,7 +3678,9 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        thread_local! {
+            static MERGE_TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3656,6 +3693,9 @@ impl Shadow {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            if written.is_empty() {
+                continue;
+            }
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 written
@@ -3665,74 +3705,87 @@ impl Shadow {
                     .collect()
             };
             drop(written);
-            for page in stale {
-                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
-                if lo >= hi {
-                    continue;
+            if stale.is_empty() {
+                continue;
+            }
+            let settled = MERGE_TITLE.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < PAGE {
+                    scratch.resize(PAGE, 0);
                 }
-                let n = hi - lo;
-                let title = &mut title[..n];
-                // The lock of the copy's reference (the snapshot, or the
-                // CPU's side of a copy in the card's memory), from before
-                // title memory is read until the title's bytes are in: with
-                // the copy-back on its own thread (the module's notes) that thread
-                // puts what the card wrote into title memory and into the
-                // reference under the same lock, and a page read before
-                // such a merge and compared after it would take the card's
-                // bytes for the title's.
-                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-                // A page that is not there is left as it is, and looked at
-                // again next time.
-                if !crate::host::read_into(lo as *const u8, title) {
-                    continue;
+                for page in stale {
+                    let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let n = hi - lo;
+                    let title = &mut scratch[..n];
+                    // The lock of the copy's reference (the snapshot, or the
+                    // CPU's side of a copy in the card's memory), from before
+                    // title memory is read until the title's bytes are in: with
+                    // the copy-back on its own thread (the module's notes) that thread
+                    // puts what the card wrote into title memory and into the
+                    // reference under the same lock, and a page read before
+                    // such a merge and compared after it would take the card's
+                    // bytes for the title's.
+                    let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                    // A page that is not there is left as it is, and looked at
+                    // again next time.
+                    if !crate::host::read_into(lo as *const u8, title) {
+                        continue;
+                    }
+                    MERGED[0].fetch_add(1, Ordering::Relaxed);
+                    let at = lo - start;
+                    if self.card.is_some() {
+                        // SAFETY: inside the mapping of the copy's CPU side,
+                        // which only the submitting thread writes.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                        let runs = changed_runs(title, held);
+                        if runs.len() > *runs_left {
+                            MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        }
+                        *runs_left -= runs.len();
+                        for (r, m) in runs {
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
+                    } else {
+                        let Some(snapshot) = before.as_mut() else {
+                            MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        };
+                        // SAFETY: the snapshot's allocation holds the copy's
+                        // bytes at the copy's offsets (`writing`), and these
+                        // are in a declared range.
+                        let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+                        for (r, m) in changed_runs(title, held) {
+                            // SAFETY: inside the copy's mapping. The card may be
+                            // writing the copy beside these bytes; they are
+                            // written here and nothing around them.
+                            unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
+                    }
+                    drop(before);
+                    // Taken, if the range holds all of the page that is in the
+                    // copy; else the rest of it is the refresh's, which notes
+                    // only whole pages, and the page is looked at again.
+                    if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(at) = copied.get_mut(page - base) {
+                            *at = now;
+                        }
+                    }
                 }
-                MERGED[0].fetch_add(1, Ordering::Relaxed);
-                let at = lo - start;
-                if self.card.is_some() {
-                    // SAFETY: inside the mapping of the copy's CPU side,
-                    // which only the submitting thread writes.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
-                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
-                    }
-                } else {
-                    let Some(snapshot) = before.as_mut() else {
-                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    };
-                    // SAFETY: the snapshot's allocation holds the copy's
-                    // bytes at the copy's offsets (`writing`), and these
-                    // are in a declared range.
-                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
-                        // SAFETY: inside the copy's mapping. The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
-                    }
-                }
-                drop(before);
-                // Taken, if the range holds all of the page that is in the
-                // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
-                    let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(at) = copied.get_mut(page - base) {
-                        *at = now;
-                    }
-                }
+                false
+            });
+            if settled {
+                return true;
             }
         }
         false

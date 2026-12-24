@@ -11,7 +11,11 @@ fn enabled(var: &str) -> bool {
 
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_OPT_RELEASE_HELD").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+        })
+    })
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.

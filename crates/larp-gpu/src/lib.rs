@@ -165,6 +165,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use draw::world_drawn_for;
+pub use regions::committed_heap_span;
 pub use heaps::on_ram_pressure;
 pub use host::{
     alt_enter, ask_display_mode, build_name, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,

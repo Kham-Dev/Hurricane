@@ -31,6 +31,8 @@ fn main() {
     // (commit stays 4 KiB on demand, so zero extra RAM unless touched) to prevent
     // 0xc00000fd stack overflows from deep DXGI/Win32/overlay stacks on startup.
     println!("cargo:rustc-link-arg-bin=Hurricane=/STACK:8388608");
+    println!("cargo:rustc-link-arg-bin=Hurricane=/EXPORT:D3D12SDKVersion,DATA");
+    println!("cargo:rustc-link-arg-bin=Hurricane=/EXPORT:D3D12SDKPath,DATA");
     // Restrict implicit DLL loads in Hurricane.exe to System32 (0x800 =
     // LOAD_LIBRARY_SEARCH_SYSTEM32) so third-party mod DLLs placed next to the
     // launcher (e.g. dinput8.dll / ReShade / xinput) cannot hijack or crash the UI

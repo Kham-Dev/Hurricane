@@ -14,8 +14,41 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.2.1",
+    _ => "Hurricane-v2.0.0",
 };
+
+/// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EngineMode {
+    Auto,
+    NativeDx12,
+    Classic,
+}
+
+impl EngineMode {
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NativeDx12 => "native",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub fn from_ini(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "dx12" | "native-dx12" => Self::NativeDx12,
+            "classic" | "legacy" => Self::Classic,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Resolved runtime engine used on PLAY.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResolvedEngine {
+    NativeDx12,
+    Classic,
+}
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
 /// Public releases compile with `false` so heavy GPU debug toggles are hidden and ignored.
@@ -474,6 +507,7 @@ pub struct LauncherConfig {
     pub game_dir: String,
     // Play
     pub console: String,        // "series-x" | "series-s"
+    pub engine_mode: EngineMode, // Auto / NativeDx12 / Classic
     pub graphics_mode: GraphicsMode,
     pub graphics_preset: GraphicsPreset,
     pub truekeys_enabled: bool,
@@ -756,6 +790,89 @@ impl LauncherConfig {
             }
         }
         preferred
+    }
+
+    pub fn bin_native_exe(&self) -> PathBuf {
+        self.root_dir.join("bin").join("hurricane-native.exe")
+    }
+
+    /// True when the Native DX12 runtime DLL, Agility SDK, and shader pack are staged in `bin\` (or `bin\D3D12\`).
+    pub fn native_dx12_assets_ok(&self) -> bool {
+        let bin = self.root_dir.join("bin");
+        let d3d12 = bin.join("D3D12");
+        let pack_ok = (d3d12.join("render.pack").is_file() && d3d12.join("render.pipelines").is_file())
+            || (bin.join("render.pack").is_file() && bin.join("render.pipelines").is_file());
+        bin.join("hurricane_dx12.dll").is_file()
+            && d3d12.join("D3D12Core.dll").is_file()
+            && pack_ok
+    }
+
+    /// Resolves which engine core runs on PLAY and returns an optional plain-English status/fallback note.
+    pub fn resolved_engine(&self, hw: &HardwareInfo) -> (ResolvedEngine, Option<String>) {
+        let ultrawide_on = self.ultrawide_launch_env(hw).is_some();
+        match self.engine_mode {
+            EngineMode::Classic => (ResolvedEngine::Classic, None),
+            EngineMode::NativeDx12 => {
+                if !self.native_dx12_assets_ok() {
+                    (
+                        ResolvedEngine::Classic,
+                        Some("Native DX12 files missing in bin\\ — using Classic Core".to_owned()),
+                    )
+                } else if !hw.native_dx12.supported {
+                    (
+                        ResolvedEngine::Classic,
+                        hw.native_dx12.reason.clone().or_else(|| {
+                            Some("GPU does not meet Native DX12 requirements — using Classic Core".to_owned())
+                        }),
+                    )
+                } else if hw.vendor != GpuVendor::Nvidia {
+                    (
+                        ResolvedEngine::NativeDx12,
+                        Some(format!(
+                            "Experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues",
+                            hw.vendor.label()
+                        )),
+                    )
+                } else {
+                    (ResolvedEngine::NativeDx12, None)
+                }
+            }
+            EngineMode::Auto => {
+                if ultrawide_on {
+                    (
+                        ResolvedEngine::Classic,
+                        Some("Ultrawide active — using Classic Core".to_owned()),
+                    )
+                } else if hw.vendor != GpuVendor::Nvidia {
+                    (
+                        ResolvedEngine::Classic,
+                        Some(format!(
+                            "Native DX12 is experimental on {} GPUs — select Native DX12 to opt in and test",
+                            hw.vendor.label()
+                        )),
+                    )
+                } else if !self.native_dx12_assets_ok() {
+                    (
+                        ResolvedEngine::Classic,
+                        Some("Native DX12 shader pack not installed — using Classic Core".to_owned()),
+                    )
+                } else if !hw.native_dx12.supported {
+                    (
+                        ResolvedEngine::Classic,
+                        hw.native_dx12.reason.clone().or_else(|| {
+                            Some("GPU does not meet Native DX12 requirements — using Classic Core".to_owned())
+                        }),
+                    )
+                } else {
+                    (ResolvedEngine::NativeDx12, None)
+                }
+            }
+        }
+    }
+
+    /// True when Native DX12 Core is explicitly opted into on a non-NVIDIA (AMD/Intel) GPU.
+    pub fn is_native_dx12_experimental(&self, hw: &HardwareInfo) -> bool {
+        self.resolved_engine(hw).0 == ResolvedEngine::NativeDx12 && hw.vendor != GpuVendor::Nvidia
     }
 
     pub fn pgo_gen_exe(&self) -> PathBuf {
@@ -1106,11 +1223,15 @@ impl LauncherConfig {
         let diagnostics_mode = ini_bool(&kham_text, "diagnostics_mode", false);
         let dred_mode = ini_bool(&kham_text, "dred_mode", false);
         let pgo_gen_mode = ini_bool(&kham_text, "pgo_gen_mode", false);
+        let engine_mode = ini_get(&kham_text, "engine")
+            .map(EngineMode::from_ini)
+            .unwrap_or(EngineMode::Auto);
 
         let mut cfg = Self {
             root_dir,
             game_dir,
             console,
+            engine_mode,
             graphics_mode,
             graphics_preset,
             truekeys_enabled,
@@ -2976,6 +3097,7 @@ impl LauncherConfig {
         // hurricane.ini (launcher-managed engine flags)
         let kham_text = format!(
             "; Hurricane Launcher settings\r\n\
+             engine = {}\r\n\
              profile = {}\r\n\
              graphics_mode = {}\r\n\
              graphics_preset = {}\r\n\
@@ -3010,6 +3132,7 @@ impl LauncherConfig {
              graphics_reset_migrated_v97 = {}\r\n\
              truekeys_migrated_v997 = {}\r\n\
              balanced_clean_v113 = {}\r\n",
+            self.engine_mode.as_ini(),
             self.profile.as_ini(),
             self.graphics_mode.as_ini(),
             self.graphics_preset.as_ini(),
@@ -3355,6 +3478,83 @@ impl LauncherConfig {
         let plan = compute_tuning(tier, hw);
         let kept_mips = self.launch_kept_mips_mb(hw);
         let bin_dir = self.root_dir.join("bin");
+
+        let (resolved_engine, _) = self.resolved_engine(hw);
+        let use_native_dx12 = !swapped_pgo && resolved_engine == ResolvedEngine::NativeDx12;
+
+        if use_native_dx12 {
+            let native_exe = self.bin_native_exe();
+            hurricane_builder::build_to_file(&self.title_exe(), &native_exe, BUILD_TAG)
+                .map_err(|e| format!("Hurricane Builder failed: {e}"))?;
+
+            let mut cmd = Command::new(&native_exe);
+            cmd.current_dir(&self.root_dir);
+            for (k, _) in std::env::vars() {
+                if k.starts_with("LARP_") && !is_inherited_env_allowed(&k) {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.env("LARP_GAME_DIR", &self.game_dir)
+                .env("LARP_CACHE_DIR", &cache_dir)
+                .env("LARP_DATA_DIR", &data_dir)
+                .env("LARP_CONSOLE", &self.console)
+                .env("LARP_FSR_PATH", bin_dir.join("fsr"))
+                .env("LARP_BORDERLESS_COMPOSED", self.borderless_composed_env())
+                .env("LARP_TRUEKEYS", if self.truekeys_enabled { "1" } else { "0" });
+            let xess_dir = bin_dir.join("xess");
+            if xess_dir.join("libxess.dll").is_file() {
+                cmd.env("LARP_XESS_PATH", &xess_dir);
+            }
+            if hw.ram_gb > 16 && std::env::var_os("MIMALLOC_ALLOW_LARGE_OS_PAGES").is_none() {
+                cmd.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
+            }
+            if self.admin_tools_enabled() && self.dred_mode {
+                cmd.env("LARP_D3D12_DRED", "1");
+            }
+            if std::env::var_os("LARP_INDEPENDENT_FLIP").is_none()
+                && (!self.independent_flip || self.capture_mode)
+            {
+                cmd.env("LARP_INDEPENDENT_FLIP", "0");
+            }
+            if std::env::var_os("LARP_MNK").is_none() && !self.kbm_enabled {
+                cmd.env("LARP_MNK", "0");
+            }
+            if self.mods_dir().is_dir() {
+                cmd.env("LARP_MODS_DIR", self.mods_dir());
+            }
+            if let Some((k, v)) = self.resolution_launch_env(hw) {
+                cmd.env(k, v);
+            }
+            let budget = if self.stream_budget != "default" {
+                Some(self.stream_budget.clone())
+            } else {
+                plan.stream_budget_hint_mb.map(|m| m.to_string())
+            };
+            if let Some(mb) = budget {
+                cmd.env("LARP_STREAM_BUDGET_MB", &mb);
+            }
+            if std::env::var_os("LARP_WEATHER").is_none() {
+                cmd.env("LARP_WEATHER", &self.weather_mode);
+            }
+            if self.weather_mode == "varied" && std::env::var_os("LARP_WEATHER_VARIANCE").is_none() {
+                cmd.env("LARP_WEATHER_VARIANCE", &self.weather_variance);
+            }
+            if self.perf_overlay != "0" {
+                cmd.env("LARP_PERF_OVERLAY", &self.perf_overlay);
+            }
+            if self.skip_intro {
+                cmd.arg("-skipToIIS");
+            }
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file))
+                .creation_flags(CREATE_NO_WINDOW);
+            return cmd
+                .spawn()
+                .map(|child| (child, false))
+                .map_err(|e| format!("Failed to launch Hurricane Native DX12 Core: {e}"));
+        }
 
         let mut cmd = Command::new(&live_exe);
         cmd.current_dir(&self.root_dir);
@@ -4666,6 +4866,7 @@ mod tests {
             commit_gb: 64,
             monitor_w,
             monitor_h,
+            native_dx12: Default::default(),
         }
     }
 
@@ -6212,5 +6413,41 @@ mod truekeys_ini_upgrade_tests {
         assert!(adv_av.contains("trunk_outfits.asi") && adv_av.contains("65536"), "{adv_av}");
 
         assert_eq!(diagnose_advisory_text("INFO clean session\n"), None);
+    }
+
+    #[test]
+    fn resolved_engine_auto_opts_in_nvidia_and_marks_amd_experimental() {
+        let dir = std::env::temp_dir().join(format!("hurricane-eng-mode-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let _ = fs::create_dir_all(bin.join("D3D12"));
+        fs::write(bin.join("hurricane_dx12.dll"), b"dll").unwrap();
+        fs::write(bin.join("render.pack"), b"pack").unwrap();
+        fs::write(bin.join("render.pipelines"), b"pipe").unwrap();
+        fs::write(bin.join("D3D12").join("D3D12Core.dll"), b"core").unwrap();
+
+        let mut nv = tests::test_hw(GpuVendor::Nvidia, 24_576, 2560, 1440);
+        nv.native_dx12.supported = true;
+        let mut amd = tests::test_hw(GpuVendor::Amd, 16_384, 2560, 1440);
+        amd.native_dx12.supported = true;
+
+        let mut cfg = LauncherConfig::load(dir.clone(), &nv);
+        cfg.engine_mode = EngineMode::Auto;
+        assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
+        assert!(!cfg.is_native_dx12_experimental(&nv));
+
+        let (amd_auto, amd_note) = cfg.resolved_engine(&amd);
+        assert_eq!(amd_auto, ResolvedEngine::Classic);
+        assert!(amd_note.as_deref().is_some_and(|s| s.contains("experimental on AMD")));
+        assert!(!cfg.is_native_dx12_experimental(&amd));
+
+        cfg.engine_mode = EngineMode::NativeDx12;
+        let (amd_opt, amd_exp_note) = cfg.resolved_engine(&amd);
+        assert_eq!(amd_opt, ResolvedEngine::NativeDx12);
+        assert!(amd_exp_note.as_deref().is_some_and(|s| s.contains("Experimental on AMD")));
+        assert!(cfg.is_native_dx12_experimental(&amd));
+
+        cfg.engine_mode = EngineMode::Classic;
+        assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::Classic, None));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

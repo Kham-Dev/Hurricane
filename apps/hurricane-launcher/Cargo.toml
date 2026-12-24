@@ -12,9 +12,12 @@ name = "Hurricane"
 path = "src/main.rs"
 
 [dependencies]
+hurricane-builder = { workspace = true }
 zlib-rs = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Imaging",

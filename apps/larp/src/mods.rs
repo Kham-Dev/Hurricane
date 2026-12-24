@@ -34,6 +34,348 @@ enum ModEvent {
 }
 
 #[cfg(windows)]
+mod vq_cache {
+    use std::ffi::{CStr, c_void};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_PRIVATE: u32 = 0x2_0000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_MASK: usize = !0xFFF;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        _pad: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+        _pad2: u32,
+    }
+
+    const _: () = assert!(size_of::<MemoryBasicInformation>() == 48);
+
+    #[derive(Clone, Copy)]
+    struct ImageSpan {
+        start: usize,
+        end: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    static TITLE_IMAGE_RANGE: OnceLock<(usize, usize, Vec<ImageSpan>)> = OnceLock::new();
+    static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+    static SLOW_MISSES: AtomicU64 = AtomicU64::new(0);
+    static MISSED_SAMPLES: [std::sync::atomic::AtomicUsize; 8] =
+        [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "VirtualQuery"]
+        fn kernel32_virtual_query(addr: *const c_void, out: *mut c_void, len: usize) -> usize;
+        #[link_name = "VirtualProtect"]
+        fn kernel32_virtual_protect(addr: *const c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_MOD_VQ_CACHE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+            });
+            tracing::info!(
+                enabled = on,
+                "mods: lock-free VirtualQuery fast path initialized (LARP_MOD_VQ_CACHE=0 disables)"
+            );
+            on
+        })
+    }
+
+    /// Snapshots the committed OS memory regions of the loaded title PE image
+    /// once (right before title execution starts) so mod `VirtualQuery` probes
+    /// against title globals/vtables/code stay 100% lock-free and exact.
+    pub(super) fn register_title_image(base: usize, size: usize) {
+        if base == 0 || size == 0 || !enabled() {
+            return;
+        }
+        let _ = TITLE_IMAGE_RANGE.get_or_init(|| {
+            let end = base.saturating_add(size);
+            let mut spans = Vec::new();
+            let mut cur = base;
+            while cur < end {
+                let mut mbi = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
+                // SAFETY: valid writable `MemoryBasicInformation` buffer.
+                let wrote = unsafe {
+                    kernel32_virtual_query(cur as *const c_void, mbi.as_mut_ptr().cast(), size_of::<MemoryBasicInformation>())
+                };
+                if wrote < size_of::<MemoryBasicInformation>() {
+                    break;
+                }
+                // SAFETY: `VirtualQuery` initialized all 48 bytes.
+                let mbi = unsafe { mbi.assume_init() };
+                if mbi.region_size == 0 {
+                    break;
+                }
+                let r_start = (mbi.base_address as usize).max(base);
+                let r_end = (mbi.base_address as usize)
+                    .saturating_add(mbi.region_size)
+                    .min(end);
+                if mbi.state == MEM_COMMIT && r_end > r_start {
+                    spans.push(ImageSpan {
+                        start: r_start,
+                        end: r_end,
+                        allocation_base: mbi.allocation_base as usize,
+                        allocation_protect: mbi.allocation_protect,
+                        state: mbi.state,
+                        protect: mbi.protect,
+                        kind: mbi.kind,
+                    });
+                }
+                let next = (mbi.base_address as usize).saturating_add(mbi.region_size);
+                if next <= cur {
+                    break;
+                }
+                cur = next;
+            }
+            tracing::info!(
+                base = format_args!("{base:#x}"),
+                size = format_args!("{size:#x}"),
+                spans = spans.len(),
+                "mods: snapshotted title image spans for lock-free VirtualQuery cache"
+            );
+            (base, end, spans)
+        });
+    }
+
+    #[inline]
+    fn note_fast_hit() {
+        let n = FAST_HITS.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n == 10_000 || n == 100_000 || (n >= 1_000_000 && n % 1_000_000 == 0) {
+            tracing::info!(
+                fast_hits = n,
+                slow_misses = SLOW_MISSES.load(Relaxed),
+                "mods: VirtualQuery lock-free fast-path heartbeat"
+            );
+        }
+    }
+
+    #[cold]
+    fn note_slow_miss(at: usize, out: *const MemoryBasicInformation, ret: usize) {
+        let m = SLOW_MISSES.fetch_add(1, Relaxed) + 1;
+        if m == 10_000 || m == 100_000 || (m >= 1_000_000 && m % 1_000_000 == 0) {
+            tracing::info!(
+                fast_hits = FAST_HITS.load(Relaxed),
+                slow_misses = m,
+                "mods: VirtualQuery slow-miss heartbeat"
+            );
+        }
+        if ret < size_of::<MemoryBasicInformation>() || out.is_null() {
+            return;
+        }
+        // SAFETY: `VirtualQuery` just succeeded and populated `out`.
+        let mbi = unsafe { *out };
+        let alloc_base = mbi.allocation_base as usize;
+        if alloc_base == 0 {
+            return;
+        }
+        for slot in &MISSED_SAMPLES {
+            let cur = slot.load(Relaxed);
+            if cur == alloc_base {
+                return;
+            }
+            if cur == 0
+                && slot
+                    .compare_exchange(
+                        0,
+                        alloc_base,
+                        std::sync::atomic::Ordering::AcqRel,
+                        Relaxed,
+                    )
+                    .is_ok()
+            {
+                tracing::info!(
+                    at = format_args!("{at:#x}"),
+                    alloc_base = format_args!("{alloc_base:#x}"),
+                    region_kb = mbi.region_size >> 10,
+                    state = format_args!("{:#x}", mbi.state),
+                    protect = format_args!("{:#x}", mbi.protect),
+                    mem_type = format_args!("{:#x}", mbi.kind),
+                    "mods: VirtualQuery slow-miss sample"
+                );
+                return;
+            }
+        }
+    }
+
+    unsafe extern "system" fn fast_virtual_query(
+        addr: *const c_void,
+        out: *mut MemoryBasicInformation,
+        len: usize,
+    ) -> usize {
+        let at = addr as usize;
+        if !out.is_null() && len >= size_of::<MemoryBasicInformation>() && at >= 0x1_0000 {
+            let page = at & PAGE_MASK;
+            // 1. Permanent committed title heaps (memtypes 0, 4, 5; excludes wcdemand).
+            if let Some((base, size)) = larp_gpu::committed_heap_span(at) {
+                let end = base.saturating_add(size);
+                if page >= base && page < end {
+                    // SAFETY: caller passed writable `out` of at least 48 bytes.
+                    unsafe {
+                        out.write(MemoryBasicInformation {
+                            base_address: page as *mut c_void,
+                            allocation_base: base as *mut c_void,
+                            allocation_protect: PAGE_READWRITE,
+                            partition_id: 0,
+                            _pad: 0,
+                            region_size: end - page,
+                            state: MEM_COMMIT,
+                            protect: PAGE_READWRITE,
+                            kind: MEM_PRIVATE,
+                            _pad2: 0,
+                        });
+                    }
+                    note_fast_hit();
+                    return size_of::<MemoryBasicInformation>();
+                }
+            }
+            // 2. Snapshotted title PE image spans (globals, vtables, code).
+            if let Some((img_base, img_end, spans)) = TITLE_IMAGE_RANGE.get()
+                && at >= *img_base
+                && at < *img_end
+            {
+                let idx = spans.partition_point(|s| s.end <= at);
+                if let Some(span) = spans.get(idx)
+                    && at >= span.start
+                    && page >= span.start
+                    && page < span.end
+                {
+                    // SAFETY: caller passed writable `out` of at least 48 bytes.
+                    unsafe {
+                        out.write(MemoryBasicInformation {
+                            base_address: page as *mut c_void,
+                            allocation_base: span.allocation_base as *mut c_void,
+                            allocation_protect: span.allocation_protect,
+                            partition_id: 0,
+                            _pad: 0,
+                            region_size: span.end - page,
+                            state: span.state,
+                            protect: span.protect,
+                            kind: span.kind,
+                            _pad2: 0,
+                        });
+                    }
+                    note_fast_hit();
+                    return size_of::<MemoryBasicInformation>();
+                }
+            }
+        }
+        // SAFETY: forward directly to kernel32!VirtualQuery.
+        let ret = unsafe { kernel32_virtual_query(addr, out.cast(), len) };
+        note_slow_miss(at, out, ret);
+        ret
+    }
+
+    /// Walks a loaded 64-bit PE module's Import Address Table and redirects any
+    /// `VirtualQuery` import slot to [`fast_virtual_query`].
+    pub(super) fn patch_module_iat(module: *mut c_void, name: &str) {
+        if module.is_null() || !enabled() {
+            return;
+        }
+        let base = module as usize;
+        // SAFETY: `module` is a live HMODULE returned by `LoadLibraryW`.
+        unsafe {
+            if *(base as *const u16) != 0x5A4D {
+                return; // not MZ
+            }
+            let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+            let nt = base + e_lfanew;
+            if *(nt as *const u32) != 0x0000_4550 {
+                return; // not PE\0\0
+            }
+            let opt = nt + 24;
+            if *(opt as *const u16) != 0x020B {
+                return; // not PE32+ (x64)
+            }
+            let size_of_image = *((opt + 56) as *const u32) as usize;
+            let num_rvas = *((opt + 108) as *const u32) as usize;
+            if num_rvas <= 1 {
+                return;
+            }
+            // DataDirectory[1] = IMAGE_DIRECTORY_ENTRY_IMPORT (at opt + 112 + 8).
+            let imp_rva = *((opt + 120) as *const u32) as usize;
+            if imp_rva == 0 || imp_rva + 20 > size_of_image {
+                return;
+            }
+            let mut patched = 0usize;
+            let mut desc = base + imp_rva;
+            let end_limit = base + size_of_image;
+            while desc + 20 <= end_limit {
+                let orig_first_thunk = *(desc as *const u32) as usize;
+                let name_rva = *((desc + 12) as *const u32) as usize;
+                let first_thunk = *((desc + 16) as *const u32) as usize;
+                if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                    break;
+                }
+                desc += 20;
+                if orig_first_thunk == 0 || first_thunk == 0 {
+                    continue;
+                }
+                let mut oft = base + orig_first_thunk;
+                let mut ft = base + first_thunk;
+                while oft + 8 <= end_limit && ft + 8 <= end_limit {
+                    let thunk = *(oft as *const u64);
+                    if thunk == 0 {
+                        break;
+                    }
+                    // Skip ordinal imports (bit 63 set).
+                    if (thunk & (1u64 << 63)) == 0 {
+                        let hint_rva = thunk as usize;
+                        if hint_rva + 2 < size_of_image {
+                            let fn_name_ptr = (base + hint_rva + 2) as *const std::ffi::c_char;
+                            if CStr::from_ptr(fn_name_ptr).to_bytes() == b"VirtualQuery" {
+                                let slot = ft as *mut usize;
+                                let mut old_prot = 0u32;
+                                if kernel32_virtual_protect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old_prot) != 0 {
+                                    slot.write(fast_virtual_query as *const () as usize);
+                                    let _ = kernel32_virtual_protect(slot.cast(), size_of::<usize>(), old_prot, &mut old_prot);
+                                    patched += 1;
+                                }
+                            }
+                        }
+                    }
+                    oft += 8;
+                    ft += 8;
+                }
+            }
+            if patched > 0 {
+                tracing::info!(
+                    mod_name = name,
+                    slots = patched,
+                    "mods: patched VirtualQuery IAT -> lock-free cache"
+                );
+            }
+        }
+    }
+}
+
+/// Registers the mapped title image spans for the mod `VirtualQuery` cache.
+pub fn register_title_image(base: usize, size: usize) {
+    #[cfg(windows)]
+    vq_cache::register_title_image(base, size);
+    #[cfg(not(windows))]
+    let _ = (base, size);
+}
+
+#[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -48,6 +390,8 @@ fn load_library(path: &Path) -> Result<(), u32> {
         // SAFETY: plain query of this thread's last error.
         Err(unsafe { GetLastError() })
     } else {
+        let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        vq_cache::patch_module_iat(handle, &name);
         Ok(())
     }
 }

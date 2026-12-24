@@ -1005,6 +1005,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let mut cfg = LauncherConfig::load(std::env::temp_dir().join("hurricane-setup-test"), &hw);
         let mut rep = PcSetupReport::mock_clean();
@@ -1090,6 +1091,7 @@ mod tests {
             commit_gb: 34,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let mut rep = PcSetupReport::mock_clean();
         rep.pagefile_system_managed = true;

@@ -3169,6 +3169,8 @@ fn threads_for(logical: usize, physical: usize, explicit: Option<usize>, cap_16t
         // threads on 14-16T. Larger pools can already fit both sets of
         // eight, and a 12T pool still gets its usual six translators.
         (logical / 2).min(6)
+    } else if physical >= 12 {
+        (logical / 2).min(12)
     } else {
         (logical / 2).min(8)
     }
@@ -4147,6 +4149,12 @@ impl Batch {
             let smallest = steal_smallest();
             let (mut first, wake) = promote_pending(pending, &READY, by_size, smallest || !steal);
             wake_workers(wake);
+            // Kick off async background closes (`HostList::seal_tail`) for unused
+            // open carrier tails AFTER waking and boosting translator workers so
+            // closes overlap with translation instead of delaying worker wakeup.
+            for rec in placed.seal.drain(..) {
+                Self::seal(&rec);
+            }
             // Held recordings of less than a chunk between them: translated
             // here, sooner than a thread of ours wakes for them.
             if steal && first.is_none() && (1..=CHUNK as u64).contains(&placed.free_words) {

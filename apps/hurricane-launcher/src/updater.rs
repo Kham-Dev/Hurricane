@@ -409,7 +409,7 @@ pub(crate) fn http_get_mod_json(url: &str, timeout_ms: i32) -> Result<(u32, Stri
 }
 
 pub(crate) fn http_download_file<F: FnMut(u64, u64)>(url: &str, dest: &Path, expected_size: u64, mut on_progress: F) -> Result<u64, String> {
-    let (_sess, _conn, req, status, content_len) = open_https_request(url, "application/octet-stream", 30_000, false)?;
+    let (_sess, _conn, req, status, content_len) = open_https_request(url, "application/octet-stream", 60_000, false)?;
     if !(200..300).contains(&status) {
         return Err(format!("Download returned HTTP {status}"));
     }
@@ -924,6 +924,15 @@ pub fn check_install_integrity(
     if !bin.join(r"D3D12\D3D12Core.dll").is_file() {
         missing.push("D3D12Core.dll");
     }
+    if !bin.join("hurricane_dx12.dll").is_file() {
+        missing.push("hurricane_dx12.dll");
+    }
+    let has_render_pack = (bin.join(r"D3D12\render.pack").is_file()
+        && bin.join(r"D3D12\render.pipelines").is_file())
+        || (bin.join("render.pack").is_file() && bin.join("render.pipelines").is_file());
+    if !has_render_pack {
+        missing.push("Native DX12 shader pack");
+    }
     if !bin.join("SDL3.dll").is_file() {
         missing.push("SDL3.dll");
     }
@@ -1420,7 +1429,11 @@ pub(crate) fn is_hurricane_engine_exe(exe_name: &str) -> bool {
     let lower = exe_name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "larp-hurricane.exe" | "larp.pgo-gen.exe" | "larp-khamcity.exe" | "khamcity-larp.exe"
+        "larp-hurricane.exe"
+            | "hurricane-native.exe"
+            | "larp.pgo-gen.exe"
+            | "larp-khamcity.exe"
+            | "khamcity-larp.exe"
     ) || (lower.starts_with("larp-hurricane.") && lower.ends_with(".exe"))
 }
 
@@ -1635,8 +1648,11 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
                     if p.is_file()
                         && let Some(name) = p.file_name()
                         && let Some(name_str) = name.to_str()
-                        && (p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                            || name_str.eq_ignore_ascii_case("SDL3-LICENSE.txt"))
+                        && (p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            e.eq_ignore_ascii_case("dll")
+                                || e.eq_ignore_ascii_case("pack")
+                                || e.eq_ignore_ascii_case("pipelines")
+                        }) || name_str.eq_ignore_ascii_case("SDL3-LICENSE.txt"))
                     {
                         fs::copy(&p, bin_dir.join(name)).map_err(|e| {
                             format!("Failed updating bin\\{name_str} (is the game closed?): {e}")
@@ -1644,6 +1660,12 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
                         updated_parts += 1;
                     }
                 }
+            }
+            // If the update staged the Native DX12 shader pack inside `bin\D3D12\`, remove any
+            // older duplicate top-level copies in `bin\` so users don't keep two 875 MB packs.
+            if bin_dir.join(r"D3D12\render.pack").is_file() && !src_bin.join("render.pack").is_file() {
+                let _ = fs::remove_file(bin_dir.join("render.pack"));
+                let _ = fs::remove_file(bin_dir.join("render.pipelines"));
             }
         }
     } else {
@@ -2292,6 +2314,8 @@ mod tests {
         for allowed in [
             "larp-hurricane.exe",
             "LARP-HURRICANE.EXE",
+            "hurricane-native.exe",
+            "HURRICANE-NATIVE.EXE",
             "larp.pgo-gen.exe",
             "larp-khamcity.exe",
             "khamcity-larp.exe",
@@ -2386,6 +2410,9 @@ mod tests {
             fs::create_dir_all(base.join(sub)).unwrap();
         }
         fs::write(base.join("bin\\D3D12\\D3D12Core.dll"), b"1").unwrap();
+        fs::write(base.join("bin\\D3D12\\render.pack"), b"1").unwrap();
+        fs::write(base.join("bin\\D3D12\\render.pipelines"), b"1").unwrap();
+        fs::write(base.join("bin\\hurricane_dx12.dll"), b"1").unwrap();
         fs::write(base.join("bin\\SDL3.dll"), b"1").unwrap();
         fs::write(base.join("locales\\en.json"), b"{}").unwrap();
         fs::write(base.join("bin\\dlss\\nvngx_dlss.dll"), b"1").unwrap();

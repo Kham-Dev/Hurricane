@@ -261,6 +261,7 @@ pub enum RowKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowId {
+    EngineMode,
     GameDir,
     Console,
     ControlsMode,
@@ -1238,6 +1239,40 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 current: cur,
             })
         }
+        RowId::EngineMode => {
+            let cur = match cfg.engine_mode {
+                crate::config::EngineMode::Auto => 0,
+                crate::config::EngineMode::NativeDx12 => 1,
+                crate::config::EngineMode::Classic => 2,
+            };
+            let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
+            let (_, fallback_reason) = cfg.resolved_engine(hw);
+            let sub = fallback_reason.unwrap_or_else(|| {
+                "Auto uses Native DX12 on supported NVIDIA GPUs and Classic Core on AMD/Intel until community testing completes".into()
+            });
+            let auto_desc = if is_nvidia {
+                "Native DX12 on supported NVIDIA GPUs · Classic fallback for Ultrawide or older rigs"
+            } else {
+                "Classic Core on AMD/Intel (recommended) · Native DX12 stays optional until tested"
+            };
+            let native_desc = if is_nvidia {
+                "Direct PC D3D12 shader renderer — highest FPS & smoothest frame pacing"
+            } else {
+                "Experimental on AMD/Intel GPUs (FSR 3.1/4, FSR FG & XeSS) — switch back to Auto or Classic anytime if you hit issues"
+            };
+            let native_badge = if is_nvidia { "NEW" } else { "EXPERIMENTAL" };
+            Some(PickerMeta {
+                title: "HURRICANE ENGINE CORE".into(),
+                subtitle: sub,
+                confirm_label: None,
+                options: vec![
+                    opt("Auto (Recommended)".into(), Some(auto_desc.into()), Some("RECOMMENDED".into()), true, cur == 0),
+                    opt("Native DX12 Core".into(), Some(native_desc.into()), Some(native_badge.into()), false, cur == 1),
+                    opt("Classic Core".into(), Some("Battle-tested Classic renderer — full AMD, Intel, Ultrawide & non-ReBAR GPU compatibility".into()), None, false, cur == 2),
+                ],
+                current: cur,
+            })
+        }
         RowId::DisplayMode => {
             let cur = usize::from(cfg.display_mode == "windowed");
             Some(PickerMeta {
@@ -1654,6 +1689,25 @@ pub fn apply_picker_index(
                 cfg.resolution = v.clone();
             }
         }
+        RowId::EngineMode => {
+            cfg.engine_mode = match idx {
+                1 => crate::config::EngineMode::NativeDx12,
+                2 => crate::config::EngineMode::Classic,
+                _ => crate::config::EngineMode::Auto,
+            };
+            if !is_nvidia && cfg.engine_mode == crate::config::EngineMode::NativeDx12 {
+                cfg.save_all()?;
+                cfg.bindings_dirty = false;
+                cfg.scan_console_overrides();
+                return Ok((
+                    true,
+                    Some(format!(
+                        "Heads-up: Native DX12 is experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues.",
+                        hw.vendor.label()
+                    )),
+                ));
+            }
+        }
         RowId::DisplayMode => {
             cfg.display_mode = if idx == 1 { "windowed" } else { "borderless" }.to_owned();
         }
@@ -1791,6 +1845,19 @@ pub fn apply_inline_choice(
         RowId::TextureDetail => {
             if let Some(&v) = ["full", "1 level down", "2 levels down"].get(opt_idx) {
                 cfg.texture_detail = v.to_owned();
+            }
+        }
+        RowId::EngineMode => {
+            cfg.engine_mode = match opt_idx {
+                1 => crate::config::EngineMode::NativeDx12,
+                2 => crate::config::EngineMode::Classic,
+                _ => crate::config::EngineMode::Auto,
+            };
+            if cfg.engine_mode == crate::config::EngineMode::NativeDx12 && !is_nv {
+                return Ok(Some(format!(
+                    "Native DX12 Core is experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues",
+                    hw.vendor.label()
+                )));
             }
         }
         RowId::DisplayMode => {
@@ -1994,6 +2061,25 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
             cfg.resolution = cycle_str(&cfg.resolution, &refs, dir);
         }
         RowId::UltrawideVirtualHud => cfg.ultrawide_virtual_hud = !cfg.ultrawide_virtual_hud,
+        RowId::EngineMode => {
+            let list = [
+                crate::config::EngineMode::Auto,
+                crate::config::EngineMode::NativeDx12,
+                crate::config::EngineMode::Classic,
+            ];
+            let cur = list.iter().position(|&m| m == cfg.engine_mode).unwrap_or(0) as isize;
+            let next = (cur + dir).rem_euclid(list.len() as isize) as usize;
+            cfg.engine_mode = list[next];
+            if !is_nvidia && cfg.engine_mode == crate::config::EngineMode::NativeDx12 {
+                cfg.save_all()?;
+                cfg.bindings_dirty = false;
+                cfg.scan_console_overrides();
+                return Ok(Some(format!(
+                    "Heads-up: Native DX12 is experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues.",
+                    hw.vendor.label()
+                )));
+            }
+        }
         RowId::DisplayMode => {
             cfg.display_mode = cycle_str(&cfg.display_mode, &["borderless", "windowed"], dir);
         }
@@ -2190,6 +2276,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         }
         RowId::WeatherVariance => cfg.weather_variance = "high".to_owned(),
         RowId::MfgUnlocker => cfg.mfg_unlocker = false,
+        RowId::EngineMode => cfg.engine_mode = crate::config::EngineMode::Auto,
         RowId::Resolution => cfg.resolution = "default".to_owned(),
         RowId::DisplayMode => cfg.display_mode = "borderless".to_owned(),
         RowId::FrameRate => cfg.frame_rate = "default".to_owned(),
@@ -2270,6 +2357,7 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::MfgUnlocker,
         ],
         SettingsSubTab::Display => &[
+            RowId::EngineMode,
             RowId::Resolution,
             RowId::DisplayMode,
             RowId::FrameRate,
@@ -5430,6 +5518,7 @@ mod tests {
             commit_gb: 80,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let fake_root = std::env::temp_dir().join(format!("hurricane_render_test_{}", std::process::id()));
         let mut cfg = LauncherConfig::load(fake_root, &hw);
@@ -5493,6 +5582,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 1920,
             monitor_h: 1080,
+            native_dx12: Default::default(),
         };
         let amd_ui = UiState::new(&cfg, &amd_hw);
         assert_eq!(amd_ui.heap_status, HeapStatus::NotNvidia);
@@ -5618,6 +5708,7 @@ mod tests {
                 commit_gb: 64,
                 monitor_w: 2560,
                 monitor_h: 1440,
+            native_dx12: Default::default(),
             };
             let amd_preview_cfg = LauncherConfig::load(std::env::temp_dir().join("hurricane-amd-preview"), &amd_preview_hw);
             let mut amd_ui = UiState::new(&amd_preview_cfg, &amd_preview_hw);
@@ -5687,6 +5778,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 1920,
             monitor_h: 1080,
+            native_dx12: Default::default(),
         };
         let mut amd_cfg = LauncherConfig::load(std::env::temp_dir().join("hurricane-amd-uq-test"), &amd_hw);
         amd_cfg.resolution = "1920x1080".into();
@@ -5740,6 +5832,7 @@ mod tests {
             commit_gb: 34,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let root = std::env::temp_dir().join(format!("hurricane_pf_ui_test_{}", std::process::id()));
         let cfg = LauncherConfig::load(root, &hw34);
@@ -5801,6 +5894,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let root = std::env::temp_dir().join(format!("hurricane_mods_ui_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
@@ -5929,6 +6023,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let root = std::env::temp_dir().join(format!("hurricane_admin_rows_test_{}", std::process::id()));
         let mut cfg = LauncherConfig::load(root, &hw);

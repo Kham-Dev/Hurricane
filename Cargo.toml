@@ -11,6 +11,10 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+hurricane-builder = { path = "crates/hurricane-builder" }
+hurricane-dx12 = { path = "crates/hurricane-dx12" }
+hurricane-input = { path = "crates/hurricane-input" }
+hurricane-sound = { path = "crates/hurricane-sound" }
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }

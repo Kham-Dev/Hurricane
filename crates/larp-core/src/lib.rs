@@ -8,8 +8,10 @@
 pub mod config;
 pub mod logging;
 pub mod pad;
+pub mod patience;
 pub mod policy;
 pub mod switch;
+pub mod text;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

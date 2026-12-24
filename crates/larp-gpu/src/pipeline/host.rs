@@ -602,9 +602,37 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+/// Non-null cached pointer to the immutable [`Translated`] owned by [`Stage::shader`].
+/// Valid for the lifetime of `Stage::shader: Arc<Shader>` because `Shader`'s
+/// `OnceLock<Option<Translated>>` slots are write-once and never moved or dropped
+/// while the `Arc<Shader>` stays alive.
+#[derive(Clone, Copy)]
+pub(crate) struct TranslatedPtr(std::ptr::NonNull<Translated>);
+
+// SAFETY: `Translated` is `Sync`, and the pointer remains valid for `Arc<Shader>`'s lifetime.
+unsafe impl Send for TranslatedPtr {}
+// SAFETY: `Translated` is `Sync`, and `Stage::translated` only hands out `&Translated`.
+unsafe impl Sync for TranslatedPtr {}
+
+impl TranslatedPtr {
+    #[inline]
+    pub(crate) fn from_ref(t: &Translated) -> Self {
+        Self(std::ptr::NonNull::from(t))
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn as_ref<'a>(self) -> &'a Translated {
+        // SAFETY: caller ensures owning `Arc<Shader>` outlives `'a`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Direct pointer into [`Self::shader`]'s selected [`Translated`], eliminating
+    /// per-draw branch + `OnceLock` indirection in [`Stage::translated`].
+    translated: TranslatedPtr,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -640,9 +668,11 @@ pub(crate) struct Stage {
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
+    #[allow(dead_code)]
     pub(crate) quad: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
+    #[allow(dead_code)]
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
     /// replacement (`Shader::unpromoted_translated`) for the sun-tile
@@ -956,17 +986,11 @@ impl Stage {
         self.plan.promoted_slots.get()?.as_deref()
     }
 
+    #[inline(always)]
     pub(crate) fn translated(&self) -> &Translated {
-        if self.lean {
-            self.shader.unpromoted_translated(self.quad)
-        } else if self.quad {
-            self.shader.quad_translated()
-        } else if self.fallback {
-            self.shader.unreplaced_translated()
-        } else {
-            self.shader.translated()
-        }
-        .expect("host pipelines are made from translated shaders")
+        // SAFETY: `self.translated` points into a write-once `OnceLock` slot
+        // inside `self.shader: Arc<Shader>`, which lives at least as long as `&self`.
+        unsafe { self.translated.as_ref() }
     }
 }
 
@@ -1829,6 +1853,7 @@ impl HostPipeline {
                 fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
+                translated: TranslatedPtr::from_ref(translated),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
@@ -3201,8 +3226,12 @@ pub(super) mod tests {
         };
         let plan = translated.plan();
         assert!(shader.translated.set(Some(translated)).is_ok());
+        let translated_ptr = TranslatedPtr::from_ref(
+            shader.translated.get().and_then(Option::as_ref).unwrap(),
+        );
         Stage {
             shader,
+            translated: translated_ptr,
             user_data: Some((0, 8)),
             root_cbvs: vec![(1, 1)],
             promoted_cbvs: vec![(2, 0, 2)],

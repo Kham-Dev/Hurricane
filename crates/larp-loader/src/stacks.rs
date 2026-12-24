@@ -10,7 +10,7 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -57,6 +57,133 @@ struct BasicInfo {
 /// `GetThreadContext` wants a 16-byte aligned context.
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
+
+/// A thread of this process, open to be inspected more than once.
+pub struct Thread {
+    id: u32,
+    handle: HANDLE,
+    teb: *const usize,
+}
+
+impl Thread {
+    /// All threads in this process except the calling one.
+    pub fn others() -> Vec<Thread> {
+        let mut ids = Vec::new();
+        // SAFETY: plain queries and a snapshot of this process's threads.
+        let (me, process, snapshot) = unsafe {
+            (
+                GetCurrentThreadId(),
+                GetCurrentProcessId(),
+                CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
+            )
+        };
+        if snapshot != INVALID_HANDLE_VALUE {
+            // SAFETY: zeroed is a valid THREADENTRY32; dwSize is initialized before use.
+            let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            // SAFETY: `snapshot` is open; `entry` is sized.
+            let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+            while more {
+                if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+                    ids.push(entry.th32ThreadID);
+                }
+                // SAFETY: as above.
+                more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+            }
+            // SAFETY: we opened it.
+            unsafe { CloseHandle(snapshot) };
+        }
+        ids.into_iter().filter_map(Thread::open).collect()
+    }
+
+    fn open(id: u32) -> Option<Thread> {
+        let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+        // SAFETY: opens a thread of our own process.
+        let handle = unsafe { OpenThread(access, 0, id) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut thread = Thread {
+            id,
+            handle,
+            teb: std::ptr::null(),
+        };
+        thread.teb = thread.basic()?.teb;
+        (!thread.teb.is_null()).then_some(thread)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn name(&self) -> String {
+        name_of(self.handle)
+    }
+
+    pub fn stack(&self, frames: &mut Vec<u64>) {
+        frames.clear();
+        frames.reserve(MAX_FRAMES);
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        // SAFETY: stops, reads, and resumes another thread without allocating while suspended.
+        unsafe {
+            if SuspendThread(self.handle) == u32::MAX {
+                return;
+            }
+            if GetThreadContext(self.handle, &mut context.0) != 0 {
+                let (high, low) = (
+                    self.teb.add(1).read_volatile(),
+                    self.teb.add(2).read_volatile(),
+                );
+                unwind_into(context.0, low, high, frames);
+            }
+            ResumeThread(self.handle);
+        }
+    }
+
+    pub fn function(address: u64) -> u64 {
+        let mut image = 0;
+        // SAFETY: looks up the unwind function table entry covering `address`.
+        unsafe {
+            let entry = RtlLookupFunctionEntry(address, &mut image, std::ptr::null_mut());
+            if entry.is_null() {
+                address
+            } else {
+                image + u64::from((*entry).BeginAddress)
+            }
+        }
+    }
+
+    fn basic(&self) -> Option<BasicInfo> {
+        let mut info = BasicInfo {
+            exit_status: 0,
+            teb: std::ptr::null(),
+            client_id: [0; 2],
+            affinity: 0,
+            priority: 0,
+            base_priority: 0,
+        };
+        // SAFETY: writes `info`, whose layout and size match `THREAD_BASIC_INFORMATION`.
+        let status = unsafe {
+            NtQueryInformationThread(
+                self.handle,
+                ThreadBasicInformation,
+                (&raw mut info).cast(),
+                size_of::<BasicInfo>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (status == 0).then_some(info)
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
 
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated

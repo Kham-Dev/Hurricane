@@ -594,19 +594,91 @@ fn watchable_pages(
     pieces
 }
 
+/// Cached page boundaries between separate `VirtualAlloc` reservations learned
+/// when a batched `GetWriteWatch` call fails across a reservation edge. Cleared
+/// on `unguarded` whenever title memory is remapped.
+static RES_SPLITS: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+static RES_SPLITS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn reservation_base(page: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: plain virtual-memory query.
+    let n = unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) };
+    (n != 0 && !info.AllocationBase.is_null()).then_some(info.AllocationBase as usize)
+}
+
+fn record_reservation_split(split_page: usize) {
+    let mut splits = RES_SPLITS.write().unwrap_or_else(|e| e.into_inner());
+    if let Err(pos) = splits.binary_search(&split_page) {
+        if splits.len() < 256 {
+            splits.insert(pos, split_page);
+            RES_SPLITS_NONEMPTY.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn clear_reservation_splits(at: usize, len: usize) {
+    if !RES_SPLITS_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let lo = at / PAGE;
+    let hi = at.saturating_add(len).div_ceil(PAGE);
+    let mut splits = RES_SPLITS.write().unwrap_or_else(|e| e.into_inner());
+    splits.retain(|&p| p < lo || p > hi);
+    if splits.is_empty() {
+        RES_SPLITS_NONEMPTY.store(false, Ordering::Release);
+    }
+}
+
+fn learn_reservation_split(pieces: &[(usize, usize)]) -> Option<usize> {
+    let base0 = reservation_base(pieces[0].0)?;
+    let last_base = reservation_base(pieces.last()?.0)?;
+    if last_base == base0 {
+        return None;
+    }
+    let mut lo = 1usize;
+    let mut hi = pieces.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if reservation_base(pieces[mid].0) == Some(base0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > 0 && lo < pieces.len() {
+        record_reservation_split(pieces[lo].0);
+        Some(lo)
+    } else {
+        None
+    }
+}
+
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
     let mut pieces = watchable_pages(ranges, known_view);
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }
     pieces.sort_unstable();
+    let splits: Vec<usize> = if RES_SPLITS_NONEMPTY.load(Ordering::Acquire) {
+        RES_SPLITS.read().unwrap_or_else(|e| e.into_inner()).clone()
+    } else {
+        Vec::new()
+    };
+    let mut split_idx = 0usize;
     let mut covered = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        while split_idx < splits.len() && splits[split_idx] <= first {
+            split_idx += 1;
+        }
+        let next_split = splits.get(split_idx).copied().unwrap_or(usize::MAX);
         let mut k = i + 1;
         while k < pieces.len()
+            && pieces[k].0 < next_split
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
@@ -768,7 +840,8 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
         covered.push((first, last));
         return;
     }
-    let (a, b) = pieces.split_at(pieces.len() / 2);
+    let mid = learn_reservation_split(pieces).unwrap_or(pieces.len() / 2);
+    let (a, b) = pieces.split_at(mid);
     ask_run(a, covered);
     ask_run(b, covered);
 }
@@ -3314,6 +3387,7 @@ fn unguarded(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    clear_reservation_splits(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let range = first..last;
     let _stripes = lock_block_stripes(at, at.saturating_add(len));

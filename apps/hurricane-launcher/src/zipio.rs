@@ -72,53 +72,110 @@ fn safe_extract_path(dest_dir: &Path, raw_name: &str) -> Result<Option<PathBuf>,
     Ok(Some(dest_dir.join(rel)))
 }
 
-fn inflate_raw(compressed: &[u8], expected_size: usize) -> Result<Vec<u8>, String> {
+fn copy_stored_entry(
+    file: &mut File,
+    comp_size: u64,
+    out_path: &Path,
+    name: &str,
+) -> Result<(u64, u32), String> {
+    let out_file = File::create(out_path)
+        .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = comp_size;
+    let mut crc = 0u32;
+    let mut written = 0u64;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..want])
+            .map_err(|e| format!("ZIP payload read failed for {name}: {e}"))?;
+        crc = zlib_rs::crc32::crc32(crc, &buf[..want]);
+        writer
+            .write_all(&buf[..want])
+            .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+        written += want as u64;
+        remaining -= want as u64;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing {}: {e}", out_path.display()))?;
+    Ok((written, crc))
+}
+
+fn inflate_stream_entry(
+    file: &mut File,
+    comp_size: u64,
+    out_path: &Path,
+    name: &str,
+) -> Result<(u64, u32), String> {
+    let out_file = File::create(out_path)
+        .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     let mut state = zlib_rs::Inflate::new(false, 15);
-    let mut out = Vec::with_capacity(expected_size.min(64 << 20));
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    let mut in_buf = vec![0u8; 128 * 1024];
+    let mut out_buf = vec![0u8; 256 * 1024];
+    let mut remaining = comp_size;
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut crc = 0u32;
+    let mut written = 0u64;
+
     loop {
-        if out_pos == out.len() {
-            let next_len = if out.is_empty() {
-                if expected_size > 0 {
-                    expected_size
-                } else {
-                    4096
-                }
-            } else if expected_size > out.len() {
-                expected_size
-            } else {
-                out.len().saturating_mul(2).max(4096)
-            };
-            out.resize(next_len, 0);
+        if in_pos == in_len && remaining > 0 {
+            let want = (remaining as usize).min(in_buf.len());
+            file.read_exact(&mut in_buf[..want])
+                .map_err(|e| format!("ZIP payload read failed for {name}: {e}"))?;
+            in_pos = 0;
+            in_len = want;
+            remaining -= want as u64;
         }
+        let prev_in = state.total_in();
+        let prev_out = state.total_out();
+        let flush = if remaining == 0 {
+            zlib_rs::InflateFlush::Finish
+        } else {
+            zlib_rs::InflateFlush::NoFlush
+        };
         let status = state
-            .decompress(&compressed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush)
-            .map_err(|e| format!("ZIP deflate error: {e:?}"))?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
+            .decompress(&in_buf[in_pos..in_len], &mut out_buf, flush)
+            .map_err(|e| format!("{name}: ZIP deflate error: {e:?}"))?;
+        let consumed = (state.total_in() - prev_in) as usize;
+        let produced = (state.total_out() - prev_out) as usize;
+        in_pos += consumed;
+        if produced > 0 {
+            crc = zlib_rs::crc32::crc32(crc, &out_buf[..produced]);
+            writer
+                .write_all(&out_buf[..produced])
+                .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
+            written += produced as u64;
+        }
         match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return Ok(out);
-            }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
+            zlib_rs::Status::StreamEnd => break,
             zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
-                if expected_size > 0 && next_out == expected_size {
-                    let mut extra = [0u8; 1];
-                    if let Ok(zlib_rs::Status::StreamEnd) =
-                        state.decompress(&compressed[next_in..], &mut extra, zlib_rs::InflateFlush::Finish)
-                    {
-                        out.truncate(next_out);
-                        return Ok(out);
+                if consumed == 0 && produced == 0 {
+                    if remaining > 0 {
+                        let tail = in_len - in_pos;
+                        in_buf.copy_within(in_pos..in_len, 0);
+                        let want = (remaining as usize).min(in_buf.len() - tail);
+                        if want == 0 {
+                            return Err(format!("{name}: Truncated or corrupt deflate stream inside ZIP"));
+                        }
+                        file.read_exact(&mut in_buf[tail..tail + want])
+                            .map_err(|e| format!("ZIP payload read failed for {name}: {e}"))?;
+                        in_pos = 0;
+                        in_len = tail + want;
+                        remaining -= want as u64;
+                    } else {
+                        return Err(format!("{name}: Truncated or corrupt deflate stream inside ZIP"));
                     }
                 }
-                return Err("Truncated or corrupt deflate stream inside ZIP".to_owned());
             }
         }
     }
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing {}: {e}", out_path.display()))?;
+    Ok((written, crc))
 }
 
 fn deflate_raw(raw: &[u8]) -> Option<Vec<u8>> {
@@ -356,30 +413,30 @@ pub fn extract_zip_to_dir(zip_path: &Path, dest_dir: &Path) -> Result<(), String
 
         file.seek(SeekFrom::Start(data_start))
             .map_err(|e| format!("ZIP payload seek failed for {name}: {e}"))?;
-        let mut payload = vec![0u8; comp_size as usize];
-        file.read_exact(&mut payload)
-            .map_err(|e| format!("ZIP payload read failed for {name}: {e}"))?;
-
-        let plain = match method {
-            METHOD_STORE => payload,
-            METHOD_DEFLATE => inflate_raw(&payload, uncomp_size as usize)
-                .map_err(|e| format!("{name}: {e}"))?,
-            other => return Err(format!("Unsupported ZIP compression method {other} for {name}")),
+        let res = match method {
+            METHOD_STORE => copy_stored_entry(&mut file, comp_size, &out_path, &name),
+            METHOD_DEFLATE => inflate_stream_entry(&mut file, comp_size, &out_path, &name),
+            other => Err(format!("Unsupported ZIP compression method {other} for {name}")),
         };
-        if plain.len() as u64 != uncomp_size {
+        let (written, actual_crc) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(&out_path);
+                return Err(e);
+            }
+        };
+        if written != uncomp_size {
+            let _ = fs::remove_file(&out_path);
             return Err(format!(
-                "ZIP size mismatch for {name}: got {}, expected {uncomp_size}",
-                plain.len()
+                "ZIP size mismatch for {name}: got {written}, expected {uncomp_size}"
             ));
         }
-        let actual_crc = zlib_rs::crc32::crc32(0, &plain);
         if actual_crc != expected_crc {
+            let _ = fs::remove_file(&out_path);
             return Err(format!(
                 "ZIP CRC-32 mismatch for {name}: got {actual_crc:#010x}, expected {expected_crc:#010x}"
             ));
         }
-        fs::write(&out_path, &plain)
-            .map_err(|e| format!("Failed writing {}: {e}", out_path.display()))?;
     }
     Ok(())
 }

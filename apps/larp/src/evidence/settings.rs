@@ -45,6 +45,7 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
         Target::Sharpener if matches!(t, "0" | "1" | "2") => num(),
         Target::DlssPreset => match t.to_ascii_lowercase().as_str() {
             "0" | "auto" | "default" => Some(0.0),
+            "5" | "e" => Some(5.0),
             "10" | "j" => Some(10.0),
             "11" | "k" => Some(11.0),
             "12" | "l" => Some(12.0),

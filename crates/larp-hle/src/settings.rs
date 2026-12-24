@@ -341,9 +341,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" | "nis" => Some(2.0),
             _ => None,
         },
-        // DLSS Super Resolution preset: auto (0), J (10), K (11), L (12), M (13).
+        // DLSS Super Resolution preset: auto (0), E (5), J (10), K (11), L (12), M (13).
         Target::DlssPreset => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "auto" | "default" => Some(0.0),
+            "5" | "e" => Some(5.0),
             "10" | "j" => Some(10.0),
             "11" | "k" => Some(11.0),
             "12" | "l" => Some(12.0),

@@ -26,6 +26,14 @@ impl GpuVendor {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct NativeDx12Caps {
+    pub supported: bool,
+    pub rebar_supported: bool,
+    /// Plain-English reason why Native DX12 Core is unavailable on this GPU, if any.
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct HardwareInfo {
     pub gpu_name: String,
@@ -38,6 +46,7 @@ pub struct HardwareInfo {
     pub commit_gb: u32,
     pub monitor_w: u32,
     pub monitor_h: u32,
+    pub native_dx12: NativeDx12Caps,
 }
 
 impl HardwareInfo {
@@ -286,7 +295,7 @@ impl HeapStatus {
 pub fn detect_hardware() -> HardwareInfo {
     let cpu_threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(8);
     let (ram_gb, commit_gb) = query_memory_gb();
-    let (gpu_name, vendor, device_id, vram_mb, shared_vram_mb) = query_dxgi_gpu();
+    let (gpu_name, vendor, device_id, vram_mb, shared_vram_mb, native_dx12) = query_dxgi_gpu();
     let (monitor_w, monitor_h) = query_monitor_size();
     HardwareInfo {
         gpu_name,
@@ -299,6 +308,7 @@ pub fn detect_hardware() -> HardwareInfo {
         commit_gb,
         monitor_w,
         monitor_h,
+        native_dx12,
     }
 }
 
@@ -411,14 +421,130 @@ fn query_memory_gb() -> (u32, u32) {
     }
 }
 
-fn query_dxgi_gpu() -> (String, GpuVendor, u32, u64, u64) {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+fn probe_native_dx12_on_adapter(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> NativeDx12Caps {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // SAFETY: read-only D3D12 device probe on a live hardware DXGI adapter.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, &mut device).is_err() {
+            return NativeDx12Caps {
+                supported: false,
+                rebar_supported: false,
+                reason: Some("GPU does not support D3D12 Feature Level 12.1".to_owned()),
+            };
+        }
+        let Some(device) = device else {
+            return NativeDx12Caps {
+                supported: false,
+                rebar_supported: false,
+                reason: Some("Could not create D3D12 probe device".to_owned()),
+            };
+        };
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let sm_ok = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+            .is_ok()
+            && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let _ = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut opts).cast(),
+            size_of_val(&opts) as u32,
+        );
+        let binding_ok = opts.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0;
+        let tiled_ok = opts.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0;
+
+        let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let _ = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut opts5).cast(),
+            size_of_val(&opts5) as u32,
+        );
+        let dxr_ok = opts5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+
+        let mut opts7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let _ = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut opts7).cast(),
+            size_of_val(&opts7) as u32,
+        );
+        let mesh_ok = opts7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0;
+
+        let mut opts12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let opts12_res = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut opts12).cast(),
+            size_of_val(&opts12) as u32,
+        );
+        // If Agility SDK is not active yet in the launcher process on older Windows builds,
+        // `CheckFeatureSupport(OPTIONS12/16)` returns E_INVALIDARG; only fail when the query
+        // actually succeeded and explicitly reported FALSE.
+        let barriers_ok = opts12_res.is_err() || opts12.EnhancedBarriersSupported.as_bool();
+
+        let mut opts16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let opts16_res = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut opts16).cast(),
+            size_of_val(&opts16) as u32,
+        );
+        let rebar_ok = opts16_res.is_err() || opts16.GPUUploadHeapSupported.as_bool();
+
+        let mut missing = Vec::new();
+        if !rebar_ok {
+            missing.push("Resizable BAR / SAM (enable in BIOS)");
+        }
+        if !dxr_ok {
+            missing.push("DXR 1.1");
+        }
+        if !mesh_ok {
+            missing.push("Mesh Shaders");
+        }
+        if !sm_ok {
+            missing.push("Shader Model 6.6");
+        }
+        if !binding_ok {
+            missing.push("Resource Binding Tier 3");
+        }
+        if !tiled_ok {
+            missing.push("Tiled Resources Tier 2");
+        }
+        if !barriers_ok {
+            missing.push("Enhanced Barriers (update GPU driver / Windows)");
+        }
+
+        if missing.is_empty() {
+            NativeDx12Caps {
+                supported: true,
+                rebar_supported: true,
+                reason: None,
+            }
+        } else {
+            NativeDx12Caps {
+                supported: false,
+                rebar_supported: rebar_ok,
+                reason: Some(format!("Missing {}", missing.join(", "))),
+            }
+        }
+    }
+}
+
+fn query_dxgi_gpu() -> (String, GpuVendor, u32, u64, u64, NativeDx12Caps) {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1};
     // SAFETY: standard read-only DXGI adapter enumeration.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return ("Unknown GPU".to_owned(), GpuVendor::Other, 0, 8192, 0);
+            return ("Unknown GPU".to_owned(), GpuVendor::Other, 0, 8192, 0, NativeDx12Caps::default());
         };
-        let mut best: Option<(String, GpuVendor, u32, u64, u64)> = None;
+        let mut best: Option<(String, GpuVendor, u32, u64, u64, IDXGIAdapter1)> = None;
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             idx += 1;
@@ -440,13 +566,19 @@ fn query_dxgi_gpu() -> (String, GpuVendor, u32, u64, u64) {
             let shared_vram_mb = (desc.SharedSystemMemory as u64) / (1024 * 1024);
             let replace = match &best {
                 None => true,
-                Some((_, _, _, prev_mb, _)) => vram_mb > *prev_mb,
+                Some((_, _, _, prev_mb, _, _)) => vram_mb > *prev_mb,
             };
             if replace {
-                best = Some((name, vendor, desc.DeviceId, vram_mb, shared_vram_mb));
+                best = Some((name, vendor, desc.DeviceId, vram_mb, shared_vram_mb, adapter));
             }
         }
-        best.unwrap_or_else(|| ("Unknown GPU".to_owned(), GpuVendor::Other, 0, 8192, 0))
+        match best {
+            Some((name, vendor, device_id, vram_mb, shared_vram_mb, adapter)) => {
+                let caps = probe_native_dx12_on_adapter(&adapter);
+                (name, vendor, device_id, vram_mb, shared_vram_mb, caps)
+            }
+            None => ("Unknown GPU".to_owned(), GpuVendor::Other, 0, 8192, 0, NativeDx12Caps::default()),
+        }
     }
 }
 
@@ -460,7 +592,7 @@ pub fn probe_nvidia_heap(larp_exe: &Path, vendor: GpuVendor) -> HeapStatus {
     }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = Command::new(larp_exe)
-        .arg("nv-profile")
+        .args(["nv-profile", "--exe", "hurricane-native.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     let Ok(out) = out else {
@@ -468,7 +600,14 @@ pub fn probe_nvidia_heap(larp_exe: &Path, vendor: GpuVendor) -> HeapStatus {
     };
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let exe_name = larp_exe.file_name().and_then(|s| s.to_str()).unwrap_or("larp-hurricane.exe");
-    parse_nv_profile_for_exe(&text, exe_name)
+    let classic = parse_nv_profile_for_exe(&text, exe_name);
+    let native = parse_nv_profile_for_exe(&text, "hurricane-native.exe");
+    match (classic, native) {
+        (HeapStatus::Ok(a), HeapStatus::Ok(b)) => HeapStatus::Ok(a.min(b)),
+        (HeapStatus::Low(m), _) | (_, HeapStatus::Low(m)) => HeapStatus::Low(m),
+        (HeapStatus::Ok(a), _) => HeapStatus::Ok(a),
+        _ => classic,
+    }
 }
 
 pub fn parse_nv_profile_for_exe(text: &str, exe_name: &str) -> HeapStatus {
@@ -516,6 +655,7 @@ mod tests {
             commit_gb: 96,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: NativeDx12Caps::default(),
         };
         assert_eq!(hw24.recommended_profile(), RigTier::Enthusiast);
         let plan24 = compute_tuning(RigTier::Enthusiast, &hw24);
@@ -533,6 +673,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 1920,
             monitor_h: 1080,
+            native_dx12: NativeDx12Caps::default(),
         };
         let plan16 = compute_tuning(RigTier::Balanced, &hw16);
         assert_eq!(plan16.kept_mips_mb, 512);
@@ -549,6 +690,7 @@ mod tests {
             commit_gb: 32,
             monitor_w: 1920,
             monitor_h: 1080,
+            native_dx12: NativeDx12Caps::default(),
         };
         assert!(!hw8.commit_ok());
         assert!(hw16.commit_ok());
@@ -571,6 +713,7 @@ mod tests {
             commit_gb: 48,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: NativeDx12Caps::default(),
         };
         assert!(hw.is_amd_strix_halo());
         assert!(hw.commit_ok());

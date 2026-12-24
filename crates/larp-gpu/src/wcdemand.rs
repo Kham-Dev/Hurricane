@@ -85,13 +85,20 @@ pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
 pub fn reserved(base: usize, len: usize, protect: u32) {
     PROTECT.store(protect as usize, Relaxed);
     RANGE[1].store(base + len, Relaxed);
-    RANGE[0].store(base, Relaxed);
+    RANGE[0].store(base, std::sync::atomic::Ordering::Release);
     install();
 }
 
 fn in_range(at: usize) -> bool {
-    let base = RANGE[0].load(Relaxed);
+    let base = RANGE[0].load(std::sync::atomic::Ordering::Acquire);
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
+}
+
+/// Whether `at` falls inside the on-demand write-combined heap reservation
+/// whose pages may be dynamically decommitted between allocations.
+#[inline]
+pub(crate) fn contains(at: usize) -> bool {
+    in_range(at)
 }
 
 fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, Allocation>> {

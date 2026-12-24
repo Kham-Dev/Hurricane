@@ -347,8 +347,20 @@ struct Predecessor {
     owner: Owner,
 }
 
+#[derive(Clone, Copy)]
+struct PredecessorCache {
+    slots: [Option<Predecessor>; 4],
+    next: u8,
+}
+
+impl PredecessorCache {
+    const fn empty() -> Self {
+        Self { slots: [None; 4], next: 0 }
+    }
+}
+
 thread_local! {
-    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
+    static LAST_OWNED: std::cell::Cell<PredecessorCache> = const { std::cell::Cell::new(PredecessorCache::empty()) };
 }
 
 struct OwnedIndex {
@@ -379,16 +391,19 @@ impl OwnedIndex {
         if std::ptr::eq(self, &OWNED) {
             LAST_OWNED.with(|last| self.predecessor_with(seq, end, last))
         } else {
-            self.predecessor_with(seq, end, &std::cell::Cell::new(None))
+            self.predecessor_with(seq, end, &std::cell::Cell::new(PredecessorCache::empty()))
         }
     }
 
     #[inline]
-    fn predecessor_with(&self, seq: u64, end: usize, last: &std::cell::Cell<Option<Predecessor>>) -> Option<Predecessor> {
-        if let Some(p) = last.get()
-            && p.seq == seq && p.start < end && end <= p.through
-        {
-            return Some(p);
+    fn predecessor_with(&self, seq: u64, end: usize, last: &std::cell::Cell<PredecessorCache>) -> Option<Predecessor> {
+        let mut cache = last.get();
+        for slot in cache.slots {
+            if let Some(p) = slot
+                && p.seq == seq && p.start < end && end <= p.through
+            {
+                return Some(p);
+            }
         }
         let table = self.read();
         // A writer could have published a non-disjoint table after the
@@ -398,7 +413,9 @@ impl OwnedIndex {
         }
         let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
         let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
-        last.set(Some(p));
+        cache.slots[(cache.next & 3) as usize] = Some(p);
+        cache.next = cache.next.wrapping_add(1);
+        last.set(cache);
         Some(p)
     }
 
@@ -1005,6 +1022,95 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
         .any(|&(base, n)| base <= at && end <= base + n)
 }
 
+/// Lock-free cache for all permanent committed read-write `XMemVirtualAlloc`
+/// arenas (`>= 16 MiB`, including CPU-only heaps not marked `GPU_COHERENT`).
+/// Small allocations (`< 16 MiB`, e.g. `XMemAllocDefault` 32-bit blocks that
+/// `XMemFreeDefault` can free) are excluded; `wcdemand` is excluded on lookup.
+const ARENA_FAST_CAP: usize = 32;
+static ARENA_FAST: [(AtomicUsize, AtomicUsize); ARENA_FAST_CAP] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; ARENA_FAST_CAP];
+static ARENA_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ARENA_LOCK: Mutex<()> = Mutex::new(());
+
+fn record_committed_arena(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_READWRITE: u32 = 4;
+    const MIN_ARENA: usize = 16 << 20;
+    if title_placed
+        || len < MIN_ARENA
+        || (kind & MEM_COMMIT) == 0
+        || (protect & 0xff) != PAGE_READWRITE
+        || is_wc_heap(kind, flags, protect)
+    {
+        return;
+    }
+    let _guard = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let n = ARENA_COUNT.load(Relaxed);
+    for slot in &ARENA_FAST[..n] {
+        let b = slot.0.load(Relaxed);
+        let s = slot.1.load(Relaxed);
+        if b <= base && base.saturating_add(len) <= b.saturating_add(s) {
+            return;
+        }
+    }
+    if n < ARENA_FAST_CAP {
+        ARENA_FAST[n].0.store(base, Relaxed);
+        ARENA_FAST[n].1.store(len, Relaxed);
+        ARENA_COUNT.store(n + 1, Release);
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            mb = len >> 20,
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            "regions: registered permanent committed arena for lock-free VirtualQuery"
+        );
+    }
+}
+
+/// Returns `(base, len)` of the permanent committed read-write title heap
+/// containing `at`, excluding the on-demand write-combined heap (`wcdemand`)
+/// whose pages are dynamically decommitted between allocations.
+///
+/// Lock-free on the common path (`<= 16` GPU heaps / `<= 32` CPU+GPU arenas).
+/// Used by the mod `VirtualQuery` fast path to avoid acquiring Windows'
+/// process-wide VAD lock.
+#[inline]
+pub fn committed_heap_span(at: usize) -> Option<(usize, usize)> {
+    if crate::wcdemand::contains(at) {
+        return None;
+    }
+    let arena_n = ARENA_COUNT.load(Acquire);
+    for slot in &ARENA_FAST[..arena_n] {
+        let base = slot.0.load(Relaxed);
+        let n = slot.1.load(Relaxed);
+        if base <= at && at < base.saturating_add(n) {
+            return Some((base, n));
+        }
+    }
+    let count = COMMITTED_COUNT.load(Acquire);
+    if count == 0 {
+        return None;
+    }
+    let fast_n = count.min(COMMITTED_FAST_CAP);
+    for slot in &COMMITTED_FAST[..fast_n] {
+        let base = slot.0.load(Relaxed);
+        let n = slot.1.load(Relaxed);
+        if base <= at && at < base.saturating_add(n) {
+            return Some((base, n));
+        }
+    }
+    if count <= COMMITTED_FAST_CAP {
+        return None;
+    }
+    COMMITTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .skip(COMMITTED_FAST_CAP)
+        .copied()
+        .find(|&(base, n)| base <= at && at < base.saturating_add(n))
+}
+
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's or one labelled GPU coherent, and the call
 /// commits it readable and writable.
@@ -1483,6 +1589,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
+    record_committed_arena(base, len, kind, flags, protect, title_placed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
@@ -2294,7 +2401,7 @@ mod tests {
     #[test]
     fn cached_predecessor_reuses_only_proven_ends_and_expires_on_interior_changes() {
         let idx = OwnedIndex::new();
-        let last = std::cell::Cell::new(None);
+        let last = std::cell::Cell::new(PredecessorCache::empty());
         let query = |end| idx.predecessor_with(idx.fast.snapshot().unwrap().seq, end, &last);
         {
             let mut table = idx.write();

@@ -67,12 +67,11 @@ fn retire_idle_batch<T: Send + Sync + 'static>(shadows: Vec<Arc<T>>, retire: imp
     }
 }
 
-/// Runs under the submission lock. The sweep's own idle and reference
-/// checks still apply. After unlinking the objects, keep them alive behind
-/// the current flights and the extra submission lag.
-pub(super) fn sweep() {
+/// Runs `f` while capturing any `host::retire` calls into a deferred batch
+/// that stays alive behind current flights plus [`lag`] submissions.
+pub(super) fn run_captured(f: impl FnOnce()) {
     SWEEP_RETIRED.with(|retired| *retired.borrow_mut() = Some(Vec::new()));
-    super::sweep();
+    f();
     let objects =
         SWEEP_RETIRED.with(|retired| retired.borrow_mut().take().expect("the sweep's objects"));
     if objects.is_empty() {
@@ -82,6 +81,13 @@ pub(super) fn sweep() {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     pending.push_back(Deferred { tag, objects });
     HAS_PENDING.store(true, Release);
+}
+
+/// Runs under the submission lock. The sweep's own idle and reference
+/// checks still apply. After unlinking the objects, keep them alive behind
+/// the current flights and the extra submission lag.
+pub(super) fn sweep() {
+    run_captured(super::sweep);
 }
 
 /// Take fence-complete batches under the lock and release them outside it.

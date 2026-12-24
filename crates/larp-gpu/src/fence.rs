@@ -172,6 +172,15 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+static EVENT_HANDLE_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Registers a callback invoked whenever a non-null Win32 event handle is
+/// passed to `ID3D12Fence::SetEventOnCompletion` so HLE user-mode event
+/// acceleration pins that handle to the OS kernel before the GPU signals it.
+pub fn on_event_handle(hook: fn(usize)) {
+    let _ = EVENT_HANDLE_HOOK.set(hook);
+}
+
 fn set_event(event: usize) {
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
@@ -342,6 +351,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 crate::host::settle_for_fence();
             }
         });
+    }
+    if let Some(hook) = EVENT_HANDLE_HOOK.get() {
+        hook(event as usize);
     }
     // Lock-free fast path when no rewind is in progress and `fence.value` has
     // already reached `value`. Read-only pre-screen avoids touching TLS when

@@ -219,12 +219,79 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hurricane-launcher"
+name = "hurricane-builder"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "larp-pe",
+ "windows-sys",
+]
+
+[[package]]
+name = "hurricane-dx12"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hurricane-builder",
+ "hurricane-input",
+ "hurricane-sound",
+ "larp-core",
+ "larp-deflate",
+ "larp-formats",
+ "larp-game",
+ "larp-loader",
+ "larp-overlay",
+ "larp-pe",
+ "memchr",
+ "tracing",
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "hurricane-input"
+version = "0.1.0"
+dependencies = [
+ "larp-core",
+ "larp-game",
+ "larp-loader",
+ "larp-pe",
+ "tracing",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "hurricane-launcher"
+version = "0.1.0"
+dependencies = [
+ "hurricane-builder",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "hurricane-native"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hurricane-dx12",
+ "mimalloc",
+]
+
+[[package]]
+name = "hurricane-sound"
+version = "0.1.0"
+dependencies = [
+ "larp-formats",
+ "larp-loader",
+ "larp-opus",
+ "larp-pe",
+ "tracing",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -84,6 +84,29 @@ pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
     }
 }
 
+/// Prevents selecting Ultra GI from permanently overwriting the global probe-grid
+/// spacing limit (`+0x6b4dc88`) from `32` down to `8`, which otherwise leaves 16x
+/// as many secondary GI probes active even after lowering GI quality again.
+///
+/// # Safety
+/// `base` is the title's mapped image with hash `hash`; no title threads run yet.
+pub(super) unsafe fn fix_probe_grid_limit(hash: &str, base: usize) {
+    const LIMIT_READ_RVA: usize = 0x01EE_803F;
+    // mov r15d, [rip + 0x04c65c42]
+    const OLD: [u8; 7] = [0x44, 0x8B, 0x3D, 0x42, 0x5C, 0xC6, 0x04];
+    // mov r15d, 32; nop
+    const NEW: [u8; 7] = [0x41, 0xBF, 32, 0, 0, 0, 0x90];
+
+    if hash != BUILD {
+        return;
+    }
+    // SAFETY: mapped image before execution; exact 7-byte instruction checked.
+    match unsafe { larp_loader::patch(base + LIMIT_READ_RVA, &OLD, &NEW) } {
+        Ok(()) => tracing::info!("gi probes: fixed secondary probe spacing limit at 32"),
+        Err(e) => tracing::warn!("gi probes: probe spacing limit site mismatch: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

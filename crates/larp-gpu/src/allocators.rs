@@ -49,7 +49,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -140,18 +140,34 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Carrier allocator shards: spreads concurrent `open_carried` claims across
+/// worker threads instead of contending on one process-wide mutex.
+const CARRIER_SHARDS: usize = 8;
+
+fn carrier_shard() -> usize {
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) % CARRIER_SHARDS;
+    }
+    SHARD.try_with(|&s| s).unwrap_or(0)
+}
+
 /// The allocators of one device.
 struct Home {
     /// Reset, with no list recorded from them, by kind.
     free: Mutex<[Vec<Arc<Pooled>>; 3]>,
-    /// The carriers' for the frame. Never held over an allocator's making or
-    /// reset. A [`State`] may be locked under it, never the other way round.
-    carriers: Mutex<Taken>,
+    /// The carriers' for the frame, sharded across worker slots. Never held
+    /// over an allocator's making or reset. A [`State`] may be locked under it,
+    /// never the other way round.
+    carriers: [Mutex<Taken>; CARRIER_SHARDS],
 }
 
 impl Home {
     const fn new() -> Self {
-        Home { free: Mutex::new([const { Vec::new() }; 3]), carriers: Mutex::new(Taken::at(0)) }
+        Home {
+            free: Mutex::new([const { Vec::new() }; 3]),
+            carriers: [const { Mutex::new(Taken::at(0)) }; CARRIER_SHARDS],
+        }
     }
 
     fn free(&self) -> MutexGuard<'_, [Vec<Arc<Pooled>>; 3]> {
@@ -382,8 +398,10 @@ mod tests {
 
         /// The frame after `frame`, in which nothing is opened.
         fn end(&self, frame: u64) {
-            let past = std::mem::replace(&mut *self.home.carriers.lock().unwrap(), Taken::at(frame + 1));
-            drop(past);
+            for shard in &self.home.carriers {
+                let past = std::mem::replace(&mut *shard.lock().unwrap(), Taken::at(frame + 1));
+                drop(past);
+            }
         }
 
         /// Neither reset nor released, with the list's lease still out.
@@ -396,8 +414,10 @@ mod tests {
 
     impl Drop for Bench {
         fn drop(&mut self) {
-            let past = std::mem::replace(&mut *self.home.carriers.lock().unwrap_or_else(|e| e.into_inner()), Taken::at(0));
-            drop(past);
+            for shard in &self.home.carriers {
+                let past = std::mem::replace(&mut *shard.lock().unwrap_or_else(|e| e.into_inner()), Taken::at(0));
+                drop(past);
+            }
             let free = std::mem::take(&mut *self.home.free());
             drop(free);
         }
@@ -587,7 +607,7 @@ mod tests {
         drop(three);
         let late = b.open(4);
         assert_eq!(Arc::as_ptr(late.pooled()), first);
-        assert_eq!(b.home.carriers.lock().unwrap().frame, 5);
+        assert_eq!(b.home.carriers[carrier_shard()].lock().unwrap().frame, 5);
         // Over the frame's end: still leased, so in no pool, then given back.
         b.end(5);
         assert_eq!(b.kept(), 0);
@@ -1161,7 +1181,8 @@ fn carriers_claim(
     kind: usize,
     make: impl FnOnce() -> windows::core::Result<ID3D12CommandAllocator>,
 ) -> windows::core::Result<Arc<Pooled>> {
-    let carriers = || home.carriers.lock().unwrap_or_else(|e| e.into_inner());
+    let shard = &home.carriers[carrier_shard()];
+    let carriers = || shard.lock().unwrap_or_else(|e| e.into_inner());
     let (found, _past) = {
         let mut now = carriers();
         // A thread that read the frame before another moved it on does not

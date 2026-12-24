@@ -5003,6 +5003,7 @@ mod tests {
             commit_gb: 64,
             monitor_w: 2560,
             monitor_h: 1440,
+            native_dx12: Default::default(),
         };
         let mut cfg = crate::config::LauncherConfig::load(root.clone(), &hw);
         assert_eq!(cfg.mods.len(), 2, "expected 1 grouped installer mod + VISE Trainer Menu, got {:?}", cfg.mods.iter().map(|m| &m.display_name).collect::<Vec<_>>());

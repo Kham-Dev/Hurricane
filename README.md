@@ -1,22 +1,12 @@
 # Hurricane
 
-High-performance Windows Direct3D 12 compatibility runtime and native Vice-styled desktop launcher.
+High-performance Windows Direct3D 12 runtime and native desktop launcher with dual **Native DX12 Core** and **Classic Core** engines.
 
 ## Highlights
-- **Direct3D 12 & Shader Suite**: Enhanced-barrier D3D12 translation layer with pre-compiled DXC shader replacements and Fat-LTO `x86-64-v3` release builds.
-- **Upscaling & Frame Generation**: Native support for NVIDIA DLSS / DLSS-G (2x–6x), AMD FSR 3.1 / FSR 4, Intel XeSS, and built-in Motion-Vector Frame Generation (MVFG 2x–6x) with automatic `FSR → MVFG` handoff above 2x.
-- **In-Game Overlays**: Edge-to-edge full-screen F10 settings menu and compact/full Top-Right F9 performance overlay.
-- **Display & Controls**: Built-in aspect-ratio & ultrawide support across 24 presets, live Unlimited FPS / cap control, and native keyboard + mouse & controller support.
-
-## Building
-```powershell
-$env:LARP_BUILD = "Hurricane-v1.1.0"
-cargo build --release -p hurricane-launcher --bin Hurricane
-$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
-$env:CARGO_PROFILE_RELEASE_LTO = "fat"
-$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
-cargo build --release -p larp --bin larp-hurricane
-```
+- **Native DX12 Core + Classic Core**: Runs native PC Direct3D 12 shaders directly for crisp visuals, smooth frame pacing, and reduced CPU overhead, with Classic Core always selectable in one click.
+- **Upscaling & Frame Generation**: Native support for NVIDIA DLSS (including Preset E CNN & Transformer presets) + DLSS Frame Generation (`2x–6x` with built-in Ada MFG), AMD FSR 3.1 / FSR 4 upscaling & Frame Generation, Intel XeSS, and built-in Motion-Vector Frame Generation (MVFG).
+- **In-Game Overlays**: Full-screen F10 Studio settings menu and compact/full F9 performance overlay.
+- **Display, Mods & Controls**: One-click mod routing & management, native keyboard + mouse (`TrueKeys`) & Xbox/DualSense controller support, and streaming-safe borderless frame pacing.
 
 ## License
 See [LICENSE](LICENSE).

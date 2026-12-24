@@ -2206,31 +2206,59 @@ fn read_records_batch<T, O>(
     }) {
         return read_records_single_pass(entries, out, handle_of, read, pack);
     }
-    let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
+    // Deduplicate consecutive entries sharing the same coarse stripe group:
+    // with `COARSE_STRIPE_SHIFT = 3`, 8 adjacent 32-byte slots share one atomic
+    // counter, cutting stripe hashes and atomic Acquire/Relaxed loads by up to 8x
+    // while preserving identical seqlock tear-free guarantees.
+    let shift = 5 + stripe_shift();
+    let mut unique: [(*const AtomicU64, u64); CHUNK] = [(std::ptr::null(), 0); CHUNK];
+    let mut slot_stripe = [u8::MAX; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
-        let batch = &mut pending[..entries.len()];
-        for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
+        let mut u_len = 0usize;
+        let mut last_group = u64::MAX;
+        let mut last_idx = 0u8;
+        let mut last_before = 0u64;
+        for ((ss, entry), words) in slot_stripe[..entries.len()].iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
             if handle == 0 || handle > u64::MAX - 31 {
-                slot.write((std::ptr::null(), 0));
+                *ss = u8::MAX;
                 *words = pack([0; 4]);
                 continue;
             }
-            let counter = stripe(handle);
-            let before = counter.load(Ordering::Acquire);
-            slot.write((std::ptr::from_ref(counter), before));
+            let group = handle >> shift;
+            let (idx, before) = if group == last_group {
+                (last_idx, last_before)
+            } else {
+                let counter = stripe(handle);
+                let before = counter.load(Ordering::Acquire);
+                let idx = u_len as u8;
+                unique[u_len] = (std::ptr::from_ref(counter), before);
+                u_len += 1;
+                last_group = group;
+                last_idx = idx;
+                last_before = before;
+                (idx, before)
+            };
+            *ss = idx;
             if before & STRIPE_WRITERS == 0 {
                 *words = pack(read(handle));
             }
         }
+        if u_len == 0 {
+            continue;
+        }
         std::sync::atomic::fence(Ordering::Acquire);
-        for ((slot, entry), words) in batch.iter().zip(entries).zip(out.iter_mut()) {
-            // SAFETY: the loop above initialized every element in `batch`.
-            let (counter, before) = unsafe { slot.assume_init() };
-            if !counter.is_null() {
-                // SAFETY: non-null counter always stores a `'static` stripe pointer.
-                let counter = unsafe { &*counter };
-                if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
+        let mut dirty_mask = 0u32;
+        for (idx, &(counter, before)) in unique[..u_len].iter().enumerate() {
+            // SAFETY: `unique[..u_len]` always stores `'static` stripe pointers.
+            let counter = unsafe { &*counter };
+            if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
+                dirty_mask |= 1u32 << idx;
+            }
+        }
+        if dirty_mask != 0 {
+            for ((&ss, entry), words) in slot_stripe[..entries.len()].iter().zip(entries).zip(out.iter_mut()) {
+                if ss != u8::MAX && (dirty_mask & (1u32 << ss)) != 0 {
                     // Includes every valid slot skipped for an active writer.
                     let handle = handle_of(entry);
                     *words = pack(read_striped(handle, || read(handle)));

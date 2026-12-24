@@ -495,7 +495,11 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
-    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
+    unsafe {
+        gi_ultra::full_reflections(&hash, image.base());
+        gi_ultra::fix_probe_grid_limit(&hash, image.base());
+        crate::joblook::install(&hash, image.base());
+    }
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::shadow_maps_by_drawing(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
@@ -522,6 +526,7 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    crate::mods::register_title_image(image.base(), image.info().size_of_image as usize);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_main_thread)? };
     let code = main

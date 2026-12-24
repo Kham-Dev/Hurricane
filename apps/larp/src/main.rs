@@ -13,6 +13,7 @@ mod header;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod joblook;
 mod mips;
 mod mods;
 #[cfg(windows)]

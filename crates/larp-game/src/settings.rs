@@ -853,10 +853,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model preset",
-        about: "DLSS Super Resolution model preset: Auto (K on Quality/Balanced, M on Performance), J, K, L or M. Switches live.",
+        about: "DLSS Super Resolution model preset: Auto (K on Quality/Balanced, M on Performance), E (CNN), J, K, L or M. Switches live.",
         target: Target::DlssPreset,
         choices: &[
             c("auto", 0.0),
+            c("e", 5.0),
             c("j", 10.0),
             c("k", 11.0),
             c("l", 12.0),

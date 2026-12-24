@@ -3,6 +3,21 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+// Export DirectX 12 Agility SDK 1.620 from Hurricane.exe so our startup GPU/ReBAR probe
+// (`D3D12_FEATURE_D3D12_OPTIONS12` / `OPTIONS16`) reads exact hardware capabilities on all Windows builds.
+#[repr(transparent)]
+pub struct D3d12SdkPath(*const std::ffi::c_char);
+// SAFETY: points to a static NUL-terminated ASCII string literal.
+unsafe impl Sync for D3d12SdkPath {}
+
+#[unsafe(no_mangle)]
+#[used]
+pub static D3D12SDKVersion: u32 = 620;
+
+#[unsafe(no_mangle)]
+#[used]
+pub static D3D12SDKPath: D3d12SdkPath = D3d12SdkPath(c".\\bin\\D3D12\\".as_ptr());
+
 mod config;
 mod hw;
 mod mods;
@@ -1119,6 +1134,14 @@ impl App {
                     self.repaint();
                     return;
                 }
+                let (resolved_eng, _) = self.cfg.resolved_engine(&self.hw);
+                if resolved_eng == crate::config::ResolvedEngine::NativeDx12
+                    && !hurricane_builder::is_up_to_date(&self.cfg.bin_native_exe(), BUILD_TAG)
+                {
+                    self.ui.status_text = "Building Native DX12 executable locally (first launch)...".to_owned();
+                    self.ui.status_is_error = false;
+                    self.repaint();
+                }
                 self.maybe_auto_fix_nvidia_heap();
                 match self.cfg.spawn_game(&self.hw) {
                     Ok((mut child, swapped_pgo)) => {
@@ -1126,8 +1149,10 @@ impl App {
                         self.ui.running_pid = Some(pid);
                         self.ui.status_text = if swapped_pgo {
                             format!("Running PGO-Gen capture (PID {pid}) — close game after 2–3 min to flush")
+                        } else if resolved_eng == crate::config::ResolvedEngine::NativeDx12 {
+                            format!("Running {BUILD_TAG} · Native DX12 Core (PID {pid}) — logging to logs\\play.log")
                         } else {
-                            format!("Running {BUILD_TAG} (PID {pid}) — logging to logs\\play.log")
+                            format!("Running {BUILD_TAG} · Classic Core (PID {pid}) — logging to logs\\play.log")
                         };
                         self.ui.status_is_error = false;
                         self.repaint();
@@ -1193,7 +1218,7 @@ impl App {
                 let exe = self.cfg.bin_larp_exe();
                 if exe.is_file() {
                     let mb = recommended_nv_heap_mb(self.hw.vram_mb);
-                    let args = format!("nv-profile --mb {mb}");
+                    let args = format!("nv-profile --mb {mb} --exe hurricane-native.exe");
                     self.ui.status_text = format!("Waiting for Windows Admin prompt to set NVIDIA {mb} MiB shader heap…");
                     self.ui.status_is_error = false;
                     self.ui.heap_status = HeapStatus::Checking;
@@ -2119,7 +2144,7 @@ impl App {
         self.ui.heap_status = HeapStatus::Checking;
         self.repaint();
 
-        let args = format!("nv-profile --mb {target_mb}");
+        let args = format!("nv-profile --mb {target_mb} --exe hurricane-native.exe");
         let ran = shell_runas_wait(self.hwnd, &exe, &args);
         self.ui.heap_status = probe_nvidia_heap(&exe, self.hw.vendor);
         match self.ui.heap_status {

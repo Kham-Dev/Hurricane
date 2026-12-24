@@ -541,6 +541,14 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    if !overlapped.is_null() {
+        // SAFETY: `OVERLAPPED::hEvent` is at offset 24 (`3 * size_of::<usize>()`) on x64.
+        // Low bit may be set to suppress IOCP completion; mask it off.
+        let h_event = unsafe { *overlapped.cast::<usize>().add(3) } & !1;
+        if h_event != 0 {
+            super::events::pin_kernel(h_event);
+        }
+    }
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);

@@ -124,8 +124,9 @@ pub(crate) struct HostHeap {
     /// without locking `kept[index]`.
     kept_raw: Box<[(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)]>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
-    next: Mutex<DynamicSlots>,
+    /// (by lists not yet reset), sharded into disjoint 64-slot-aligned bitsets
+    /// so concurrent translator workers stop contending on one allocator mutex.
+    next: ShardedDynamicSlots,
     /// Dynamic slots (`index >= dynamic_base`) that currently hold a resource
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
@@ -1276,7 +1277,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new(DynamicSlots::new(dynamic, fixed + fed_cache_cap)),
+            next: ShardedDynamicSlots::new(dynamic, fixed + fed_cache_cap),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1819,8 +1820,6 @@ struct DynamicSlots {
     next: u32,
     len: u32,
     free: u32,
-    /// The most slots taken at once (fixed slots included).
-    peak: u32,
     /// Shortest failed search since the last release. Until a release,
     /// free runs can only shrink, so avoid repeating a full bitmap scan.
     too_long: u32,
@@ -1841,7 +1840,6 @@ impl DynamicSlots {
             next: 0,
             len,
             free: len - fixed,
-            peak: fixed,
             too_long: u32::MAX,
             words,
         };
@@ -2036,6 +2034,138 @@ impl DynamicSlots {
     }
 }
 
+/// Number of disjoint 64-slot-aligned allocator shards for large dynamic view
+/// heaps so translator workers allocate/release dynamic slots without contending
+/// on a single mutex.
+const DYNAMIC_SHARDS: usize = 8;
+
+fn dynamic_shard_index() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Relaxed);
+    }
+    SHARD.try_with(|&s| s).unwrap_or(0)
+}
+
+struct DynamicShard {
+    offset: u32,
+    len: u32,
+    slots: Mutex<DynamicSlots>,
+}
+
+struct ShardedDynamicSlots {
+    shards: Box<[DynamicShard]>,
+    used: std::sync::atomic::AtomicU32,
+    peak: std::sync::atomic::AtomicU32,
+    total: u32,
+}
+
+impl ShardedDynamicSlots {
+    fn new(len: u32, fixed: u32) -> Self {
+        let fixed = fixed.min(len);
+        let words_total = (len as usize) / 64;
+        let count = if words_total >= DYNAMIC_SHARDS * 2 { DYNAMIC_SHARDS } else { 1 };
+        let shards = if count == 1 {
+            vec![DynamicShard { offset: 0, len, slots: Mutex::new(DynamicSlots::new(len, fixed)) }]
+        } else {
+            let words_per = words_total / count;
+            (0..count)
+                .map(|i| {
+                    let offset = (i * words_per * 64) as u32;
+                    let end = if i + 1 == count { len } else { ((i + 1) * words_per * 64) as u32 };
+                    let shard_len = end - offset;
+                    let shard_fixed = fixed.saturating_sub(offset).min(shard_len);
+                    DynamicShard { offset, len: shard_len, slots: Mutex::new(DynamicSlots::new(shard_len, shard_fixed)) }
+                })
+                .collect()
+        };
+        Self {
+            shards: shards.into_boxed_slice(),
+            used: std::sync::atomic::AtomicU32::new(fixed),
+            peak: std::sync::atomic::AtomicU32::new(fixed),
+            total: len,
+        }
+    }
+
+    fn take_batch(&self, n: u32, preferred: u32) -> (Option<(u32, u32)>, u32, Option<u32>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let count = self.shards.len();
+        let home = if count == 1 { 0 } else { dynamic_shard_index() % count };
+        for step in 0..count {
+            let shard = &self.shards[(home + step) % count];
+            if n > shard.len {
+                continue;
+            }
+            let taken = {
+                let mut guard = shard.slots.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take_batch(n, preferred)
+            };
+            if let Some((first, got)) = taken {
+                let used = self.used.fetch_add(got, Relaxed).saturating_add(got);
+                let prev_peak = self.peak.fetch_max(used, Relaxed);
+                let new_peak = (used > prev_peak).then_some(used);
+                let free = self.total.saturating_sub(used);
+                return (Some((shard.offset + first, got)), free, new_peak);
+            }
+        }
+        let free = self.total.saturating_sub(self.used.load(Relaxed));
+        (None, free, None)
+    }
+
+    fn shard_for(&self, pos: usize) -> usize {
+        if self.shards.len() == 1 {
+            return 0;
+        }
+        let pos = pos as u32;
+        self.shards
+            .partition_point(|s| s.offset + s.len <= pos)
+            .min(self.shards.len() - 1)
+    }
+
+    fn release_many<T>(
+        &self,
+        valid: &[(usize, usize)],
+        dynamic_base: usize,
+        kept_dynamic: &[std::sync::atomic::AtomicU64],
+        kept: &[Mutex<Option<T>>],
+    ) -> smallvec::SmallVec<[T; 16]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut old: smallvec::SmallVec<[T; 16]> = smallvec::SmallVec::new();
+        let mut by_shard: [smallvec::SmallVec<[(usize, usize); 8]>; DYNAMIC_SHARDS] =
+            std::array::from_fn(|_| smallvec::SmallVec::new());
+        for &(mut start, end) in valid {
+            while start < end {
+                let idx = self.shard_for(start);
+                let shard = &self.shards[idx];
+                let shard_off = shard.offset as usize;
+                let shard_end = shard_off + shard.len as usize;
+                let seg_end = end.min(shard_end);
+                by_shard[idx].push((start - shard_off, seg_end - shard_off));
+                start = seg_end;
+            }
+        }
+        let mut given_total = 0u32;
+        for (idx, ranges) in by_shard.iter().enumerate().take(self.shards.len()) {
+            if ranges.is_empty() {
+                continue;
+            }
+            let shard = &self.shards[idx];
+            let shard_off = shard.offset as usize;
+            let kept_slice = &kept_dynamic[shard_off / 64..];
+            let mut guard = shard.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for &(local_start, local_end) in ranges {
+                old.extend(guard.take_kept(local_start, local_end, dynamic_base + shard_off, kept_slice, kept));
+                given_total += guard.clear_range_count(local_start, local_end);
+            }
+        }
+        if given_total > 0 {
+            self.used.fetch_sub(given_total, Relaxed);
+        }
+        old
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -2054,17 +2184,9 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.take_batch(n, preferred);
-        let free = guard.free;
-        let used = guard.len - free;
-        let new_peak = used > guard.peak;
-        if new_peak {
-            guard.peak = used;
-        }
-        drop(guard);
-        if new_peak {
-            note_singles_peak(used, self.dynamic);
+        let (taken, free, new_peak) = self.next.take_batch(n, preferred);
+        if let Some(peak) = new_peak {
+            note_singles_peak(peak, self.dynamic);
         }
         let Some((first, n)) = taken else {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2522,15 +2644,7 @@ impl HostHeap {
         if valid.is_empty() {
             return;
         }
-        let mut old: smallvec::SmallVec<[KeptResource; 16]> = smallvec::SmallVec::new();
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep extraction and recycling under the same allocator lock so
-        // the next owner can install its resource as soon as it takes the slot.
-        for &(start, end) in &valid {
-            old.extend(guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept));
-            guard.clear_range_count(start, end);
-        }
-        drop(guard);
+        let old = self.next.release_many(&valid, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
         for resource in old {
             resource.retire();
         }
