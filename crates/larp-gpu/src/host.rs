@@ -23149,14 +23149,57 @@ impl Host {
                 ..Default::default()
             };
             if crate::dlssfg::dlss_wanted() {
-                static CHECK_RTSS: std::sync::Once = std::sync::Once::new();
-                CHECK_RTSS.call_once(|| {
+                static CHECK_HOOKS: std::sync::Once = std::sync::Once::new();
+                CHECK_HOOKS.call_once(|| {
                     if GetModuleHandleW(w!("RTSSHooks64.dll")).is_ok() {
                         tracing::warn!(
                             "RTSSHooks64.dll is loaded with DLSS Frame Generation. If the game crashes, close RTSS or set Application detection level to None for larp-hurricane.exe and restart the game."
                         );
                     }
+                    if GetModuleHandleW(w!("DiscordHook64.dll")).is_ok() {
+                        tracing::warn!(
+                            "DiscordHook64.dll is loaded with DLSS Frame Generation. Disable Discord Voice & Video -> Screen Share -> 'Use our advanced technology to capture your screen' to prevent Frame Generation stutters and driver crashes when stopping a stream."
+                        );
+                    }
                 });
+            }
+            // Publish swapchain size and HWND before creating the swap chain,
+            // then switch to borderless fullscreen synchronously (with a bounded
+            // timeout so we never deadlock if the window thread is blocked) so
+            // DXGI, DWM, Streamline, and FSR see exact monitor borderless from
+            // frame 0 — matching official PC titles.
+            SWAPCHAIN_SIZE.store(
+                (u64::from(width) << 32) | u64::from(height),
+                Ordering::Release,
+            );
+            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            let asked = DISPLAY_ASKED.load(Ordering::Acquire);
+            let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
+            if startup_borderless(asked, env_mode.as_deref()) {
+                let mut result = 0usize;
+                let applied = SendMessageTimeoutW(
+                    hwnd,
+                    WM_APP_BORDERLESS,
+                    WPARAM(usize::from(ASKED_BORDERLESS)),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    Some(&mut result),
+                )
+                .0 != 0;
+                if applied {
+                    tracing::info!("display mode: borderless fullscreen applied before swap chain creation");
+                } else {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_APP_BORDERLESS,
+                        WPARAM(usize::from(ASKED_BORDERLESS)),
+                        LPARAM(0),
+                    );
+                    tracing::info!("display mode: borderless fullscreen queued");
+                }
+            } else {
+                tracing::info!("display mode: windowed");
             }
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
@@ -23190,28 +23233,6 @@ impl Host {
                 && let Err(e) = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)
             {
                 tracing::warn!(error = %e, "window: could not disable Alt+Enter on the swap chain parent");
-            }
-            SWAPCHAIN_SIZE.store(
-                (u64::from(width) << 32) | u64::from(height),
-                Ordering::Release,
-            );
-            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup window mode asynchronously via PostMessageW to the
-            // window thread so we never deadlock the Win32 message loop from
-            // the render thread. Defaults to borderless fullscreen unless
-            // windowed was requested via settings or LARP_DISPLAY_MODE.
-            let asked = DISPLAY_ASKED.load(Ordering::Acquire);
-            let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
-            if startup_borderless(asked, env_mode.as_deref()) {
-                let _ = PostMessageW(
-                    Some(hwnd),
-                    WM_APP_BORDERLESS,
-                    WPARAM(usize::from(ASKED_BORDERLESS)),
-                    LPARAM(0),
-                );
-                tracing::info!("display mode: borderless fullscreen queued");
-            } else {
-                tracing::info!("display mode: windowed");
             }
             let copy = self.new_list()?;
             copy.close();
@@ -25181,7 +25202,7 @@ fn switch_borderless(hwnd: HWND) {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !frame) | WS_POPUP.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let Some(fit) = fit_borderless(hwnd) else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
@@ -25231,10 +25252,10 @@ struct Fit {
     monitor: isize,
 }
 
-/// `LARP_INDEPENDENT_FLIP` (default ON; `0`/`off` to disable): promotes the exact-size
-/// borderless fullscreen window to `HWND_TOPMOST` while foregrounded (dropping cleanly on
-/// Alt-Tab via `WM_ACTIVATE`), and checks for stray overlay/taskbar Z-order theft during the
-/// first 30 seconds so Windows DWM enters true Independent Flip instead of compositing.
+/// `LARP_INDEPENDENT_FLIP` (default ON; `0`/`off` to disable): keeps exact-size
+/// borderless fullscreen non-topmost (`WS_POPUP`, no Z-order fighting) so Windows
+/// DWM promotes the swap chain to hardware Independent Flip while letting overlays
+/// composite cleanly via MPO. Setting `0` falls back to Composed Flip (`1 px` short).
 fn independent_flip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -25244,97 +25265,6 @@ fn independent_flip() -> bool {
         }
         on
     })
-}
-
-const ABOVE_TIMER: usize = 0x4C46;
-static ABOVE_LOOKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static ABOVE_RAISES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn watch_above(hwnd: HWND) {
-    if ABOVE_LOOKS.load(Ordering::Relaxed) > 0 {
-        // SAFETY: a timer on the caller's own window; set again, it replaces itself.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), ABOVE_TIMER, 1000, Some(above_timer)) };
-    }
-}
-
-unsafe extern "system" fn above_timer(hwnd: HWND, _message: u32, id: usize, _time: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{KillTimer, WS_EX_TOPMOST};
-    let topmost = WINDOWED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|w| w.hwnd == hwnd.0 as usize && w.topmost);
-    let (looks, raises) = (ABOVE_LOOKS.load(Ordering::Relaxed), ABOVE_RAISES.load(Ordering::Relaxed));
-    // SAFETY: the shown window, on its own thread; Z-order only.
-    unsafe {
-        if !topmost || looks == 0 || raises == 0 {
-            let _ = KillTimer(Some(hwnd), id);
-            return;
-        }
-        if GetForegroundWindow() != hwnd {
-            return;
-        }
-        ABOVE_LOOKS.store(looks - 1, Ordering::Relaxed);
-        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0 {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-            tracing::info!("display mode: independent flip restored topmost on focus");
-            return;
-        }
-        let Some(class) = foreign_above(hwnd) else { return };
-        ABOVE_RAISES.store(raises - 1, Ordering::Relaxed);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-        );
-        tracing::info!(over = %class, left = raises - 1, "display mode: independent flip raised above stray overlay");
-    }
-}
-
-fn foreign_above(hwnd: HWND) -> Option<String> {
-    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetClassNameW, GetWindow};
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut std::ffi::c_void, size: u32) -> i32;
-    }
-    const DWMWA_CLOAKED: u32 = 14;
-    // SAFETY: plain queries; a window gone meanwhile simply fails the call.
-    unsafe {
-        let mut ours = RECT::default();
-        GetWindowRect(hwnd, &mut ours).ok()?;
-        let mut at = hwnd;
-        for _ in 0..1000 {
-            at = GetWindow(at, GW_HWNDPREV).ok()?;
-            let (mut process, mut place, mut cloaked) = (0u32, RECT::default(), 0u32);
-            GetWindowThreadProcessId(at, Some(&mut process));
-            if process != std::process::id()
-                && IsWindowVisible(at).as_bool()
-                && GetWindowRect(at, &mut place).is_ok()
-                && place.left <= ours.right
-                && place.right >= ours.left
-                && place.top <= ours.bottom
-                && place.bottom >= ours.top
-                && (DwmGetWindowAttribute(at, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) < 0 || cloaked == 0)
-            {
-                let mut name = [0u16; 64];
-                let n = GetClassNameW(at, &mut name).max(0) as usize;
-                return Some(String::from_utf16_lossy(&name[..n]));
-            }
-        }
-        None
-    }
 }
 
 /// Sizes the frameless `hwnd` to the swap chain's aspect inside the monitor
@@ -25360,8 +25290,9 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
-        let composed = env_on("LARP_BORDERLESS_COMPOSED");
         let wine = on_wine();
+        let indep = independent_flip();
+        let composed = env_on("LARP_BORDERLESS_COMPOSED") || !indep;
         let short = Borderless {
             exact: env_on("LARP_BORDERLESS_EXACT"),
             composed,
@@ -25386,12 +25317,13 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         } else {
             fit_h
         };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // or when letterboxed smaller than the monitor over a full-screen black backdrop,
-        // Windows Shell leaves the taskbar on top unless promoted to HWND_TOPMOST while active
-        // (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let flip = !wine && !composed && independent_flip();
-        let topmost = short || letterboxed || flip;
+        // Exact-size borderless (`!short && !letterboxed`) stays non-topmost like
+        // official PC games: Windows Shell auto-hides the taskbar behind a full-monitor
+        // borderless foreground window, and DWM promotes it to hardware Independent Flip
+        // without fighting overlays or MPO planes. Only 1 px-short Composed Flip or
+        // letterboxed windows need `HWND_TOPMOST` while foregrounded.
+        let flip = !wine && !short && !letterboxed && indep;
+        let topmost = short || letterboxed;
         // Topmost only while the game is the foreground window: placed from
         // the background (startup after the user switched away, or a settings
         // change), a topmost game and backdrop would cover the app in use and
@@ -25429,11 +25361,6 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
             }
         } else {
             hide_backdrop();
-        }
-        if flip {
-            ABOVE_LOOKS.store(30, Ordering::Relaxed);
-            ABOVE_RAISES.store(3, Ordering::Relaxed);
-            watch_above(hwnd);
         }
         tracing::info!(
             left = m.left + ox,

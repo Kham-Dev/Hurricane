@@ -548,6 +548,12 @@ struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>
 static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Pages of the alias pool committed for an access of title memory there.
 static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic `[low, high)` bounds of mapped alias-pool views so unrelated
+/// access violations skip `VirtualQuery` kernel VAD-lock syscalls completely.
+static ALIAS_MAPPED: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(usize::MAX),
+    std::sync::atomic::AtomicUsize::new(0),
+];
 
 /// The title's alias pool is the allocation of `count` physical pages (the
 /// count the build's hooks gave the title in place of the console's). The
@@ -570,6 +576,18 @@ pub fn alias_pool_pages(count: usize) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        // Fast lock-free range check: skip `VirtualQuery` (kernel VAD lock) on
+        // every access violation outside mapped alias-pool views.
+        if at < ALIAS_MAPPED[0].load(std::sync::atomic::Ordering::Relaxed)
+            || at >= ALIAS_MAPPED[1].load(std::sync::atomic::Ordering::Acquire)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if r.ExceptionInformation[0] == 0
+            && larp_gpu::wcdemand::is_foreign_mod_code(r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // Whether the page is the pool's is read from the host's own record
         // of it, with no lock: the mapping table is held across a whole
         // change of mapping, a wait for readers included, and a fault passed
@@ -1504,6 +1522,10 @@ fn map(
     })?;
     // A view now: no placeholder there.
     physical.placeholders.forget(base, len);
+    if slice.section.4 {
+        ALIAS_MAPPED[0].fetch_min(base, std::sync::atomic::Ordering::Relaxed);
+        ALIAS_MAPPED[1].fetch_max(base.saturating_add(len), std::sync::atomic::Ordering::Release);
+    }
     // Old pages keep their section commitment (or the pool's lazy policy).
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {

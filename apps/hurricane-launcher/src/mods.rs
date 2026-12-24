@@ -154,13 +154,13 @@ pub fn builtin_catalog() -> Vec<CatalogMod> {
     vec![
         CatalogMod {
             id: "vicehook".to_owned(),
-            name: "ViceHook (Runtime + ViceMenu)".to_owned(),
-            version: "v0.14.2".to_owned(),
+            name: "ViceHook (Runtime + ViceMenu + ViceLua)".to_owned(),
+            version: "v0.31.0".to_owned(),
             author: "0x000NULL".to_owned(),
-            summary: "Core ASI runtime required by most .asi mods, plus ViceMenu trainer. Installs ViceHook.dll and ViceMenu.asi cleanly without proxy DLLs.".to_owned(),
-            download_url: "https://github.com/0x000NULL/vicehook/releases/download/v0.14.2/ViceHook-0.14.2-windows-x64.zip".to_owned(),
-            sha256: "4f49292fbbd9d245a2abe21ee5958385a3c66d6228f0fe56c822621a4e96fc9e".to_owned(),
-            homepage_url: "https://github.com/0x000NULL/vicehook/releases/tag/v0.14.2".to_owned(),
+            summary: "Core ASI + Lua runtime required by modern .asi and Lua mods (full 0.31 SDK exports), plus ViceMenu trainer. Installs cleanly without proxy DLLs.".to_owned(),
+            download_url: "https://github.com/0x000NULL/vicehook/releases/download/v0.31.0/ViceHook-0.31.0-windows-x64.zip".to_owned(),
+            sha256: "f28c4b142b94ff1127463a40ebeed7840bb9ad4f5985aed4bb51d05098b0f367".to_owned(),
+            homepage_url: "https://github.com/0x000NULL/vicehook/releases/tag/v0.31.0".to_owned(),
             requires: Vec::new(),
             is_runtime: true,
             runtime_dll: Some("ViceHook.dll".to_owned()),
@@ -179,6 +179,20 @@ pub fn builtin_catalog() -> Vec<CatalogMod> {
             is_runtime: true,
             runtime_dll: Some("ScriptHookVI.dll".to_owned()),
             primary_file: "ScriptHookVI.dll".to_owned(),
+        },
+        CatalogMod {
+            id: "vise".to_owned(),
+            name: "VISE Loader".to_owned(),
+            version: "v0.9.9".to_owned(),
+            author: "letilav0".to_owned(),
+            summary: "VISE mod loader, Luau script runtime, packages, VFS, and trainer menu. Installs cleanly into bin\\ without shadowing mods\\ViceHook.dll or clashing with TrueKeys.".to_owned(),
+            download_url: "https://github.com/letilav0/VISE/releases/download/v0.9.9/VISE-Runner-Bundle-0.9.9-windows-x64.zip".to_owned(),
+            sha256: "7889c68a31f7b776918aaeafe818ec5568b9f1dc57898ec33d30ccd3dfaa92f1".to_owned(),
+            homepage_url: "https://github.com/letilav0/VISE/releases/tag/v0.9.9".to_owned(),
+            requires: Vec::new(),
+            is_runtime: true,
+            runtime_dll: Some("vise_core.dll".to_owned()),
+            primary_file: "vise_core.dll".to_owned(),
         },
         CatalogMod {
             id: "kerosene".to_owned(),
@@ -211,18 +225,152 @@ pub fn builtin_catalog() -> Vec<CatalogMod> {
     ]
 }
 
-/// Fetches the latest `mods-catalog.json` from GitHub, falling back to [`builtin_catalog`]
-/// if offline, blocked, or malformed. Only entries with a valid 64-hex SHA-256 and HTTPS
-/// GitHub URL are accepted.
-pub fn fetch_remote_catalog() -> Vec<CatalogMod> {
-    let Ok((status, body)) = http_get_string(MODS_CATALOG_URL, 6_000) else {
-        return builtin_catalog();
-    };
-    if !(200..300).contains(&status) {
-        return builtin_catalog();
+/// Parses a `major.minor.patch` semver tuple from tags like `"v0.31.0"`, `"0.9.9"`, or `"v1.2"`.
+pub fn parse_runtime_semver(ver: &str) -> Option<(u32, u32, u32)> {
+    let clean = ver.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse::<u32>().ok()?;
+    let min = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let pat = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    Some((maj, min, pat))
+}
+
+/// Parses a GitHub `/releases/latest` JSON payload for a core runtime (`vicehook`, `scripthookvi`,
+/// or `vise`), extracting `tag_name`, matching `.zip` download URL, and GitHub's native
+/// `"digest": "sha256:<64-hex>"` checksum.
+fn parse_github_runtime_release(body: &str, mod_id: &str) -> Option<(String, String, String, String)> {
+    let (tag, _) = find_json_string_after(body, "tag_name", 0)?;
+    parse_runtime_semver(&tag)?;
+    let html_url = find_json_string_after(body, "html_url", 0)
+        .map(|(u, _)| u)
+        .unwrap_or_default();
+
+    let assets_pos = body.find("\"assets\"")?;
+    let mut pos = assets_pos;
+    while let Some((name, after_name)) = find_json_string_after(body, "name", pos) {
+        let low = name.to_ascii_lowercase();
+        let next_name = body[after_name..].find("\"name\"").map(|d| after_name + d);
+        let obj_end = next_name.unwrap_or(body.len());
+        let matches_asset = match mod_id {
+            "vicehook" => low.starts_with("vicehook-") && low.ends_with("-windows-x64.zip"),
+            "scripthookvi" => low.starts_with("scripthookvi-") && low.ends_with(".zip") && !low.contains("-sdk-"),
+            "vise" => low.starts_with("vise-runner-bundle-") && low.ends_with("-windows-x64.zip"),
+            _ => false,
+        };
+        if matches_asset {
+            let slice = &body[after_name..obj_end];
+            if let Some((dl_url, _)) = find_json_string_after(slice, "browser_download_url", 0)
+                && dl_url.starts_with("https://github.com/")
+                && let Some((digest_raw, _)) = find_json_string_after(slice, "digest", 0)
+                && let Some(hex) = digest_raw.strip_prefix("sha256:")
+                && hex.len() == 64
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some((tag, dl_url, hex.to_ascii_lowercase(), html_url));
+            }
+        }
+        pos = obj_end;
+        if next_name.is_none() {
+            break;
+        }
     }
-    let parsed = parse_catalog_json(&body);
-    if parsed.is_empty() { builtin_catalog() } else { parsed }
+    None
+}
+
+fn refresh_core_runtimes_from_github(catalog: &mut [CatalogMod]) {
+    const REPOS: [(&str, &str); 3] = [
+        ("vicehook", "https://api.github.com/repos/0x000NULL/vicehook/releases/latest"),
+        ("scripthookvi", "https://api.github.com/repos/nanoeray/ScriptHookVI/releases/latest"),
+        ("vise", "https://api.github.com/repos/letilav0/VISE/releases/latest"),
+    ];
+    for (id, api_url) in REPOS {
+        let Ok((status, body)) = http_get_string(api_url, 4_000) else {
+            continue;
+        };
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        if let Some((tag, dl_url, sha, html_url)) = parse_github_runtime_release(&body, id)
+            && let Some(entry) = catalog.iter_mut().find(|m| m.id.eq_ignore_ascii_case(id))
+        {
+            entry.version = tag;
+            entry.download_url = dl_url;
+            entry.sha256 = sha;
+            if html_url.starts_with("https://github.com/") {
+                entry.homepage_url = html_url;
+            }
+        }
+    }
+}
+
+/// Returns the locally installed version string for a core runtime (`vicehook`, `scripthookvi`, `vise`),
+/// when known from `bin\vise-bundle.json` or `mods\mods-manifest.json`.
+pub fn installed_runtime_version(
+    root_dir: &Path,
+    mod_id: &str,
+    manifest: &[InstalledModRecord],
+) -> Option<String> {
+    if mod_id.eq_ignore_ascii_case("vise") {
+        return installed_vise_version(root_dir);
+    }
+    manifest
+        .iter()
+        .find(|r| {
+            r.id.eq_ignore_ascii_case(mod_id)
+                || r.catalog_id
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(mod_id))
+        })
+        .map(|r| r.version.clone())
+        .filter(|v| parse_runtime_semver(v).is_some())
+}
+
+/// True when `cm` is an installed core runtime (`ViceHook`, `ScriptHookVI`, `VISE`) and a newer
+/// verified release is available from GitHub (or a manually dropped `ViceHook.dll` predates v0.30).
+pub fn runtime_update_available(
+    root_dir: &Path,
+    cm: &CatalogMod,
+    manifest: &[InstalledModRecord],
+) -> bool {
+    if !cm.is_runtime || !is_catalog_mod_installed(root_dir, cm, manifest) {
+        return false;
+    }
+    let Some(latest) = parse_runtime_semver(&cm.version) else {
+        return false;
+    };
+    if let Some(installed) = installed_runtime_version(root_dir, &cm.id, manifest)
+        && let Some(cur) = parse_runtime_semver(&installed)
+    {
+        return cur < latest;
+    }
+    // Fallback for manually installed `mods\ViceHook.dll` without a manifest record:
+    // check for the modern `moneyGet` export so stale pre-0.30 DLLs surface an update prompt.
+    if cm.id.eq_ignore_ascii_case("vicehook") {
+        let vh = root_dir.join("mods").join("ViceHook.dll");
+        if let Ok(bytes) = fs::read(&vh) {
+            let exports = pe_exported_symbols_from_bytes(&bytes);
+            if !exports.is_empty() && !exports.iter().any(|e| e.eq_ignore_ascii_case("moneyGet")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fetches the latest `mods-catalog.json` (if hosted) and refreshes all core runtime pins
+/// (`ViceHook`, `ScriptHookVI`, `VISE`) directly from official GitHub Releases API with
+/// native SHA-256 asset digests, falling back cleanly to [`builtin_catalog`] when offline.
+pub fn fetch_remote_catalog() -> Vec<CatalogMod> {
+    let mut catalog = match http_get_string(MODS_CATALOG_URL, 3_500) {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            let parsed = parse_catalog_json(&body);
+            if parsed.is_empty() { builtin_catalog() } else { parsed }
+        }
+        _ => builtin_catalog(),
+    };
+    refresh_core_runtimes_from_github(&mut catalog);
+    catalog
 }
 
 /// Maps a runtime dependency id (e.g. `"vicehook"`) to its expected DLL filename in `mods\`.
@@ -239,12 +387,200 @@ pub fn runtime_label(dep_id: &str) -> &'static str {
     match dep_id.to_ascii_lowercase().as_str() {
         "vicehook" | "vicehook.dll" => "ViceHook.dll",
         "scripthookvi" | "scripthookvi.dll" => "ScriptHookVI.dll",
+        "vise" | "vise_core.dll" => "VISE Loader",
         _ => "Runtime DLL",
     }
 }
 
-/// True when `catalog_mod` is currently detected in `mods\` (enabled, disabled, or tracked in manifest).
+/// True when VISE core (`bin\vise_core.dll`) is installed beside the engine.
+pub fn is_vise_installed(root_dir: &Path) -> bool {
+    root_dir.join("bin").join("vise_core.dll").is_file()
+}
+
+/// True when VISE is installed AND active (`bin\xinput1_4.dll` present, not paused as `.off`).
+pub fn is_vise_enabled(root_dir: &Path) -> bool {
+    let bin = root_dir.join("bin");
+    bin.join("vise_core.dll").is_file() && bin.join("xinput1_4.dll").is_file()
+}
+
+/// Reads the installed VISE bundle version from `bin\vise-bundle.json`, if present.
+pub fn installed_vise_version(root_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(root_dir.join("bin").join("vise-bundle.json")).ok()?;
+    let (ver, _) = find_json_string_after(&text, "version", 0)?;
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("v{trimmed}"))
+    }
+}
+
+/// True when the installed `bin\vise-bundle.json` advertises `"packages"` in `"features"`.
+pub fn vise_supports_packages(root_dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root_dir.join("bin").join("vise-bundle.json")) else {
+        return false;
+    };
+    let Some(pos) = text.find("\"features\"") else {
+        return false;
+    };
+    let tail = &text[pos..];
+    let Some(open) = tail.find('[') else {
+        return false;
+    };
+    let Some(close) = tail[open..].find(']') else {
+        return false;
+    };
+    tail[open..open + close].contains("\"packages\"")
+}
+
+/// True for first-party plugins bundled with VISE Runner Bundles.
+pub fn is_vise_bundled_plugin(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "vise-menu.asi"
+            | "vise-luau.asi"
+            | "vise-mnk.asi"
+            | "vise-vfs.asi"
+            | "vise-textures.asi"
+            | "vise-console.asi"
+            | "hello.asi"
+    )
+}
+
+/// True for internal VISE runtime/sample modules that belong to VISE Loader itself rather
+/// than appearing as individual user-installed mods in the Installed Mods list.
+/// (`vise-menu.asi` stays visible as "VISE Trainer Menu" so users can toggle it separately.)
+pub fn is_vise_internal_runtime_plugin(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "vise-luau.asi"
+            | "vise-mnk.asi"
+            | "vise-vfs.asi"
+            | "vise-textures.asi"
+            | "vise-console.asi"
+            | "hello.asi"
+    )
+}
+
+/// Formats a raw mod archive name, folder slug, or filename (`trunk_outfits.asi`,
+/// `VendreArmes.asi`, `my-cool-mod_v1.2.zip`) into a clean human-readable display name.
+pub fn prettify_mod_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.eq_ignore_ascii_case("vise-menu.asi") || s.eq_ignore_ascii_case("vise-menu") {
+        return "VISE Trainer Menu".to_owned();
+    }
+    for suffix in [".disabled", ".zip", ".asi", ".dll", ".luau"] {
+        if s.len() > suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            s = &s[..s.len() - suffix.len()];
+        }
+    }
+    s = strip_trailing_version(s);
+    // Split `_`, `-`, and CamelCase boundaries while preserving acronyms (e.g. `VI`, `UI`, `VISE`).
+    let chars: Vec<char> = s.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == '_' || ch == '-' || ch.is_whitespace() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1).copied();
+        let camel_break = ch.is_ascii_uppercase()
+            && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+            || (ch.is_ascii_uppercase()
+                && prev.is_some_and(|p| p.is_ascii_uppercase())
+                && next.is_some_and(|n| n.is_ascii_lowercase())
+                && cur.len() >= 2);
+        if camel_break && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    if words.is_empty() {
+        return raw.trim().to_owned();
+    }
+    words
+        .into_iter()
+        .map(|w| {
+            let low = w.to_ascii_lowercase();
+            if matches!(low.as_str(), "vi" | "ui" | "hud" | "fov" | "npc" | "fps" | "ai" | "vise" | "vfs") {
+                return low.to_ascii_uppercase();
+            }
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(first) if first.is_ascii_lowercase() => {
+                    let mut out = String::with_capacity(w.len());
+                    out.push(first.to_ascii_uppercase());
+                    out.push_str(cs.as_str());
+                    out
+                }
+                _ => w,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Removes a stale VISE-only duplicate `<filename>` from `mods\` (and its manifest record)
+/// once the plugin has been installed cleanly into `bin\plugins\`.
+fn cleanup_stale_vise_copy_in_mods(root_dir: &Path, filename: &str) {
+    let mods_dir = root_dir.join("mods");
+    let mut removed_any = false;
+    for candidate in [mods_dir.join(filename), mods_dir.join(format!("{filename}.disabled"))] {
+        if candidate.is_file() && is_vise_only_plugin(&candidate) && fs::remove_file(&candidate).is_ok() {
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let mut records = load_manifest(root_dir);
+        let before = records.len();
+        records.retain(|r| !r.primary_file.eq_ignore_ascii_case(filename));
+        if records.len() != before {
+            let _ = save_manifest(root_dir, &records);
+        }
+    }
+}
+
+/// Toggles VISE Loader on/off without uninstalling (`bin\xinput1_4.dll` <-> `bin\xinput1_4.dll.off`),
+/// following VISE's official launcher integration specification.
+pub fn toggle_vise_loader(root_dir: &Path) -> Result<String, String> {
+    let bin = root_dir.join("bin");
+    if !bin.join("vise_core.dll").is_file() {
+        return Err("VISE Loader is not installed yet — click Install VISE first.".to_owned());
+    }
+    let active = bin.join("xinput1_4.dll");
+    let paused = bin.join("xinput1_4.dll.off");
+    if active.is_file() {
+        if paused.is_file() {
+            let _ = fs::remove_file(&paused);
+        }
+        fs::rename(&active, &paused)
+            .map_err(|e| format!("Failed pausing VISE (is the game closed?): {e}"))?;
+        Ok("VISE Loader paused (bin\\xinput1_4.dll.off) — plugins & scripts preserved".to_owned())
+    } else if paused.is_file() {
+        fs::rename(&paused, &active)
+            .map_err(|e| format!("Failed enabling VISE: {e}"))?;
+        Ok("VISE Loader enabled (bin\\xinput1_4.dll active)".to_owned())
+    } else {
+        Err("VISE entry proxy (bin\\xinput1_4.dll) is missing — click VISE ✓ below to repair.".to_owned())
+    }
+}
+
+/// True when `catalog_mod` is currently detected (enabled, disabled, or tracked in manifest).
 pub fn is_catalog_mod_installed(root_dir: &Path, m: &CatalogMod, manifest: &[InstalledModRecord]) -> bool {
+    if m.id.eq_ignore_ascii_case("vise") {
+        return is_vise_installed(root_dir);
+    }
     let mods_dir = root_dir.join("mods");
     if let Some(dll) = &m.runtime_dll {
         if mods_dir.join(dll).is_file() {
@@ -573,10 +909,14 @@ fn is_engine_support_dll(low: &str) -> bool {
 }
 
 /// Returns `true` for a standalone `.dll` mod binary (excludes shared plugin host
-/// runtimes `ViceHook.dll` / `ScriptHookVI.dll`, blocked proxy DLLs, and engine/upscaler DLLs).
+/// runtimes `ViceHook.dll` / `ScriptHookVI.dll` / `vise_core.dll`, blocked proxy DLLs, and engine/upscaler DLLs).
 pub fn is_standalone_mod_dll(filename: &str) -> bool {
     let low = filename.to_ascii_lowercase();
-    low.ends_with(".dll") && !is_runtime_dll_name(&low) && !is_blocked_proxy_dll(&low) && !is_engine_support_dll(&low)
+    low.ends_with(".dll")
+        && low != "vise_core.dll"
+        && !is_runtime_dll_name(&low)
+        && !is_blocked_proxy_dll(&low)
+        && !is_engine_support_dll(&low)
 }
 
 /// Returns `true` when `path` looks like a mod drop (`.asi`, mod `.dll`, mod `.zip`,
@@ -587,7 +927,11 @@ pub fn is_mod_drop(path: &Path) -> bool {
             return false;
         };
         let low = fname.to_ascii_lowercase();
-        if low.ends_with(".asi") || low.ends_with(".asi.disabled") {
+        if low.ends_with(".asi")
+            || low.ends_with(".asi.disabled")
+            || low.ends_with(".luau")
+            || low.ends_with(".luau.disabled")
+        {
             return true;
         }
         if low.ends_with(".dll") {
@@ -622,6 +966,9 @@ pub fn is_mod_drop(path: &Path) -> bool {
                     return false;
                 }
                 if base.ends_with(".asi")
+                    || base.ends_with(".luau")
+                    || base == "vise_core.dll"
+                    || base == "vise.mod.json"
                     || is_runtime_dll_name(base)
                     || is_standalone_mod_dll(base)
                 {
@@ -682,7 +1029,13 @@ fn scan_drop_dir(dir: &Path, depth: usize, found_mod: &mut bool, found_hurricane
                 *found_hurricane = true;
                 return;
             }
-            if low.ends_with(".asi") || is_runtime_dll_name(&low) || is_standalone_mod_dll(&low) {
+            if low.ends_with(".asi")
+                || low.ends_with(".luau")
+                || low == "vise_core.dll"
+                || low == "vise.mod.json"
+                || is_runtime_dll_name(&low)
+                || is_standalone_mod_dll(&low)
+            {
                 *found_mod = true;
             }
         }
@@ -801,8 +1154,11 @@ fn unwrap_single_root_dir(start: &Path) -> PathBuf {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            // Do not unwrap semantic target folders (`mods`, `ViceHook`, `bin`).
-            if matches!(sub_name.as_str(), "mods" | "vicehook" | "bin") {
+            // Do not unwrap semantic target folders (`mods`, `ViceHook`, `bin`, `plugins`, `scripts`, `packages`, `VISE`).
+            if matches!(
+                sub_name.as_str(),
+                "mods" | "vicehook" | "bin" | "plugins" | "scripts" | "packages" | "vise"
+            ) {
                 break;
             }
             cur = sub;
@@ -861,14 +1217,15 @@ fn dir_has_mod_binary(dir: &Path) -> bool {
     false
 }
 
-/// Rejects a staged mod directory cleanly if it contains mod binaries and every single one
-/// of them is a VISE-only plugin (requires VISE loader rather than ViceHook / ScriptHookVI).
-fn reject_if_all_vise_only(dir: &Path) -> Result<(), String> {
+/// Returns `true` when `dir` contains mod binaries and every single one of them is a
+/// VISE-only plugin (exports `vise_plugin_init` or `vise_menu_get_ext_v1` without importing
+/// `ViceHook.dll` or `ScriptHookVI.dll`).
+fn dir_is_all_vise_only(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
-        return Ok(());
+        return false;
     };
     let mut total_bins = 0usize;
-    let mut vise_names = Vec::new();
+    let mut vise_bins = 0usize;
     for entry in rd.flatten() {
         let p = entry.path();
         if !p.is_file() {
@@ -881,15 +1238,805 @@ fn reject_if_all_vise_only(dir: &Path) -> Result<(), String> {
         if low.ends_with(".asi") || is_standalone_mod_dll(&low) {
             total_bins += 1;
             if is_vise_only_plugin(&p) {
-                vise_names.push(name.to_owned());
+                vise_bins += 1;
             }
         }
     }
-    if total_bins > 0 && vise_names.len() == total_bins {
-        return Err(format!(
-            "Skipped {}: VISE-only plugin (requires the VISE loader, not ViceHook / ScriptHookVI) and will not run under Hurricane.",
-            vise_names.join(", ")
-        ));
+    total_bins > 0 && vise_bins == total_bins
+}
+
+fn dir_has_luau_files(dir: &Path, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if dir_has_luau_files(&p, depth + 1) {
+                return true;
+            }
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("luau"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ============================================================================
+// VISE Loader Runtime Installer & VISE Mod Router (`bin\`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct VisePackageMeta {
+    id: String,
+    name: String,
+    #[allow(dead_code)]
+    version: Option<String>,
+    root_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+enum ViseStageInstall {
+    Bundle {
+        version: String,
+        files: usize,
+        mnk_paused_for_truekeys: bool,
+    },
+    Package {
+        id: String,
+        name: String,
+        files: usize,
+    },
+    Content {
+        primary: String,
+        dest_label: &'static str,
+        files: usize,
+        tracked: Vec<String>,
+    },
+}
+
+fn is_valid_vise_package_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 || id.ends_with('.') || id.contains("..") {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let low = id.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "lib"
+            | "examples"
+            | ".data"
+            | ".disabled"
+            | "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+    )
+}
+
+/// Detects an extracted VISE Runner Bundle (`vise_core.dll` + `xinput1_4.dll` or `vise-bundle.json`).
+fn detect_vise_bundle_dir(stage_dir: &Path) -> Option<PathBuf> {
+    let src = unwrap_single_root_dir(stage_dir);
+    let has_core = find_child_file_ci(&src, "vise_core.dll").is_some();
+    let has_entry = find_child_file_ci(&src, "xinput1_4.dll").is_some()
+        || find_child_file_ci(&src, "vise-bundle.json").is_some();
+    (has_core && has_entry).then_some(src)
+}
+
+/// Detects a VISE package (`vise.mod.json` with `"schema": "vise.mod.v1"`) at archive root
+/// or inside `packages/<id>/`.
+fn detect_vise_package_dir(src: &Path) -> Option<VisePackageMeta> {
+    let parse_manifest = |pkg_dir: &Path| -> Option<VisePackageMeta> {
+        let manifest_path = find_child_file_ci(pkg_dir, "vise.mod.json")?;
+        let text = fs::read_to_string(&manifest_path).ok()?;
+        let (schema, _) = find_json_string_after(&text, "schema", 0)?;
+        if !schema.eq_ignore_ascii_case("vise.mod.v1") {
+            return None;
+        }
+        let (id, _) = find_json_string_after(&text, "id", 0)?;
+        if !is_valid_vise_package_id(&id) {
+            return None;
+        }
+        let name = find_json_string_after(&text, "name", 0)
+            .map(|(s, _)| s)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+        let version = find_json_string_after(&text, "version", 0)
+            .map(|(s, _)| s)
+            .filter(|s| !s.trim().is_empty());
+        Some(VisePackageMeta {
+            id,
+            name,
+            version,
+            root_dir: pkg_dir.to_path_buf(),
+        })
+    };
+
+    if let Some(meta) = parse_manifest(src) {
+        return Some(meta);
+    }
+    if let Some(pkgs_dir) = find_child_dir_ci(src, "packages")
+        && let Ok(rd) = fs::read_dir(&pkgs_dir)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && let Some(meta) = parse_manifest(&p)
+            {
+                return Some(meta);
+            }
+        }
+    }
+    None
+}
+
+fn parse_vise_bundle_sums(bundle_root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(path) = find_child_file_ci(bundle_root, "SHA256SUMS.txt") else {
+        return map;
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return map;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() < 67 || trimmed.starts_with('#') {
+            continue;
+        }
+        let hash = &trimmed[..64];
+        if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rel = trimmed[64..].trim().trim_start_matches('*').replace('\\', "/");
+        if !rel.is_empty() && !rel.contains("..") {
+            map.insert(rel.to_ascii_lowercase(), hash.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+fn verify_vise_bundle_file(src: &Path, rel_posix: &str, sums: &HashMap<String, String>) -> Result<(), String> {
+    let key = rel_posix.replace('\\', "/").to_ascii_lowercase();
+    if let Some(expected) = sums.get(&key) {
+        let actual = sha256_file_hex(src)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!("VISE bundle integrity check failed for {rel_posix}"));
+        }
+    }
+    Ok(())
+}
+
+fn copy_vise_file_checked(
+    src: &Path,
+    dst: &Path,
+    rel_posix: &str,
+    sums: &HashMap<String, String>,
+) -> Result<(), String> {
+    verify_vise_bundle_file(src, rel_posix, sums)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    fs::copy(src, dst).map_err(|e| format!("Failed writing {} (is the game closed?): {e}", dst.display()))?;
+    Ok(())
+}
+
+fn copy_vise_tree_recursive(
+    src_dir: &Path,
+    dst_dir: &Path,
+    rel_prefix: &str,
+    sums: &HashMap<String, String>,
+    preserve_existing: bool,
+    count: &mut usize,
+) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(src_dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let rel = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if p.is_dir() {
+            copy_vise_tree_recursive(&p, &dst_dir.join(name), &rel, sums, preserve_existing, count)?;
+        } else if p.is_file() {
+            let target = dst_dir.join(name);
+            if preserve_existing && target.is_file() {
+                continue;
+            }
+            copy_vise_file_checked(&p, &target, &rel, sums)?;
+            *count += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Installs or upgrades a VISE Runner Bundle cleanly into `<root>\bin\`:
+/// - Verifies internal `SHA256SUMS.txt` entries if present.
+/// - Skips VISE's partial compat `ViceHook.dll` so upstream `mods\ViceHook.dll` (full 0.21-0.30 SDK) is never shadowed.
+/// - Places `vise-mnk.asi` into `bin\plugins\.disabled\` on fresh install so it never double-fires alongside TrueKeys.
+/// - Preserves `vise.ini`, plugin configs, existing `.disabled\` state, and `xinput1_4.dll.off` disabled state.
+pub fn install_vise_bundle_dir(stage_dir: &Path, root_dir: &Path) -> Result<(String, usize, bool), String> {
+    validate_stage_safety(stage_dir, 0)?;
+    let src = detect_vise_bundle_dir(stage_dir)
+        .ok_or_else(|| "Archive is not a valid VISE Runner Bundle (missing vise_core.dll)".to_owned())?;
+    let bin_dir = root_dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Cannot create bin\\: {e}"))?;
+
+    let sums = parse_vise_bundle_sums(&src);
+    let had_vise_core = bin_dir.join("vise_core.dll").is_file();
+    let was_paused = !bin_dir.join("xinput1_4.dll").is_file() && bin_dir.join("xinput1_4.dll.off").is_file();
+    let mut copied = 0usize;
+    let mut mnk_paused_for_truekeys = false;
+
+    // 1. Core runtime + manifest
+    if let Some(core) = find_child_file_ci(&src, "vise_core.dll") {
+        copy_vise_file_checked(&core, &bin_dir.join("vise_core.dll"), "vise_core.dll", &sums)?;
+        copied += 1;
+    }
+    if let Some(manifest) = find_child_file_ci(&src, "vise-bundle.json") {
+        copy_vise_file_checked(&manifest, &bin_dir.join("vise-bundle.json"), "vise-bundle.json", &sums)?;
+        copied += 1;
+    }
+
+    // 2. Entry proxy `xinput1_4.dll` (preserve foreign backup and paused `.off` state)
+    if let Some(proxy) = find_child_file_ci(&src, "xinput1_4.dll") {
+        let active = bin_dir.join("xinput1_4.dll");
+        if !had_vise_core && active.is_file() {
+            let bak = bin_dir.join("xinput1_4.dll.pre-vise.bak");
+            if !bak.is_file() {
+                let _ = fs::copy(&active, &bak);
+            }
+        }
+        let target = if was_paused {
+            bin_dir.join("xinput1_4.dll.off")
+        } else {
+            active
+        };
+        copy_vise_file_checked(&proxy, &target, "xinput1_4.dll", &sums)?;
+        copied += 1;
+    }
+
+    // 3. Default `vise.ini` (preserve unconditionally if already present)
+    if let Some(ini) = find_child_file_ci(&src, "vise.ini")
+        && !bin_dir.join("vise.ini").is_file()
+    {
+        copy_vise_file_checked(&ini, &bin_dir.join("vise.ini"), "vise.ini", &sums)?;
+        copied += 1;
+    }
+
+    // 4. `profiles/` (always refresh title profiles & native maps)
+    if let Some(profiles) = find_child_dir_ci(&src, "profiles") {
+        copy_vise_tree_recursive(&profiles, &bin_dir.join("profiles"), "profiles", &sums, false, &mut copied)?;
+    }
+
+    // 5. `plugins/` (preserve configs + `.disabled\` choices; keep `vise-mnk.asi` disabled on fresh install for TrueKeys)
+    let plugins_dst = bin_dir.join("plugins");
+    let plugins_dis = plugins_dst.join(".disabled");
+    fs::create_dir_all(&plugins_dst).map_err(|e| format!("Cannot create bin\\plugins\\: {e}"))?;
+    if let Some(plugins_src) = find_child_dir_ci(&src, "plugins")
+        && let Ok(rd) = fs::read_dir(&plugins_src)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel = format!("plugins/{name}");
+            let low = name.to_ascii_lowercase();
+            if p.is_dir() {
+                copy_vise_tree_recursive(&p, &plugins_dst.join(name), &rel, &sums, false, &mut copied)?;
+            } else if p.is_file() {
+                if matches!(low.as_str(), "vise-menu-settings.json" | "vise-mnk.ini")
+                    && plugins_dst.join(name).is_file()
+                {
+                    continue;
+                }
+                if low.ends_with(".asi") {
+                    let active_dst = plugins_dst.join(name);
+                    let disabled_dst = plugins_dis.join(name);
+                    let target = if low == "vise-mnk.asi" {
+                        if active_dst.is_file() {
+                            active_dst
+                        } else {
+                            mnk_paused_for_truekeys = true;
+                            disabled_dst
+                        }
+                    } else if disabled_dst.is_file() && !active_dst.is_file() {
+                        disabled_dst
+                    } else {
+                        active_dst
+                    };
+                    copy_vise_file_checked(&p, &target, &rel, &sums)?;
+                    copied += 1;
+                } else {
+                    copy_vise_file_checked(&p, &plugins_dst.join(name), &rel, &sums)?;
+                    copied += 1;
+                }
+            }
+        }
+    }
+
+    // 6. `scripts/` (copy libs & starter scripts without clobbering user scripts or `.disabled\`)
+    let scripts_dst = bin_dir.join("scripts");
+    fs::create_dir_all(&scripts_dst).map_err(|e| format!("Cannot create bin\\scripts\\: {e}"))?;
+    if let Some(scripts_src) = find_child_dir_ci(&src, "scripts")
+        && let Ok(rd) = fs::read_dir(&scripts_src)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel = format!("scripts/{name}");
+            if p.is_dir() {
+                let preserve = !name.eq_ignore_ascii_case("lib");
+                copy_vise_tree_recursive(&p, &scripts_dst.join(name), &rel, &sums, preserve, &mut copied)?;
+            } else if p.is_file() {
+                if scripts_dst.join(name).is_file() || scripts_dst.join(".disabled").join(name).is_file() {
+                    continue;
+                }
+                copy_vise_file_checked(&p, &scripts_dst.join(name), &rel, &sums)?;
+                copied += 1;
+            }
+        }
+    }
+
+    // 7. Prepare `bin\packages\` and `bin\mods\stream\` (never touch user content)
+    let _ = fs::create_dir_all(bin_dir.join("packages"));
+    let _ = fs::create_dir_all(bin_dir.join("mods").join("stream"));
+    if let Some(src_mods) = find_child_dir_ci(&src, "mods")
+        && let Some(readme) = find_child_file_ci(&src_mods, "README.txt")
+        && !bin_dir.join("mods").join("README.txt").is_file()
+    {
+        let _ = fs::copy(&readme, bin_dir.join("mods").join("README.txt"));
+    }
+
+    let version = installed_vise_version(root_dir).unwrap_or_else(|| "installed".to_owned());
+    Ok((version, copied, mnk_paused_for_truekeys))
+}
+
+fn copy_dir_for_vise(
+    src: &Path,
+    dst: &Path,
+    skip_root_clutter: bool,
+    track_prefix: Option<&str>,
+    root_dir: Option<&Path>,
+    tracked: &mut Vec<String>,
+    count: &mut usize,
+) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(src) else {
+        return Ok(());
+    };
+    fs::create_dir_all(dst).map_err(|e| format!("Cannot create {}: {e}", dst.display()))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if p.is_dir() {
+            if matches!(low.as_str(), "__macosx" | ".git" | ".github" | "docs" | "doc" | "sdk") {
+                continue;
+            }
+            let sub_prefix = track_prefix.map(|pre| format!("{pre}/{name}"));
+            copy_dir_for_vise(&p, &dst.join(name), false, sub_prefix.as_deref(), root_dir, tracked, count)?;
+        } else if p.is_file() {
+            if is_blocked_proxy_dll(name) || is_runtime_dll_name(name) {
+                continue;
+            }
+            if skip_root_clutter && should_skip_file(name, true) && !low.ends_with(".luau") {
+                continue;
+            }
+            let target = dst.join(name);
+            fs::copy(&p, &target).map_err(|e| format!("Failed copying {name}: {e}"))?;
+            // Clear any stale `.disabled/<name>` counterpart and stale `mods\<name>` copy.
+            if low.ends_with(".asi") || low.ends_with(".luau") {
+                let dis = dst.join(".disabled").join(name);
+                if dis.is_file() {
+                    let _ = fs::remove_file(dis);
+                }
+                if low.ends_with(".asi")
+                    && let Some(r) = root_dir
+                {
+                    cleanup_stale_vise_copy_in_mods(r, name);
+                }
+            }
+            if let Some(pre) = track_prefix {
+                let rel = format!("{pre}/{name}");
+                if !tracked.iter().any(|s| s.eq_ignore_ascii_case(&rel)) {
+                    tracked.push(rel);
+                }
+            }
+            *count += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether `stage_dir` is a VISE Runner Bundle, VISE Package (`vise.mod.json`),
+/// VISE-only `.asi` plugin archive, or VISE `.luau` script archive and installs it cleanly
+/// into `bin\` (`bin\`, `bin\packages\<id>\`, `bin\plugins\`, `bin\scripts\`, `bin\mods\`).
+/// Returns `Ok(None)` when the archive belongs to Hurricane's native `mods\` pipeline instead.
+fn try_install_vise_stage(stage_dir: &Path, root_dir: &Path) -> Result<Option<ViseStageInstall>, String> {
+    validate_stage_safety(stage_dir, 0)?;
+    let src = unwrap_single_root_dir(stage_dir);
+
+    // 1. VISE Runner Bundle dropped locally
+    if detect_vise_bundle_dir(&src).is_some() {
+        let (version, files, mnk_paused_for_truekeys) = install_vise_bundle_dir(&src, root_dir)?;
+        return Ok(Some(ViseStageInstall::Bundle {
+            version,
+            files,
+            mnk_paused_for_truekeys,
+        }));
+    }
+
+    // 2. VISE Package (`vise.mod.json` with `schema == "vise.mod.v1"`)
+    if let Some(pkg) = detect_vise_package_dir(&src) {
+        let pkgs_root = root_dir.join("bin").join("packages");
+        let dst = pkgs_root.join(&pkg.id);
+        let dis = pkgs_root.join(".disabled").join(&pkg.id);
+        if dis.is_dir() {
+            let _ = fs::remove_dir_all(&dis);
+        }
+        if dst.is_dir() {
+            let _ = fs::remove_dir_all(&dst);
+        }
+        let mut files = 0usize;
+        let mut tracked = Vec::new();
+        copy_dir_for_vise(&pkg.root_dir, &dst, false, None, Some(root_dir), &mut tracked, &mut files)?;
+        return Ok(Some(ViseStageInstall::Package {
+            id: pkg.id,
+            name: pkg.name,
+            files,
+        }));
+    }
+
+    let bin_dir = root_dir.join("bin");
+    let plugins_dst = bin_dir.join("plugins");
+    let scripts_dst = bin_dir.join("scripts");
+
+    // 3. Explicit `VISE/` folder (when no `ViceHook/` folder exists, or when ViceHook isn't installed and VISE is)
+    if let Some(vise_dir) = find_child_dir_ci(&src, "VISE") {
+        let has_vh_dir = find_child_dir_ci(&src, "ViceHook").is_some();
+        let prefer_vise = !has_vh_dir
+            || (!root_dir.join("mods").join("ViceHook.dll").is_file() && is_vise_installed(root_dir));
+        if prefer_vise {
+            if let Some(pkg) = detect_vise_package_dir(&vise_dir) {
+                let pkgs_root = bin_dir.join("packages");
+                let dst = pkgs_root.join(&pkg.id);
+                let _ = fs::remove_dir_all(pkgs_root.join(".disabled").join(&pkg.id));
+                let _ = fs::remove_dir_all(&dst);
+                let mut files = 0usize;
+                let mut tracked = Vec::new();
+                copy_dir_for_vise(&pkg.root_dir, &dst, false, None, Some(root_dir), &mut tracked, &mut files)?;
+                return Ok(Some(ViseStageInstall::Package {
+                    id: pkg.id,
+                    name: pkg.name,
+                    files,
+                }));
+            }
+            let mut files = 0usize;
+            let mut tracked = Vec::new();
+            let mut primary = String::new();
+            if let Some(p_sub) = find_child_dir_ci(&vise_dir, "plugins") {
+                copy_dir_for_vise(&p_sub, &plugins_dst, true, Some("vise:plugins"), Some(root_dir), &mut tracked, &mut files)?;
+                primary = first_file_with_ext(&p_sub, "asi").unwrap_or_default();
+            }
+            if let Some(s_sub) = find_child_dir_ci(&vise_dir, "scripts") {
+                copy_dir_for_vise(&s_sub, &scripts_dst, true, Some("vise:scripts"), Some(root_dir), &mut tracked, &mut files)?;
+                if primary.is_empty() {
+                    primary = first_file_with_ext(&s_sub, "luau").unwrap_or_default();
+                }
+            }
+            if files == 0 {
+                let is_scripts = dir_has_luau_files(&vise_dir, 0) && !dir_has_mod_binary(&vise_dir);
+                let (target, pre) = if is_scripts {
+                    (&scripts_dst, "vise:scripts")
+                } else {
+                    (&plugins_dst, "vise:plugins")
+                };
+                copy_dir_for_vise(&vise_dir, target, true, Some(pre), Some(root_dir), &mut tracked, &mut files)?;
+                primary = first_file_with_ext(&vise_dir, "asi")
+                    .or_else(|| first_file_with_ext(&vise_dir, "luau"))
+                    .unwrap_or_else(|| "VISE mod".to_owned());
+            }
+            if files > 0 {
+                return Ok(Some(ViseStageInstall::Content {
+                    primary,
+                    dest_label: "bin\\plugins\\",
+                    files,
+                    tracked,
+                }));
+            }
+        }
+    }
+
+    // 4. `plugins/` or `bin/plugins/` containing VISE-only `.asi` plugins (optionally paired with `scripts/` or VFS `mods/`)
+    let plugins_src = find_child_dir_ci(&src, "plugins")
+        .or_else(|| find_child_dir_ci(&src, "bin").and_then(|b| find_child_dir_ci(&b, "plugins")));
+    if let Some(ref p_src) = plugins_src
+        && dir_is_all_vise_only(p_src)
+    {
+        let mut files = 0usize;
+        let mut tracked = Vec::new();
+        copy_dir_for_vise(p_src, &plugins_dst, true, Some("vise:plugins"), Some(root_dir), &mut tracked, &mut files)?;
+        let primary = first_file_with_ext(p_src, "asi").unwrap_or_else(|| "VISE plugin".to_owned());
+        if let Some(s_src) = find_child_dir_ci(&src, "scripts") {
+            copy_dir_for_vise(&s_src, &scripts_dst, true, Some("vise:scripts"), Some(root_dir), &mut tracked, &mut files)?;
+        }
+        if let Some(m_src) = find_child_dir_ci(&src, "mods")
+            && !dir_has_mod_binary(&m_src)
+        {
+            copy_dir_for_vise(&m_src, &bin_dir.join("mods"), true, Some("vise:mods"), Some(root_dir), &mut tracked, &mut files)?;
+        }
+        if files > 0 {
+            return Ok(Some(ViseStageInstall::Content {
+                primary,
+                dest_label: "bin\\plugins\\",
+                files,
+                tracked,
+            }));
+        }
+    }
+
+    // 5. Flat folder / archive whose `.asi` binaries are all VISE-only
+    if dir_is_all_vise_only(&src) {
+        let mut files = 0usize;
+        let mut tracked = Vec::new();
+        copy_dir_for_vise(&src, &plugins_dst, true, Some("vise:plugins"), Some(root_dir), &mut tracked, &mut files)?;
+        let primary = first_file_with_ext(&src, "asi").unwrap_or_else(|| "VISE plugin".to_owned());
+        if files > 0 {
+            return Ok(Some(ViseStageInstall::Content {
+                primary,
+                dest_label: "bin\\plugins\\",
+                files,
+                tracked,
+            }));
+        }
+    }
+
+    // 6. Luau script archive (`scripts/*.luau` or flat `*.luau` with zero native `.asi`/`.dll` binaries)
+    if !dir_has_mod_binary(&src) && find_child_dir_ci(&src, "mods").is_none() && find_child_dir_ci(&src, "ViceHook").is_none() {
+        if let Some(s_src) = find_child_dir_ci(&src, "scripts")
+            && dir_has_luau_files(&s_src, 0)
+        {
+            let mut files = 0usize;
+            let mut tracked = Vec::new();
+            copy_dir_for_vise(&s_src, &scripts_dst, true, Some("vise:scripts"), Some(root_dir), &mut tracked, &mut files)?;
+            let primary = first_file_with_ext(&s_src, "luau").unwrap_or_else(|| "VISE script".to_owned());
+            if files > 0 {
+                return Ok(Some(ViseStageInstall::Content {
+                    primary,
+                    dest_label: "bin\\scripts\\",
+                    files,
+                    tracked,
+                }));
+            }
+        }
+        if dir_has_luau_files(&src, 0) {
+            let mut files = 0usize;
+            let mut tracked = Vec::new();
+            copy_dir_for_vise(&src, &scripts_dst, true, Some("vise:scripts"), Some(root_dir), &mut tracked, &mut files)?;
+            let primary = first_file_with_ext(&src, "luau").unwrap_or_else(|| "VISE script".to_owned());
+            if files > 0 {
+                return Ok(Some(ViseStageInstall::Content {
+                    primary,
+                    dest_label: "bin\\scripts\\",
+                    files,
+                    tracked,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn first_file_with_ext(dir: &Path, ext: &str) -> Option<String> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut found: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case(ext))
+            {
+                p.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// Removes a VISE plugin (`bin\plugins\`), Luau script (`bin\scripts\`), or VISE package (`bin\packages\<id>\`).
+pub fn uninstall_vise_mod(root_dir: &Path, kind: crate::config::ModKind, name: &str, path: &Path) -> Result<String, String> {
+    let bin_dir = root_dir.join("bin");
+    match kind {
+        crate::config::ModKind::VisePackage => {
+            let mut removed = false;
+            if path.is_dir() && path.starts_with(bin_dir.join("packages")) {
+                fs::remove_dir_all(path).map_err(|e| format!("Failed removing VISE package {name}: {e}"))?;
+                removed = true;
+            }
+            for candidate in [
+                bin_dir.join("packages").join(name),
+                bin_dir.join("packages").join(".disabled").join(name),
+            ] {
+                if candidate.is_dir() {
+                    fs::remove_dir_all(&candidate)
+                        .map_err(|e| format!("Failed removing VISE package {name}: {e}"))?;
+                    removed = true;
+                }
+            }
+            if !removed {
+                return Err(format!("Could not find VISE package {name} in bin\\packages\\"));
+            }
+            Ok(format!("Removed VISE package {name}"))
+        }
+        crate::config::ModKind::VisePlugin => {
+            let mut removed = 0usize;
+            for candidate in [
+                path.to_path_buf(),
+                bin_dir.join("plugins").join(name),
+                bin_dir.join("plugins").join(".disabled").join(name),
+            ] {
+                if candidate.is_file() && candidate.starts_with(bin_dir.join("plugins")) {
+                    fs::remove_file(&candidate)
+                        .map_err(|e| format!("Failed removing VISE plugin {name} (is the game closed?): {e}"))?;
+                    removed += 1;
+                }
+            }
+            if removed == 0 {
+                return Err(format!("Could not find VISE plugin {name} in bin\\plugins\\"));
+            }
+            Ok(format!("Removed VISE plugin {name}"))
+        }
+        crate::config::ModKind::ViseScript => {
+            let mut removed = 0usize;
+            for candidate in [
+                path.to_path_buf(),
+                bin_dir.join("scripts").join(name),
+                bin_dir.join("scripts").join(".disabled").join(name),
+            ] {
+                if candidate.is_file() && candidate.starts_with(bin_dir.join("scripts")) {
+                    fs::remove_file(&candidate)
+                        .map_err(|e| format!("Failed removing VISE script {name}: {e}"))?;
+                    removed += 1;
+                }
+            }
+            if removed == 0 {
+                return Err(format!("Could not find VISE script {name} in bin\\scripts\\"));
+            }
+            Ok(format!("Removed VISE script {name}"))
+        }
+        crate::config::ModKind::Native => uninstall_mod(root_dir, name),
+    }
+}
+
+/// Cleanly removes every member file of a grouped (or single-file) mod entry across both
+/// `mods\` and VISE `bin\plugins\` / `bin\scripts\` / `bin\packages\`, plus any matching
+/// `mods-manifest.json` record (including companion data files tracked for VISE archives).
+pub fn uninstall_grouped_mod(root_dir: &Path, entry: &crate::config::ModEntry) -> Result<String, String> {
+    if entry.members.len() <= 1 && entry.kind == crate::config::ModKind::Native {
+        return uninstall_mod(root_dir, &entry.name);
+    }
+    let bin_dir = root_dir.join("bin");
+    let mods_dir = root_dir.join("mods");
+    let mut removed = 0usize;
+
+    // 1. Remove every member binary / package directory in the group
+    if entry.members.is_empty() {
+        return uninstall_vise_mod(root_dir, entry.kind, &entry.name, &entry.path);
+    }
+    for m in &entry.members {
+        match m.kind {
+            crate::config::ModKind::Native => {
+                if uninstall_mod(root_dir, &m.name).is_ok() {
+                    removed += 1;
+                }
+            }
+            _ => {
+                if uninstall_vise_mod(root_dir, m.kind, &m.name, &m.path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Also remove any companion files tracked under `vise:...` in `mods-manifest.json`
+    let mut records = load_manifest(root_dir);
+    let member_names: Vec<String> = entry
+        .members
+        .iter()
+        .map(|m| m.name.to_ascii_lowercase())
+        .collect();
+    let mut removed_rec = false;
+    records.retain(|r| {
+        let matches = member_names.iter().any(|mn| {
+            r.primary_file.eq_ignore_ascii_case(mn)
+                || r.files.iter().any(|f| {
+                    let clean = f.strip_prefix("vise:").unwrap_or(f);
+                    Path::new(clean)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(mn))
+                })
+        });
+        if matches {
+            for rel in &r.files {
+                if let Some(vrel) = rel.strip_prefix("vise:") {
+                    let p = bin_dir.join(vrel);
+                    if p.is_file() && p.starts_with(&bin_dir) && fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                } else {
+                    let base = Path::new(rel).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !is_runtime_dll_name(base) {
+                        let p = mods_dir.join(rel);
+                        if p.is_file() && fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+            removed_rec = true;
+            false
+        } else {
+            true
+        }
+    });
+    if removed_rec {
+        let _ = save_manifest(root_dir, &records);
+    }
+
+    if removed == 0 {
+        return Err(format!("Could not find files for {}", entry.display_name));
+    }
+    Ok(format!("Removed {} ({removed} item(s))", entry.display_name))
+}
+
+/// Rejects a staged mod directory cleanly if it contains mod binaries and every single one
+/// of them is a VISE-only plugin (callers should route VISE-only packages via `try_install_vise_stage`).
+fn reject_if_all_vise_only(dir: &Path) -> Result<(), String> {
+    if dir_is_all_vise_only(dir) {
+        return Err(
+            "VISE-only plugin detected — drop into Hurricane to install into bin\\plugins\\ automatically."
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -1006,6 +2153,10 @@ pub fn install_stage_dir_to_mods(
                     if p.is_file()
                         && let Some(name) = p.file_name().and_then(|s| s.to_str())
                         && name.to_ascii_lowercase().ends_with(".asi")
+                        && !matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "vicejs.asi" | "viceluau.asi" | "vicemodsdk.asi"
+                        )
                     {
                         copy_file_to_mods(&p, &mods_dir, Path::new(name), is_runtime_install, &mut installed)?;
                     }
@@ -1629,8 +2780,11 @@ fn install_catalog_mod_inner<F: FnMut(String)>(
     let mut installed_deps = Vec::new();
     let mut missing_deps = Vec::new();
     for req in &item.requires {
-        let already_present = runtime_dll_for_dep(req)
-            .is_some_and(|dll| mods_dir.join(dll).is_file());
+        let already_present = if req.eq_ignore_ascii_case("vise") {
+            is_vise_installed(root_dir)
+        } else {
+            runtime_dll_for_dep(req).is_some_and(|dll| mods_dir.join(dll).is_file())
+        };
         if !already_present {
             on_progress(format!("Installing required dependency {}...", runtime_label(req)));
             match install_catalog_mod_inner(root_dir, catalog, req, true, visited, on_progress) {
@@ -1676,6 +2830,19 @@ fn install_catalog_mod_inner<F: FnMut(String)>(
 
         on_progress(format!("Extracting {item_name}..."));
         zipio::extract_zip_to_dir(&zip_path, &stage_dir)?;
+        if item.id.eq_ignore_ascii_case("vise") || detect_vise_bundle_dir(&stage_dir).is_some() {
+            let (ver, count, mnk_paused) = install_vise_bundle_dir(&stage_dir, root_dir)?;
+            let mnk_note = if mnk_paused {
+                " · vise-mnk.asi paused for TrueKeys"
+            } else {
+                ""
+            };
+            return Ok(ModInstallOutcome {
+                message: format!(
+                    "Installed VISE Loader ({ver}) into bin\\ — {count} file(s){mnk_note}"
+                ),
+            });
+        }
         if !dependency_only
             && let Some((pkg_root, install_bat)) = detect_installer_dir(&stage_dir)
         {
@@ -1797,6 +2964,81 @@ where
     let mut installed = Vec::new();
     let mut is_runtime_install = false;
 
+    let ensure_vise_runtime = |on_progress: &mut F| -> String {
+        if is_vise_installed(root_dir) {
+            return if is_vise_enabled(root_dir) {
+                String::new()
+            } else {
+                " · VISE is paused (click VISE: OFF to enable)".to_owned()
+            };
+        }
+        on_progress("Detected VISE mod — auto-installing VISE Loader into bin\\...".to_owned());
+        let mut visited = HashSet::new();
+        match install_catalog_mod_inner(root_dir, catalog, "vise", true, &mut visited, on_progress) {
+            Ok(_) => " · auto-installed VISE Loader".to_owned(),
+            Err(_) => " · offline/missing VISE Loader (click Install VISE when online)".to_owned(),
+        }
+    };
+
+    let format_vise_outcome = |res: ViseStageInstall, on_progress: &mut F| -> ModInstallOutcome {
+        match res {
+            ViseStageInstall::Bundle {
+                version,
+                files,
+                mnk_paused_for_truekeys,
+            } => {
+                let mnk_note = if mnk_paused_for_truekeys {
+                    " · vise-mnk.asi paused for TrueKeys"
+                } else {
+                    ""
+                };
+                ModInstallOutcome {
+                    message: format!(
+                        "Installed VISE Loader ({version}) into bin\\ ({files} file(s)){mnk_note}"
+                    ),
+                }
+            }
+            ViseStageInstall::Package { id, name, files } => {
+                let rt_note = ensure_vise_runtime(on_progress);
+                ModInstallOutcome {
+                    message: format!(
+                        "Installed VISE package {name} -> bin\\packages\\{id}\\ ({files} file(s)){rt_note}"
+                    ),
+                }
+            }
+            ViseStageInstall::Content {
+                primary,
+                dest_label,
+                files,
+                tracked,
+            } => {
+                if !tracked.is_empty() {
+                    let nice = prettify_mod_name(&display_name);
+                    let id = format!("vise-{}", installer_slug(&display_name));
+                    upsert_manifest_record(
+                        root_dir,
+                        InstalledModRecord {
+                            id,
+                            name: nice.clone(),
+                            version: "local".to_owned(),
+                            primary_file: primary.clone(),
+                            catalog_id: None,
+                            files: tracked,
+                            installer_dir: None,
+                        },
+                    );
+                }
+                let rt_note = ensure_vise_runtime(on_progress);
+                ModInstallOutcome {
+                    message: format!(
+                        "Installed VISE mod {} -> {dest_label} ({files} file(s)){rt_note}",
+                        prettify_mod_name(&display_name)
+                    ),
+                }
+            }
+        }
+    };
+
     if picked.is_dir() {
         if let Some((pkg_root, install_bat)) = detect_installer_dir(picked) {
             let mut visited = HashSet::new();
@@ -1819,6 +3061,9 @@ where
             );
         }
         on_progress(format!("Installing folder {display_name}..."));
+        if let Some(vise_res) = try_install_vise_stage(picked, root_dir)? {
+            return Ok(format_vise_outcome(vise_res, &mut on_progress));
+        }
         installed = install_stage_dir_to_mods(picked, root_dir, false, false)?;
     } else if picked.is_file() {
         let low = display_name.to_ascii_lowercase();
@@ -1830,7 +3075,7 @@ where
         }
         if is_blocked_proxy_dll(&display_name) {
             return Err(format!(
-                "Skipped {display_name}: Hurricane loads .asi mods and ViceHook.dll directly from mods\\ — proxy DLLs are not needed and can cause crashes."
+                "Skipped {display_name}: proxy DLLs are blocked in mods\\. For VISE Loader, click Install VISE or drop the VISE-Runner-Bundle .zip."
             ));
         }
         if low.ends_with(".zip") {
@@ -1869,14 +3114,65 @@ where
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return res;
             }
+            match try_install_vise_stage(&tmp_dir, root_dir) {
+                Ok(Some(vise_res)) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Ok(format_vise_outcome(vise_res, &mut on_progress));
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+                Ok(None) => {}
+            }
             let res = install_stage_dir_to_mods(&tmp_dir, root_dir, false, false);
             let _ = fs::remove_dir_all(&tmp_dir);
             installed = res?;
+        } else if low.ends_with(".luau") {
+            let scripts_dir = root_dir.join("bin").join("scripts");
+            fs::create_dir_all(&scripts_dir)
+                .map_err(|e| format!("Cannot create bin\\scripts\\: {e}"))?;
+            on_progress(format!("Copying {display_name} into bin\\scripts\\..."));
+            fs::copy(picked, scripts_dir.join(&display_name))
+                .map_err(|e| format!("Failed copying {display_name}: {e}"))?;
+            let dis = scripts_dir.join(".disabled").join(&display_name);
+            if dis.is_file() {
+                let _ = fs::remove_file(dis);
+            }
+            let rt_note = ensure_vise_runtime(&mut on_progress);
+            return Ok(ModInstallOutcome {
+                message: format!("Installed VISE script {display_name} -> bin\\scripts\\{rt_note}"),
+            });
         } else if low.ends_with(".asi") || low.ends_with(".dll") {
             if is_vise_only_plugin(picked) {
-                return Err(format!(
-                    "Skipped {display_name}: VISE-only plugin (requires the VISE loader, not ViceHook / ScriptHookVI) and will not run under Hurricane."
-                ));
+                let plugins_dir = root_dir.join("bin").join("plugins");
+                fs::create_dir_all(&plugins_dir)
+                    .map_err(|e| format!("Cannot create bin\\plugins\\: {e}"))?;
+                on_progress(format!("Copying VISE plugin {display_name} into bin\\plugins\\..."));
+                fs::copy(picked, plugins_dir.join(&display_name))
+                    .map_err(|e| format!("Failed copying {display_name}: {e}"))?;
+                let dis = plugins_dir.join(".disabled").join(&display_name);
+                if dis.is_file() {
+                    let _ = fs::remove_file(dis);
+                }
+                cleanup_stale_vise_copy_in_mods(root_dir, &display_name);
+                let nice = prettify_mod_name(&display_name);
+                upsert_manifest_record(
+                    root_dir,
+                    InstalledModRecord {
+                        id: format!("vise-{}", installer_slug(&display_name)),
+                        name: nice.clone(),
+                        version: "local".to_owned(),
+                        primary_file: display_name.clone(),
+                        catalog_id: None,
+                        files: vec![format!("vise:plugins/{display_name}")],
+                        installer_dir: None,
+                    },
+                );
+                let rt_note = ensure_vise_runtime(&mut on_progress);
+                return Ok(ModInstallOutcome {
+                    message: format!("Installed VISE plugin {nice} -> bin\\plugins\\{rt_note}"),
+                });
             }
             is_runtime_install = is_runtime_dll_name(&display_name);
             on_progress(format!("Copying {display_name} into mods\\..."));
@@ -1889,7 +3185,7 @@ where
             )?;
         } else {
             return Err(format!(
-                "Unsupported mod file '{display_name}' — pick or drop a .zip, .asi, .dll, or mod folder."
+                "Unsupported mod file '{display_name}' — pick or drop a .zip, .asi, .dll, .luau, or mod folder."
             ));
         }
     } else {
@@ -1910,14 +3206,11 @@ where
     }
 
     let primary = pick_primary_file(&installed, None);
-    let stem = Path::new(&primary)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&display_name)
-        .to_owned();
+    let nice_name = prettify_mod_name(&display_name);
+    let id = installer_slug(&display_name);
     let rec = InstalledModRecord {
-        id: stem.to_ascii_lowercase(),
-        name: stem.clone(),
+        id,
+        name: nice_name.clone(),
         version: "local".to_owned(),
         primary_file: primary.clone(),
         catalog_id: None,
@@ -2966,32 +4259,36 @@ pub fn find_recent_mod_download(expected_file: &str, since: std::time::SystemTim
     best.map(|(_, p)| p)
 }
 
-/// Disables every active `.asi` mod inside `<root>\mods\` (renaming to `.asi.disabled`)
+/// Disables every active `.asi` / standalone `.dll` mod inside `<root>\mods\` (renaming to
+/// `.disabled`) AND pauses VISE Loader (`bin\xinput1_4.dll` -> `bin\xinput1_4.dll.off`) if active,
 /// so the user can launch cleanly and capture an unmodded `play.log` for Fluxer Support.
 pub fn disable_all_installed_mods(root_dir: &Path) -> Result<usize, String> {
-    let mods_dir = root_dir.join("mods");
-    if !mods_dir.is_dir() {
-        return Ok(0);
-    }
     let mut disabled = 0usize;
-    let rd = fs::read_dir(&mods_dir).map_err(|e| format!("Cannot read mods\\: {e}"))?;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let low = name.to_ascii_lowercase();
-        if low.ends_with(".asi") || is_standalone_mod_dll(&low) {
-            let target = mods_dir.join(format!("{name}.disabled"));
-            if target.exists() {
-                let _ = fs::remove_file(&target);
+    let mods_dir = root_dir.join("mods");
+    if mods_dir.is_dir() {
+        let rd = fs::read_dir(&mods_dir).map_err(|e| format!("Cannot read mods\\: {e}"))?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
             }
-            fs::rename(&path, &target).map_err(|e| format!("Failed disabling {name}: {e}"))?;
-            disabled += 1;
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".asi") || is_standalone_mod_dll(&low) {
+                let target = mods_dir.join(format!("{name}.disabled"));
+                if target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                fs::rename(&path, &target).map_err(|e| format!("Failed disabling {name}: {e}"))?;
+                disabled += 1;
+            }
         }
+    }
+    if is_vise_enabled(root_dir) {
+        let _ = toggle_vise_loader(root_dir)?;
+        disabled += 1;
     }
     Ok(disabled)
 }
@@ -3079,6 +4376,7 @@ mod tests {
         fs::create_dir_all(vh_stage.join("SDK")).unwrap();
         fs::write(vh_stage.join("bin").join("ViceHook.dll"), b"vh").unwrap();
         fs::write(vh_stage.join("bin").join("ViceMenu.asi"), b"vm").unwrap();
+        fs::write(vh_stage.join("bin").join("ViceLua.asi"), b"vl").unwrap();
         fs::write(vh_stage.join("SDK").join("vicehook.h"), b"hdr").unwrap();
         fs::write(vh_stage.join("install.bat"), b"echo hi").unwrap();
 
@@ -3087,11 +4385,13 @@ mod tests {
         assert_eq!(files_dep, vec!["ViceHook.dll"]);
         assert!(root.join("mods").join("ViceHook.dll").is_file());
         assert!(!root.join("mods").join("ViceMenu.asi").is_file());
+        assert!(!root.join("mods").join("ViceLua.asi").is_file());
 
-        // dependency_only = false installs ViceHook.dll + ViceMenu.asi, skips SDK & .bat
+        // dependency_only = false installs ViceHook.dll + ViceMenu.asi + ViceLua.asi, skips SDK & .bat
         let files_full = install_stage_dir_to_mods(&vh_stage, &root, true, false).unwrap();
         assert!(files_full.iter().any(|f| f == "ViceHook.dll"));
         assert!(files_full.iter().any(|f| f == "ViceMenu.asi"));
+        assert!(files_full.iter().any(|f| f == "ViceLua.asi"));
         assert!(!root.join("mods").join("SDK").exists());
         assert!(!root.join("mods").join("install.bat").exists());
 
@@ -3240,7 +4540,8 @@ mod tests {
 
         // Verify built-in catalog entries all have valid 64-hex SHA-256 and official GitHub URLs.
         let builtin = builtin_catalog();
-        assert_eq!(builtin.len(), 4);
+        assert_eq!(builtin.len(), 5);
+        assert!(builtin.iter().any(|m| m.id == "vise" && m.is_runtime));
         for m in &builtin {
             assert_eq!(m.sha256.len(), 64, "bad sha len for {}", m.id);
             assert!(m.download_url.starts_with("https://github.com/"), "bad url for {}", m.id);
@@ -3539,7 +4840,8 @@ mod tests {
         assert!(root.join("mods").join("TrunkMod.asi").is_file());
         assert!(!root.join("mods").join("plugins").exists());
 
-        // 3. VISE-only plugin (exports `vise_plugin_init`, no ViceHook import) is detected and rejected cleanly
+        // 3. VISE-only plugin (exports `vise_plugin_init`, no ViceHook import) is kept out of `mods\`
+        //    and routed cleanly into `bin\plugins\` by the local mod installer.
         let vise_pe = build_synthetic_pe64_with_exports(&["KERNEL32.dll"], &["vise_plugin_init", "vise_menu_get_ext_v1"]);
         assert!(is_vise_only_plugin_bytes(&vise_pe));
         let dual_pe = build_synthetic_pe64_with_exports(&["ViceHook.dll", "KERNEL32.dll"], &["vise_plugin_init"]);
@@ -3552,17 +4854,230 @@ mod tests {
         assert!(err.contains("VISE-only"), "unexpected err: {err}");
         assert!(!root.join("mods").join("ViseOnly.asi").exists());
 
-        // 4. Direct `.asi` drop of a VISE-only plugin is also rejected cleanly
-        let direct_err = install_local_mod_with_runner(
+        // 4. Direct `.asi` and folder drops of a VISE-only plugin route into `bin\plugins\` cleanly
+        let out = install_local_mod_with_runner(
             &root,
             &vise_stage.join("plugins").join("ViseOnly.asi"),
             &[],
             |_| {},
             |_, _, _| Ok(0),
         )
-        .unwrap_err();
-        assert!(direct_err.contains("VISE-only"), "unexpected err: {direct_err}");
+        .unwrap();
+        assert!(out.message.contains("bin\\plugins\\"), "unexpected msg: {}", out.message);
+        assert!(root.join("bin").join("plugins").join("ViseOnly.asi").is_file());
+        assert!(!root.join("mods").join("ViseOnly.asi").exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vise_bundle_packages_scripts_toggle_and_disable_all_work_cleanly() {
+        let base = std::env::temp_dir().join(format!("hurricane_vise_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+
+        // 1. Synthetic VISE Runner Bundle with ViceHook.dll compat + vise-mnk.asi + vise-menu.asi
+        let bundle = base.join("VISE-Runner-Bundle-0.9.9-windows-x64");
+        fs::create_dir_all(bundle.join("plugins")).unwrap();
+        fs::create_dir_all(bundle.join("profiles")).unwrap();
+        fs::create_dir_all(bundle.join("scripts").join("lib")).unwrap();
+        fs::write(bundle.join("vise_core.dll"), b"core").unwrap();
+        fs::write(bundle.join("xinput1_4.dll"), b"proxy").unwrap();
+        fs::write(bundle.join("ViceHook.dll"), b"partial-compat-vh").unwrap();
+        fs::write(
+            bundle.join("vise-bundle.json"),
+            r#"{"schema":"vise.bundle_manifest.v1","version":"0.9.9","features":["packages"]}"#,
+        )
+        .unwrap();
+        fs::write(bundle.join("vise.ini"), b"[vise]\nenable_overlay = true\n").unwrap();
+        fs::write(bundle.join("profiles").join("1.0.2.1.json"), b"{}").unwrap();
+        fs::write(bundle.join("plugins").join("vise-menu.asi"), b"menu").unwrap();
+        fs::write(bundle.join("plugins").join("vise-mnk.asi"), b"mnk").unwrap();
+        fs::write(bundle.join("scripts").join("lib").join("helper.luau"), b"return {}").unwrap();
+
+        assert!(is_mod_drop(&bundle));
+        let b_out = install_local_mod_with_runner(&root, &bundle, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(b_out.message.contains("v0.9.9"), "unexpected msg: {}", b_out.message);
+        assert!(is_vise_installed(&root));
+        assert!(is_vise_enabled(&root));
+        assert!(vise_supports_packages(&root));
+        assert_eq!(installed_vise_version(&root).as_deref(), Some("v0.9.9"));
+        // Coexistence safeguards: no bin\ViceHook.dll shadow, and vise-mnk.asi paused for TrueKeys
+        assert!(!root.join("bin").join("ViceHook.dll").exists());
+        assert!(!root.join("bin").join("plugins").join("vise-mnk.asi").exists());
+        assert!(root.join("bin").join("plugins").join(".disabled").join("vise-mnk.asi").is_file());
+        assert!(root.join("bin").join("plugins").join("vise-menu.asi").is_file());
+
+        // 2. Drop a standalone `.luau` script -> `bin\scripts\`
+        let luau_file = base.join("quick_tp.luau");
+        fs::write(&luau_file, b"print('hi')").unwrap();
+        assert!(is_mod_drop(&luau_file));
+        let s_out = install_local_mod_with_runner(&root, &luau_file, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(s_out.message.contains("bin\\scripts\\"), "{}", s_out.message);
+        assert!(root.join("bin").join("scripts").join("quick_tp.luau").is_file());
+
+        // 3. Drop a VISE package (`vise.mod.json`) -> `bin\packages\<id>\`
+        let pkg_dir = base.join("demo_pkg_archive");
+        fs::create_dir_all(pkg_dir.join("scripts")).unwrap();
+        fs::write(
+            pkg_dir.join("vise.mod.json"),
+            r#"{"schema":"vise.mod.v1","id":"demo_pkg","name":"Demo Package","version":"1.0.0","entry":"scripts/main.luau"}"#,
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("scripts").join("main.luau"), b"return true").unwrap();
+        assert!(is_mod_drop(&pkg_dir));
+        let p_out = install_local_mod_with_runner(&root, &pkg_dir, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(p_out.message.contains("bin\\packages\\demo_pkg\\"), "{}", p_out.message);
+        assert!(root.join("bin").join("packages").join("demo_pkg").join("vise.mod.json").is_file());
+
+        // 4. Toggle VISE loader ON <-> OFF, and verify `disable_all_installed_mods` pauses VISE too
+        let _ = toggle_vise_loader(&root).unwrap();
+        assert!(is_vise_installed(&root) && !is_vise_enabled(&root));
+        let _ = toggle_vise_loader(&root).unwrap();
+        assert!(is_vise_enabled(&root));
+        let disabled_cnt = disable_all_installed_mods(&root).unwrap();
+        assert_eq!(disabled_cnt, 1);
+        assert!(!is_vise_enabled(&root));
+
+        // 5. Uninstall VISE package & script cleanly
+        let _ = uninstall_vise_mod(
+            &root,
+            crate::config::ModKind::VisePackage,
+            "demo_pkg",
+            &root.join("bin").join("packages").join("demo_pkg"),
+        )
+        .unwrap();
+        assert!(!root.join("bin").join("packages").join("demo_pkg").exists());
+        let _ = uninstall_vise_mod(
+            &root,
+            crate::config::ModKind::ViseScript,
+            "quick_tp.luau",
+            &root.join("bin").join("scripts").join("quick_tp.luau"),
+        )
+        .unwrap();
+        assert!(!root.join("bin").join("scripts").join("quick_tp.luau").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mods_get_human_names_group_multifile_and_hide_vise_internals() {
+        assert_eq!(prettify_mod_name("trunk_outfits.asi"), "Trunk Outfits");
+        assert_eq!(prettify_mod_name("VendreArmes.asi"), "Vendre Armes");
+        assert_eq!(prettify_mod_name("awesome-pack_v1.2.3.zip"), "Awesome Pack");
+        assert_eq!(prettify_mod_name("vise-menu.asi"), "VISE Trainer Menu");
+
+        let base = std::env::temp_dir().join(format!("hurricane_mod_group_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let mods_dir = root.join("mods");
+        let inst_dir = root.join(INSTALLERS_DIR).join("outfit-pack");
+        let plugins_dir = root.join("bin").join("plugins");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(inst_dir.join("mods")).unwrap();
+        fs::create_dir_all(plugins_dir.join(".disabled")).unwrap();
+        fs::write(root.join("bin").join("vise_core.dll"), b"core").unwrap();
+        fs::write(root.join("bin").join("xinput1_4.dll"), b"proxy").unwrap();
+        // Multi-file installer package -> should collapse into 1 grouped entry "Outfit Pack"
+        fs::write(inst_dir.join("Uninstall.bat"), b"@echo off\r\n").unwrap();
+        for f in ["PartA.asi", "PartB.asi", "HelperKit.dll"] {
+            fs::write(inst_dir.join("mods").join(f), b"bin").unwrap();
+            fs::write(mods_dir.join(f), b"bin").unwrap();
+        }
+        // Internal VISE runtime modules should stay hidden, while vise-menu.asi stays visible as "VISE Trainer Menu"
+        for f in ["vise-luau.asi", "vise-vfs.asi", "vise-textures.asi", "vise-menu.asi"] {
+            fs::write(plugins_dir.join(f), b"vise").unwrap();
+        }
+        for f in ["hello.asi", "vise-console.asi", "vise-mnk.asi"] {
+            fs::write(plugins_dir.join(".disabled").join(f), b"vise").unwrap();
+        }
+
+        let hw = crate::hw::HardwareInfo {
+            gpu_name: "Test GPU".into(),
+            vendor: crate::hw::GpuVendor::Nvidia,
+            device_id: 0,
+            vram_mb: 16384,
+            shared_vram_mb: 0,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 64,
+            monitor_w: 2560,
+            monitor_h: 1440,
+        };
+        let mut cfg = crate::config::LauncherConfig::load(root.clone(), &hw);
+        assert_eq!(cfg.mods.len(), 2, "expected 1 grouped installer mod + VISE Trainer Menu, got {:?}", cfg.mods.iter().map(|m| &m.display_name).collect::<Vec<_>>());
+        assert_eq!(cfg.mods[0].display_name, "Outfit Pack");
+        assert_eq!(cfg.mods[0].members.len(), 3);
+        assert_eq!(cfg.mods[1].display_name, "VISE Trainer Menu");
+
+        // Toggling the grouped mod disables all 3 member files together
+        let _ = cfg.toggle_mod(0).unwrap();
+        assert!(!cfg.mods[0].enabled);
+        for f in ["PartA.asi", "PartB.asi", "HelperKit.dll"] {
+            assert!(!mods_dir.join(f).exists());
+            assert!(mods_dir.join(format!("{f}.disabled")).is_file());
+        }
+        let _ = cfg.toggle_mod(0).unwrap();
+        assert!(cfg.mods[0].enabled);
+        for f in ["PartA.asi", "PartB.asi", "HelperKit.dll"] {
+            assert!(mods_dir.join(f).is_file());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_github_release_parser_and_update_detector_work() {
+        let vh_json = r#"{
+            "tag_name": "v0.32.0",
+            "html_url": "https://github.com/0x000NULL/vicehook/releases/tag/v0.32.0",
+            "assets": [
+                {"name": "garage-1.2.0.zip", "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "browser_download_url": "https://github.com/0x000NULL/vicehook/releases/download/v0.32.0/garage-1.2.0.zip"},
+                {"name": "ViceHook-0.32.0-windows-x64.zip", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "browser_download_url": "https://github.com/0x000NULL/vicehook/releases/download/v0.32.0/ViceHook-0.32.0-windows-x64.zip"}
+            ]
+        }"#;
+        let parsed = parse_github_runtime_release(vh_json, "vicehook").unwrap();
+        assert_eq!(parsed.0, "v0.32.0");
+        assert!(parsed.1.ends_with("ViceHook-0.32.0-windows-x64.zip"));
+        assert_eq!(parsed.2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        let sh_json = r#"{
+            "tag_name": "v0.11.0",
+            "assets": [
+                {"name": "ScriptHookVI-SDK-v0.11.0.zip", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "browser_download_url": "https://github.com/nanoeray/ScriptHookVI/releases/download/v0.11.0/ScriptHookVI-SDK-v0.11.0.zip"},
+                {"name": "ScriptHookVI-v0.11.0.zip", "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "browser_download_url": "https://github.com/nanoeray/ScriptHookVI/releases/download/v0.11.0/ScriptHookVI-v0.11.0.zip"}
+            ]
+        }"#;
+        let sh = parse_github_runtime_release(sh_json, "scripthookvi").unwrap();
+        assert_eq!(sh.0, "v0.11.0");
+        assert!(sh.1.ends_with("ScriptHookVI-v0.11.0.zip"));
+
+        // Verify update detection for outdated VISE bundle & outdated ViceHook manifest
+        let base = std::env::temp_dir().join(format!("hurricane_rt_upd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::create_dir_all(base.join("mods")).unwrap();
+        fs::write(base.join("bin").join("vise_core.dll"), b"core").unwrap();
+        fs::write(base.join("bin").join("vise-bundle.json"), r#"{"version":"0.9.8"}"#).unwrap();
+        fs::write(base.join("mods").join("ViceHook.dll"), b"vh").unwrap();
+        let manifest = vec![InstalledModRecord {
+            id: "vicehook".into(),
+            name: "ViceHook".into(),
+            version: "v0.14.2".into(),
+            primary_file: "ViceHook.dll".into(),
+            catalog_id: Some("vicehook".into()),
+            files: vec!["ViceHook.dll".into()],
+            installer_dir: None,
+        }];
+        let cat = builtin_catalog();
+        let vh_cm = cat.iter().find(|m| m.id == "vicehook").unwrap();
+        let vise_cm = cat.iter().find(|m| m.id == "vise").unwrap();
+        assert!(runtime_update_available(&base, vh_cm, &manifest));
+        assert!(runtime_update_available(&base, vise_cm, &manifest));
+
+        // Once updated to match catalog version, update badge clears
+        fs::write(base.join("bin").join("vise-bundle.json"), r#"{"version":"0.9.9"}"#).unwrap();
+        assert!(!runtime_update_available(&base, vise_cm, &manifest));
         let _ = fs::remove_dir_all(&base);
     }
 

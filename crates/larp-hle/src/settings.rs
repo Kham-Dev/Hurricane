@@ -498,7 +498,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(1.0) as u32),
         Target::DlssPreset => larp_gpu::dlss::ask_sr_preset(value.unwrap_or(0.0) as u32),
-        Target::CableAa => larp_gpu::dlss::ask_cable_aa(value.unwrap_or(1.0) as u8),
+        Target::CableAa => larp_gpu::dlss::ask_cable_aa(value.unwrap_or(0.0) as u8),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         // DLSS 5 / Neural Rendering is intentionally disabled in Hurricane.
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(Some(false)),

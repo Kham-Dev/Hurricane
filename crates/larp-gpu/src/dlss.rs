@@ -81,11 +81,11 @@ static ASKED_SCALE: AtomicU32 = AtomicU32::new(DEFAULT);
 /// `0` = Auto by mode, `10..=13` = J/K/L/M).
 static ASKED_SR_PRESET: AtomicU32 = AtomicU32::new(DEFAULT);
 
-/// Upscaler-aware cable anti-aliasing mode (`0` = off, `1` = on, `2` = boost).
+/// Upscaler-aware cable anti-aliasing mode (`0` = off [default], `1` = on, `2` = boost).
 pub const CABLE_AA_OFF: u8 = 0;
 pub const CABLE_AA_ON: u8 = 1;
 pub const CABLE_AA_BOOST: u8 = 2;
-static CABLE_AA: AtomicU8 = AtomicU8::new(CABLE_AA_ON);
+static CABLE_AA: AtomicU8 = AtomicU8::new(CABLE_AA_OFF);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.

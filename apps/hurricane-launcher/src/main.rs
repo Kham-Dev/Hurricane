@@ -100,7 +100,6 @@ struct AsyncUpdates {
     mod_progress: Option<String>,
     mod_done: Option<Result<String, String>>,
     truekeys_done: Option<(Result<usize, String>, bool)>,
-    mfg_done: Option<Result<PathBuf, String>>,
     shader_events: Vec<shaders::ShaderPrepEvent>,
 }
 
@@ -335,19 +334,6 @@ impl App {
         );
     }
 
-    fn start_mfg_unlocker_install(&mut self) {
-        if self.ui.running_pid.is_some() {
-            self.ui.status_text = "Close the running game before installing MFG Unlocker".to_owned();
-            self.ui.status_is_error = true;
-            self.repaint();
-            return;
-        }
-        self.ui.status_text = "Downloading & verifying MFG-Unlocker 1.7.3 (SHA-256)...".to_owned();
-        self.ui.status_is_error = false;
-        self.repaint();
-        spawn_mfg_unlocker_install(self.hwnd, self.cfg.root_dir.clone(), Arc::clone(&self.updates));
-    }
-
     fn start_truekeys_restore(&mut self, manual: bool) {
         if manual {
             if self.ui.running_pid.is_some() {
@@ -428,7 +414,7 @@ impl App {
 
     fn drain_updates(&mut self) {
         let mut changed = false;
-        let (heap, heap_fix, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done, mfg_done, shader_evs) = {
+        let (heap, heap_fix, setup_fix, exit_code, upd_check, upd_prog, upd_done, mod_cat, mod_rem, new_thumbs, mod_prog, mod_done, tk_done, shader_evs) = {
             let mut u = self.updates.lock().unwrap_or_else(|e| e.into_inner());
             (
                 u.heap_status.take(),
@@ -444,7 +430,6 @@ impl App {
                 u.mod_progress.take(),
                 u.mod_done.take(),
                 u.truekeys_done.take(),
-                u.mfg_done.take(),
                 std::mem::take(&mut u.shader_events),
             )
         };
@@ -567,21 +552,6 @@ impl App {
                 }
                 Err(e) => {
                     self.ui.status_text = format!("Mods: {e}");
-                    self.ui.status_is_error = true;
-                }
-            }
-            changed = true;
-        }
-        if let Some(res) = mfg_done {
-            match res {
-                Ok(_) => {
-                    self.cfg.mfg_unlocker = true;
-                    let _ = self.cfg.save_all();
-                    self.ui.status_text = "Installed & verified bin\\mfg\\MFGUnlocker.dll — MFG Unlocker enabled".to_owned();
-                    self.ui.status_is_error = false;
-                }
-                Err(e) => {
-                    self.ui.status_text = format!("MFG Unlocker install failed: {e}");
                     self.ui.status_is_error = true;
                 }
             }
@@ -744,8 +714,13 @@ impl App {
         if let Some(code) = exit_code {
             self.ui.running_pid = None;
             if code == 0 {
-                self.ui.status_text = format!("{BUILD_TAG} exited cleanly (0) — ready to launch again");
-                self.ui.status_is_error = false;
+                if let Some(advisory) = config::check_last_session_advisory(&self.cfg.logs_dir()) {
+                    self.ui.status_text = advisory;
+                    self.ui.status_is_error = true;
+                } else {
+                    self.ui.status_text = format!("{BUILD_TAG} exited cleanly (0) — ready to launch again");
+                    self.ui.status_is_error = false;
+                }
             } else {
                 self.ui.status_text = config::diagnose_exit_log(&self.cfg.logs_dir(), code);
                 self.ui.status_is_error = true;
@@ -1269,7 +1244,7 @@ impl App {
                 if let Some(picked) = pick_mod_file(
                     self.hwnd,
                     start.as_deref(),
-                    "Select Mod Archive (.zip) or Mod Binary (.asi / .dll)",
+                    "Select Mod Archive (.zip), Binary (.asi / .dll), or VISE Script (.luau)",
                 ) {
                     self.start_local_mod_install(picked);
                 }
@@ -1293,12 +1268,11 @@ impl App {
                     self.repaint();
                     return;
                 }
-                if let Some(entry) = self.cfg.mods.get(idx) {
-                    let mod_name = entry.name.clone();
+                if let Some(entry) = self.cfg.mods.get(idx).cloned() {
                     if entry.installer_dir.is_some() {
-                        self.start_uninstall_mod(mod_name);
+                        self.start_uninstall_mod(entry.name);
                     } else {
-                        match mods::uninstall_mod(&self.cfg.root_dir, &mod_name) {
+                        match mods::uninstall_grouped_mod(&self.cfg.root_dir, &entry) {
                             Ok(msg) => {
                                 self.cfg.scan_mods();
                                 self.ui.status_text = msg;
@@ -1315,9 +1289,6 @@ impl App {
             }
             Action::RestoreTrueKeys => {
                 self.start_truekeys_restore(true);
-            }
-            Action::InstallMfgUnlocker => {
-                self.start_mfg_unlocker_install();
             }
             Action::ListScroll(delta) => {
                 if delta == 0 || self.canvas.list_max_scroll == 0 {
@@ -1744,6 +1715,26 @@ impl App {
                         } else {
                             format!("Disabled {n} mod(s) — launch now for a clean unmodded play.log")
                         };
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
+            Action::ToggleViseLoader => {
+                if self.ui.running_pid.is_some() {
+                    self.ui.status_text = "Close the running game before toggling VISE Loader".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
+                match mods::toggle_vise_loader(&self.cfg.root_dir) {
+                    Ok(msg) => {
+                        self.cfg.scan_mods();
+                        self.ui.status_text = msg;
                         self.ui.status_is_error = false;
                     }
                     Err(e) => {
@@ -2335,20 +2326,6 @@ fn spawn_uninstall_mod(
     });
 }
 
-fn spawn_mfg_unlocker_install(hwnd: HWND, root_dir: PathBuf, updates: Arc<Mutex<AsyncUpdates>>) {
-    let hwnd_raw = hwnd as usize;
-    std::thread::spawn(move || {
-        let res = updater::download_and_install_mfg_unlocker(&root_dir);
-        {
-            let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
-            u.mfg_done = Some(res);
-        }
-        unsafe {
-            PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
-        }
-    });
-}
-
 fn spawn_truekeys_restore(hwnd: HWND, root_dir: PathBuf, manual: bool, updates: Arc<Mutex<AsyncUpdates>>) {
     let hwnd_raw = hwnd as usize;
     std::thread::spawn(move || {
@@ -2663,8 +2640,8 @@ fn pick_mod_file(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathB
             dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
             let wtitle = wide(title);
             dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
-            let f_name = wide("Mod Archives & Binaries (*.zip; *.asi; *.dll)");
-            let f_spec = wide("*.zip;*.asi;*.dll");
+            let f_name = wide("Mod Archives, Binaries & VISE Scripts (*.zip; *.asi; *.dll; *.luau)");
+            let f_spec = wide("*.zip;*.asi;*.dll;*.luau");
             let filters = [COMDLG_FILTERSPEC {
                 pszName: PCWSTR(f_name.as_ptr()),
                 pszSpec: PCWSTR(f_spec.as_ptr()),
@@ -3209,6 +3186,11 @@ fn main() {
         if !ui.status_is_error {
             ui.status_text = format!("{msg} · Ready to launch {BUILD_TAG}");
         }
+    } else if !ui.status_is_error
+        && let Some(advisory) = config::check_last_session_advisory(&cfg.logs_dir())
+    {
+        ui.status_text = advisory;
+        ui.status_is_error = true;
     }
 
     let class_name = wide("HurricaneLauncherWindow");

@@ -2839,6 +2839,10 @@ static OWN: [OwnSlot; OWN_SLOTS] = [const {
 
 /// Changes of the mapping registered in [`SPANS`], waiting or under way.
 static CHANGES_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic millisecond timestamp (`GetTickCount64`) when the most recent
+/// mapping change finished, used by `on_gap` to skip global locking during
+/// unrelated third-party access-violation storms.
+static LAST_CHANGE_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// This thread's slot in [`OWN`], freed when the thread ends, or, if a
 /// read in it is still live then, when that read ends ([`Held`]).
@@ -3004,6 +3008,9 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            // SAFETY: reads KUSER_SHARED_DATA monotonic tick count in user mode.
+            let now_ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+            LAST_CHANGE_END_MS.store(now_ms, Ordering::Release);
             CHANGES_LIVE.fetch_sub(1, Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
@@ -3119,6 +3126,17 @@ fn install_gap() {
         const WRITE: usize = 1;
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
             return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // Fast lock-free exit when no mapping change is live or recently ended:
+        // keeps third-party `.asi` memory-scanner exception storms off the global
+        // `SPANS` mutex and `VirtualQuery` kernel VAD lock.
+        if CHANGES_LIVE.load(Ordering::Acquire) == 0 {
+            let last = LAST_CHANGE_END_MS.load(Ordering::Acquire);
+            // SAFETY: user-mode read of KUSER_SHARED_DATA tick count (no lock/syscall).
+            let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+            if last == 0 || now.saturating_sub(last) > 500 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
         }
         let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
         let mut s = spans();

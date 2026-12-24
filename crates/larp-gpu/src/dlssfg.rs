@@ -1483,12 +1483,37 @@ fn cadence_due(previous: Option<Instant>, entered: Instant, step: Duration) -> I
     paced.clamp(entered + floor, ideal + step / 2)
 }
 
-fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
-    // SAFETY: query the live chain and compare window handles without taking focus.
+/// Whether the swap-chain window is visible on screen (not minimized or hidden).
+/// Used for FSR/MVFG cadence so clicking a second monitor or opening a mod
+/// overlay never kills frame generation while the game remains visible.
+fn window_visible(swap_chain: &IDXGISwapChain3) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    // SAFETY: plain read-only queries on the swap chain's live HWND.
     unsafe {
         swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
-            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-            fg.0.is_null() || fg == hwnd
+            !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
+        })
+    }
+}
+
+/// Whether the game (or a same-process overlay/mod window) currently owns focus
+/// while visible. Same-process overlays (such as mod HUDs or menus) are treated
+/// as focused so they never trigger spurious DLSS-G re-arms.
+fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if !window_visible(swap_chain) {
+        return false;
+    }
+    // SAFETY: query the live chain and compare window handles/PIDs without taking focus.
+    unsafe {
+        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || fg == hwnd {
+                return true;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            pid == std::process::id()
         })
     }
 }
@@ -2231,7 +2256,7 @@ pub(crate) fn present(
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let step = p.cadence.arrive(arrival, focused_window(swap_chain));
+    let step = p.cadence.arrive(arrival, window_visible(swap_chain));
     let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -2777,15 +2802,31 @@ fn streamline_frame(
         }
         return failed(&mut earlier, "no_reflex");
     }
-    // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
-    // and regaining focus immediately re-arms Streamline DLSS-G.
+    // Track visibility and focus without tearing down a healthy DLSS-G pipeline on
+    // transient focus blips (mod overlays, notifications, second-monitor clicks).
+    // Only re-arm on resume if Streamline actually dropped to 1x (`presented < 2`).
+    let visible = window_visible(swap_chain);
     let focused = focused_window(swap_chain);
     static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
     let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
     if !focused {
         WAS_FOCUSED.store(false, Relaxed);
     }
-    if focus_regained {
+    static WAS_HIDDEN: AtomicBool = AtomicBool::new(false);
+    let hidden_now = !visible || !crate::host::last_present_accepted();
+    let visibility_regained = !hidden_now && WAS_HIDDEN.swap(false, Relaxed);
+    if hidden_now {
+        WAS_HIDDEN.store(true, Relaxed);
+    }
+    let resume_check = visibility_regained || focus_regained;
+    let needs_rearm = if resume_check {
+        let pre = crate::streamline::dlssg_state();
+        let healthy = pre.is_some_and(|(st, presented, _)| st == 0 && presented >= 2);
+        !healthy
+    } else {
+        false
+    };
+    if needs_rearm {
         *earlier = None;
     }
     let [right, up, forward, position] = view.axes();
@@ -2997,7 +3038,7 @@ fn streamline_frame(
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
         result
     };
-    let active_count = if focus_regained {
+    let active_count = if needs_rearm {
         let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
             // Focus recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
@@ -3025,7 +3066,7 @@ fn streamline_frame(
         SL_EACH.store(active_count, Relaxed);
         GENERATED_EACH.store(active_count, Relaxed);
     }
-    let continuous = continuous && focused && !changed && active_count == count;
+    let continuous = continuous && visible && !changed && active_count == count;
     *earlier = Some(SlHistory { view, formats, at, usual });
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
@@ -3095,7 +3136,7 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    if needs_rearm || presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;

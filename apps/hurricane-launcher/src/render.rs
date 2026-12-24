@@ -143,7 +143,6 @@ pub enum Action {
     FixMissingModDeps,
     UninstallMod(usize),
     RestoreTrueKeys,
-    InstallMfgUnlocker,
     ListScroll(i32),
     CheckUpdates,
     InstallUpdate,
@@ -171,6 +170,7 @@ pub enum Action {
     OpenWindowsGraphics,
     OpenGpuDriverPage,
     DisableAllMods,
+    ToggleViseLoader,
     SetModFilter(crate::mods::ModBrowseFilter),
     FocusModSearch,
     ClearModSearch,
@@ -3385,7 +3385,7 @@ impl Canvas {
         }
 
         let sub_fit = self.fitted(
-            "Drag & drop .zip / .asi / .dll mods here to install safely. Missing runtimes are detected automatically.",
+            "Drag & drop .zip / .asi / .dll / .luau mods here (ViceHook, ScriptHookVI & VISE). Missing runtimes install automatically.",
             body_font,
             (rx - x0 - s(12.0)).max(s(120.0)),
         );
@@ -3427,10 +3427,18 @@ impl Canvas {
         self.rounded_outline(x0, cy, x1, dy1, card_r, one, if dhov { PINK } else { (0x5B, 0x35, 0x7A) }, 1.0);
         let dmid = (cy + dy1) * 0.5;
 
+        let vise_mark = if cfg.vise_enabled {
+            "✓"
+        } else if cfg.has_vise {
+            "Off"
+        } else {
+            "—"
+        };
         let rt_txt = format!(
-            "ViceHook {}  ·  ScriptHookVI {}",
+            "ViceHook {}  ·  ScriptHookVI {}  ·  VISE {}",
             if cfg.has_vice_hook { "✓" } else { "—" },
-            if cfg.has_script_hook_vi { "✓" } else { "—" }
+            if cfg.has_script_hook_vi { "✓" } else { "—" },
+            vise_mark,
         );
         let rt_w = self.width(&rt_txt, btn_font) + s(20.0);
         let rt_x1 = x1 - s(14.0);
@@ -3438,12 +3446,19 @@ impl Canvas {
         let rt_h = s(24.0);
         self.rounded_rect(rt_x0, dmid - rt_h * 0.5, rt_x1, dmid + rt_h * 0.5, tag_r, RECESS_BG, 0.98);
         self.rounded_outline(rt_x0, dmid - rt_h * 0.5, rt_x1, dmid + rt_h * 0.5, tag_r, one, BORDER_SUBTLE, 1.0);
-        self.text_center((rt_x0 + rt_x1) * 0.5, dmid, &rt_txt, btn_font, if cfg.has_vice_hook || cfg.has_script_hook_vi { MINT } else { LILAC });
+        let rt_col = if cfg.has_vise && !cfg.vise_enabled {
+            AMBER
+        } else if cfg.has_vice_hook || cfg.has_script_hook_vi || cfg.vise_enabled {
+            MINT
+        } else {
+            LILAC
+        };
+        self.text_center((rt_x0 + rt_x1) * 0.5, dmid, &rt_txt, btn_font, rt_col);
 
         let droom = (rt_x0 - x0 - s(28.0)).max(s(120.0));
-        let dt_fit = self.fitted("Drag & Drop Any Mod (.ZIP / .ASI / .DLL / Installer Folder) — or Click to Browse", bold_font, droom);
+        let dt_fit = self.fitted("Drag & Drop Any Mod (.ZIP / .ASI / .DLL / .LUAU / Folder) — or Click to Browse", bold_font, droom);
         let ds_fit = self.fitted(
-            "Installs .asi/.dll mods & Install.bat packages · Strips proxy DLLs · Auto-checks ViceHook & ScriptHookVI imports",
+            "Auto-routes ViceHook/ScriptHookVI -> mods\\ and VISE plugins/Luau/packages -> bin\\ · Auto-detects runtimes",
             body_font,
             droom,
         );
@@ -3536,62 +3551,138 @@ impl Canvas {
                     hits.push(HitRect { x0: rm_x0, y0: by0, x1: rm_x1, y1: by1, action: rm_act, row_idx: None });
                 }
 
-                // Left status dot + mod name + PE dependency check
-                let dot_col = if m.vise_only || !m.missing_deps.is_empty() { AMBER } else if m.enabled { MINT } else { DIM };
+                // Left status dot + mod name + PE / VISE dependency check
+                let vise_paused_warn = m.kind != crate::config::ModKind::Native && m.enabled && cfg.has_vise && !cfg.vise_enabled;
+                let warn_row = m.vise_only || !m.missing_deps.is_empty() || vise_paused_warn;
+                let dot_col = if warn_row { AMBER } else if m.enabled { MINT } else { DIM };
                 self.circle(rx0 + s(12.0), rmid, s(3.8), dot_col, 0.98);
 
                 let tx = rx0 + s(24.0);
                 let troom = (tg_x0 - tx - s(14.0)).max(s(80.0));
-                let name_fit = self.fitted(&m.name, bold_font, troom);
+                let title_str = if m.display_name.is_empty() { m.name.as_str() } else { m.display_name.as_str() };
+                let name_fit = self.fitted(title_str, bold_font, troom);
                 self.text(tx, rmid - s(8.0), &name_fit, bold_font, if m.enabled { WHITE } else { LILAC });
 
-                let dep_line = if m.vise_only {
-                    "VISE-only plugin — requires VISE loader (will not run under ViceHook)".to_owned()
-                } else if !m.missing_deps.is_empty() {
-                    format!("Missing runtime: {} — click Fix Missing Deps above", m.missing_deps.join(", "))
-                } else if m.installer_dir.is_some() {
-                    let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
-                    let deps = if m.required_deps.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} present · ", m.required_deps.join(", "))
-                    };
-                    format!("{ver}Installer package · {deps}Remove runs Uninstall.bat")
-                } else if !m.required_deps.is_empty() {
-                    let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
-                    format!("{ver}Verified PE import: {} present in mods\\", m.required_deps.join(", "))
-                } else if let Some(ref v) = m.version {
-                    let kind = if m.name.to_ascii_lowercase().ends_with(".dll") { ".dll" } else { ".asi" };
-                    format!("{v} · Standalone {kind} in mods\\")
+                let file_summary = if m.members.len() > 1 {
+                    let names: Vec<&str> = m.members.iter().map(|mm| mm.name.as_str()).collect();
+                    format!("{} files ({})", m.members.len(), names.join(", "))
                 } else {
-                    let kind = if m.name.to_ascii_lowercase().ends_with(".dll") { ".dll" } else { ".asi" };
-                    format!("Standalone {kind} detected in mods\\")
+                    m.name.clone()
+                };
+
+                let dep_line = match m.kind {
+                    crate::config::ModKind::VisePlugin => {
+                        if !m.missing_deps.is_empty() {
+                            format!("{file_summary} · Missing VISE Loader — click Install VISE")
+                        } else if vise_paused_warn {
+                            format!("VISE Plugin ({file_summary}) · VISE Loader is paused")
+                        } else if m.name.eq_ignore_ascii_case("vise-menu.asi") {
+                            let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
+                            format!("{ver}Built-in VISE menu (Insert key) · bin\\plugins\\vise-menu.asi")
+                        } else {
+                            format!("VISE Plugin · bin\\plugins\\ · {file_summary}")
+                        }
+                    }
+                    crate::config::ModKind::ViseScript => {
+                        if !m.missing_deps.is_empty() {
+                            format!("{file_summary} · Missing VISE Loader — click Install VISE")
+                        } else if vise_paused_warn {
+                            format!("VISE Luau Script ({file_summary}) · VISE Loader is paused")
+                        } else {
+                            format!("VISE Luau Script · bin\\scripts\\ · {file_summary}")
+                        }
+                    }
+                    crate::config::ModKind::VisePackage => {
+                        let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
+                        if !m.missing_deps.is_empty() {
+                            format!("{ver}VISE Package ({}) · Missing VISE Loader", m.name)
+                        } else if vise_paused_warn {
+                            format!("{ver}VISE Package ({}) · VISE Loader is paused", m.name)
+                        } else {
+                            format!("{ver}VISE Package · bin\\packages\\{}\\", m.name)
+                        }
+                    }
+                    crate::config::ModKind::Native => {
+                        if m.vise_only {
+                            format!("{file_summary} · VISE-only plugin in mods\\ — re-drop to move to bin\\plugins\\")
+                        } else if !m.missing_deps.is_empty() {
+                            format!("{file_summary} · Missing runtime: {} — click Fix Missing Deps", m.missing_deps.join(", "))
+                        } else if m.installer_dir.is_some() {
+                            let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
+                            format!("{ver}{file_summary} · Remove runs Uninstall.bat")
+                        } else if !m.required_deps.is_empty() {
+                            let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
+                            format!("{ver}{file_summary} · {} present", m.required_deps.join(", "))
+                        } else if let Some(ref v) = m.version {
+                            format!("{v} · mods\\ · {file_summary}")
+                        } else {
+                            format!("mods\\ · {file_summary}")
+                        }
+                    }
                 };
                 let dfit = self.fitted(&dep_line, body_font, troom);
-                self.text(tx, rmid + s(9.5), &dfit, body_font, if m.vise_only || !m.missing_deps.is_empty() { AMBER } else { DIM });
+                self.text(tx, rmid + s(9.5), &dfit, body_font, if warn_row { AMBER } else { DIM });
 
                 ry += row_h;
             }
         }
 
-        // Paint Bottom Core Runtimes Strip (1-click ViceHook & ScriptHookVI install/reinstall)
+        // Paint Bottom Core Runtimes Strip (1-click ViceHook, ScriptHookVI & VISE install/repair + VISE toggle)
         if rt_bar_y0 + rt_bar_h <= y1 + 2.0 {
             let manifest = crate::mods::load_manifest(&cfg.root_dir);
             self.rounded_rect(x0, rt_bar_y0, x1, rt_bar_y0 + rt_bar_h, card_r, CARD_TOP, 0.98);
             self.rounded_outline(x0, rt_bar_y0, x1, rt_bar_y0 + rt_bar_h, card_r, one, BORDER_SUBTLE, 1.0);
             let bmid = rt_bar_y0 + rt_bar_h * 0.5;
             let mut bx = x1 - s(10.0);
-            for (cidx, cm) in ui.mod_catalog.iter().enumerate().take(2).rev() {
+            let bh = s(25.0);
+            let by0 = bmid - bh * 0.5;
+
+            if cfg.has_vise {
+                let tlbl = if cfg.vise_enabled { "VISE: ON" } else { "VISE: OFF" };
+                let tbw = self.width(tlbl, btn_font) + s(18.0);
+                let tbx0 = bx - tbw;
+                let tact = Action::ToggleViseLoader;
+                let thov = !blocked && ui.hover_action == Some(tact);
+                if cfg.vise_enabled {
+                    self.rounded_rect(tbx0, by0, bx, by0 + bh, tag_r, if thov { ELEV_BG } else { MINT_BG }, 0.98);
+                    self.rounded_outline(tbx0, by0, bx, by0 + bh, tag_r, one, MINT, 0.85);
+                    self.text_center((tbx0 + bx) * 0.5, bmid, tlbl, btn_font, MINT);
+                } else {
+                    self.rounded_rect(tbx0, by0, bx, by0 + bh, tag_r, if thov { ELEV_BG } else { AMBER_BG }, 0.98);
+                    self.rounded_outline(tbx0, by0, bx, by0 + bh, tag_r, one, AMBER, 0.85);
+                    self.text_center((tbx0 + bx) * 0.5, bmid, tlbl, btn_font, AMBER);
+                }
+                if !blocked {
+                    hits.push(HitRect { x0: tbx0, y0: by0, x1: bx, y1: by0 + bh, action: tact, row_idx: None });
+                }
+                bx = tbx0 - s(6.0);
+            }
+
+            for (cidx, cm) in ui.mod_catalog.iter().enumerate().filter(|(_, cm)| cm.is_runtime).rev() {
                 let installed = crate::mods::is_catalog_mod_installed(&cfg.root_dir, cm, &manifest);
-                let short_name = if cm.id == "vicehook" { "ViceHook" } else { "ScriptHookVI" };
-                let lbl = if installed { format!("{short_name} ✓") } else { format!("Install {short_name}") };
-                let bw = self.width(&lbl, btn_font) + s(20.0);
-                let bh = s(25.0);
+                let update_ready = crate::mods::runtime_update_available(&cfg.root_dir, cm, &manifest);
+                let short_name = match cm.id.as_str() {
+                    "vicehook" => "ViceHook",
+                    "scripthookvi" => "ScriptHookVI",
+                    "vise" => "VISE",
+                    _ => cm.name.as_str(),
+                };
+                let lbl = if update_ready {
+                    format!("Update {short_name} ({})", cm.version)
+                } else if installed {
+                    format!("{short_name} ✓")
+                } else {
+                    format!("Install {short_name}")
+                };
+                let bw = self.width(&lbl, btn_font) + s(18.0);
                 let bx0 = bx - bw;
-                let by0 = bmid - bh * 0.5;
                 let act = Action::InstallCatalogMod(cidx);
                 let hov = !blocked && ui.hover_action == Some(act);
-                if installed {
+                if update_ready {
+                    self.rounded_rect(bx0, by0, bx, by0 + bh, tag_r, if hov { AMBER } else { AMBER_BG }, 0.98);
+                    self.rounded_outline(bx0, by0, bx, by0 + bh, tag_r, one, AMBER, 0.95);
+                    self.text_center((bx0 + bx) * 0.5, bmid, &lbl, btn_font, if hov { SELECT_INK } else { AMBER });
+                } else if installed {
                     self.rounded_rect(bx0, by0, bx, by0 + bh, tag_r, if hov { ELEV_BG } else { MINT_BG }, 0.98);
                     self.rounded_outline(bx0, by0, bx, by0 + bh, tag_r, one, (0x21, 0x5E, 0x48), 1.0);
                     self.text_center((bx0 + bx) * 0.5, bmid, &lbl, btn_font, MINT);
@@ -3605,7 +3696,7 @@ impl Canvas {
                 }
                 bx = bx0 - s(6.0);
             }
-            let rfit = self.fitted("Core Runtimes (1-Click Install / Repair)", body_font, (bx - x0 - s(24.0)).max(s(80.0)));
+            let rfit = self.fitted("Core Runtimes (Auto-Checked · 1-Click Update)", body_font, (bx - x0 - s(24.0)).max(s(80.0)));
             self.text(x0 + s(14.0), bmid, &rfit, body_font, LILAC);
         }
     }
@@ -5347,8 +5438,11 @@ mod tests {
         if cfg.mods.is_empty() {
             cfg.mods.push(ModEntry {
                 name: "ExampleMod.asi".into(),
+                display_name: "Example Mod".into(),
                 path: PathBuf::from("mods/ExampleMod.asi"),
                 enabled: true,
+                kind: crate::config::ModKind::Native,
+                members: Vec::new(),
                 required_deps: vec!["vicehook".into()],
                 missing_deps: Vec::new(),
                 version: Some("v1.0".into()),
@@ -5713,8 +5807,11 @@ mod tests {
         let mut cfg = LauncherConfig::load(root, &hw);
         cfg.mods.push(ModEntry {
             name: "Kerosene.asi".into(),
+            display_name: "Kerosene".into(),
             path: PathBuf::from("mods/Kerosene.asi"),
             enabled: true,
+            kind: crate::config::ModKind::Native,
+            members: Vec::new(),
             required_deps: vec!["vicehook".into()],
             missing_deps: vec!["vicehook".into()],
             version: Some("v0.13.1-alpha".into()),

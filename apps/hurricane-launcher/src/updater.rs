@@ -28,11 +28,6 @@ pub const XESS_FILES_SHA256: [(&str, &str); 4] = [
     ("LICENSE.txt", "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df"),
 ];
 
-/// Verified MFG-Unlocker 1.7.3 pins (SHA-256 verified on download; never bundled in release zips).
-pub const MFG_UNLOCKER_URL: &str = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip";
-pub const MFG_UNLOCKER_ARCHIVE_SHA256: &str = "004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222";
-pub const MFG_UNLOCKER_DLL_SHA256: &str = "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c";
-
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
@@ -1110,6 +1105,27 @@ pub fn auto_repair_local_install(root_dir: &Path, driver_version: Option<&str>) 
         }
     }
 
+    // 1b. Clean up legacy external MFG-Unlocker DLL & overlay sidecars (`bin\mfg\`, `bin\RTX40MFG-*`, `bin\RTXMFG-*`)
+    // now that Hurricane's built-in zero-UI Ada MFG handles 2x-6x natively out of the box.
+    let bin_dir = root_dir.join("bin");
+    let legacy_mfg = bin_dir.join("mfg");
+    if legacy_mfg.is_dir() {
+        let _ = fs::remove_dir_all(&legacy_mfg);
+    }
+    if let Ok(rd) = fs::read_dir(&bin_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(name) = p.file_name().and_then(|s| s.to_str())
+            {
+                let low = name.to_ascii_lowercase();
+                if low.starts_with("rtx40mfg-") || low.starts_with("rtxmfg-") {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
     // 2. Prune retired shader-replace entries (top-level & subdirs) + stale non-empty shader-replace.defines.
     let sr = root_dir.join("bin").join("shader-replace");
     if sr.is_dir() {
@@ -1973,66 +1989,6 @@ pub fn ensure_xess_runtime(root_dir: &Path) -> Result<bool, String> {
     let installed = install_xess_from_zip(root_dir, &zip_path);
     let _ = fs::remove_file(&zip_path);
     installed.map(|_| true)
-}
-
-/// Returns the installed MFG Unlocker DLL path (`bin\mfg\MFGUnlocker.dll`, `bin\mfg\winmm.dll`,
-/// or `mfg\...`), if present on disk.
-pub fn mfg_unlocker_dll_path(root_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        root_dir.join("bin").join("mfg").join("MFGUnlocker.dll"),
-        root_dir.join("bin").join("mfg").join("winmm.dll"),
-        root_dir.join("mfg").join("MFGUnlocker.dll"),
-        root_dir.join("mfg").join("winmm.dll"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Verifies `zip_path` against `MFG_UNLOCKER_ARCHIVE_SHA256`, extracts `MFGUnlocker.dll`,
-/// verifies its SHA-256 against `MFG_UNLOCKER_DLL_SHA256`, and installs into `bin\mfg\MFGUnlocker.dll`.
-pub fn install_mfg_unlocker_from_zip(root_dir: &Path, zip_path: &Path) -> Result<PathBuf, String> {
-    let archive_hash = sha256_file_hex(zip_path)?;
-    if !archive_hash.eq_ignore_ascii_case(MFG_UNLOCKER_ARCHIVE_SHA256) {
-        return Err(format!("MFG Unlocker archive SHA-256 mismatch ({archive_hash})"));
-    }
-    let stage = std::env::temp_dir().join(format!("hurricane-mfg-stage-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("Failed creating MFG staging dir: {e}"))?;
-
-    let result = (|| -> Result<PathBuf, String> {
-        crate::zipio::extract_zip_to_dir(zip_path, &stage)
-            .map_err(|e| format!("MFG Unlocker zip extraction failed: {e}"))?;
-        let found = find_file_named(&stage, "MFGUnlocker.dll", 6)
-            .ok_or_else(|| "MFG Unlocker archive missing MFGUnlocker.dll".to_owned())?;
-        let dll_hash = sha256_file_hex(&found)?;
-        if !dll_hash.eq_ignore_ascii_case(MFG_UNLOCKER_DLL_SHA256) {
-            return Err(format!("MFGUnlocker.dll SHA-256 mismatch ({dll_hash})"));
-        }
-        let dst = root_dir.join("bin").join("mfg");
-        fs::create_dir_all(&dst).map_err(|e| format!("Cannot create bin\\mfg\\: {e}"))?;
-        let target = dst.join("MFGUnlocker.dll");
-        let tmp = dst.join("MFGUnlocker.dll.tmp");
-        fs::copy(&found, &tmp).map_err(|e| format!("Failed staging MFGUnlocker.dll: {e}"))?;
-        let _ = fs::remove_file(&target);
-        fs::rename(&tmp, &target).map_err(|e| format!("Failed installing MFGUnlocker.dll: {e}"))?;
-        Ok(target)
-    })();
-
-    let _ = fs::remove_dir_all(&stage);
-    result
-}
-
-/// Downloads and SHA-256-verifies MFG-Unlocker 1.7.3 into `root_dir\bin\mfg\MFGUnlocker.dll`.
-pub fn download_and_install_mfg_unlocker(root_dir: &Path) -> Result<PathBuf, String> {
-    let zip_path = std::env::temp_dir().join(format!("hurricane-mfg-1.7.3-{}.zip", std::process::id()));
-    let _ = fs::remove_file(&zip_path);
-    let dl = http_download_file(MFG_UNLOCKER_URL, &zip_path, 0, |_, _| {});
-    if let Err(e) = dl {
-        let _ = fs::remove_file(&zip_path);
-        return Err(format!("Failed downloading MFG Unlocker: {e}"));
-    }
-    let res = install_mfg_unlocker_from_zip(root_dir, &zip_path);
-    let _ = fs::remove_file(&zip_path);
-    res
 }
 
 #[cfg(test)]

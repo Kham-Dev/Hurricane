@@ -210,6 +210,106 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
     Some((std::array::from_fn(|i| COUNTS[i].load(Relaxed)), per_frame))
 }
 
+/// Lock-free check (safe inside a VEH handler: never acquires `LdrpLoaderLock`)
+/// for whether a faulting instruction pointer lives in a third-party mod plugin
+/// (`.asi` or known mod host). Used to keep foreign read scanners from
+/// demand-committing unused GPU write-combined or alias-pool memory.
+pub fn is_foreign_mod_code(code: usize) -> bool {
+    if code == 0 {
+        return false;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let read_bytes = |address: usize, out: &mut [u8]| -> bool {
+        let mut got = 0usize;
+        // SAFETY: safe self-process read; bad pointers fail cleanly without faulting.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address as *const _,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut got,
+            )
+        };
+        ok != 0 && got == out.len()
+    };
+    let read_usize = |address: usize| -> Option<usize> {
+        let mut buf = [0u8; size_of::<usize>()];
+        read_bytes(address, &mut buf).then(|| usize::from_ne_bytes(buf))
+    };
+    // SAFETY: zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries address space metadata for `code`.
+    let n = unsafe { VirtualQuery(code as *const _, &mut mbi, size_of_val(&mbi)) };
+    if n == 0 || mbi.Type != MEM_IMAGE || mbi.AllocationBase.is_null() {
+        return false;
+    }
+    let base = mbi.AllocationBase as usize;
+    #[cfg(target_arch = "x86_64")]
+    let peb: usize = {
+        let p: usize;
+        // SAFETY: reads thread's own PEB pointer from GS:[0x60].
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x60]", out(reg) p, options(nostack, readonly, preserves_flags));
+        }
+        p
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let peb: usize = 0;
+    let Some(ldr) = read_usize(peb.wrapping_add(0x18)) else {
+        return false;
+    };
+    let head = ldr.wrapping_add(0x10);
+    let Some(mut entry) = read_usize(head) else {
+        return false;
+    };
+    for _ in 0..4096 {
+        if entry == head || entry == 0 {
+            return false;
+        }
+        if read_usize(entry.wrapping_add(0x30)) == Some(base) {
+            let mut len_buf = [0u8; 2];
+            if !read_bytes(entry.wrapping_add(0x58), &mut len_buf) {
+                return false;
+            }
+            let Some(buf_ptr) = read_usize(entry.wrapping_add(0x60)) else {
+                return false;
+            };
+            let units = (usize::from(u16::from_le_bytes(len_buf)) / 2).min(128);
+            let mut name_u16 = [0u16; 128];
+            // SAFETY: `units` u16 elements viewed as raw bytes.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(name_u16.as_mut_ptr().cast::<u8>(), units * 2)
+            };
+            if !read_bytes(buf_ptr, slice) {
+                return false;
+            }
+            return is_foreign_mod_dll_name(&name_u16[..units]);
+        }
+        let Some(next) = read_usize(entry) else {
+            return false;
+        };
+        entry = next;
+    }
+    false
+}
+
+fn is_foreign_mod_dll_name(name_u16: &[u16]) -> bool {
+    let mut ascii = [0u8; 128];
+    let n = name_u16.len().min(ascii.len());
+    for (dst, &ch) in ascii[..n].iter_mut().zip(&name_u16[..n]) {
+        *dst = if ch < 128 { (ch as u8).to_ascii_lowercase() } else { b'?' };
+    }
+    let name = &ascii[..n];
+    name.ends_with(b".asi")
+        || matches!(
+            name,
+            b"vicehook.dll" | b"vise_core.dll" | b"scripthookvi.dll" | b"uikit.dll"
+        )
+}
+
 /// Installs the handler for an access to an uncommitted heap page, once.
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -224,6 +324,9 @@ fn install() {
         }
         let (what, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
         if what > 1 || !in_range(at) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if what == 0 && is_foreign_mod_code(r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let page = at & !(PAGE - 1);
@@ -339,5 +442,18 @@ mod tests {
         assert_eq!(decommitted, Some((0x10000, PAGE)));
         assert_eq!(counts[0].load(Relaxed), 0);
         assert_eq!(counts[DECOMMITS].load(Relaxed), 1);
+    }
+
+    #[test]
+    fn foreign_mod_name_filter_catches_asi_and_mod_hosts_only() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_foreign_mod_dll_name(&wide("trunk_outfits.asi")));
+        assert!(is_foreign_mod_dll_name(&wide("CustomMod.ASI")));
+        assert!(is_foreign_mod_dll_name(&wide("ViceHook.dll")));
+        assert!(is_foreign_mod_dll_name(&wide("vise_core.dll")));
+        assert!(!is_foreign_mod_dll_name(&wide("larp-hurricane.exe")));
+        assert!(!is_foreign_mod_dll_name(&wide("larp-image-b99f876b.dll")));
+        assert!(!is_foreign_mod_dll_name(&wide("ucrtbase.dll")));
+        assert!(!is_foreign_mod_dll_name(&wide("ntdll.dll")));
     }
 }

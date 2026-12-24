@@ -182,7 +182,7 @@ impl Target {
             Target::NeuralRenderingPreset => Some("auto"),
             Target::Sharpener => Some("cas"),
             Target::DlssPreset => Some("auto"),
-            Target::CableAa => Some("on"),
+            Target::CableAa => Some("off"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),

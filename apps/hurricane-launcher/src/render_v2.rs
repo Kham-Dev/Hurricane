@@ -53,6 +53,8 @@ const H_BADGE_BDR: Rgb = (0x43, 0x26, 0x63);
 const H_MINT_BDR: Rgb = (0x1E, 0x47, 0x39);
 const H_SKY: Rgb = (0x38, 0xBD, 0xF8);
 const H_SKY_BG: Rgb = (0x10, 0x22, 0x32);
+const H_WARN_BG: Rgb = (0x2D, 0x20, 0x0E);
+const H_WARN_TXT: Rgb = (0xFB, 0xBF, 0x24);
 const H_AMD_BG: Rgb = (0x2E, 0x13, 0x1A);
 const H_AMD_TXT: Rgb = (0xFF, 0x8C, 0x8C);
 const H_VIOLET_BG: Rgb = (0x1D, 0x14, 0x34);
@@ -357,35 +359,6 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
 
             // Vendor-specific RT / Latency rows
             if is_nv {
-                let mfg_installed = crate::updater::mfg_unlocker_dll_path(&cfg.root_dir).is_some();
-                items.push(SettingItem::Row(SettingRowSpec {
-                    id: RowId::MfgUnlocker,
-                    title: "MFG Unlocker (RTX 20/30/40)".into(),
-                    badge: Some(if mfg_installed {
-                        ("Installed".into(), H_BADGE_BG, MINT)
-                    } else {
-                        ("SHA-256".into(), H_SKY_BG, H_SKY)
-                    }),
-                    modified: cfg.mfg_unlocker,
-                    widget: if mfg_installed {
-                        ControlWidget::Toggle(cfg.mfg_unlocker)
-                    } else {
-                        ControlWidget::ActionButton {
-                            label: "Install Unlocker".into(),
-                            action: Action::InstallMfgUnlocker,
-                            danger: false,
-                        }
-                    },
-                    insp_desc: if mfg_installed {
-                        "Enables the installed external MFGUnlocker.dll (bin\\mfg\\) for DLSS Multi Frame Generation on RTX 20/30/40 GPUs. RTX 50 cards use native MFG and do not need this.".into()
-                    } else {
-                        "Downloads and SHA-256-verifies MFG-Unlocker 1.7.3 into bin\\mfg\\MFGUnlocker.dll so RTX 20/30 (and RTX 40 3x–6x) GPUs can unlock DLSS Frame Generation.".into()
-                    },
-                    sync_badge: "Next Launch",
-                    storage: "bin\\mfg\\ + menu_style.ini",
-                    applies: "Next Launch",
-                    default_label: "Off".into(),
-                }));
                 items.push(SettingItem::Row(SettingRowSpec {
                     id: RowId::RayReconstruction,
                     title: "Ray Reconstruction".into(),
@@ -708,14 +681,16 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 SettingItem::Row(SettingRowSpec {
                     id: RowId::IndependentFlip,
                     title: "Borderless Independent Flip".into(),
-                    badge: if cfg.independent_flip && !cfg.capture_mode {
+                    badge: if cfg.capture_mode {
+                        Some(("Paused by Capture Mode".into(), H_WARN_BG, H_WARN_TXT))
+                    } else if cfg.independent_flip {
                         Some(("Low Latency".into(), H_SKY_BG, H_SKY))
                     } else {
                         None
                     },
                     modified: !cfg.independent_flip,
                     widget: ControlWidget::Toggle(cfg.independent_flip),
-                    insp_desc: "Promotes exact-size Borderless windows above overlays while focused so Windows DWM bypasses composition for lower display latency and smoother VRR. Automatically disabled when Discord / OBS capture mode is on.".into(),
+                    insp_desc: "Uses exact-monitor non-topmost Borderless from startup (matching native PC titles) so Windows DWM enters hardware Independent Flip with clean MPO overlay support and smoother VRR/FG pacing. Paused automatically when Discord / OBS capture mode is on.".into(),
                     sync_badge: "Next Launch",
                     storage: "hurricane.ini",
                     applies: "Next Launch",
@@ -731,7 +706,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     },
                     modified: cfg.capture_mode,
                     widget: ControlWidget::Toggle(cfg.capture_mode),
-                    insp_desc: "Reduces screen-share stutter in Discord & OBS by using DWM Composed Flip and keeping background draw-list workers at normal unthrottled priority so capture and NVENC threads are never starved.".into(),
+                    insp_desc: "Optional fallback for capture setups that show a black screen in Independent Flip: uses DWM Composed Flip (pausing Borderless Independent Flip). For Discord Screen Share, also turn off Discord -> Voice & Video -> Screen Share -> 'Use our advanced technology to capture your screen'.".into(),
                     sync_badge: "Next Launch",
                     storage: "hurricane.ini",
                     applies: "Next Launch",

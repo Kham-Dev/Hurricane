@@ -225,6 +225,8 @@ pub struct AdvisorSample {
     pub ray_reconstruction: bool,
     pub frame_generation: bool,
     pub upscaling: bool,
+    /// `DiscordHook64.dll` injected alongside DLSS Frame Generation.
+    pub discord_hook: bool,
 }
 
 /// Whether the frame rate suffers: under 90% of the cap, or without one
@@ -656,13 +658,23 @@ pub enum AlertKind {
     Memory = 1,
     SharedMemory = 2,
     Shaders = 3,
+    DiscordHook = 4,
 }
 
-const KINDS: [AlertKind; 4] = [AlertKind::Vram, AlertKind::Memory, AlertKind::SharedMemory, AlertKind::Shaders];
+const KINDS: [AlertKind; 5] = [
+    AlertKind::Vram,
+    AlertKind::Memory,
+    AlertKind::SharedMemory,
+    AlertKind::Shaders,
+    AlertKind::DiscordHook,
+];
 
 impl AlertKind {
     fn sustain(self) -> Duration {
-        if self == AlertKind::Shaders { SHADERS_SUSTAIN } else { SUSTAIN }
+        match self {
+            AlertKind::Shaders | AlertKind::DiscordHook => SHADERS_SUSTAIN,
+            _ => SUSTAIN,
+        }
     }
 }
 
@@ -677,6 +689,8 @@ pub enum Cause {
     SharedFull { usage: Usage },
     /// Pipelines queued.
     Shaders { left: u64 },
+    /// Discord Screen Share hook injected while DLSS Frame Generation is active.
+    DiscordHook,
 }
 
 /// Which alerts' problems `s` has, by [`AlertKind`], and their figures.
@@ -689,7 +703,8 @@ pub fn conditions(s: &AdvisorSample) -> [Option<Cause>; KINDS.len()] {
     let shared = shared_full(s).map(|usage| Cause::SharedFull { usage });
     let heavy = s.compiling >= FLOOD_COMPILE || (s.compiling >= HEAVY_COMPILE && impaired(s));
     let shaders = (!s.startup && heavy).then_some(Cause::Shaders { left: s.compiling });
-    [vram, memory, shared, shaders]
+    let discord_hook = (!s.startup && s.discord_hook).then_some(Cause::DiscordHook);
+    [vram, memory, shared, shaders, discord_hook]
 }
 
 /// One alert's problem over time.
@@ -861,6 +876,10 @@ impl Cause {
             Self::Shaders { left } => (
                 format!("Preparing shaders, {} left", larp_overlay::count(left)),
                 "The game may stutter or show objects late until the shaders are ready.".into(),
+            ),
+            Self::DiscordHook => (
+                "Discord Screen Share hook detected".into(),
+                "Turn off Discord -> Voice & Video -> Screen Share -> 'Use our advanced technology to capture your screen' to avoid frame generation stutters or crashes.".into(),
             ),
         };
         let mut keys = vec![KeyHint { keys: vec!["F10".into()], action: "Settings".into() }];
@@ -1075,6 +1094,28 @@ fn tick(now: Instant, fps: Option<f32>) {
     }
 }
 
+/// Whether `DiscordHook64.dll` is loaded alongside DLSS Frame Generation.
+/// Checked on the background advisor thread so mid-game Discord Screen Share
+/// injection is caught immediately without touching the render hot path.
+fn discord_hook_with_dlss_fg() -> bool {
+    if !crate::dlssfg::dlss_wanted() {
+        return false;
+    }
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::core::w;
+    // SAFETY: plain module lookup by static wide string; never loads or unloads DLLs.
+    let loaded = unsafe { GetModuleHandleW(w!("DiscordHook64.dll")).is_ok() };
+    if loaded {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "DiscordHook64.dll is loaded with DLSS Frame Generation. Disable Discord Voice & Video -> Screen Share -> 'Use our advanced technology to capture your screen' to prevent Frame Generation stutters and driver crashes when stopping a stream."
+            );
+        }
+    }
+    loaded
+}
+
 /// The figures of one sample: the system's memory queries and the layer's
 /// own atomics, on the worker.
 fn gather(fps: Option<f32>) -> AdvisorSample {
@@ -1097,6 +1138,7 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         ray_reconstruction: crate::rr::ready() && crate::rr::switching(false),
         frame_generation: crate::dlssfg::generated_each() > 0 || crate::xefg::status().is_some(),
         upscaling: crate::dlss::on(),
+        discord_hook: discord_hook_with_dlss_fg(),
     }
 }
 
@@ -1237,6 +1279,7 @@ mod tests {
             ray_reconstruction: false,
             frame_generation: true,
             upscaling: true,
+            discord_hook: false,
         }
     }
 
@@ -1290,12 +1333,13 @@ mod tests {
 
     /// Causes for the problems `on` names, as a sample would give.
     fn causes(on: [bool; KINDS.len()]) -> [Option<Cause>; KINDS.len()] {
-        let [vram, memory, shared, shaders] = on;
+        let [vram, memory, shared, shaders, discord] = on;
         [
             vram.then_some(Cause::Vram { usage: usage(15 * GB, 15 * GB), fix: VramFix::TextureDetail }),
             memory.then_some(Cause::LowCommit { left: GB }),
             shared.then_some(Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } }),
             shaders.then_some(Cause::Shaders { left: 50 }),
+            discord.then_some(Cause::DiscordHook),
         ]
     }
 
@@ -1369,11 +1413,13 @@ mod tests {
         assert!(shared_full(&AdvisorSample { shared: None, ..s }).is_none());
         // Heavy compilation: twenty pipelines, or ten while the frames
         // suffer, out of the startup hold.
-        assert_eq!(on(&AdvisorSample { compiling: 20, ..s }), [false, false, false, true]);
+        assert_eq!(on(&AdvisorSample { compiling: 20, ..s }), [false, false, false, true, false]);
         assert_eq!(on(&AdvisorSample { compiling: 19, ..s }), [false; KINDS.len()]);
-        assert_eq!(on(&AdvisorSample { compiling: 10, fps: Some(30.0), ..s }), [false, false, false, true]);
+        assert_eq!(on(&AdvisorSample { compiling: 10, fps: Some(30.0), ..s }), [false, false, false, true, false]);
         assert_eq!(on(&AdvisorSample { compiling: 9, fps: Some(30.0), ..s }), [false; KINDS.len()]);
         assert_eq!(on(&AdvisorSample { compiling: 500, startup: true, ..s }), [false; KINDS.len()]);
+        assert_eq!(on(&AdvisorSample { discord_hook: true, ..s }), [false, false, false, false, true]);
+        assert_eq!(on(&AdvisorSample { discord_hook: true, startup: true, ..s }), [false; KINDS.len()]);
         // GPU-bound from 85% busy.
         assert!(matches!(diagnose(&AdvisorSample { gpu_busy: Some(85.0), ..s }), Diagnosis::GpuBound { .. }));
         assert!(matches!(diagnose(&AdvisorSample { gpu_busy: Some(84.9), ..s }), Diagnosis::CpuBound { .. }));
@@ -1446,7 +1492,7 @@ mod tests {
         // At 96%, a dip with streaming pressure is a problem.
         let dipping = AdvisorSample { vram: usage(144 * GB / 10, 15 * GB), pressure_level: 1, fps: Some(41.0), ..s };
         assert!(matches!(diagnose(&dipping), Diagnosis::VramFull { .. }));
-        assert_eq!(on(&dipping), [true, false, false, false]);
+        assert_eq!(on(&dipping), [true, false, false, false, false]);
     }
 
     /// Steps `alerts` every tick from `from` for `ticks`, `on` throughout.
@@ -1458,7 +1504,7 @@ mod tests {
     fn an_alert_shows_after_five_sustained_seconds_and_clears_after_three() {
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
-        let vram = [true, false, false, false];
+        let vram = [true, false, false, false, false];
         let shown = run(&mut alerts, t0, 11, vram, Mode::Auto);
         // Ten ticks (4.5 s) shown nothing; the eleventh, at 5 s, the alert.
         assert!(shown[..10].iter().all(Option::is_none));
@@ -1507,9 +1553,9 @@ mod tests {
     fn another_kind_can_alert_during_vram_cooldown() {
         let mut alerts = Alerts::default();
         let t0 = Instant::now();
-        run(&mut alerts, t0, 11, [true, false, false, false], Mode::Auto);
+        run(&mut alerts, t0, 11, [true, false, false, false, false], Mode::Auto);
         run(&mut alerts, t0 + TICK * 11, 7, [false; KINDS.len()], Mode::Auto);
-        let shown = run(&mut alerts, t0 + TICK * 18, 11, [true, true, false, false], Mode::Auto);
+        let shown = run(&mut alerts, t0 + TICK * 18, 11, [true, true, false, false, false], Mode::Auto);
         assert_eq!(shown[10], Some(AlertKind::Memory));
     }
 
@@ -1596,7 +1642,7 @@ mod tests {
     fn figures_dxgi_did_not_give_are_not_made_up() {
         let s = AdvisorSample { vram: None, shared: None, pressure_level: 2, ..healthy() };
         assert_eq!(diagnose(&s), Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail });
-        let [vram, memory, shared, _] = conditions(&s);
+        let [vram, memory, shared, _, _] = conditions(&s);
         assert_eq!(vram, Some(Cause::Vram { usage: None, fix: VramFix::TextureDetail }));
         assert_eq!((memory, shared), (None, None));
         let d = diagnose(&s);
@@ -1614,7 +1660,7 @@ mod tests {
     fn heavy_shader_compilation_shows_after_three_seconds() {
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
-        let shown = run(&mut alerts, t0, 7, [false, false, false, true], Mode::Auto);
+        let shown = run(&mut alerts, t0, 7, [false, false, false, true, false], Mode::Auto);
         assert!(shown[..6].iter().all(Option::is_none));
         assert_eq!(shown[6], Some(AlertKind::Shaders));
     }
@@ -1623,15 +1669,15 @@ mod tests {
     fn a_pause_in_presenting_never_counts_towards_an_alert() {
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
-        run(&mut alerts, t0, 9, [true, false, false, false], Mode::Auto);
+        run(&mut alerts, t0, 9, [true, false, false, false, false], Mode::Auto);
         alerts.pause();
         // Seconds later the problem has to last its five seconds again.
-        let shown = run(&mut alerts, t0 + TICK * 30, 11, [true, false, false, false], Mode::Auto);
+        let shown = run(&mut alerts, t0 + TICK * 30, 11, [true, false, false, false, false], Mode::Auto);
         assert!(shown[..10].iter().all(Option::is_none), "{shown:?}");
         assert_eq!(shown[10], Some(AlertKind::Vram));
         // A shown alert stays through a pause.
         alerts.pause();
-        assert_eq!(alerts.step(t0 + TICK * 60, causes([true, false, false, false]), Mode::Auto), Some(AlertKind::Vram));
+        assert_eq!(alerts.step(t0 + TICK * 60, causes([true, false, false, false, false]), Mode::Auto), Some(AlertKind::Vram));
     }
 
     #[test]
@@ -1640,15 +1686,15 @@ mod tests {
         let mut alerts = Alerts::default();
         // A spike every other tick never lasts: nothing shows.
         for n in 0..100 {
-            let on = [n % 2 == 0, n % 3 == 0, false, n % 2 == 1];
+            let on = [n % 2 == 0, n % 3 == 0, false, n % 2 == 1, false];
             assert_eq!(alerts.step(t0 + TICK * n, causes(on), Mode::Auto), None, "tick {n}");
         }
         // Shown, a single calm sample in the problem does not clear it.
         let t1 = t0 + TICK * 100;
         let mut alerts = Alerts::default();
-        run(&mut alerts, t1, 11, [true, false, false, false], Mode::Auto);
+        run(&mut alerts, t1, 11, [true, false, false, false, false], Mode::Auto);
         for n in 11..60 {
-            let on = [n % 4 != 0, false, false, false];
+            let on = [n % 4 != 0, false, false, false, false];
             assert_eq!(alerts.step(t1 + TICK * n, causes(on), Mode::Auto), Some(AlertKind::Vram), "tick {n}");
         }
     }
@@ -1658,8 +1704,8 @@ mod tests {
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
         // Shaders first, then the card's memory joins and outlasts it.
-        run(&mut alerts, t0, 7, [false, false, false, true], Mode::Auto);
-        let shown = run(&mut alerts, t0 + TICK * 7, 11, [true, false, false, true], Mode::Auto);
+        run(&mut alerts, t0, 7, [false, false, false, true, false], Mode::Auto);
+        let shown = run(&mut alerts, t0 + TICK * 7, 11, [true, false, false, true, false], Mode::Auto);
         assert_eq!(shown[0], Some(AlertKind::Shaders));
         assert_eq!(shown[10], Some(AlertKind::Vram));
     }
@@ -1670,12 +1716,12 @@ mod tests {
         let mut alerts = Alerts::default();
         // Nothing shown: the key is the title's.
         assert!(!alerts.hotkey(Mode::Auto));
-        run(&mut alerts, t0, 11, [true, false, false, false], Mode::Auto);
+        run(&mut alerts, t0, 11, [true, false, false, false, false], Mode::Auto);
         assert_eq!(alerts.shown, Some(AlertKind::Vram));
         assert!(alerts.hotkey(Mode::Auto));
         assert_eq!(alerts.shown, None);
         // Not again this session, whatever comes.
-        let shown = run(&mut alerts, t0 + TICK * 11, 40, [true, true, true, true], Mode::Auto);
+        let shown = run(&mut alerts, t0 + TICK * 11, 40, [true, true, true, true, true], Mode::Auto);
         assert!(shown.iter().all(Option::is_none));
         assert!(!alerts.hotkey(Mode::Auto));
         assert!(!alerts.hotkey(Mode::Off));
@@ -1731,12 +1777,12 @@ mod tests {
     fn off_never_shows_but_keeps_tracking() {
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
-        let shown = run(&mut alerts, t0, 20, [true, true, true, true], Mode::Off);
+        let shown = run(&mut alerts, t0, 20, [true, true, true, true, true], Mode::Off);
         assert!(shown.iter().all(Option::is_none));
         let s = AdvisorSample { pressure_level: 4, ..healthy() };
         assert_eq!(alerts.banner(Mode::Off, &diagnose(&s)), None);
         // Switched to auto mid-problem, it shows at the next sample.
-        assert_eq!(alerts.step(t0 + TICK * 20, causes([true, false, false, false]), Mode::Auto), Some(AlertKind::Vram));
+        assert_eq!(alerts.step(t0 + TICK * 20, causes([true, false, false, false, false]), Mode::Auto), Some(AlertKind::Vram));
     }
 
     #[test]
@@ -1903,7 +1949,7 @@ mod tests {
         set_mode(Mode::Auto);
         {
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            run(&mut state.alerts, Instant::now(), 11, [true, false, false, false], Mode::Auto);
+            run(&mut state.alerts, Instant::now(), 11, [true, false, false, false, false], Mode::Auto);
         }
         let g = generation();
         assert!(hotkey());

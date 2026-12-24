@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.2.0",
+    _ => "Hurricane-v1.2.1",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -417,11 +417,34 @@ pub struct SaveCandidate {
     pub newest: SystemTime,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModKind {
+    /// Native `mods\` `.asi` / standalone `.dll` (ViceHook / ScriptHookVI / standalone).
+    Native,
+    /// VISE C/C++ `.asi` plugin in `bin\plugins\` (disabled in `bin\plugins\.disabled\`).
+    VisePlugin,
+    /// VISE Luau script in `bin\scripts\` (disabled in `bin\scripts\.disabled\`).
+    ViseScript,
+    /// VISE package directory in `bin\packages\<id>\` (disabled in `bin\packages\.disabled\<id>\`).
+    VisePackage,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModMember {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: ModKind,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ModEntry {
     pub name: String,
+    pub display_name: String,
     pub path: PathBuf,
     pub enabled: bool,
+    pub kind: ModKind,
+    pub members: Vec<ModMember>,
     pub required_deps: Vec<String>,
     pub missing_deps: Vec<String>,
     pub version: Option<String>,
@@ -544,6 +567,9 @@ pub struct LauncherConfig {
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
     pub has_script_hook_vi: bool,
+    pub has_vise: bool,
+    pub vise_enabled: bool,
+    pub vise_version: Option<String>,
     pub save_file_count: usize,
     pub save_backups: Vec<SaveBackupEntry>,
     pub selected_backup: usize,
@@ -1159,6 +1185,9 @@ impl LauncherConfig {
             mods: Vec::new(),
             has_vice_hook: false,
             has_script_hook_vi: false,
+            has_vise: false,
+            vise_enabled: false,
+            vise_version: None,
             save_file_count: 0,
             save_backups: Vec::new(),
             selected_backup: 0,
@@ -2103,6 +2132,8 @@ impl LauncherConfig {
         if !self.motion_blur { n += 1; }
         if !self.rain_fix { n += 1; }
         if self.display_mode != "borderless" { n += 1; }
+        if !self.independent_flip { n += 1; }
+        if self.capture_mode { n += 1; }
         if self.frame_rate != "default" { n += 1; }
         if self.hdr { n += 1; }
         if self.hud_scale != "default" { n += 1; }
@@ -2329,74 +2360,392 @@ impl LauncherConfig {
     pub fn scan_mods(&mut self) {
         self.mods.clear();
         let dir = self.mods_dir();
+        let bin_dir = self.root_dir.join("bin");
         self.has_vice_hook = dir.join("ViceHook.dll").is_file();
         self.has_script_hook_vi = dir.join("ScriptHookVI.dll").is_file();
+        self.has_vise = crate::mods::is_vise_installed(&self.root_dir);
+        self.vise_enabled = crate::mods::is_vise_enabled(&self.root_dir);
+        self.vise_version = crate::mods::installed_vise_version(&self.root_dir);
         let manifest = crate::mods::load_manifest(&self.root_dir);
-        let Ok(rd) = fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+
+        // Pre-collect VISE plugin filenames so stale VISE-only duplicates in `mods\` are suppressed.
+        let mut vise_plugin_names = std::collections::HashSet::new();
+        for scan_dir in [
+            bin_dir.join("plugins"),
+            bin_dir.join("plugins").join(".disabled"),
+        ] {
+            if let Ok(rd) = fs::read_dir(&scan_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                        && fname.to_ascii_lowercase().ends_with(".asi")
+                    {
+                        vise_plugin_names.insert(fname.to_ascii_lowercase());
+                    }
+                }
             }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = fname.to_ascii_lowercase();
-            let (name, enabled) = if lower.ends_with(".asi") || crate::mods::is_standalone_mod_dll(&lower) {
-                (fname.to_owned(), true)
-            } else if lower.ends_with(".asi.disabled")
-                || lower
-                    .strip_suffix(".disabled")
-                    .is_some_and(crate::mods::is_standalone_mod_dll)
-            {
-                (fname[..fname.len() - ".disabled".len()].to_owned(), false)
-            } else {
-                continue;
-            };
-            let required_deps = crate::mods::required_runtime_deps(&path);
-            let missing_deps = required_deps
-                .iter()
-                .filter(|dep| {
-                    crate::mods::runtime_dll_for_dep(dep)
-                        .is_some_and(|dll| !dir.join(dll).is_file())
-                })
-                .cloned()
-                .collect();
-            let matched_rec = manifest.iter().find(|r| {
-                r.primary_file.eq_ignore_ascii_case(&name)
-                    || r.files.iter().any(|f| {
-                        f.eq_ignore_ascii_case(&name)
-                            || Path::new(f)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
-                    })
-            });
-            let version = matched_rec
-                .map(|r| r.version.clone())
-                .filter(|v| !v.is_empty() && v != "local" && v != "installer");
-            let installer_dir = matched_rec
-                .and_then(|r| r.installer_dir.clone())
-                .or_else(|| crate::mods::find_installer_slug_for_mod(&self.root_dir, &name));
-            let vise_only = crate::mods::is_vise_only_plugin(&path);
-            self.mods.push(ModEntry {
-                name,
-                path,
-                enabled,
-                required_deps,
-                missing_deps,
-                version,
-                installer_dir,
-                vise_only,
-            });
         }
-        self.mods.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+
+        struct RawModItem {
+            group_key: String,
+            display_name: String,
+            member: ModMember,
+            required_deps: Vec<String>,
+            missing_deps: Vec<String>,
+            version: Option<String>,
+            installer_dir: Option<String>,
+            vise_only: bool,
+        }
+
+        let mut raw_items: Vec<RawModItem> = Vec::new();
+
+        // 1. Native `mods\` binaries (`.asi`, standalone `.dll`, and `.disabled` variants)
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                let (name, enabled) = if lower.ends_with(".asi") || crate::mods::is_standalone_mod_dll(&lower) {
+                    (fname.to_owned(), true)
+                } else if lower.ends_with(".asi.disabled")
+                    || lower
+                        .strip_suffix(".disabled")
+                        .is_some_and(crate::mods::is_standalone_mod_dll)
+                {
+                    (fname[..fname.len() - ".disabled".len()].to_owned(), false)
+                } else {
+                    continue;
+                };
+                let vise_only = crate::mods::is_vise_only_plugin(&path);
+                // If this VISE-only plugin already lives cleanly in `bin\plugins\`, skip the stale `mods\` duplicate.
+                if vise_only && vise_plugin_names.contains(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                let required_deps = crate::mods::required_runtime_deps(&path);
+                let missing_deps = required_deps
+                    .iter()
+                    .filter(|dep| {
+                        crate::mods::runtime_dll_for_dep(dep)
+                            .is_some_and(|dll| !dir.join(dll).is_file())
+                    })
+                    .cloned()
+                    .collect();
+                let matched_rec = manifest.iter().find(|r| {
+                    !r.files.iter().all(|f| f.starts_with("vise:"))
+                        && (r.primary_file.eq_ignore_ascii_case(&name)
+                            || r.files.iter().any(|f| {
+                                !f.starts_with("vise:")
+                                    && (f.eq_ignore_ascii_case(&name)
+                                        || Path::new(f)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .is_some_and(|n| n.eq_ignore_ascii_case(&name)))
+                            }))
+                });
+                let version = matched_rec
+                    .map(|r| r.version.clone())
+                    .filter(|v| !v.is_empty() && v != "local" && v != "installer");
+                let installer_dir = matched_rec
+                    .and_then(|r| r.installer_dir.clone())
+                    .or_else(|| crate::mods::find_installer_slug_for_mod(&self.root_dir, &name));
+                let (group_key, display_name) = if let Some(ref slug) = installer_dir {
+                    let nice = matched_rec
+                        .map(|r| crate::mods::prettify_mod_name(&r.name))
+                        .unwrap_or_else(|| crate::mods::prettify_mod_name(slug));
+                    (format!("inst:{}", slug.to_ascii_lowercase()), nice)
+                } else if let Some(rec) = matched_rec {
+                    (
+                        format!("rec:{}", rec.id.to_ascii_lowercase()),
+                        crate::mods::prettify_mod_name(&rec.name),
+                    )
+                } else {
+                    (
+                        format!("solo:native:{}", name.to_ascii_lowercase()),
+                        crate::mods::prettify_mod_name(&name),
+                    )
+                };
+                raw_items.push(RawModItem {
+                    group_key,
+                    display_name,
+                    member: ModMember {
+                        name,
+                        path,
+                        kind: ModKind::Native,
+                        enabled,
+                    },
+                    required_deps,
+                    missing_deps,
+                    version,
+                    installer_dir,
+                    vise_only,
+                });
+            }
+        }
+
+        // 2. VISE C/C++ plugins (`bin\plugins\*.asi` and `bin\plugins\.disabled\*.asi`)
+        let vise_missing = if self.has_vise {
+            Vec::new()
+        } else {
+            vec!["vise".to_owned()]
+        };
+        {
+            let mut seen_plugins = std::collections::HashSet::new();
+            let plugins_dir = bin_dir.join("plugins");
+            for (scan_dir, enabled) in [(plugins_dir.clone(), true), (plugins_dir.join(".disabled"), false)] {
+                let Ok(rd) = fs::read_dir(&scan_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let low = fname.to_ascii_lowercase();
+                    if !low.ends_with(".asi") || !seen_plugins.insert(low) {
+                        continue;
+                    }
+                    // Hide VISE's internal runtime/sample plugins (`hello.asi`, `vise-luau.asi`,
+                    // `vise-mnk.asi`, `vise-vfs.asi`, `vise-textures.asi`, `vise-console.asi`)
+                    // from the user's mod list; `vise-menu.asi` stays visible as "VISE Trainer Menu".
+                    if crate::mods::is_vise_internal_runtime_plugin(fname) {
+                        continue;
+                    }
+                    let matched_rec = manifest.iter().find(|r| {
+                        r.files.iter().any(|f| {
+                            f.strip_prefix("vise:plugins/")
+                                .is_some_and(|n| n.eq_ignore_ascii_case(fname))
+                        })
+                    });
+                    let version = if crate::mods::is_vise_bundled_plugin(fname) {
+                        self.vise_version.clone()
+                    } else {
+                        matched_rec
+                            .map(|r| r.version.clone())
+                            .filter(|v| !v.is_empty() && v != "local" && v != "installer")
+                    };
+                    let (group_key, display_name) = if let Some(rec) = matched_rec {
+                        (
+                            format!("rec:{}", rec.id.to_ascii_lowercase()),
+                            crate::mods::prettify_mod_name(&rec.name),
+                        )
+                    } else {
+                        (
+                            format!("solo:vplug:{}", fname.to_ascii_lowercase()),
+                            crate::mods::prettify_mod_name(fname),
+                        )
+                    };
+                    raw_items.push(RawModItem {
+                        group_key,
+                        display_name,
+                        member: ModMember {
+                            name: fname.to_owned(),
+                            path,
+                            kind: ModKind::VisePlugin,
+                            enabled,
+                        },
+                        required_deps: vec!["vise".to_owned()],
+                        missing_deps: vise_missing.clone(),
+                        version,
+                        installer_dir: None,
+                        vise_only: false,
+                    });
+                }
+            }
+        }
+
+        // 3. VISE Luau scripts (`bin\scripts\*.luau` and `bin\scripts\.disabled\*.luau`)
+        {
+            let mut seen_scripts = std::collections::HashSet::new();
+            let scripts_dir = bin_dir.join("scripts");
+            for (scan_dir, enabled) in [(scripts_dir.clone(), true), (scripts_dir.join(".disabled"), false)] {
+                let Ok(rd) = fs::read_dir(&scan_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let low = fname.to_ascii_lowercase();
+                    if !low.ends_with(".luau") || !seen_scripts.insert(low) {
+                        continue;
+                    }
+                    let matched_rec = manifest.iter().find(|r| {
+                        r.files.iter().any(|f| {
+                            f.strip_prefix("vise:scripts/")
+                                .is_some_and(|n| n.eq_ignore_ascii_case(fname))
+                        })
+                    });
+                    let (group_key, display_name) = if let Some(rec) = matched_rec {
+                        (
+                            format!("rec:{}", rec.id.to_ascii_lowercase()),
+                            crate::mods::prettify_mod_name(&rec.name),
+                        )
+                    } else {
+                        (
+                            format!("solo:vscr:{}", fname.to_ascii_lowercase()),
+                            crate::mods::prettify_mod_name(fname),
+                        )
+                    };
+                    raw_items.push(RawModItem {
+                        group_key,
+                        display_name,
+                        member: ModMember {
+                            name: fname.to_owned(),
+                            path,
+                            kind: ModKind::ViseScript,
+                            enabled,
+                        },
+                        required_deps: vec!["vise".to_owned()],
+                        missing_deps: vise_missing.clone(),
+                        version: None,
+                        installer_dir: None,
+                        vise_only: false,
+                    });
+                }
+            }
+        }
+
+        // 4. VISE packages (`bin\packages\<id>\` and `bin\packages\.disabled\<id>\`)
+        {
+            let mut seen_pkgs = std::collections::HashSet::new();
+            let pkgs_dir = bin_dir.join("packages");
+            for (scan_dir, enabled) in [(pkgs_dir.clone(), true), (pkgs_dir.join(".disabled"), false)] {
+                let Ok(rd) = fs::read_dir(&scan_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if dir_name.starts_with('.') {
+                        continue;
+                    }
+                    let manifest_file = path.join("vise.mod.json");
+                    if !manifest_file.is_file() {
+                        continue;
+                    }
+                    let low = dir_name.to_ascii_lowercase();
+                    if !seen_pkgs.insert(low.clone()) {
+                        continue;
+                    }
+                    let text = fs::read_to_string(&manifest_file).ok().unwrap_or_default();
+                    let display_name = crate::updater::find_json_string_after(&text, "name", 0)
+                        .map(|(n, _)| n)
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| crate::mods::prettify_mod_name(dir_name));
+                    let version = crate::updater::find_json_string_after(&text, "version", 0)
+                        .map(|(v, _)| v)
+                        .filter(|v| !v.trim().is_empty());
+                    raw_items.push(RawModItem {
+                        group_key: format!("pkg:{low}"),
+                        display_name,
+                        member: ModMember {
+                            name: dir_name.to_owned(),
+                            path,
+                            kind: ModKind::VisePackage,
+                            enabled,
+                        },
+                        required_deps: vec!["vise".to_owned()],
+                        missing_deps: vise_missing.clone(),
+                        version,
+                        installer_dir: None,
+                        vise_only: false,
+                    });
+                }
+            }
+        }
+
+        // 5. Collapse items sharing the same `group_key` into one grouped, named `ModEntry`.
+        let mut group_order: Vec<String> = Vec::new();
+        let mut grouped: std::collections::HashMap<String, ModEntry> = std::collections::HashMap::new();
+        for item in raw_items {
+            if let Some(existing) = grouped.get_mut(&item.group_key) {
+                if item.member.enabled {
+                    existing.enabled = true;
+                }
+                // Prefer `.asi` as the primary representative filename over helper `.dll`s.
+                let new_is_asi = item.member.name.to_ascii_lowercase().ends_with(".asi");
+                let cur_is_asi = existing.name.to_ascii_lowercase().ends_with(".asi");
+                if new_is_asi && !cur_is_asi {
+                    existing.name = item.member.name.clone();
+                    existing.path = item.member.path.clone();
+                    existing.kind = item.member.kind;
+                }
+                for dep in item.required_deps {
+                    if !existing.required_deps.iter().any(|d| d.eq_ignore_ascii_case(&dep)) {
+                        existing.required_deps.push(dep);
+                    }
+                }
+                for dep in item.missing_deps {
+                    if !existing.missing_deps.iter().any(|d| d.eq_ignore_ascii_case(&dep)) {
+                        existing.missing_deps.push(dep);
+                    }
+                }
+                if existing.version.is_none() {
+                    existing.version = item.version;
+                }
+                if existing.installer_dir.is_none() {
+                    existing.installer_dir = item.installer_dir;
+                }
+                existing.vise_only = existing.vise_only && item.vise_only;
+                existing.members.push(item.member);
+            } else {
+                group_order.push(item.group_key.clone());
+                grouped.insert(
+                    item.group_key,
+                    ModEntry {
+                        name: item.member.name.clone(),
+                        display_name: item.display_name,
+                        path: item.member.path.clone(),
+                        enabled: item.member.enabled,
+                        kind: item.member.kind,
+                        members: vec![item.member],
+                        required_deps: item.required_deps,
+                        missing_deps: item.missing_deps,
+                        version: item.version,
+                        installer_dir: item.installer_dir,
+                        vise_only: item.vise_only,
+                    },
+                );
+            }
+        }
+
+        for key in group_order {
+            if let Some(mut entry) = grouped.remove(&key) {
+                entry.members.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                self.mods.push(entry);
+            }
+        }
+
+        // Keep user/custom mods alphabetically at the top and built-in VISE Trainer Menu at the bottom.
+        self.mods.sort_by(|a, b| {
+            let a_bundled = a.kind == ModKind::VisePlugin && crate::mods::is_vise_bundled_plugin(&a.name);
+            let b_bundled = b.kind == ModKind::VisePlugin && crate::mods::is_vise_bundled_plugin(&b.name);
+            a_bundled
+                .cmp(&b_bundled)
+                .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()))
+        });
     }
 
-    /// Deduplicated list of missing runtime dependency IDs (`"vicehook"`, `"scripthookvi"`)
-    /// detected across all installed `.asi` mods via PE32+ import table inspection.
+    /// Deduplicated list of missing runtime dependency IDs (`"vicehook"`, `"scripthookvi"`, `"vise"`)
+    /// detected across all installed mods.
     pub fn missing_mod_deps(&self) -> Vec<String> {
         let mut out = Vec::new();
         for m in &self.mods {
@@ -2413,16 +2762,89 @@ impl LauncherConfig {
         let Some(entry) = self.mods.get_mut(index) else {
             return Err("Mod not found".to_owned());
         };
-        let parent = entry.path.parent().unwrap_or_else(|| Path::new("."));
-        let next_path = if entry.enabled {
-            parent.join(format!("{}.disabled", entry.name))
-        } else {
-            parent.join(&entry.name)
+        let bin_dir = self.root_dir.join("bin");
+        let target_enabled = !entry.enabled;
+        let toggle_one = |m: &mut ModMember| -> Result<(), String> {
+            if m.enabled == target_enabled {
+                return Ok(());
+            }
+            let next_path = match m.kind {
+                ModKind::Native => {
+                    let parent = m.path.parent().unwrap_or_else(|| Path::new("."));
+                    if target_enabled {
+                        parent.join(&m.name)
+                    } else {
+                        parent.join(format!("{}.disabled", m.name))
+                    }
+                }
+                ModKind::VisePlugin => {
+                    let base = bin_dir.join("plugins");
+                    if target_enabled {
+                        base.join(&m.name)
+                    } else {
+                        let dis = base.join(".disabled");
+                        fs::create_dir_all(&dis).map_err(|e| format!("Cannot create bin\\plugins\\.disabled: {e}"))?;
+                        dis.join(&m.name)
+                    }
+                }
+                ModKind::ViseScript => {
+                    let base = bin_dir.join("scripts");
+                    if target_enabled {
+                        base.join(&m.name)
+                    } else {
+                        let dis = base.join(".disabled");
+                        fs::create_dir_all(&dis).map_err(|e| format!("Cannot create bin\\scripts\\.disabled: {e}"))?;
+                        dis.join(&m.name)
+                    }
+                }
+                ModKind::VisePackage => {
+                    let base = bin_dir.join("packages");
+                    if target_enabled {
+                        base.join(&m.name)
+                    } else {
+                        let dis = base.join(".disabled");
+                        fs::create_dir_all(&dis).map_err(|e| format!("Cannot create bin\\packages\\.disabled: {e}"))?;
+                        dis.join(&m.name)
+                    }
+                }
+            };
+            if next_path.is_file() {
+                let _ = fs::remove_file(&next_path);
+            } else if next_path.is_dir() {
+                let _ = fs::remove_dir_all(&next_path);
+            }
+            fs::rename(&m.path, &next_path).map_err(|e| format!("Failed toggling {}: {e}", m.name))?;
+            m.path = next_path;
+            m.enabled = target_enabled;
+            Ok(())
         };
-        fs::rename(&entry.path, &next_path).map_err(|e| format!("Failed toggling {}: {e}", entry.name))?;
-        entry.path = next_path;
-        entry.enabled = !entry.enabled;
-        Ok(format!("{} {}", entry.name, if entry.enabled { "enabled" } else { "disabled" }))
+
+        if entry.members.is_empty() {
+            let mut synthetic = ModMember {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+                kind: entry.kind,
+                enabled: entry.enabled,
+            };
+            toggle_one(&mut synthetic)?;
+            entry.path = synthetic.path;
+        } else {
+            for m in &mut entry.members {
+                toggle_one(m)?;
+            }
+            if let Some(primary) = entry.members.iter().find(|m| m.name.eq_ignore_ascii_case(&entry.name)) {
+                entry.path = primary.path.clone();
+            } else if let Some(first) = entry.members.first() {
+                entry.path = first.path.clone();
+            }
+        }
+        entry.enabled = target_enabled;
+        let state = if entry.enabled { "enabled" } else { "disabled" };
+        if entry.members.len() > 1 {
+            Ok(format!("{} {state} ({} files)", entry.display_name, entry.members.len()))
+        } else {
+            Ok(format!("{} {state}", entry.display_name))
+        }
     }
 
     pub fn save_all(&self) -> Result<(), String> {
@@ -3035,15 +3457,8 @@ impl LauncherConfig {
         if xess_dir.join("libxess.dll").is_file() {
             cmd.env("LARP_XESS_PATH", &xess_dir);
         }
-        // Pass external MFG Unlocker DLL path when installed and enabled on NVIDIA GPUs
-        // (`streamline::load_mfg_unlocker` expects the full DLL path in `LARP_MFG_UNLOCKER`).
-        if is_nvidia
-            && self.mfg_unlocker
-            && std::env::var_os("LARP_MFG_UNLOCKER").is_none()
-            && let Some(dll) = crate::updater::mfg_unlocker_dll_path(&self.root_dir)
-        {
-            cmd.env("LARP_MFG_UNLOCKER", dll);
-        }
+        // Built-in Ada MFG (2x-6x) runs natively inside the engine with zero external DLL/UI;
+        // never inject a third-party `LARP_MFG_UNLOCKER` DLL path from the launcher.
         // Dynamic weather mode: `varied` (default, built-in varied weather), `fix` (seasonal fix),
         // or `off` (game default).
         if std::env::var_os("LARP_WEATHER").is_none() {
@@ -3739,12 +4154,113 @@ fn find_engine_exe_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
 }
 
 /// Parses the tail of `logs\play.log` after a non-zero exit and returns a concise,
-/// actionable crash diagnosis (VRAM over-budget, GPU hung/reset, driver fault, pagefile).
+/// Inspects the tail of `logs\play.log` for non-fatal or post-crash hazards
+/// (Discord Screen Share hook, mod main-thread freeze, or runaway mod access-violation storm)
+/// and returns a plain-English warning for the launcher status bar.
+pub fn check_last_session_advisory(logs_dir: &Path) -> Option<String> {
+    let log_path = logs_dir.join("play.log");
+    let meta = fs::metadata(&log_path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    // Ignore stale logs older than 7 days so old warnings do not linger forever.
+    if let Ok(modified) = meta.modified()
+        && let Ok(age) = SystemTime::now().duration_since(modified)
+        && age.as_secs() > 7 * 86_400
+    {
+        return None;
+    }
+    let bytes = fs::read(&log_path).ok()?;
+    let start = bytes.len().saturating_sub(196_608);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    diagnose_advisory_text(&text)
+}
+
+/// Pure text helper for [`check_last_session_advisory`] and [`diagnose_exit_text`].
+pub fn diagnose_advisory_text(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("discordhook64.dll") || lower.contains("wumpus-d3d12-teardown") {
+        return Some(
+            "Discord Screen Share hook detected — turn off Discord -> Voice & Video -> Screen Share -> 'Use our advanced technology to capture your screen' (breaks DLSS FG & can crash on stream stop)"
+                .to_owned(),
+        );
+    }
+    if lower.contains("stall: no frame begun") {
+        if let Some(mod_name) = find_stalled_mod_name(text) {
+            return Some(format!(
+                "Last session froze for 20s+ while mod {mod_name} was busy — try disabling or updating {mod_name} in Mods"
+            ));
+        }
+        return Some(
+            "Last session froze for 20s+ (main thread stall) — check installed mods or click PLAY.LOG".to_owned(),
+        );
+    }
+    if let Some((mod_name, count)) = find_mod_av_storm(text) {
+        return Some(format!(
+            "Mod {mod_name} triggered {count}+ memory errors in last run — disabling or updating it may improve smoothness"
+        ));
+    }
+    None
+}
+
+fn find_stalled_mod_name(text: &str) -> Option<String> {
+    // Prefer any `.asi` mentioned in stack frames or thread dumps after `stall: no frame begun`.
+    let after = text
+        .split_once("stall: no frame begun")
+        .map(|(_, rest)| rest)
+        .unwrap_or(text);
+    for line in after.lines() {
+        for token in line.split(|c: char| c.is_whitespace() || matches!(c, '+' | '(' | ')' | '"' | '\'' | ',' | ';')) {
+            let trimmed = token.trim();
+            if trimmed.to_ascii_lowercase().ends_with(".asi") && trimmed.len() > 4 {
+                let name = Path::new(trimmed)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(trimmed);
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_mod_av_storm(text: &str) -> Option<(String, u64)> {
+    let mut worst: Option<(String, u64)> = None;
+    for line in text.lines() {
+        let Some(after_at) = line.split("repeated first-chance exception 0xc0000005 at ").nth(1) else {
+            continue;
+        };
+        let Some((site, rest)) = after_at.split_once(" seen ") else {
+            continue;
+        };
+        let Some((count_str, _)) = rest.split_once(" times") else {
+            continue;
+        };
+        let Ok(count) = count_str.trim().parse::<u64>() else {
+            continue;
+        };
+        if count < 4096 {
+            continue;
+        }
+        let module = site.split('+').next().unwrap_or(site).trim();
+        let low = module.to_ascii_lowercase();
+        if !low.ends_with(".asi") {
+            continue;
+        }
+        if worst.as_ref().is_none_or(|(_, best)| count > *best) {
+            worst = Some((module.to_owned(), count));
+        }
+    }
+    worst
+}
+
+/// Inspects the tail of `logs\play.log` when the game exits with a non-zero code and returns an
+/// actionable crash diagnosis (Discord Screen Share hook, mod stall, VRAM over-budget, GPU hung/reset, driver fault, pagefile).
 pub fn diagnose_exit_log(logs_dir: &Path, exit_code: i32) -> String {
     let log_path = logs_dir.join("play.log");
     let text = match fs::read(&log_path) {
         Ok(bytes) => {
-            let start = bytes.len().saturating_sub(65_536);
+            let start = bytes.len().saturating_sub(196_608);
             String::from_utf8_lossy(&bytes[start..]).into_owned()
         }
         Err(_) => return format!("{BUILD_TAG} exited with code {exit_code} — click PLAY.LOG to inspect"),
@@ -3753,6 +4269,20 @@ pub fn diagnose_exit_log(logs_dir: &Path, exit_code: i32) -> String {
 }
 
 pub fn diagnose_exit_text(text: &str, exit_code: i32) -> String {
+    // Surface Discord Screen Share hook / mod stall diagnostics first because they
+    // often cascade into secondary driver/AV lines lower in the crash dump.
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("discordhook64.dll") || lower.contains("wumpus-d3d12-teardown") {
+        return "Crash while Discord Screen Share hook was active — disable Discord -> Voice & Video -> Screen Share -> 'Use our advanced technology to capture your screen'".to_owned();
+    }
+    if lower.contains("stall: no frame begun") {
+        if let Some(mod_name) = find_stalled_mod_name(text) {
+            return format!(
+                "Game froze (20s+ stall) with mod {mod_name} active — try disabling or updating {mod_name} in Mods"
+            );
+        }
+        return "Game froze (20s+ main-thread stall) — check installed mods or click PLAY.LOG".to_owned();
+    }
     // Track peak VRAM usage vs budget reported in the log tail.
     let mut peak_over: Option<(u64, u64)> = None;
     for line in text.lines() {
@@ -3767,7 +4297,6 @@ pub fn diagnose_exit_text(text: &str, exit_code: i32) -> String {
             }
         }
     }
-    let lower = text.to_ascii_lowercase();
     if let Some((used, budget)) = peak_over
         && (lower.contains("device removed") || lower.contains("0x887a0006") || lower.contains("0x887a0005"))
     {
@@ -5118,8 +5647,11 @@ mod tests {
         // External enabled VI-Ultrawide mod in Larp\mods\ takes priority over built-in env.
         cfg_3440.mods.push(ModEntry {
             name: "VI-Ultrawide.asi".to_owned(),
+            display_name: "VI Ultrawide".to_owned(),
             path: base.join("mods").join("VI-Ultrawide.asi"),
             enabled: true,
+            kind: ModKind::Native,
+            members: Vec::new(),
             required_deps: Vec::new(),
             missing_deps: Vec::new(),
             version: None,
@@ -5659,5 +6191,26 @@ mod truekeys_ini_upgrade_tests {
         assert!(reloaded.mfg_unlocker);
         assert_eq!(reloaded.frame_generator, "auto");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advisory_and_exit_diagnosis_flag_discord_hook_mod_stall_and_av_storm() {
+        let disc = "INFO start\n#2 DiscordHook64.dll+0x1234\nthread 10 \"wumpus-d3d12-teardown\"\n#3 nvwgf2umx.dll+0x99\n";
+        let adv = diagnose_advisory_text(disc).unwrap();
+        assert!(adv.contains("Screen Share"), "{adv}");
+        let exit = diagnose_exit_text(disc, -1073741819);
+        assert!(exit.contains("Screen Share"), "{exit}");
+
+        let stall = "ERROR stall: no frame begun for 20 s\nthread 12 #0 vise-luau.asi+0x4200\n";
+        let adv_s = diagnose_advisory_text(stall).unwrap();
+        assert!(adv_s.contains("vise-luau.asi"), "{adv_s}");
+        let exit_s = diagnose_exit_text(stall, 1);
+        assert!(exit_s.contains("vise-luau.asi"), "{exit_s}");
+
+        let storm = "larp: repeated first-chance exception 0xc0000005 at trunk_outfits.asi+0x12ac seen 65536 times; reports after the first 8 left out\n";
+        let adv_av = diagnose_advisory_text(storm).unwrap();
+        assert!(adv_av.contains("trunk_outfits.asi") && adv_av.contains("65536"), "{adv_av}");
+
+        assert_eq!(diagnose_advisory_text("INFO clean session\n"), None);
     }
 }
