@@ -1159,11 +1159,78 @@ pub(crate) struct HostPipeline {
     pub(crate) indirect: crate::indirect::PipelineFlags,
     /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
+    #[allow(dead_code)]
     pub(crate) static_data_params: u64,
+    /// Subset of `static_data_params` that GPU work (`indirect_epoch`) can mutate
+    /// (excludes CPU-only `SLOT_TABLES` scratch tables that the GPU never writes).
+    pub(crate) static_exec_params: u64,
+    /// Subset of `static_data_params` whose SRV tables/bundles may hold textures
+    /// (dirtied on `texture_writes` alone without forcing buffer CBV/SRV re-emits).
+    pub(crate) static_tex_params: u64,
     pub(crate) rtas_params: u64,
     /// Parallel to built.stages, empty unless sharing or content replay needs it.
     pub(crate) view_uses: Box<[StageViews]>,
     pub(crate) share_inputs: bool,
+    /// Pipeline-wide union of table slots read by any stage, keyed by root slot.
+    /// Allows transient builds to defer genuinely unread entries (`Own::Deferred`)
+    /// without deferring slots another stage of the same pipeline will read.
+    pub(crate) table_masks: Box<[PipelineTableMask]>,
+}
+
+pub(crate) struct PipelineTableMask {
+    pub(crate) slot: u8,
+    /// True if any stage on this slot uses dynamic indexing (`every_slot` or
+    /// root-constant `indexed` picks); deferral is skipped for that slot.
+    pub(crate) dynamic: bool,
+    pub(crate) bits: Box<[u64]>,
+}
+
+impl PipelineTableMask {
+    #[inline]
+    pub(crate) fn reads(&self, k: u32) -> bool {
+        self.dynamic
+            || self.bits.get(k as usize / 64).is_some_and(|&w| w & (1u64 << (k % 64)) != 0)
+    }
+}
+
+fn derive_pipeline_table_masks(stages: &[Stage]) -> Box<[PipelineTableMask]> {
+    let mut masks: Vec<(u8, bool, Vec<u64>)> = Vec::new();
+    for stage in stages.iter().filter(|s| s.plan.lists) {
+        let replaced = stage.translated().replaced;
+        for plan in &stage.plan.tables {
+            let entry = match masks.iter_mut().find(|(slot, _, _)| *slot == plan.slot) {
+                Some(existing) => existing,
+                None => {
+                    masks.push((plan.slot, false, Vec::new()));
+                    masks.last_mut().unwrap()
+                }
+            };
+            entry.1 |= (plan.every_slot && !replaced) || !plan.indexed.is_empty();
+            if entry.2.len() < plan.named_bits.len() {
+                entry.2.resize(plan.named_bits.len(), 0);
+            }
+            for (dst, &src) in entry.2.iter_mut().zip(&plan.named_bits) {
+                *dst |= src;
+            }
+            for &k in &plan.halves {
+                if k < 4096 {
+                    let word = k as usize / 64;
+                    if entry.2.len() <= word {
+                        entry.2.resize(word + 1, 0);
+                    }
+                    entry.2[word] |= 1u64 << (k % 64);
+                }
+            }
+        }
+    }
+    masks
+        .into_iter()
+        .map(|(slot, dynamic, bits)| PipelineTableMask {
+            slot,
+            dynamic,
+            bits: bits.into_boxed_slice(),
+        })
+        .collect()
 }
 
 /// Index into the finished stage's consumer arrays. They already carry
@@ -1310,15 +1377,28 @@ impl std::ops::DerefMut for HostPipeline {
 #[derive(Default)]
 struct ParamMasks {
     data: u64,
+    exec: u64,
+    tex: u64,
     rtas: u64,
 }
 
 impl ParamMasks {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn mark(&mut self, param: u32, rtas: bool) {
+        self.mark_kind(param, true, false, rtas);
+    }
+
+    fn mark_kind(&mut self, param: u32, gpu_writable: bool, has_tex: bool, rtas: bool) {
         // The builder rejects layouts over 64 DWORDs. Do not wrap an
         // invalid index onto an unrelated low parameter in any build.
         let Some(bit) = 1u64.checked_shl(param) else { return };
         self.data |= bit;
+        if gpu_writable {
+            self.exec |= bit;
+        }
+        if has_tex {
+            self.tex |= bit;
+        }
         if rtas {
             self.rtas |= bit;
         }
@@ -1326,15 +1406,28 @@ impl ParamMasks {
 
     fn srv(&mut self, param: u32, slot: u8, stores: bool) {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
-        // SLOT_TABLES is a read-only scratch table even in a writing
-        // pipeline. System root descriptors are always data-volatile.
+        // SLOT_TABLES is a CPU-written read-only scratch table that the GPU never writes.
+        // System root descriptors are always data-volatile.
         let rtas = sites::is_rtas_slot(slot);
-        if slot == SLOT_TABLES || rtas || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
-            self.mark(param, rtas);
+        if slot == SLOT_TABLES {
+            self.mark_kind(param, false, false, false);
+        } else if rtas || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
+            self.mark_kind(param, true, false, rtas);
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn table(&mut self, param: u32, kind: D3D12_DESCRIPTOR_RANGE_TYPE, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) {
+        self.table_with_tex(param, kind, flags, kind == D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+    }
+
+    fn table_with_tex(
+        &mut self,
+        param: u32,
+        kind: D3D12_DESCRIPTOR_RANGE_TYPE,
+        flags: D3D12_DESCRIPTOR_RANGE_FLAGS,
+        has_tex: bool,
+    ) {
         // In RS 1.1 descriptor volatility is independent of data volatility.
         // SRV/CBV data is static while set by default, UAV data is volatile.
         let static_data = match kind {
@@ -1349,22 +1442,27 @@ impl ParamMasks {
             _ => false,
         };
         if static_data {
-            self.mark(param, false);
+            self.mark_kind(param, true, has_tex, false);
         }
     }
 }
 
-fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
+fn shape_may_be_texture(shape: u8) -> bool {
+    // 5 = Buffer SRV, 11 = Raw ByteAddressBuffer SRV; all other shapes (1,2,4,6,7,9,10) are textures.
+    !matches!(shape & 0x7F, 5 | 11)
+}
+
+fn derive_static_param_masks_split(stages: &[Stage]) -> ParamMasks {
     let stores = stages.iter().any(|s| s.translated().stores);
     let mut masks = ParamMasks::default();
     for s in stages {
-        // Both ordinary and promoted CBVs are static. Constants, sampler
-        // tables and all current root and promoted UAVs carry no static data.
+        // Both ordinary and promoted CBVs are static buffer views (never textures).
+        // Constants, sampler tables and all current root and promoted UAVs carry no static data.
         for &(_, param) in &s.root_cbvs {
-            masks.mark(param, false);
+            masks.mark_kind(param, true, false, false);
         }
         for &(_, _, param) in &s.promoted_cbvs {
-            masks.mark(param, false);
+            masks.mark_kind(param, true, false, false);
         }
         for &(slot, param) in &s.root_srvs {
             masks.srv(param, slot, stores);
@@ -1373,14 +1471,26 @@ fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
             masks.srv(param, larp_shader::emit::PROMOTED_SRV_BASE + idx, stores);
         }
         for &(_, _, _, shape, param) in &s.promoted_table_srvs {
-            masks.table(param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, table_srv_range_flags([shape], stores));
+            masks.table_with_tex(
+                param,
+                D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                table_srv_range_flags([shape], stores),
+                shape_may_be_texture(shape),
+            );
         }
         if let Some(bundle) = &s.promoted_bundle {
             let flags = table_srv_range_flags(bundle.entries.iter().map(|e| e.4), stores);
-            masks.table(bundle.param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, flags);
+            let has_tex = bundle.entries.iter().any(|e| shape_may_be_texture(e.4));
+            masks.table_with_tex(bundle.param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, flags, has_tex);
         }
     }
-    (masks.data, masks.rtas)
+    masks
+}
+
+#[cfg(test)]
+fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
+    let m = derive_static_param_masks_split(stages);
+    (m.data, m.rtas)
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
@@ -1516,14 +1626,17 @@ impl HostPipeline {
                 )
             });
         }
-        let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
+        let param_masks = derive_static_param_masks_split(&built.stages);
+        let (static_data_params, static_exec_params, static_tex_params, rtas_params) =
+            (param_masks.data, param_masks.exec, param_masks.tex, param_masks.rtas);
         let (view_uses, share_inputs) = derive_view_uses(
             &built.stages, crate::draw::bind_unified(),
             crate::draw::promoted_content_replay_enabled().then_some(static_data_params),
         );
+        let table_masks = derive_pipeline_table_masks(&built.stages);
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
         Some(HostPipeline {
-            built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built, indirect, first_bind: FirstBind::default(), static_data_params, static_exec_params, static_tex_params, rtas_params, view_uses, share_inputs, table_masks,
         })
     }
 }
@@ -4037,5 +4150,30 @@ pub(super) mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    #[test]
+    fn param_masks_split_excludes_slot_tables_from_exec_and_buffers_from_tex() {
+        let mut m = ParamMasks::default();
+        // Param 1: SLOT_TABLES SRV -> data only, neither exec nor tex.
+        m.srv(1, larp_shader::emit::SLOT_TABLES, false);
+        // Param 2: buffer-only promoted SRV table -> data + exec, not tex.
+        m.table_with_tex(
+            2,
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            false,
+        );
+        // Param 3: texture promoted SRV table -> data + exec + tex.
+        m.table_with_tex(
+            3,
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            true,
+        );
+        assert_eq!(m.data, (1 << 1) | (1 << 2) | (1 << 3));
+        assert_eq!(m.exec, (1 << 2) | (1 << 3));
+        assert_eq!(m.tex, 1 << 3);
+        assert_eq!(m.rtas, 0);
     }
 }

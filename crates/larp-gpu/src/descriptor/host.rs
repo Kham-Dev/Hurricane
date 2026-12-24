@@ -94,6 +94,10 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (0, 0: pending, MAX, 0: refused), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// View heaps: permanent process-lifetime cache of raw SRVs over the single
+    /// `heapfeed` card buffer (`(offset, len) -> slot`), writing both shader-visible
+    /// and CPU shadow descriptors once so all lists and frames share one slot.
+    fed_srv_cache: FedRawSrvCache,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
@@ -708,6 +712,311 @@ pub(crate) fn probe_view_limit() {
 /// while an unstaged view can still be made in a list's own slots.
 const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
 
+const FED_SRV_PERM_SLOTS: u32 = 8_192;
+const FED_SRV_FRAME_BANKS: usize = 4;
+const FED_SRV_BANK_SLOTS: u32 = 3_072;
+const FED_SRV_CACHE_SLOTS: u32 = FED_SRV_PERM_SLOTS + (FED_SRV_FRAME_BANKS as u32) * FED_SRV_BANK_SLOTS;
+const FED_SRV_CACHE_SHARDS: usize = 16;
+const FED_SRV_SEEN_LEN: usize = 32_768;
+
+/// Monotonic frame counter bumped at each `Host::present` for two-tier
+/// `FedRawSrvCache` rotation and cross-frame permanence detection.
+static FED_SRV_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn advance_fed_srv_frame() {
+    FED_SRV_FRAME.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FedBankState {
+    Free,
+    Active,
+    /// Outgoing bank: no new lookups enter; waits 1 full frame so any speculative
+    /// thin worker that entered before rotation finishes submitting.
+    Draining { since_frame: u64 },
+    /// All submissions that could reference slots in this bank have `<= retire_sub`.
+    Retired { retire_sub: u64 },
+}
+
+struct FedFrameBank {
+    base: u32,
+    cap: u32,
+    next: std::sync::atomic::AtomicU32,
+    /// Shared read lock held during lookup/insert; exclusive write lock taken
+    /// only once per frame when clearing a proven-idle `Free` bank.
+    life: std::sync::RwLock<()>,
+    shards: [std::sync::RwLock<std::collections::HashMap<(u64, u64), u32>>; FED_SRV_CACHE_SHARDS],
+}
+
+impl FedFrameBank {
+    fn new(base: u32, cap: u32) -> Self {
+        Self {
+            base,
+            cap,
+            next: std::sync::atomic::AtomicU32::new(0),
+            life: std::sync::RwLock::new(()),
+            shards: std::array::from_fn(|_| std::sync::RwLock::new(std::collections::HashMap::new())),
+        }
+    }
+
+    fn clear_exclusive(&self) {
+        let _guard = self.life.write().unwrap_or_else(|e| e.into_inner());
+        for shard in &self.shards {
+            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.next.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn get_or_insert(
+        &self,
+        shard_idx: usize,
+        offset: u64,
+        len: u64,
+        make: impl FnOnce(u32) -> bool,
+    ) -> Option<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        if self.cap == 0 {
+            return None;
+        }
+        let _life = self.life.read().unwrap_or_else(|e| e.into_inner());
+        let shard = &self.shards[shard_idx];
+        if let Some(&slot) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&(offset, len)) {
+            return Some(slot);
+        }
+        if self.next.load(Relaxed) >= self.cap {
+            return None;
+        }
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot) = map.get(&(offset, len)) {
+            return Some(slot);
+        }
+        let mut cur = self.next.load(Relaxed);
+        let rel = loop {
+            if cur >= self.cap {
+                return None;
+            }
+            match self.next.compare_exchange_weak(cur, cur + 1, AcqRel, Relaxed) {
+                Ok(at) => break at,
+                Err(actual) => cur = actual,
+            }
+        };
+        let slot = self.base + rel;
+        if !make(slot) {
+            return None;
+        }
+        map.insert((offset, len), slot);
+        Some(slot)
+    }
+}
+
+struct FedRawSrvCache {
+    perm_base: u32,
+    perm_cap: u32,
+    perm_next: std::sync::atomic::AtomicU32,
+    buf_raw: std::sync::atomic::AtomicUsize,
+    /// Lock-free cross-frame admission filter: stores `(hash48 << 16) | (frame & 0xFFFF)`.
+    /// Only keys observed across two *different* frames promote into the permanent
+    /// bank so transient per-frame ring allocations never saturate permanent slots.
+    seen: Box<[std::sync::atomic::AtomicU64]>,
+    perm_shards: [std::sync::RwLock<std::collections::HashMap<(u64, u64), u32>>; FED_SRV_CACHE_SHARDS],
+    /// Fence-reclaimed 4-bank frame ring shared by all thin workers & command lists
+    /// within the same frame.
+    ring_frame: std::sync::atomic::AtomicU64,
+    ring_active: std::sync::atomic::AtomicUsize,
+    ring_states: Mutex<[FedBankState; FED_SRV_FRAME_BANKS]>,
+    banks: [FedFrameBank; FED_SRV_FRAME_BANKS],
+}
+
+impl FedRawSrvCache {
+    fn new(base: u32, cap: u32) -> Self {
+        let perm_cap = cap.min(FED_SRV_PERM_SLOTS);
+        let ring_total = cap.saturating_sub(perm_cap);
+        let bank_cap = ring_total / (FED_SRV_FRAME_BANKS as u32);
+        Self::new_with_split(base, perm_cap, bank_cap)
+    }
+
+    fn new_with_split(base: u32, perm_cap: u32, bank_cap: u32) -> Self {
+        let seen_len = if perm_cap == 0 { 0 } else { FED_SRV_SEEN_LEN };
+        let ring_base = base + perm_cap;
+        let mut states = [FedBankState::Free; FED_SRV_FRAME_BANKS];
+        if bank_cap > 0 {
+            states[0] = FedBankState::Active;
+        }
+        Self {
+            perm_base: base,
+            perm_cap,
+            perm_next: std::sync::atomic::AtomicU32::new(0),
+            buf_raw: std::sync::atomic::AtomicUsize::new(0),
+            seen: (0..seen_len).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            perm_shards: std::array::from_fn(|_| std::sync::RwLock::new(std::collections::HashMap::new())),
+            ring_frame: std::sync::atomic::AtomicU64::new(0),
+            ring_active: std::sync::atomic::AtomicUsize::new(0),
+            ring_states: Mutex::new(states),
+            banks: std::array::from_fn(|i| FedFrameBank::new(ring_base + (i as u32) * bank_cap, bank_cap)),
+        }
+    }
+
+    #[inline]
+    fn key_hash(offset: u64, len: u64) -> u64 {
+        let h = ((offset >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ len.rotate_left(29))
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (h ^ (h >> 31)) | 1
+    }
+
+    #[inline]
+    fn shard_index(hash: u64) -> usize {
+        (hash as usize) & (FED_SRV_CACHE_SHARDS - 1)
+    }
+
+    #[cold]
+    fn maybe_rotate(&self, cur_frame: u64, started_sub: u64, finished_sub: u64) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if self.banks[0].cap == 0 {
+            return;
+        }
+        let Ok(mut states) = self.ring_states.try_lock() else {
+            return;
+        };
+        let prev_frame = self.ring_frame.load(Acquire);
+        if prev_frame == cur_frame {
+            return;
+        }
+        if prev_frame == 0 {
+            self.ring_frame.store(cur_frame, Release);
+            return;
+        }
+        for s in states.iter_mut() {
+            match *s {
+                FedBankState::Draining { since_frame } if cur_frame > since_frame => {
+                    *s = FedBankState::Retired { retire_sub: started_sub };
+                }
+                FedBankState::Retired { retire_sub } if finished_sub >= retire_sub => {
+                    *s = FedBankState::Free;
+                }
+                _ => {}
+            }
+        }
+        let cur_idx = self.ring_active.load(Acquire);
+        let mut free_idx = None;
+        for step in 1..FED_SRV_FRAME_BANKS {
+            let idx = (cur_idx + step) & (FED_SRV_FRAME_BANKS - 1);
+            if states[idx] == FedBankState::Free {
+                free_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(next_idx) = free_idx {
+            self.banks[next_idx].clear_exclusive();
+            states[cur_idx] = FedBankState::Draining { since_frame: cur_frame };
+            states[next_idx] = FedBankState::Active;
+            self.ring_active.store(next_idx, Release);
+            self.ring_frame.store(cur_frame, Release);
+        }
+    }
+
+    fn get_or_insert_at(
+        &self,
+        buf_raw: usize,
+        offset: u64,
+        len: u64,
+        cur_frame: u64,
+        started_sub: u64,
+        finished_sub: u64,
+        allow_buf: impl FnOnce() -> bool,
+        make: impl FnOnce(u32) -> bool,
+    ) -> Option<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        if (self.perm_cap == 0 && self.banks[0].cap == 0) || buf_raw == 0 {
+            return None;
+        }
+        let known = self.buf_raw.load(Acquire);
+        if known == 0 {
+            if !allow_buf() {
+                return None;
+            }
+            if let Err(other) = self.buf_raw.compare_exchange(0, buf_raw, AcqRel, Acquire)
+                && other != buf_raw
+            {
+                return None;
+            }
+        } else if known != buf_raw {
+            return None;
+        }
+        let hash = Self::key_hash(offset, len);
+        let shard_idx = Self::shard_index(hash);
+        // Tier 1 fast hit: permanent cross-frame static buffer.
+        if self.perm_cap > 0 {
+            let shard = &self.perm_shards[shard_idx];
+            if let Some(&slot) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&(offset, len)) {
+                return Some(slot);
+            }
+            // Cross-frame promotion check: promote to permanent ONLY when the
+            // same key was already seen in an earlier frame.
+            if self.perm_next.load(Relaxed) < self.perm_cap {
+                let tag_hi = hash & !0xFFFFu64;
+                let frame_lo = cur_frame & 0xFFFFu64;
+                let entry = tag_hi | frame_lo;
+                let seen_idx = (hash >> 16) as usize & (FED_SRV_SEEN_LEN - 1);
+                let prev = self.seen[seen_idx].swap(entry, Relaxed);
+                if (prev & !0xFFFFu64) == tag_hi && (prev & 0xFFFFu64) != frame_lo {
+                    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(&slot) = map.get(&(offset, len)) {
+                        return Some(slot);
+                    }
+                    let mut cur = self.perm_next.load(Relaxed);
+                    let allocated = loop {
+                        if cur >= self.perm_cap {
+                            break None;
+                        }
+                        match self.perm_next.compare_exchange_weak(cur, cur + 1, AcqRel, Relaxed) {
+                            Ok(at) => break Some(at),
+                            Err(actual) => cur = actual,
+                        }
+                    };
+                    if let Some(rel) = allocated {
+                        let slot = self.perm_base + rel;
+                        if !make(slot) {
+                            return None;
+                        }
+                        map.insert((offset, len), slot);
+                        return Some(slot);
+                    }
+                }
+            }
+        }
+        // Tier 2: fence-reclaimed per-frame shared ring across all thin threads/lists.
+        if self.banks[0].cap == 0 {
+            return None;
+        }
+        if cur_frame != self.ring_frame.load(Acquire) {
+            self.maybe_rotate(cur_frame, started_sub, finished_sub);
+        }
+        let bank_idx = self.ring_active.load(Acquire);
+        self.banks[bank_idx].get_or_insert(shard_idx, offset, len, make)
+    }
+
+    fn get_or_insert(
+        &self,
+        buf_raw: usize,
+        offset: u64,
+        len: u64,
+        allow_buf: impl FnOnce() -> bool,
+        make: impl FnOnce(u32) -> bool,
+    ) -> Option<u32> {
+        let cur_frame = FED_SRV_FRAME.load(std::sync::atomic::Ordering::Acquire);
+        self.get_or_insert_at(
+            buf_raw,
+            offset,
+            len,
+            cur_frame,
+            crate::host::started(),
+            crate::host::finished(),
+            allow_buf,
+            make,
+        )
+    }
+}
+
 /// The dynamic slots of a view heap: promoted bundles, single slots for
 /// constants and unstaged views, the views of scratch chunks, the root
 /// UAVs' one-view tables and the runs of title memory's copies
@@ -923,8 +1232,11 @@ impl HostHeap {
         // `STAGED` region holds its own resources in `super::stage::Staged`
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
-        // The dynamic slots that are never handed out.
+        // The dynamic slots that are never handed out: heap view, optional loop report,
+        // and the permanent fed-heap raw SRV cache carved out of `SINGLES`.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fed_cache_cap = if sampler { 0 } else { FED_SRV_CACHE_SLOTS.min(dynamic.saturating_sub(fixed)) };
+        let fed_cache_base = if sampler { 0 } else { dynamic_base + fixed };
         let h = HostHeap {
             heap,
             cpu,
@@ -938,6 +1250,7 @@ impl HostHeap {
             radeon_descriptor_holds: crate::vendor::policy().radeon_descriptor_holds,
             cbv_stride_word: crate::vendor::policy().cbv_stride_word,
             heap_view: Default::default(),
+            fed_srv_cache: FedRawSrvCache::new(fed_cache_base, fed_cache_cap),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             write_ready: if super::fast_write_enabled() {
@@ -963,7 +1276,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            next: Mutex::new(DynamicSlots::new(dynamic, fixed + fed_cache_cap)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -2474,6 +2787,25 @@ impl HostHeap {
             crate::host::shown_after_let_go(buffer, index, "kept by list state");
         }
         true
+    }
+
+    /// Returns a permanent heap slot holding a raw SRV `(offset, len)` over the
+    /// process-lifetime `heapfeed` card buffer, creating both visible and shadow
+    /// descriptors once on first use. Returns `None` if `buffer` is not the
+    /// permanent fed-heap buffer or if the reserved cache region is full.
+    pub(crate) fn fed_raw_srv(&self, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<u32> {
+        use windows::core::Interface;
+        if self.sampler {
+            return None;
+        }
+        let raw = buffer.as_raw() as usize;
+        self.fed_srv_cache.get_or_insert(
+            raw,
+            offset,
+            len,
+            || crate::heapfeed::card_buffer().is_some_and(|(b, _, _)| b.as_raw() as usize == raw),
+            |slot| self.raw_at_fast(slot, buffer, offset, len, true, true),
+        )
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -6990,5 +7322,40 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+
+    #[test]
+    fn fed_raw_srv_cache_dedups_rejects_foreign_buffer_and_caps_cleanly() {
+        // 2 permanent cross-frame slots + 4 frame banks of 2 slots each (base=500 -> perm 500..502, ring 502..510).
+        let cache = FedRawSrvCache::new_with_split(500, 2, 2);
+        let mut made = Vec::new();
+        // Foreign buffer denied before pin.
+        assert_eq!(cache.get_or_insert_at(0x1000, 64, 256, 1, 10, 0, || false, |_| unreachable!()), None);
+        // Frame 1: first sighting of (64, 256) goes into active ring bank 0 (slot 502), NOT permanent.
+        let r0 = cache.get_or_insert_at(0x2000, 64, 256, 1, 10, 0, || true, |slot| {
+            made.push(slot);
+            true
+        });
+        assert_eq!(r0, Some(502));
+        // Same-frame repeat hits ring bank 0 without allocating a permanent slot or calling `make`.
+        assert_eq!(cache.get_or_insert_at(0x2000, 64, 256, 1, 10, 0, || true, |_| unreachable!()), Some(502));
+        // Foreign buffer rejected once pinned.
+        assert_eq!(cache.get_or_insert_at(0x3000, 64, 256, 1, 10, 0, || true, |_| unreachable!()), None);
+        // Frame 2: (64, 256) seen across two different frames -> promotes to permanent slot 500!
+        let p0 = cache.get_or_insert_at(0x2000, 64, 256, 2, 20, 10, || true, |slot| {
+            made.push(slot);
+            true
+        });
+        assert_eq!(p0, Some(500));
+        // Frame 3, 4, 5: (64, 256) stays permanently at slot 500 forever with zero `make` calls.
+        assert_eq!(cache.get_or_insert_at(0x2000, 64, 256, 3, 30, 20, || true, |_| unreachable!()), Some(500));
+        // One-shot transient keys across frames rotate cleanly through fence-reclaimed banks and wrap back to 502.
+        let _ = cache.get_or_insert_at(0x2000, 1000, 64, 2, 20, 10, || true, |slot| { made.push(slot); true });
+        let _ = cache.get_or_insert_at(0x2000, 2000, 64, 3, 30, 20, || true, |slot| { made.push(slot); true });
+        let _ = cache.get_or_insert_at(0x2000, 3000, 64, 4, 40, 30, || true, |slot| { made.push(slot); true });
+        let reused = cache.get_or_insert_at(0x2000, 4000, 64, 5, 50, 40, || true, |slot| { made.push(slot); true });
+        assert_eq!(reused, Some(502));
+        assert_eq!(made[0], 502);
+        assert_eq!(made[1], 500);
     }
 }

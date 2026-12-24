@@ -2449,6 +2449,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             // The legacy wait is native work. Flush earlier title batches
             // first and prevent folding this list into a texture-only prelude.
             list.note_gpu_barrier_work();
+            list.bump_texture_writes();
             for twin in &read.twin_waits {
                 list.holds_twin(twin);
             }
@@ -2470,7 +2471,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 } else {
                     list.note_gpu_barrier_work();
                 }
-                list.bump_indirect_epoch();
+                if !read.kept.is_empty() {
+                    list.bump_indirect_epoch();
+                }
+                if !read.textures.is_empty() {
+                    list.bump_texture_writes();
+                }
                 if read.twins.is_empty() && coalesce_list_barriers() {
                     list.queue_barriers(&read.kept, &read.textures);
                 } else {

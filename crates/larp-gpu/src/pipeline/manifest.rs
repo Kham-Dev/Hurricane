@@ -96,6 +96,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_SEGREGATE",
     "LARP_GUARD_RT_DISPATCH",
     "LARP_RT_FULL_TLAS",
+    "LARP_RT_FAST_TRACE",
     "LARP_RT_SCOPED_BARRIERS",
     "LARP_RT_PREBUILD_MEMO",
     // Structure build diagnostics and ordering (#1568, #4910).

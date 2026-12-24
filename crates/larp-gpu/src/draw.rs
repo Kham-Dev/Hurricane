@@ -268,10 +268,10 @@ pub(crate) fn bind_unified() -> bool {
     *ON.get_or_init(|| opt_flag("LARP_BIND_UNIFIED"))
 }
 
-/// Default-on runtime optimization flag (mirrors Whiskey's `optimization`).
+/// Default-on runtime optimization flag.
 pub(crate) fn opt_flag(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")
     })
 }
 
@@ -3135,8 +3135,7 @@ fn promoted_stage_cache_enabled() -> bool {
 
 pub(crate) fn promoted_content_replay_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    promoted_stage_cache_enabled()
-        && *ON.get_or_init(|| std::env::var("LARP_PROMOTED_CONTENT_REPLAY").is_ok_and(|s| s.trim() == "1"))
+    promoted_stage_cache_enabled() && *ON.get_or_init(|| opt_flag("LARP_PROMOTED_CONTENT_REPLAY"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4643,7 +4642,9 @@ impl TransientTableCache {
             return true;
         }
         for (i, &entry) in entries.iter().enumerate() {
-            if !carry_after_streaming(Own::of(entry), records[i], word(i, entry), Some(region)) {
+            if Own::of(entry) != Own::Deferred
+                && !carry_after_streaming(Own::of(entry), records[i], word(i, entry), Some(region))
+            {
                 TransientEvent::Rejected.note();
                 return false;
             }
@@ -4718,17 +4719,19 @@ impl Built {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 let word = self.words[k];
                 // Duplicate indices cannot represent independent owed work.
-                if self.at[k] as usize != i + 1 || self.records[i] == [0; 4] || word == null {
+                if self.at[k] as usize != i + 1 || self.records[i] == [0; 4] {
                     return false;
                 }
                 match Own::of(e) {
-                    Own::None => crate::descriptor::stage::numbered_in(base, slots, word)
-                        .is_some_and(|n| seen.named.test(n)),
+                    Own::Deferred => word == null && e & OWED != 0 && self.owes(k as u32),
+                    Own::None => word != null
+                        && crate::descriptor::stage::numbered_in(base, slots, word)
+                            .is_some_and(|n| seen.named.test(n)),
                     // Only fed bytes and in-place constants. Constants::At may
                     // require a fresh shadow refresh, card snapshot or deferred
                     // fill even within one refresh_key / indirect_epoch.
-                    Own::Place => word & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
-                    Own::View | Own::Refused | Own::Deferred => false,
+                    Own::Place => word != null && word & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+                    Own::View | Own::Refused => false,
                 }
             })
     }
@@ -5347,6 +5350,9 @@ enum Constants {
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view: a raw view is made of them at a slot of the list's own.
     At(ID3D12Resource, u64, Option<Arc<DirectLease>>),
+    /// CPU-owned constants outside the fed heap / card shadow: fill into
+    /// scratch and cache in `State::const_raw_srv` for the current epoch.
+    Scratch,
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -5508,13 +5514,7 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        return Ok(None);
-    };
-    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-    #[cfg(feature = "diagnostics")]
-    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Ok(Some(Constants::At(buffer.to_owned(), offset, None)))
+    Ok(Some(Constants::Scratch))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -6783,7 +6783,7 @@ impl Sent {
     }
 
     #[inline]
-    fn sync_epochs(&mut self, compute: bool, epochs: (u64, u64, u64, u64), data: u64, rtas: u64) {
+    fn sync_epochs(&mut self, compute: bool, epochs: (u64, u64, u64, u64), exec: u64, tex: u64, rtas: u64) {
         let bp = usize::from(compute);
         let prev = self.epochs[bp];
         if prev == epochs {
@@ -6793,10 +6793,15 @@ impl Sent {
             self.begin(compute, epochs);
             return;
         }
-        if prev.1 != epochs.1 || prev.2 != epochs.2 {
-            self.dirty[bp] |= data;
-        } else if prev.3 != epochs.3 {
-            self.dirty[bp] |= rtas;
+        if prev.1 != epochs.1 {
+            self.dirty[bp] |= exec;
+        } else {
+            if prev.2 != epochs.2 {
+                self.dirty[bp] |= tex;
+            }
+            if prev.3 != epochs.3 {
+                self.dirty[bp] |= rtas;
+            }
         }
         self.epochs[bp] = epochs;
     }
@@ -8869,7 +8874,7 @@ impl State {
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
         } else {
-            self.sent.sync_epochs(compute, sent_epochs, p.static_data_params, p.rtas_params);
+            self.sent.sync_epochs(compute, sent_epochs, p.static_exec_params, p.static_tex_params, p.rtas_params);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -9035,7 +9040,7 @@ impl State {
                     use crate::tablefill::{N, add};
                     add(if compute { N::ListStagesCompute } else { N::ListStagesGraphics }, 1);
                 }
-                self.table_lists(list, t, plan, compute, list_ctx, &mut inputs)
+                self.table_lists(list, t, plan, compute, list_ctx, &mut inputs, &p.table_masks)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -9072,7 +9077,7 @@ impl State {
             } else {
                 None
             };
-            self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
+            self.sent.sync_epochs(compute, epochs(), p.static_exec_params, p.static_tex_params, p.rtas_params);
             let mut tokens = inline_bind::Tokens::default();
             let has_promoted_views = v2.is_some() || !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
@@ -9511,7 +9516,7 @@ impl State {
                         }
                         return false;
                     }
-                    self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
+                    self.sent.sync_epochs(compute, epochs(), p.static_exec_params, p.static_tex_params, p.rtas_params);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values) };
@@ -9751,7 +9756,7 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
-        self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
+        self.sent.sync_epochs(compute, epochs(), p.static_exec_params, p.static_tex_params, p.rtas_params);
         self.sent.finish(list, compute);
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
@@ -11971,12 +11976,12 @@ impl State {
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
-    /// Opt-in (`LARP_CBV_SCRATCH_REUSE=1`) until route benchmarks and the
-    /// visual gate confirm cross-epoch CBV scratch revalidation.
+    /// Default-on (`LARP_CBV_SCRATCH_REUSE=0` to disable) cross-epoch CBV
+    /// scratch revalidation for unmodified CPU-filled ranges.
     fn cbv_scratch_reuse_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
+            let on = opt_flag("LARP_CBV_SCRATCH_REUSE");
             tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE)");
             on
         })
@@ -13032,14 +13037,24 @@ impl State {
                 let avail = copy.left(at).min(u64::from(len));
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
+                    let aligned_off = offset - u64::from(bias);
+                    let aligned_len = avail + u64::from(bias);
+                    if copy.direct_lease().is_none()
+                        && let Some(slot) = host.fed_raw_srv(&copy.buffer, aligned_off, aligned_len)
+                    {
+                        // Permanent HostHeap slot (both visible & shadow written once).
+                        self.fed_table_srv_cache.insert(fed_key, slot, bias, true);
+                        inc_promoted_table_srv(0);
+                        return Some((slot, bias));
+                    }
                     let view = self.raw_view(
                         SrvSite::FedHeap,
                         heap_key,
                         host,
                         &copy.buffer,
                         copy.direct_lease(),
-                        offset - u64::from(bias),
-                        avail + u64::from(bias),
+                        aligned_off,
+                        aligned_len,
                         in_bundle,
                     )?;
                     let slot = self.keep_fed_raw(fed_key, view, bias, in_bundle, steady_out);
@@ -13432,13 +13447,14 @@ impl State {
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         inputs: &mut ResolveOnce,
+        pipeline_masks: &[crate::pipeline::host::PipelineTableMask],
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, scratch, inputs)
+            state.stage_lists(list, t, plan, compute, list_ctx, scratch, inputs, pipeline_masks)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -13548,6 +13564,7 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         scratch: &mut TableScratch,
         inputs: &mut ResolveOnce,
+        pipeline_masks: &[crate::pipeline::host::PipelineTableMask],
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -13688,10 +13705,11 @@ impl State {
                 captured = true;
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                let pipeline_mask = pipeline_masks.iter().find(|m| m.slot == slot);
                 stood = self.try_stand(&mut built, |state, built| {
                     state.stand(
                         list, host, heap, heap_key, staged_here, (table, first, described), now, reads,
-                        built, snapshot, &table_plan.half_dwords, slot, inputs,
+                        built, snapshot, &table_plan.half_dwords, slot, inputs, pipeline_mask,
                     )
                 });
                 rebuilt.insert(built)
@@ -14001,6 +14019,7 @@ impl State {
         halves: &[u32],
         slot: u8,
         inputs: &mut ResolveOnce,
+        pipeline_mask: Option<&crate::pipeline::host::PipelineTableMask>,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
         let in_heap = view_records_in(heap, table);
@@ -14052,11 +14071,30 @@ impl State {
         // unchecked layout batch when the entire new layout fits.
         let all_in_heap = count <= in_heap;
         let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
+        let (mut pre_emptied, mut pre_opened) = (false, false);
+        if stands && built.counts.moved == now.moved && built.counts != now {
+            // Mark invalidated entries owed BEFORE snapshot.capture so the standing
+            // capture stays sparse (only reading owed + byte slots) instead of
+            // falling back to u64::MAX across all reads.bits.
+            pre_emptied = built.counts.buffers != now.buffers || built.counts.textures != now.textures;
+            pre_opened = built.counts.objects != now.objects;
+            let dirty_mask = built.counts.dirty_mask(now);
+            if built.lasts_mask & dirty_mask != 0 {
+                built.mark_dirty_owed(dirty_mask);
+            }
+            built.counts = now;
+        }
         snapshot.capture(built, all_in_heap.then_some(table), all, built.counts.dirty_mask(now), reads, halves,
             |k| table_handle(table, in_heap, k));
         // No driver calls, staging, residency waits or scratch uploads under
         // the rewrite lock. Live still protects the staged slots we resolve.
         drop(guard);
+        if pre_emptied {
+            tablefill::add(N::Emptied, 1);
+        }
+        if pre_opened {
+            tablefill::add(N::Opened, 1);
+        }
         let title = |k: u32| (k < in_heap).then(|| first + k);
         // Sample after the striped snapshot. Never give an answer from an
         // older movement epoch the newer stamp, including a prior carry.
@@ -14172,6 +14210,13 @@ impl State {
             }
             #[cfg(target_arch = "x86_64")]
             let prefetch = self.flags.stand_prefetch && staged_here.is_some();
+            // Demand-driven deferral for compiled transient tables: entries read
+            // by no stage of this pipeline stay `Own::Deferred` (owed=true, word=null)
+            // until a stage actually reads them (`resolve_deferred`), skipping
+            // `ResolvedInput::of`, `fed.word`, and `list_entry` work for unread slots.
+            // `TransientTableCache` preserves `Own::Deferred` entries intact.
+            let can_defer_unread = shape.is_some()
+                && pipeline_mask.is_some_and(|m| !m.dynamic);
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
                 if prefetch {
@@ -14219,16 +14264,27 @@ impl State {
                 if from_before {
                     built.mark_found(k);
                 }
-                let input = ResolvedInput::of(record);
-                if share != 0 && k < 64 && share & (1 << k) != 0 && entry_kind(e) != ResourceType::Uav {
-                    inputs.publish_resolved(ordinal[k as usize], record, input);
-                }
-                let entry = match fed.word(list, host, &mut self.fed_held, input.bytes) {
-                    Some(word) => {
-                        built.bytes.push(k);
-                        Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place }
+                let shared_out = share != 0 && k < 64 && share & (1 << k) != 0 && entry_kind(e) != ResourceType::Uav;
+                let entry = if can_defer_unread
+                    && !shared_out
+                    && title.is_some()
+                    && !reads.has(k)
+                    && pipeline_mask.is_some_and(|m| !m.reads(k))
+                    && kept.is_none_or(|(own, _)| own == Own::Deferred)
+                {
+                    Entry { shift: 0, word: host.title_null(), owed: true, lasts: Lasts::List, own: Own::Deferred }
+                } else {
+                    let input = ResolvedInput::of(record);
+                    if shared_out {
+                        inputs.publish_resolved(ordinal[k as usize], record, input);
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, input.decoded)?,
+                    match fed.word(list, host, &mut self.fed_held, input.bytes) {
+                        Some(word) => {
+                            built.bytes.push(k);
+                            Entry { shift: 0, word, owed: false, lasts: Lasts::List, own: Own::Place }
+                        }
+                        None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, input.decoded)?,
+                    }
                 };
                 if collect_shifts {
                     built.note_shift(k, entry.shift);
@@ -14787,6 +14843,28 @@ impl State {
                     }
                     constants(index)
                 }
+                Ok(Some(Constants::Scratch)) => {
+                    let padded = size.next_multiple_of(256);
+                    self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
+                    let key = (heap_key, address, padded);
+                    if let Some(&slot) = self.const_raw_srv.get(&key) {
+                        count(constant_kind);
+                        return constants(slot);
+                    }
+                    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+                        count(null_kind);
+                        return Some(Entry { shift: 0, word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
+                    };
+                    let buffer = buffer.to_owned();
+                    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                    #[cfg(feature = "diagnostics")]
+                    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+                    let view = self.raw_view(SrvSite::Constants, heap_key, host, &buffer, None, offset, u64::from(padded), true)?;
+                    let index = self.keep_const_raw(key, view);
+                    count(constant_kind);
+                    count(constant_made_kind);
+                    constants(index)
+                }
                 Ok(None) => {
                     count(null_kind);
                     Some(Entry { shift: 0, word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
@@ -15039,6 +15117,28 @@ impl State {
                     if made {
                         count(constant_made_kind);
                     }
+                    constants(index)
+                }
+                Ok(Some(Constants::Scratch)) => {
+                    let padded = size.next_multiple_of(256);
+                    self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
+                    let key = (heap_key, address, padded);
+                    if let Some(&slot) = self.const_raw_srv.get(&key) {
+                        count(constant_kind);
+                        return constants(slot);
+                    }
+                    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+                        count(null_kind);
+                        return Some(Entry { shift: 0, word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
+                    };
+                    let buffer = buffer.to_owned();
+                    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                    #[cfg(feature = "diagnostics")]
+                    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+                    let view = self.raw_view(SrvSite::Constants, heap_key, host, &buffer, None, offset, u64::from(padded), true)?;
+                    let index = self.keep_const_raw(key, view);
+                    count(constant_kind);
+                    count(constant_made_kind);
                     constants(index)
                 }
                 Ok(None) => {
@@ -17753,26 +17853,29 @@ mod tests {
         for (epochs, expected) in [
             ((1, 0, 0, 0), 0), ((1, 1, 0, 0), 15), ((1, 1, 1, 0), 15), ((1, 1, 1, 1), 4),
         ] {
-            sent.sync_epochs(false, epochs, 15, 4);
+            sent.sync_epochs(false, epochs, 15, 15, 4);
             assert_eq!(send(&mut sent, false), expected);
             assert_eq!(send(&mut sent, false), 0);
             assert_eq!(sent.slot_kind(false, 8), Some(Arg::Constants));
             assert_eq!(send(&mut sent, true), 0);
         }
+        // Texture-only epoch change dirties only texture SRV parameters, not buffer params.
+        sent.sync_epochs(false, (1, 1, 2, 1), 15, 8, 4);
+        assert_eq!(send(&mut sent, false), 8);
         // A dropped compute bind consumed only its first parameter.
-        sent.sync_epochs(true, (1, 1, 1, 1), 15, 4);
+        sent.sync_epochs(true, (1, 1, 1, 1), 15, 15, 4);
         assert!(sent.update(true, 0, Arg::Cbv, 123));
-        sent.sync_epochs(true, (1, 1, 1, 2), 15, 4);
+        sent.sync_epochs(true, (1, 1, 1, 2), 15, 15, 4);
         assert_eq!(send(&mut sent, true), 14);
         assert_eq!(send(&mut sent, false), 0);
-        sent.sync_epochs(false, (2, 1, 1, 1), 15, 4);
+        sent.sync_epochs(false, (2, 1, 1, 1), 15, 15, 4);
         assert_eq!(sent.slot_kind(false, 8), None);
         assert_eq!(send(&mut sent, false), 0xff);
         sent.begin(false, (2, 1, 1, 1)); // root or heap reset
         assert_eq!(send(&mut sent, false), 0xff);
         assert!(sent.update(false, 63, Arg::Srv, 1));
         assert!(!sent.update(false, 63, Arg::Srv, 1));
-        sent.sync_epochs(false, (2, 2, 1, 1), 1 << 63, 0);
+        sent.sync_epochs(false, (2, 2, 1, 1), 1 << 63, 0, 0);
         assert_eq!(sent.dirty[0] & sent.visited, 1 << 63);
         assert!(sent.update(false, 63, Arg::Srv, 1));
         for _ in 0..2 {

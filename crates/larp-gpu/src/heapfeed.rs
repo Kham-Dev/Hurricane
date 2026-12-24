@@ -1751,6 +1751,11 @@ struct ChunkCut<'a> {
 trait ChunkStaging {
     fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>>;
     fn taken(&mut self, arena: Option<usize>, number: u64);
+    /// True only when `ChunkCut::data` points into fixed, non-relocating GPU-mapped
+    /// upload arenas that remain valid across subsequent `cut()` calls.
+    fn stable_cut_pointers(&self) -> bool {
+        false
+    }
 }
 
 struct SubmitUploads<'a> {
@@ -1792,14 +1797,19 @@ impl ChunkStaging for SubmitUploads<'_> {
     fn taken(&mut self, arena: Option<usize>, number: u64) {
         self.staging.taken(arena, number);
     }
+
+    fn stable_cut_pointers(&self) -> bool {
+        true
+    }
 }
 
 fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] {
     &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)]
 }
 
-/// Write each byte once, in address order. A gap is still a guarded read
-/// of title memory, and the newest sequence can be at any address.
+/// Write each byte once, in address order. For fragmented groups (`group.len() >= 2`),
+/// assemble writes and bridged gaps in cached RAM first and stream one contiguous
+/// burst into write-combined upload memory so CPU WC buffers never flush partially.
 fn stage_disjoint(
     start: u64,
     group: &[ShardedSmallWrite],
@@ -1807,27 +1817,47 @@ fn stage_disjoint(
     heap_start: usize,
     dst: &mut [std::mem::MaybeUninit<u8>],
 ) -> u64 {
-    let mut seq = 0;
-    let mut cursor = 0;
-    for w in group {
-        seq = seq.max(w.seq);
-        let at = (w.at - start) as usize;
-        debug_assert!(at >= cursor);
-        if at > cursor {
-            let gap = &mut dst[cursor..at];
-            take(heap_start + start as usize + cursor, gap.as_mut_ptr().cast(), gap.len());
-        }
-        let src = shard_bytes(scratches, w);
-        cursor = at + src.len();
-        dst[at..cursor].write_copy_of_slice(src);
+    if let [only] = group {
+        let src = shard_bytes(scratches, only);
+        debug_assert_eq!(only.at, start);
+        debug_assert_eq!(src.len(), dst.len());
+        dst.write_copy_of_slice(src);
+        return only.seq;
     }
-    debug_assert_eq!(cursor, dst.len());
-    seq
+    let len = dst.len();
+    thread_local! {
+        static STAGE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    STAGE_BUF.with_borrow_mut(|buf| {
+        if buf.len() < len {
+            buf.reserve(len.max(CHUNK_BUDGET) - buf.len());
+            buf.resize(len, 0);
+        }
+        let local = &mut buf[..len];
+        let mut seq = 0;
+        let mut cursor = 0;
+        for w in group {
+            seq = seq.max(w.seq);
+            let at = (w.at - start) as usize;
+            debug_assert!(at >= cursor);
+            if at > cursor {
+                let gap = &mut local[cursor..at];
+                take(heap_start + start as usize + cursor, gap.as_mut_ptr(), gap.len());
+            }
+            let src = shard_bytes(scratches, w);
+            cursor = at + src.len();
+            local[at..cursor].copy_from_slice(src);
+        }
+        debug_assert_eq!(cursor, len);
+        dst.write_copy_of_slice(local);
+        seq
+    })
 }
 
-/// Coalesces one conflict-free epoch. Stream disjoint writes left to right
-/// into write-combined staging. Only overlapping writes need ordered replay
-/// in ordinary memory. GPU copies exclude alignment padding.
+/// Coalesces one conflict-free epoch. Pre-cuts upload chunks sequentially, then
+/// streams disjoint chunks in parallel across worker threads (assembling fragmented
+/// blocks in cached RAM before one contiguous WC burst). Rare overlapping chunks
+/// run sequentially so shared overlap chains never race.
 /// Returns the ranges `(at, len)` of the writes that had no upload memory,
 /// without the gaps between them: they do not go up.
 #[allow(clippy::too_many_arguments)]
@@ -1849,25 +1879,107 @@ fn flush_sharded_batch(
     } else {
         coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
     }
-    let mut sequence = GroupSequence::default();
-    let mut remaining = blocks.as_slice();
-    while !remaining.is_empty() {
-        let mut bytes = 0;
-        let mut count = 0;
+    if !staging.stable_cut_pointers() {
+        let mut sequence = GroupSequence::default();
+        let mut remaining = blocks.as_slice();
+        let mut lost: Vec<(u64, u64)> = Vec::new();
+        while !remaining.is_empty() {
+            let mut bytes = 0;
+            let mut count = 0;
+            for block in remaining {
+                let padded = ((block.end - block.start) as usize).next_multiple_of(16);
+                if bytes + padded > CHUNK_BUDGET {
+                    break;
+                }
+                bytes += padded;
+                count += 1;
+            }
+            debug_assert!(count > 0);
+            let (chunk, rest) = remaining.split_at(count);
+            let Some(ChunkCut { index, offset, arena, data }) = staging.cut(bytes) else {
+                no_upload_memory();
+                for block in remaining {
+                    for w in &writes[block.first..block.first + block.count] {
+                        let (from, to) = (w.at.max(block.start), (w.at + u64::from(w.len)).min(block.end));
+                        match lost.last_mut() {
+                            _ if from >= to => {}
+                            Some((at, len)) if from <= *at + *len => *len = (*len).max(to - *at),
+                            _ => lost.push((from, to - from)),
+                        }
+                    }
+                }
+                break;
+            };
+            remaining = rest;
+            let mut rel = 0;
+            for block in chunk {
+                let len = (block.end - block.start) as usize;
+                let dst = &mut data[rel..rel + len];
+                let group = &mut writes[block.first..block.first + block.count];
+                let seq = if !block.has_overlap {
+                    stage_disjoint(block.start, group, scratches, heap_start, dst)
+                } else {
+                    if block_buf.len() < len {
+                        block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
+                        block_buf.resize(len, 0);
+                    }
+                    let scratch = &mut block_buf[..len];
+                    let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, scratch, |at, gap| {
+                        take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
+                    });
+                    dst.write_copy_of_slice(snapshot.unwrap_or(scratch));
+                    seq
+                };
+                let room = len.next_multiple_of(16);
+                queued.push(Queued {
+                    seq,
+                    source: Upload::Chunk(index),
+                    offset: offset + rel as u64,
+                    arena,
+                    at: block.start,
+                    len: len as u64,
+                    pieces: u32::from(rel == 0),
+                    room: room as u64,
+                });
+                rel += room;
+            }
+            debug_assert_eq!(rel, bytes);
+            staging.taken(arena, number);
+        }
+        blocks.clear();
+        return lost;
+    }
+    struct PlannedChunk {
+        block_start: usize,
+        block_count: usize,
+        queued_start: usize,
+        dst_ptr: usize,
+        bytes: usize,
+        has_overlap: bool,
+    }
+    let mut planned: Vec<PlannedChunk> = Vec::new();
+    let mut lost: Vec<(u64, u64)> = Vec::new();
+    let mut block_idx = 0usize;
+    let mut disjoint_chunks = 0usize;
+    let mut disjoint_bytes = 0usize;
+    while block_idx < blocks.len() {
+        let remaining = &blocks[block_idx..];
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        let mut has_overlap = false;
         for block in remaining {
             let padded = ((block.end - block.start) as usize).next_multiple_of(16);
             if bytes + padded > CHUNK_BUDGET {
                 break;
             }
             bytes += padded;
+            has_overlap |= block.has_overlap;
             count += 1;
         }
         // Coalescing splits even long overlap chains at MAX_SPAN_BYTES.
         debug_assert!(count > 0);
-        let (chunk, rest) = remaining.split_at(count);
         let Some(ChunkCut { index, offset, arena, data }) = staging.cut(bytes) else {
             no_upload_memory();
-            let mut lost: Vec<(u64, u64)> = Vec::new();
             for block in remaining {
                 for w in &writes[block.first..block.first + block.count] {
                     // The blocks of a long overlap chain share their writes.
@@ -1879,33 +1991,16 @@ fn flush_sharded_batch(
                     }
                 }
             }
-            return lost;
+            break;
         };
-        remaining = rest;
-        let mut rel = 0;
-        for block in chunk {
+        let dst_ptr = data.as_mut_ptr() as usize;
+        let queued_start = queued.len();
+        let mut rel = 0usize;
+        for block in &blocks[block_idx..block_idx + count] {
             let len = (block.end - block.start) as usize;
-            let dst = &mut data[rel..rel + len];
-            let group = &mut writes[block.first..block.first + block.count];
-            let seq = if !block.has_overlap {
-                stage_disjoint(block.start, group, scratches, heap_start, dst)
-            } else {
-                if block_buf.len() < len {
-                    // Keep the high-water length across epochs without
-                    // growing geometrically past the retention cap.
-                    block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
-                    block_buf.resize(len, 0);
-                }
-                let scratch = &mut block_buf[..len];
-                let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, scratch, |at, gap| {
-                    take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
-                });
-                dst.write_copy_of_slice(snapshot.unwrap_or(scratch));
-                seq
-            };
             let room = len.next_multiple_of(16);
             queued.push(Queued {
-                seq,
+                seq: 0,
                 source: Upload::Chunk(index),
                 offset: offset + rel as u64,
                 arena,
@@ -1918,9 +2013,97 @@ fn flush_sharded_batch(
         }
         debug_assert_eq!(rel, bytes);
         staging.taken(arena, number);
+        if !has_overlap {
+            disjoint_chunks += 1;
+            disjoint_bytes += bytes;
+        }
+        planned.push(PlannedChunk {
+            block_start: block_idx,
+            block_count: count,
+            queued_start,
+            dst_ptr,
+            bytes,
+            has_overlap,
+        });
+        block_idx += count;
     }
+
+    if disjoint_chunks >= 2 && disjoint_bytes >= 64 * 1024 {
+        let blocks_ptr = blocks.as_ptr() as usize;
+        let blocks_len = blocks.len();
+        let writes_ptr = writes.as_ptr() as usize;
+        let writes_len = writes.len();
+        let scratches_ptr = scratches.as_ptr() as usize;
+        let scratches_len = scratches.len();
+        let queued_ptr = queued.as_mut_ptr() as usize;
+        let jobs: Vec<(usize, usize, usize, usize, usize)> = planned
+            .iter()
+            .filter(|c| !c.has_overlap)
+            .map(|c| (c.block_start, c.block_count, c.queued_start, c.dst_ptr, c.bytes))
+            .collect();
+        // SAFETY: `wide_for_each` joins all workers before returning; all buffers
+        // outlive this call, `!has_overlap` chunks only read `blocks`/`writes`/`scratches`,
+        // and every chunk owns strictly disjoint `dst_ptr[..bytes]` and `queued[queued_start..]` slices.
+        crate::shadow::wide_for_each(jobs, move |(b_start, b_count, q_start, dst_ptr, bytes)| {
+            let blocks_s = unsafe { std::slice::from_raw_parts(blocks_ptr as *const CoalescedBlock, blocks_len) };
+            let writes_s = unsafe { std::slice::from_raw_parts(writes_ptr as *const ShardedSmallWrite, writes_len) };
+            let scratches_s = unsafe { std::slice::from_raw_parts(scratches_ptr as *const Vec<u8>, scratches_len) };
+            let data = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut std::mem::MaybeUninit<u8>, bytes) };
+            let mut rel = 0usize;
+            for (j, block) in blocks_s[b_start..b_start + b_count].iter().enumerate() {
+                let len = (block.end - block.start) as usize;
+                let dst = &mut data[rel..rel + len];
+                let group = &writes_s[block.first..block.first + block.count];
+                let seq = stage_disjoint(block.start, group, scratches_s, heap_start, dst);
+                unsafe { (*((queued_ptr as *mut Queued).add(q_start + j))).seq = seq };
+                rel += len.next_multiple_of(16);
+            }
+        });
+    } else {
+        for c in planned.iter().filter(|c| !c.has_overlap) {
+            // SAFETY: `c.dst_ptr` points to this chunk's exclusive mapped upload cut of `c.bytes`.
+            let data = unsafe { std::slice::from_raw_parts_mut(c.dst_ptr as *mut std::mem::MaybeUninit<u8>, c.bytes) };
+            let mut rel = 0usize;
+            for (j, block) in blocks[c.block_start..c.block_start + c.block_count].iter().enumerate() {
+                let len = (block.end - block.start) as usize;
+                let dst = &mut data[rel..rel + len];
+                let group = &writes[block.first..block.first + block.count];
+                queued[c.queued_start + j].seq = stage_disjoint(block.start, group, scratches, heap_start, dst);
+                rel += len.next_multiple_of(16);
+            }
+        }
+    }
+
+    let mut sequence = GroupSequence::default();
+    for c in planned.iter().filter(|c| c.has_overlap) {
+        // SAFETY: `c.dst_ptr` points to this chunk's exclusive mapped upload cut of `c.bytes`.
+        let data = unsafe { std::slice::from_raw_parts_mut(c.dst_ptr as *mut std::mem::MaybeUninit<u8>, c.bytes) };
+        let mut rel = 0usize;
+        for (j, block) in blocks[c.block_start..c.block_start + c.block_count].iter().enumerate() {
+            let len = (block.end - block.start) as usize;
+            let dst = &mut data[rel..rel + len];
+            let group = &mut writes[block.first..block.first + block.count];
+            let seq = if !block.has_overlap {
+                stage_disjoint(block.start, group, scratches, heap_start, dst)
+            } else {
+                if block_buf.len() < len {
+                    block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
+                    block_buf.resize(len, 0);
+                }
+                let scratch = &mut block_buf[..len];
+                let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, scratch, |at, gap| {
+                    take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
+                });
+                dst.write_copy_of_slice(snapshot.unwrap_or(scratch));
+                seq
+            };
+            queued[c.queued_start + j].seq = seq;
+            rel += len.next_multiple_of(16);
+        }
+    }
+
     blocks.clear();
-    Vec::new()
+    lost
 }
 
 /// Writers of a shard still taking bytes, by the parity of their generation.

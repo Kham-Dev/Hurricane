@@ -627,8 +627,8 @@ fn prelude_uploads_on() -> bool {
 
 fn prelude_uploads_setting(value: Option<&str>) -> PreludeUploads {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "all") => PreludeUploads::All,
         Some("1" | "true" | "on" | "yes") => PreludeUploads::Plain,
-        Some("all") => PreludeUploads::All,
         _ => PreludeUploads::Off,
     }
 }
@@ -1512,9 +1512,9 @@ mod prelude_upload_tests {
     }
 
     #[test]
-    fn larp_prelude_uploads_is_opt_in_and_off_keeps_the_copy_queue() {
+    fn larp_prelude_uploads_defaults_to_all_and_off_keeps_the_copy_queue() {
         for value in [
-            None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("2"),
+            Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("2"),
             Some("al"), Some("all1"), Some("everything"),
         ] {
             assert_eq!(prelude_uploads_setting(value), PreludeUploads::Off, "{value:?}");
@@ -1522,8 +1522,8 @@ mod prelude_upload_tests {
         for value in ["1", " 1 ", "on", "ON", "true", "True", "yes"] {
             assert_eq!(prelude_uploads_setting(Some(value)), PLAIN, "{value}");
         }
-        for value in ["all", " all ", "ALL", "All"] {
-            assert_eq!(prelude_uploads_setting(Some(value)), ALL, "{value}");
+        for value in [None, Some(""), Some("all"), Some(" all "), Some("ALL"), Some("All")] {
+            assert_eq!(prelude_uploads_setting(value), ALL, "{value:?}");
         }
         for class in CLASSES {
             for bytes in SIZES {
@@ -5299,7 +5299,7 @@ fn budget_is_shared(zeroed: bool, on_card: bool) -> bool {
 }
 
 fn carriers_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 /// Why title recordings do not share host lists here, asked for or not.
@@ -13121,7 +13121,10 @@ impl PreludeSends {
 
 fn card_prelude_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CARD_PRELUDE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_CARD_PRELUDE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
 }
 
 fn card_needs_copy_wait(dirty: bool, copies: bool, zeros_pending: bool) -> bool {
@@ -17451,30 +17454,36 @@ impl Host {
         thread_local! {
             static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
                 std::cell::RefCell::new(FastSet::default());
+            static PENDING_OBJECTS: std::cell::RefCell<Vec<std::sync::Arc<crate::bufobj::Object>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
         SENT_OBJECTS.with(|cell| {
-            let mut sent_objects = cell.borrow_mut();
-            sent_objects.reuse();
-            for l in runs.iter() {
-                // Diagnostics: the list's uses of textures against the title's
-                // barriers, in the order of submission.
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::submitted(l);
-                let used = l.take_open_uses();
-                for object in used.iter().filter(|o| o.in_class()) {
-                    if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
-                        continue;
+            PENDING_OBJECTS.with(|pending_cell| {
+                let mut sent_objects = cell.borrow_mut();
+                let mut pending = pending_cell.borrow_mut();
+                sent_objects.reuse();
+                pending.clear();
+                for l in runs.iter() {
+                    // Diagnostics: the list's uses of textures against the title's
+                    // barriers, in the order of submission.
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::submitted(l);
+                    let used = l.take_open_uses();
+                    for object in used.iter().filter(|o| o.in_class()) {
+                        if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
+                            continue;
+                        }
+                        crate::bufobj::lock_event(object);
+                        pending.push(object.clone());
                     }
-                    crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if !used.is_empty() {
+                        crate::bufobj::submitting(used);
                     }
                 }
-                #[cfg(feature = "diagnostics")]
-                if !used.is_empty() {
-                    crate::bufobj::submitting(used);
-                }
-            }
+                crate::shadow::objects_written(&pending);
+                pending.clear();
+            });
         });
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
@@ -18973,8 +18982,14 @@ impl HostList {
     /// destination, a clear): while it and [`HostList::id`] stand, what a
     /// draw did to make a texture readable for its shaders still holds
     /// (`crate::draw`'s `Seen`).
+    #[inline(always)]
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn bump_texture_writes(&self) {
+        self.texture_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -20900,7 +20915,10 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if self.refreshes.len() >= WIDE_FROM {
+        let wide = self.refreshes.len() >= WIDE_FROM
+            || (self.refreshes.len() >= 2
+                && self.refreshes.iter().map(|r| r.to.saturating_sub(r.from)).sum::<usize>() >= 128 * 1024);
+        if wide {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // Publish time and bytes together at the join. A present during
@@ -22213,6 +22231,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::descriptor::host::advance_fed_srv_frame();
         crate::list::thin_frame(std::time::Instant::now());
         crate::overlay::perf::frame(now);
         crate::cardzones::frame();
@@ -27488,13 +27507,13 @@ mod removal_report_tests {
         list.release();
     }
 
-    /// `LARP_CARRIERS` is off unless asked for, and off however it is asked
+    /// `LARP_CARRIERS` is on by default unless disabled, and still refused
     /// wherever each title list is looked at by itself.
     #[test]
-    fn carriers_are_opt_in_and_refused_where_lists_are_looked_at_singly() {
+    fn carriers_default_on_and_refused_where_lists_are_looked_at_singly() {
         for (value, asked) in [
-            (None, false), (Some("0"), false), (Some("off"), false), (Some(""), false), (Some("2"), false),
-            (Some("1"), true), (Some(" ON "), true), (Some("true"), true), (Some("yes"), true),
+            (None, true), (Some(""), true), (Some("0"), false), (Some("off"), false), (Some("false"), false),
+            (Some("no"), false), (Some("1"), true), (Some(" ON "), true), (Some("true"), true), (Some("yes"), true),
         ] {
             assert_eq!(carriers_requested(value), asked, "{value:?}");
         }
@@ -27511,9 +27530,12 @@ mod removal_report_tests {
             carriers_refused(true, false, cfg!(feature = "diagnostics")).is_some(),
             cfg!(feature = "diagnostics")
         );
-        // Not asked for here: one host list per title recording.
-        if std::env::var_os("LARP_CARRIERS").is_none() {
-            assert!(!carriers_on());
+        if std::env::var_os("LARP_CARRIERS").is_none()
+            && std::env::var_os("LARP_GPU_TIMING").is_none()
+            && std::env::var_os("LARP_D3D12_DRED").is_none()
+            && !cfg!(feature = "diagnostics")
+        {
+            assert!(carriers_on());
         }
     }
 

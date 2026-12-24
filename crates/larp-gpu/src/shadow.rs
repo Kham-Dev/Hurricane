@@ -1096,6 +1096,7 @@ fn push_contiguous_run(runs: &mut CopyRuns, a: usize, b: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn plan_stale_spans(
     start: usize,
     len: usize,
@@ -1108,6 +1109,24 @@ fn plan_stale_spans(
     subs: &[(usize, u64, u64, u16)],
     marks: Option<&[(usize, u64)]>,
 ) -> StalePlan {
+    let mut fixed = Some(subs.to_vec());
+    plan_stale_spans_lazy(start, len, copied, verified, from, to, now, written, marks, || {
+        fixed.take().unwrap_or_default()
+    })
+}
+
+fn plan_stale_spans_lazy(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    verified: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    now: u64,
+    written: &[(usize, u64)],
+    marks: Option<&[(usize, u64)]>,
+    mut fetch_subs: impl FnMut() -> Vec<(usize, u64, u64, u16)>,
+) -> StalePlan {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
     let base = start / PAGE;
@@ -1117,7 +1136,7 @@ fn plan_stale_spans(
         .zip(verified)
         .map(|(marks, v)| cold_skip::Chunks::new(v, pages, marks));
     let mut writes = written.iter().peekable();
-    let mut sub_iter = subs.iter().peekable();
+    let mut lazy_subs: Option<(Vec<(usize, u64, u64, u16)>, usize)> = None;
     let (mut runs, mut run) = (CopyRuns::new(), None::<usize>);
     #[cfg(feature = "diagnostics")]
     let mut why = Vec::new();
@@ -1144,13 +1163,6 @@ fn plan_stale_spans(
                 }
                 _ => 0,
             };
-            while sub_iter.peek().is_some_and(|s| s.0 < page) {
-                sub_iter.next();
-            }
-            let sub = sub_iter
-                .peek()
-                .filter(|s| s.0 == page && s.1 == write && write != 0)
-                .map(|s| (s.2, s.3));
             let at = &mut copied[page - base];
             let taken = *at;
             if taken == 0 || write > taken {
@@ -1163,8 +1175,18 @@ fn plan_stale_spans(
                     *at = now;
                 }
                 all_fresh &= cold_skip::fresh(*at, write);
+                let sub = if taken != 0 && write != 0 {
+                    let (ref vec, ref mut idx) = *lazy_subs.get_or_insert_with(|| (fetch_subs(), 0));
+                    while *idx < vec.len() && vec[*idx].0 < page {
+                        *idx += 1;
+                    }
+                    vec.get(*idx)
+                        .filter(|s| s.0 == page && s.1 == write)
+                        .map(|s| (s.2, s.3))
+                } else {
+                    None
+                };
                 if let Some((prev_ask, bits)) = sub
-                    && taken != 0
                     && prev_ask <= taken
                     && bits != 0
                     && bits != u16::MAX
@@ -3971,7 +3993,7 @@ impl Shadow {
                         crate::askwhy::asked(from, to, us);
                     }
                     let copied =
-                        self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
+                        self.copy_stale(from, to, now, &written, skip.then_some(marks.as_slice()), Vec::new);
                     if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
                         let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
                         if spans.len() >= 8192 {
@@ -4005,18 +4027,13 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let subs = if written.is_empty() {
-                    Vec::new()
-                } else {
-                    crate::watch::subpages(from, to)
-                };
                 let copied = self.copy_stale(
                     from,
                     to,
                     now,
                     &written,
-                    &subs,
                     skip.then_some(marks.as_slice()),
+                    || if written.is_empty() { Vec::new() } else { crate::watch::subpages(from, to) },
                 );
                 if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
                     let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
@@ -4049,7 +4066,7 @@ impl Shadow {
                     crate::askwhy::asked(from, to, us);
                 }
                 let copied =
-                    self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
+                    self.copy_stale(from, to, now, &written, skip.then_some(marks.as_slice()), Vec::new);
                 if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
                     let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
                     if spans.len() >= 8192 {
@@ -4092,15 +4109,15 @@ impl Shadow {
         to: usize,
         now: u64,
         written: &[(usize, u64)],
-        subs: &[(usize, u64, u64, u16)],
         marks: Option<&[(usize, u64)]>,
+        fetch_subs: impl FnMut() -> Vec<(usize, u64, u64, u16)>,
     ) -> usize {
         let plan = {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             let mut verified = marks
                 .is_some()
                 .then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
-            plan_stale_spans(
+            plan_stale_spans_lazy(
                 self.start as usize,
                 self.len as usize,
                 &mut copied,
@@ -4109,8 +4126,8 @@ impl Shadow {
                 to,
                 now,
                 written,
-                subs,
                 marks,
+                fetch_subs,
             )
         };
         #[cfg(feature = "diagnostics")]
@@ -4850,6 +4867,48 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     }
 }
 
+/// Batch version of [`object_written`] for open-lock buffer objects at submission:
+/// resolves all shadows under a single `BUFFERS.read()` lock and uploads large
+/// multi-object batches in parallel via [`wide_for_each`].
+pub(crate) fn objects_written(objects: &[Arc<crate::bufobj::Object>]) {
+    if objects.is_empty() {
+        return;
+    }
+    let mut resolved: Vec<(u64, Arc<Shadow>)> = Vec::with_capacity(objects.len());
+    {
+        let map = buffers();
+        for object in objects {
+            let start = object.start as u64;
+            if let Some(shadow) = map
+                .range((start, 0)..)
+                .take_while(|(key, _)| key.0 == start)
+                .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+                .and_then(|(_, e)| e.shadow.as_ref())
+                .filter(|s| s.uploaded.is_some())
+                .cloned()
+            {
+                resolved.push((object.len as u64, shadow));
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return;
+    }
+    let mut total_bytes = 0u64;
+    for &(len, _) in &resolved {
+        crate::bufobj::sent_at_submission(len);
+        total_bytes += len;
+    }
+    if resolved.len() >= 2 && total_bytes >= 64 * 1024 {
+        let shadows: Vec<Arc<Shadow>> = resolved.into_iter().map(|(_, s)| s).collect();
+        wide_for_each(shadows, |shadow| owned_upload(shadow, Upload::Written));
+    } else {
+        for (_, shadow) in resolved {
+            owned_upload(shadow, Upload::Written);
+        }
+    }
+}
+
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
@@ -5224,7 +5283,7 @@ mod unchanged {
     }
 
     fn asked(value: Option<&str>) -> bool {
-        value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+        !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
     }
 
     /// How a close takes its bytes.
@@ -5622,12 +5681,12 @@ mod unchanged {
         }
 
         #[test]
-        fn the_switch_is_off_unless_asked_for() {
-            for off in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("verify")] {
+        fn the_switch_defaults_on_unless_disabled() {
+            for off in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no")] {
                 assert!(!asked(off), "{off:?}");
             }
-            for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
-                assert!(asked(Some(on)), "{on:?}");
+            for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("yes")] {
+                assert!(asked(on), "{on:?}");
             }
         }
 
@@ -9772,5 +9831,44 @@ mod range_bookkeeping_tests {
         list.reserve_exact(most + 1);
         drop(list);
         assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
+    }
+
+    #[test]
+    fn plan_stale_spans_lazy_skips_subpages_until_stale_page() {
+        let mut copied = vec![10u64, 10u64];
+        let mut fetched = 0usize;
+        // Clean pages: write <= copied -> fetch_subs must not run.
+        let clean = plan_stale_spans_lazy(
+            0, 2 * PAGE, &mut copied, None, 0, 2 * PAGE, 20, &[(0, 5), (1, 10)], None,
+            || {
+                fetched += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(fetched, 0);
+        assert!(clean.runs.is_empty());
+
+        // First upload (copied == 0): full page copy, no subpage lookup needed.
+        let mut virgin = vec![0u64, 0u64];
+        let first = plan_stale_spans_lazy(
+            0, 2 * PAGE, &mut virgin, None, 0, 2 * PAGE, 20, &[(0, 15)], None,
+            || {
+                fetched += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(fetched, 0);
+        assert_eq!(first.runs.len(), 1);
+
+        // Stale already-copied page (copied > 0 && write > copied): fetch_subs runs once.
+        let stale = plan_stale_spans_lazy(
+            0, 2 * PAGE, &mut copied, None, 0, 2 * PAGE, 30, &[(0, 25), (1, 26)], None,
+            || {
+                fetched += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(fetched, 1);
+        assert_eq!(stale.runs.len(), 1);
     }
 }

@@ -153,8 +153,10 @@ impl<B> Staging<B> {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let tails = *TAILS
-                .get_or_init(|| std::env::var_os("LARP_UPLOAD_TAILS").is_some_and(|v| v == "1"));
+            let tails = *TAILS.get_or_init(|| {
+                !std::env::var("LARP_UPLOAD_TAILS")
+                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            });
             let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
                 return Err(want(false));
             };

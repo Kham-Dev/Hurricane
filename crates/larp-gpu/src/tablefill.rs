@@ -175,6 +175,7 @@ pub(crate) fn entries_for_bind(
 /// Also keep the canonical, compacted entries of unsupported layouts. A
 /// negative hit saves decoding but never opts into the specialized builder.
 struct CachedLayout {
+    layout: u64,
     header: Layout,
     extra: [u8; 3],
     source: Box<[[u8; 4]]>,
@@ -184,19 +185,23 @@ struct CachedLayout {
 
 impl CachedLayout {
     fn lookup(layout: u64, header: Layout, extra: [u8; 3], words: &[[u8; 4]]) -> Rc<Self> {
-        // Two ways per set, most recently used first. The address selects
-        // a set only. Every byte affecting decoding or eligibility must match.
-        const SETS: usize = 64;
+        // Four ways per set across 256 sets (1,024 entries), MRU first.
+        // Every byte affecting decoding or eligibility must match.
+        const SETS: usize = 256;
+        const WAYS: usize = 4;
         thread_local! {
-            static SHAPES: RefCell<[[Option<Rc<CachedLayout>>; 2]; SETS]> =
-                const { RefCell::new([const { [None, None] }; SETS]) };
+            static SHAPES: RefCell<[[Option<Rc<CachedLayout>>; WAYS]; SETS]> =
+                const { RefCell::new([const { [None, None, None, None] }; SETS]) };
         }
         SHAPES.with_borrow_mut(|cache| {
-            let set = &mut cache[((layout >> 4) ^ (layout >> 12)) as usize % SETS];
+            let idx = (layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+            let set = &mut cache[idx];
             if let Some(way) = set.iter().position(|way| way.as_ref().is_some_and(|old| {
-                old.header == header && old.extra == extra && old.source.as_ref() == words
+                old.layout == layout && old.header == header && old.extra == extra && old.source.as_ref() == words
             })) {
-                set.swap(0, way);
+                if way != 0 {
+                    set[..=way].rotate_right(1);
+                }
                 add(N::LayoutCacheHits, 1);
                 return set[0].as_ref().unwrap().clone();
             }
@@ -211,8 +216,9 @@ impl CachedLayout {
             } else {
                 None
             };
-            let item = Rc::new(Self { header, extra, source, entries: entries.into_boxed_slice(), shape });
-            set[1] = set[0].replace(item.clone());
+            let item = Rc::new(Self { layout, header, extra, source, entries: entries.into_boxed_slice(), shape });
+            set.rotate_right(1);
+            set[0] = Some(item.clone());
             item
         })
     }
@@ -431,8 +437,14 @@ mod layout_tests {
         assert!(unsupported.shape.is_none());
         assert_eq!(unsupported.entries, good.entries);
         assert!(Rc::ptr_eq(&unsupported, &odd()));
+        // 4-way set keeps good, bad, unsupported, plus one more key before evicting LRU.
+        assert!(Rc::ptr_eq(&good, &lookup(&good.source)));
         assert!(Rc::ptr_eq(&bad, &lookup(&words)));
-        assert!(!Rc::ptr_eq(&good, &lookup(&good.source)), "least recently used way was evicted");
+        let fourth = CachedLayout::lookup(0x1000, header, [0, 1, 0], &good.source);
+        let fifth = CachedLayout::lookup(0x1000, header, [1, 0, 0], &good.source);
+        assert!(Rc::ptr_eq(&fourth, &CachedLayout::lookup(0x1000, header, [0, 1, 0], &good.source)));
+        assert!(Rc::ptr_eq(&fifth, &CachedLayout::lookup(0x1000, header, [1, 0, 0], &good.source)));
+        assert!(!Rc::ptr_eq(&unsupported, &odd()), "least recently used way was evicted");
         words[1][2] = 0;
         let conflict = lookup(&words);
         assert!(conflict.shape.is_none());
