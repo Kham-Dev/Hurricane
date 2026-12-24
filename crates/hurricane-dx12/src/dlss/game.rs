@@ -66,13 +66,25 @@ fn scale(value: Option<&str>) -> Option<f64> {
     Some(choice.value as f64)
 }
 
+/// Requested upscaler scale (written from settings/F10 UI thread at any time).
 static SCALE: AtomicU64 = AtomicU64::new(0);
+/// Latched upscaler scale seen by the title's render_size queries (`0` until first query,
+/// updated only inside the title's synchronized frame-reset callback `latch_scale`).
+static TAKEN_SCALE: AtomicU64 = AtomicU64::new(0);
 /// `0` = Auto (Transformer K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance).
 static PRESET: AtomicU32 = AtomicU32::new(0);
 
-fn scale_now() -> f64 {
+fn asked_scale_now() -> f64 {
     let bits = SCALE.load(Relaxed);
     if bits == 0 { QUALITY } else { f64::from_bits(bits) }
+}
+
+fn scale_now() -> f64 {
+    let taken = TAKEN_SCALE.load(Relaxed);
+    if taken != 0 {
+        return f64::from_bits(taken);
+    }
+    asked_scale_now()
 }
 
 fn preset_now() -> u32 {
@@ -90,9 +102,21 @@ fn preset_now() -> u32 {
     }
 }
 
-/// Applies a changed `upscaler_mode` choice without restarting.
+/// Applies a changed `upscaler_mode` choice. The new scale is latched inside the title's
+/// synchronized frame-reset callback (`latch_scale`) so mid-frame queries never observe a torn size.
 pub(crate) fn set_scale(scale: f64) {
     SCALE.store(scale.to_bits(), Relaxed);
+}
+
+/// True when `set_scale()` asked for a scale different from the one the title last latched.
+pub(crate) fn scale_pending() -> bool {
+    let taken = TAKEN_SCALE.load(Relaxed);
+    taken != 0 && taken != asked_scale_now().to_bits()
+}
+
+/// Latches the requested scale into the active title render scale inside the frame-reset callback.
+pub(crate) fn latch_scale() {
+    TAKEN_SCALE.store(asked_scale_now().to_bits(), Relaxed);
 }
 
 /// Applies a changed `dlss_preset` choice without restarting (`0` = Auto Transformer K/M/L).
@@ -180,7 +204,12 @@ pub(crate) fn pick(picked: u32, caps: u8, ready: bool) -> u32 {
 
 /// How large the engine draws for an output of this size.
 pub(crate) fn render_size(output: [i32; 2]) -> [i32; 2] {
-    let scale = scale_now();
+    let asked_bits = asked_scale_now().to_bits();
+    let taken_bits = match TAKEN_SCALE.compare_exchange(0, asked_bits, Relaxed, Relaxed) {
+        Ok(_) => asked_bits,
+        Err(existing) => existing,
+    };
+    let scale = f64::from_bits(taken_bits);
     let drawn = size(output, scale);
     let mut last = lock(&SHOWN_SIZE);
     if *last != Some((output, drawn)) {
@@ -598,6 +627,26 @@ mod tests {
         set_preset(5);
         assert_eq!(preset_letter(preset_now()), 'E');
         set_preset(0);
+    }
+
+    #[test]
+    fn scale_latch_waits_for_reset_callback() {
+        SCALE.store(0, Relaxed);
+        TAKEN_SCALE.store(0, Relaxed);
+        set_scale(QUALITY);
+        assert!(!scale_pending());
+        assert_eq!(render_size([3840, 2160]), [2560, 1440]);
+        assert!(!scale_pending());
+        // Live UI change must not tear mid-frame render_size() queries before reset_sizes().
+        set_scale(1.0);
+        assert!(scale_pending());
+        assert_eq!(render_size([3840, 2160]), [2560, 1440]);
+        // Synchronized reset callback latches the new scale.
+        latch_scale();
+        assert!(!scale_pending());
+        assert_eq!(render_size([3840, 2160]), [3840, 2160]);
+        SCALE.store(0, Relaxed);
+        TAKEN_SCALE.store(0, Relaxed);
     }
 
     #[test]

@@ -643,7 +643,15 @@ impl Shared {
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
         let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
-        let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        let mut name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        if programs.first.code.is_own() {
+            name = compiled::name(name, &programs.first.code);
+        }
+        if let Pixel::Of(p) = &programs.pixel
+            && p.code.is_own()
+        {
+            name = compiled::name(name, &p.code);
+        }
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
         let lasting = stages.iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));

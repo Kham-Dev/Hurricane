@@ -36,6 +36,7 @@ pub(super) fn override_program(hash: u64, stage: Stage) -> Option<(&'static [u8]
     const SUN_TILE_DEPTH_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_2f03.vsh5");
     const SUN_TILE_CLASSIFY_CODE: &[u8] = include_bytes!("../../shaders/shadow_9991.dxil");
     const SUN_TILE_CLASSIFY_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_9991.vsh5");
+    const RT_DISTANT_SHADOW_TILED: &[u8] = include_bytes!("../../shaders/shadow_a1b2.dxil");
     static SUN_TILE_DEPTH_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SUN_TILE_CLASSIFY_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
 
@@ -56,6 +57,13 @@ pub(super) fn override_program(hash: u64, stage: Stage) -> Option<(&'static [u8]
                 .clone();
             (1 << 5, "SunTileClassify", "sun-tile unpromoted fix", SUN_TILE_CLASSIFY_CODE, Some(b))
         }
+        0xa1b2_0bc4_7e3c_9597 => (
+            1 << 6,
+            "RTDistantShadowTrace",
+            "distant sun-shadow [branch] hit-guard fix (8-bit tiles)",
+            RT_DISTANT_SHADOW_TILED,
+            None,
+        ),
         _ => return None,
     };
     static LOGGED: AtomicU8 = AtomicU8::new(0);
@@ -155,8 +163,14 @@ mod tests {
 
     #[test]
     fn shadow_overrides_are_valid_dxil_and_unpromoted_bindings_build_rootsigs() {
-        for hash in [0x002e_93a6_cc2a_a355, 0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0xdbdb_f362_9872_7135] {
-            let (code, bindings) = override_program(hash, Stage::Compute).expect("shadow ray override");
+        for hash in [
+            0x002e_93a6_cc2a_a355,
+            0x0e64_f14f_ae06_0d04,
+            0x96cc_b14e_f981_fd85,
+            0xdbdb_f362_9872_7135,
+            0xa1b2_0bc4_7e3c_9597,
+        ] {
+            let (code, bindings) = override_program(hash, Stage::Compute).expect("shadow override");
             let len = u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize;
             assert!(code.starts_with(b"DXBC") && len == code.len(), "{hash:016x}");
             assert!(bindings.is_none());
@@ -195,6 +209,23 @@ mod tests {
             let pso: Result<ID3D12PipelineState, _> = unsafe { gpu.device.CreateComputePipelineState(&desc) };
             let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
             pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {hash:016x}: {e}"));
+        }
+        let live_pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).ok();
+        if let Some(ref pack) = live_pack {
+            for hash in [0xa1b2_0bc4_7e3c_9597] {
+                let prog = pack.program(hash, Stage::Compute).expect("pack + override program");
+                assert!(prog.code.is_own(), "{hash:016x} must come from override_program");
+                let sig = super::super::rootsig::build(&[(Stage::Compute, &prog.bindings)], false).expect("rootsig");
+                let rs: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &sig.bytes) }.expect("CreateRootSignature");
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: prog.code.as_ptr().cast(), BytecodeLength: prog.code.len() },
+                    ..Default::default()
+                };
+                let pso: Result<ID3D12PipelineState, _> = unsafe { gpu.device.CreateComputePipelineState(&desc) };
+                let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+                pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {hash:016x}: {e}"));
+            }
         }
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");

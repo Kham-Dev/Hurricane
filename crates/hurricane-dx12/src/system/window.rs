@@ -239,7 +239,7 @@ fn change(window: HWND, whole: bool) {
 extern "system" fn create(
     more: u32,
     class: *const u8,
-    name: *const u8,
+    _name: *const u8,
     _style: u32,
     _x: i32,
     _y: i32,
@@ -259,13 +259,16 @@ extern "system" fn create(
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
-    // SAFETY: the engine's class and name; a window of the thread that asks for it.
-    let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
+    // Use clean Hurricane branding for the window title (taskbar, Alt+Tab, Discord, OBS)
+    // while keeping the engine's window class intact for mod overlays.
+    let title: *const u8 = c"Hurricane".as_ptr().cast();
+    // SAFETY: the engine's class and our static NUL-terminated ASCII title; a window of the thread that asks for it.
+    let window = unsafe { CreateWindowExA(more, class, title, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
     if !window.is_null() {
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);
         WINDOW.store(window as isize, Release);
-        tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
+        tracing::info!("window: \"Hurricane\" {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }
     window
 }

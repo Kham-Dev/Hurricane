@@ -13,4 +13,4 @@ mod game;
 mod ngx;
 mod xess;
 
-pub(crate) use game::{function, last_sizes, pick, ready, render_size, set_preset, set_scale, start};
+pub(crate) use game::{function, last_sizes, latch_scale, pick, ready, render_size, scale_pending, set_preset, set_scale, start};

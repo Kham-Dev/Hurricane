@@ -18,7 +18,7 @@ mod proxy_fg;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -402,11 +402,38 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
-/// The window's buffers are about to be made again.
+/// The window's buffers are about to be made again (`ResizeBuffers`).
 pub(crate) fn resizing() {
     if proxy_fg_mode() {
         proxy_fg::resizing();
+        return;
     }
+    *EARLIER_CAMERA.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if let Some(parts) = PARTS.get() {
+        let mut guard = NOW.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(now) = guard.as_mut()
+            && now.on
+        {
+            let opts = now.options(false, now.between.max(1), now.formats);
+            // SAFETY: turning DLSS-G off cleanly before `IDXGISwapChain::ResizeBuffers`.
+            let code = unsafe { (parts.options)(&VIEW, &opts) };
+            now.on = false;
+            now.between = 0;
+            now.row = 0;
+            now.consecutive_1x = 0;
+            ACTIVE_RATIO_X100.store(0, Relaxed);
+            tracing::info!(code, result = abi::result_name(code), "Streamline: paused frame generation for swap-chain resize");
+        }
+    }
+}
+
+/// Set when `reset_sizes()` rebuilds render targets live (e.g. `upscaler_mode` change in F10)
+/// so DLSS-G cycles cleanly OFF -> ON after the rebuild instead of holding stale optical-flow state.
+static RENDER_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn on_render_reset() {
+    *EARLIER_CAMERA.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    RENDER_RESET_PENDING.store(true, Relaxed);
 }
 
 /// What makes the window's buffers, so that pictures can be put between those shown. `None`: the usual does.
@@ -672,6 +699,11 @@ static EARLIER_CAMERA: Mutex<Option<EarlierCamera>> = Mutex::new(None);
 static LAST_INPUT_FORMATS: AtomicU64 = AtomicU64::new(0);
 /// The number of the last frame that was described.
 static DESCRIBED: AtomicU64 = AtomicU64::new(0);
+/// Diagnostic counters printed on periodic Streamline frame-generation reports.
+static TEL_LIVE_CAM: AtomicU64 = AtomicU64::new(0);
+static TEL_FALLBACK_CAM: AtomicU64 = AtomicU64::new(0);
+static TEL_RESETS: AtomicU64 = AtomicU64::new(0);
+static TEL_SKIPPED_N: AtomicU64 = AtomicU64::new(0);
 
 fn history_gap(usual: &mut Option<Duration>, dt: Duration) -> bool {
     const FLOOR: Duration = Duration::from_millis(120);
@@ -744,7 +776,11 @@ pub(crate) fn describe(list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource
 fn tell(n: u64, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motion: &ID3D12Resource, scene: &Scene) -> Result<(), String> {
     let library = LIBRARY.get().ok_or("it is not there")?;
     let token = token(n).ok_or("there is no number for it")?;
-    let missed = DESCRIBED.load(Relaxed) + 1 != n;
+    let prev_n = DESCRIBED.load(Relaxed);
+    let skipped_n = prev_n != 0 && prev_n + 1 != n;
+    if skipped_n {
+        TEL_SKIPPED_N.fetch_add(1, Relaxed);
+    }
     let now = Instant::now();
     let live_view = scene.camera.as_ref().and_then(|cam| View::of(cam, scene));
     let (
@@ -759,6 +795,7 @@ fn tell(n: u64, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motio
         aspect,
         reset,
     ) = if let Some(view) = live_view {
+        TEL_LIVE_CAM.fetch_add(1, Relaxed);
         static LIVE_CAM_LOG: std::sync::Once = std::sync::Once::new();
         LIVE_CAM_LOG.call_once(|| {
             tracing::info!(
@@ -771,8 +808,11 @@ fn tell(n: u64, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motio
         });
         let mut earlier = EARLIER_CAMERA.lock().unwrap_or_else(PoisonError::into_inner);
         let mut usual = None;
+        // Match Hurricane Classic (`dlssfg.rs`): never reset optical-flow history merely because
+        // a non-rendering game tick incremented `n` by > 1; only reset on explicit scene reset,
+        // render-size change, or a real frame-time gap (> 120ms / 4x usual).
         let previous = earlier.as_ref().filter(|old| {
-            if scene.reset || missed || old.drawn != scene.drawn {
+            if scene.reset || old.drawn != scene.drawn {
                 return false;
             }
             usual = old.usual;
@@ -796,6 +836,7 @@ fn tell(n: u64, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motio
             reset,
         )
     } else {
+        TEL_FALLBACK_CAM.fetch_add(1, Relaxed);
         *EARLIER_CAMERA.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let (to_clip, from_clip, far) = projection(scene.planes, scene.angle, scene.drawn, scene.depth_inverted).ok_or("no camera is like this")?;
         (
@@ -808,9 +849,12 @@ fn tell(n: u64, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motio
             far,
             scene.angle,
             scene.drawn[0] as f32 / scene.drawn[1].max(1) as f32,
-            scene.reset || missed || VIEWPORTS.get().is_some(),
+            scene.reset || VIEWPORTS.get().is_some(),
         )
     };
+    if reset {
+        TEL_RESETS.fetch_add(1, Relaxed);
+    }
     let constants = abi::Constants {
         base: abi::BaseStructure::new(abi::CONSTANTS, 2),
         camera_view_to_clip: to_clip,
@@ -1005,28 +1049,26 @@ pub(crate) fn after_present(n: u64) {
 }
 
 impl Now {
-    fn options(
-        &self,
-        on: bool,
-        between: u32,
-        [width, height]: [u32; 2],
-        formats: abi::DlssgFormats,
-        buffers: u32,
-    ) -> abi::DlssgOptions {
+    fn options(&self, on: bool, between: u32, formats: abi::DlssgFormats) -> abi::DlssgOptions {
         let mut o = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         o.num_frames_to_generate = between.max(1);
         // (Menus come and go; its memory stays.)
         o.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        o.num_back_buffers = buffers;
-        (o.color_width, o.color_height) = (width, height);
+        // Leave backbuffer count and extents at 0 (matching Classic `larp-gpu::streamline::dlssg`)
+        // so Streamline tracks live swap-chain and depth/mvec dimensions dynamically across resets.
         formats.apply(&mut o);
         o
     }
 
     /// On as long as frames are described, but for the first few, and off at once without.
-    fn turn(&mut self, parts: &Parts, described: bool, has_hudless: bool, size: [u32; 2], format: DXGI_FORMAT, buffers: u32) {
+    fn turn(&mut self, parts: &Parts, described: bool, has_hudless: bool, _size: [u32; 2], format: DXGI_FORMAT, buffers: u32) {
         const ENOUGH: u32 = 4;
         const TRIES: u32 = 3;
+        if RENDER_RESET_PENDING.swap(false, Relaxed) {
+            // Cycle DLSS-G OFF cleanly across a live render-target rebuild (`upscaler_mode` change)
+            // so Streamline drops stale optical-flow history and resets its frame timer cleanly.
+            self.row = 0;
+        }
         self.row = if described { self.row + 1 } else { 0 };
         let wanted = between_now();
         let on = wanted > 0 && self.row >= ENOUGH && self.refused < TRIES;
@@ -1044,7 +1086,7 @@ impl Now {
             self.rearm_cooldown_until = Some(Instant::now() + Duration::from_secs(15));
             let between = wanted.min(self.most.max(1));
             // SAFETY: single OFF transition this frame; next frame will transition back to ON.
-            let code = unsafe { (parts.options)(&VIEW, &self.options(false, between, size, formats, buffers)) };
+            let code = unsafe { (parts.options)(&VIEW, &self.options(false, between, formats)) };
             if code == 0 || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 self.on = false;
                 self.between = 0;
@@ -1078,7 +1120,7 @@ impl Now {
         if on && self.most == 0 {
             let mut state = abi::DlssgState::default();
             // SAFETY: the library's function, with places that live for the call.
-            let code = unsafe { (parts.state)(&VIEW, &mut state, &self.options(true, wanted, size, formats, buffers)) };
+            let code = unsafe { (parts.state)(&VIEW, &mut state, &self.options(true, wanted, formats)) };
             let native_most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
             self.most = mfg::effective_max_generated(native_most);
             tracing::info!(
@@ -1092,7 +1134,7 @@ impl Now {
         }
         let between = wanted.min(self.most.max(1));
         // SAFETY: as above.
-        let code = unsafe { (parts.options)(&VIEW, &self.options(on, between, size, formats, buffers)) };
+        let code = unsafe { (parts.options)(&VIEW, &self.options(on, between, formats)) };
         // (The one is only a warning: it is close to the end of the card's memory.)
         if code == 0 || code == abi::RESULT_WARN_OUT_OF_VRAM {
             self.on = on;
@@ -1165,7 +1207,20 @@ impl Now {
         LAST[0].store(self.frames as u32, Relaxed);
         LAST[1].store(self.shown as u32, Relaxed);
         if self.frames == EVERY / 5 || self.frames.is_multiple_of(EVERY) {
-            tracing::info!("Streamline: {} pictures shown for the last {} frames ({:.2} for each)", self.shown, self.frames, self.shown as f64 / self.frames as f64);
+            let live_cam = TEL_LIVE_CAM.swap(0, Relaxed);
+            let fallback_cam = TEL_FALLBACK_CAM.swap(0, Relaxed);
+            let resets = TEL_RESETS.swap(0, Relaxed);
+            let skipped_n = TEL_SKIPPED_N.swap(0, Relaxed);
+            tracing::info!(
+                live_cam,
+                fallback_cam,
+                resets,
+                skipped_n,
+                "Streamline: {} pictures shown for the last {} frames ({:.2} for each)",
+                self.shown,
+                self.frames,
+                self.shown as f64 / self.frames as f64
+            );
             if self.frames.is_multiple_of(EVERY) {
                 (self.frames, self.shown) = (0, 0);
             }

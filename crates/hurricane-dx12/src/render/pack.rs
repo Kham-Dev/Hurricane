@@ -128,7 +128,15 @@ pub struct Code(In);
 #[derive(Clone)]
 enum In {
     File { map: Arc<Map>, at: usize, len: usize },
+    Override(Arc<Map>),
     Own(&'static [u8]),
+}
+
+impl Code {
+    /// True when this program comes from a built-in or folder override rather than `render.pack`.
+    pub(super) fn is_own(&self) -> bool {
+        matches!(self.0, In::Own(_) | In::Override(_))
+    }
 }
 
 impl Deref for Code {
@@ -137,6 +145,7 @@ impl Deref for Code {
     fn deref(&self) -> &[u8] {
         match &self.0 {
             In::File { map, at, len } => &map.bytes()[*at..at + len],
+            In::Override(map) => map.bytes(),
             In::Own(code) => code,
         }
     }
@@ -188,7 +197,7 @@ impl Pack {
         let file = self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
-        Some(Code(In::File { at: 0, len: map.len, map: Arc::new(map) }))
+        Some(Code(In::Override(Arc::new(map))))
     }
 
     /// Whether it has a finished program `hash` of `stage`.

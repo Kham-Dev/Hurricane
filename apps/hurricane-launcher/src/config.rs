@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.0.0",
+    _ => "Hurricane-v2.0.3",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).

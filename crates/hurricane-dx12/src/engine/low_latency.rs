@@ -23,7 +23,10 @@ extern "system" fn post(kind: u64) -> u64 {
     // SAFETY: as above.
     let engine: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST.load(Acquire)) };
     if kind == 0 {
-        streamline::posted();
+        if streamline::there() {
+            streamline::posted();
+        }
+        super::small::render_frame_begins();
     }
     engine(kind)
 }
@@ -31,14 +34,15 @@ extern "system" fn post(kind: u64) -> u64 {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
-    if !streamline::there() {
-        return Ok(());
-    }
-    let ticks = super::known(hooks.ingame_tick, "the game's update")?;
     let posts = super::known(hooks.post_frame_token, "the beginning of a frame")?;
-    // SAFETY: by contract.
+    // SAFETY: by contract; `post_frame_token` is always hooked so render-thread-synchronized
+    // live resolution resets work even when Streamline is inactive (AMD/Intel/TAA).
     unsafe {
-        super::before(base, &ticks, tick as *const () as usize, &TICK, "the game's update")?;
-        super::before(base, &posts, post as *const () as usize, &POST, "the beginning of a frame")
+        super::before(base, &posts, post as *const () as usize, &POST, "the beginning of a frame")?;
+        if streamline::there() {
+            let ticks = super::known(hooks.ingame_tick, "the game's update")?;
+            super::before(base, &ticks, tick as *const () as usize, &TICK, "the game's update")?;
+        }
     }
+    Ok(())
 }

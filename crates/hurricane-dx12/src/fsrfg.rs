@@ -167,6 +167,7 @@ struct Runtime {
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static EXPLICIT_FSR: OnceLock<bool> = OnceLock::new();
 static SELECTED: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_RATIO_X100: AtomicU32 = AtomicU32::new(0);
@@ -174,8 +175,12 @@ static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
 static GEN: Mutex<Option<FsrContext>> = Mutex::new(None);
 
 /// Whether the user explicitly asked for FSR Frame Generation (`frame_generator = fsr`).
+/// Latched at startup so changing `frame_generator` in F10 takes effect cleanly on next start
+/// without killing active DLSS Frame Generation mid-session.
 pub(crate) fn explicitly_requested() -> bool {
-    crate::settings::wanted(Target::FrameGenerator).is_some_and(|v| (v - 2.0).abs() < 0.5)
+    *EXPLICIT_FSR.get_or_init(|| {
+        crate::settings::wanted(Target::FrameGenerator).is_some_and(|v| (v - 2.0).abs() < 0.5)
+    })
 }
 
 /// Starts the AMD FidelityFX Frame Generation runtime when Streamline DLSS-G is not taking

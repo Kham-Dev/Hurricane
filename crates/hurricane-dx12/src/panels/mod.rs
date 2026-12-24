@@ -309,10 +309,11 @@ fn item(o: &settings::Shown) -> Item {
             Is::One { of, at: o.pick.map_or(0, |pick| pick + 1) }
         }
     };
-    let when = match o.def.when {
-        When::Now => None,
-        When::Reset => Some("The engine makes its pictures anew for it, which takes a moment."),
-        When::Start(_) => Some("It counts from the next start on."),
+    let when = match (o.def.key, o.def.when) {
+        ("upscaler" | "frame_generator", _) => Some("It counts from the next start on."),
+        (_, When::Now) => None,
+        (_, When::Reset) => Some("The engine makes its pictures anew for it, which takes a moment."),
+        (_, When::Start(_)) => Some("It counts from the next start on."),
     };
     Item { key: o.def.key, label: o.def.label, about: o.def.about.into(), when, is }
 }

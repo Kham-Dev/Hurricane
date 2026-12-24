@@ -1,5 +1,5 @@
 //! The small changes: one function, one jump, one number each.
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use larp_game::hooks::Hooks;
 use larp_game::settings::ScreenEffect;
@@ -13,14 +13,50 @@ static CAPS: AtomicUsize = AtomicUsize::new(0);
 /// The engine's own byte that asks it to make its picture buffers again for new sizes.
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 
-/// Asks the engine to run its frame-size reset; nothing is done before the changes are in place.
+/// Original `frame_reset_cb_output_render_size` callback.
+static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
+
+/// Queued live reset request from the settings/UI thread, flushed ONLY on the title's
+/// render thread at frame begin (`render_frame_begins`) so the reset runs before the
+/// update thread starts recording the next frame (never freeing shader instances in use).
+static RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Queues a synchronized frame-size reset for the next render-thread frame boundary.
 pub(super) fn request_reset() {
-    let at = RESET_REQUEST.load(Relaxed);
-    if at != 0 {
-        // SAFETY: the engine's byte at the place its hooks name.
-        unsafe { (at as *mut u8).write_volatile(1) };
-        tracing::info!("PC renderer: asked the engine for fresh picture sizes");
+    if RESET_REQUEST.load(Relaxed) != 0 {
+        RESET_PENDING.store(true, Release);
+        tracing::info!("PC renderer: queued synchronized frame-size reset for next render frame");
     }
+}
+
+/// Called on the title's render thread at `frame_post_frame_token(0)` (frame begin):
+/// raises `g_frame_reset_request = 1` here so the render thread's first frame-end test
+/// catches it while the update thread is synchronized (matching Classic's `render_frame_begins`).
+pub(super) fn render_frame_begins() {
+    let at = RESET_REQUEST.load(Relaxed);
+    if at != 0 && (RESET_PENDING.load(Acquire) || crate::dlss::scale_pending()) {
+        // SAFETY: the engine's global frame-reset request byte, written on its render thread.
+        unsafe { (at as *mut u8).write_volatile(1) };
+    }
+}
+
+/// Detour for `frame_reset_cb_output_render_size`: latches the new upscaler scale inside
+/// the synchronized frame reset so every render-target allocation sees the exact new size.
+extern "system" fn reset_sizes() {
+    let was_pending = RESET_PENDING.swap(false, AcqRel);
+    let scale_changed = crate::dlss::scale_pending();
+    crate::dlss::latch_scale();
+    if was_pending || scale_changed {
+        crate::streamline::on_render_reset();
+        tracing::info!(
+            was_pending,
+            scale_changed,
+            "PC renderer: synchronized frame-size reset executed on render thread"
+        );
+    }
+    // SAFETY: original `frame_reset_cb_output_render_size`, zero arguments, returns void.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Acquire)) };
+    original();
 }
 
 /// On the smaller console it chooses a program (7) of which there is only the console's. The engine's own (6) does it then, or DLSS ([`crate::dlss`]).
@@ -137,10 +173,13 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     RESET_REQUEST.store(base + mode.reset_request, Relaxed);
     if crate::dlss::ready() {
         // SAFETY: by contract.
-        unsafe { super::before(base, &mode.render_size, render_size as *const () as usize, &RENDER_SIZE, "the size DLSS is drawn for")? };
+        unsafe {
+            super::before(base, &mode.render_size, render_size as *const () as usize, &RENDER_SIZE, "the size DLSS is drawn for")?;
+        }
     }
     // SAFETY: by contract.
     unsafe {
+        super::before(base, &mode.reset_sizes, reset_sizes as *const () as usize, &RESET_SIZES, "the synchronized render-size reset")?;
         super::before(base, &mode.pick, upscaler as *const () as usize, &UPSCALER, "the choice of the upscaler")?;
         larp_loader::replace(base + band.rva, band.entry, level as *const () as usize)
             .map_err(|e| format!("the engine: the textures' levels at +{:#x}: {e}", band.rva))?;
