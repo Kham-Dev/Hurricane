@@ -82,7 +82,26 @@ const ALWAYS_SKIP_EXTS: &[&str] = &[
 ];
 
 /// Root-level clutter files skipped when unpacking archives into `mods\`.
-const ROOT_SKIP_EXTS: &[&str] = &["txt", "md", "url", "lnk", "exe"];
+const ROOT_SKIP_EXTS: &[&str] = &["md", "url", "lnk", "exe"];
+
+const ROOT_DOC_TXT_PREFIXES: &[&str] = &[
+    "readme",
+    "license",
+    "licence",
+    "changelog",
+    "changes",
+    "credits",
+    "install",
+    "instructions",
+    "third-party",
+    "notice",
+    "sha256",
+    "copying",
+    "authors",
+    "how-to",
+    "howto",
+    "notes",
+];
 
 /// Game / launcher executables that must never be overwritten by a mod archive.
 const FORBIDDEN_FILENAMES: &[&str] = &[
@@ -384,6 +403,146 @@ pub fn pe_imported_dlls(path: &Path) -> Vec<String> {
     pe_imported_dlls_from_bytes(&bytes)
 }
 
+/// Parses a Windows PE32 / PE32+ binary in memory and returns its exported symbol names
+/// (from DataDirectory[0]). Returns an empty list for non-PE or truncated inputs without panicking.
+pub fn pe_exported_symbols_from_bytes(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return Vec::new();
+    }
+    let Some(pe_off_u32) = read_u32_le(bytes, 0x3C) else {
+        return Vec::new();
+    };
+    let pe_off = pe_off_u32 as usize;
+    if bytes.get(pe_off..pe_off.saturating_add(4)) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let Some(num_sections) = read_u16_le(bytes, pe_off + 6).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(opt_size) = read_u16_le(bytes, pe_off + 20).map(usize::from) else {
+        return Vec::new();
+    };
+    let opt_off = pe_off + 24;
+    if opt_size < 96 || opt_off.saturating_add(opt_size) > bytes.len() {
+        return Vec::new();
+    }
+    let Some(magic) = read_u16_le(bytes, opt_off) else {
+        return Vec::new();
+    };
+    let (num_rva_off, data_dir_off) = match magic {
+        0x20B => (opt_off + 108, opt_off + 112), // PE32+ (x64)
+        0x10B => (opt_off + 92, opt_off + 96),   // PE32 (x86)
+        _ => return Vec::new(),
+    };
+    let Some(num_rva) = read_u32_le(bytes, num_rva_off) else {
+        return Vec::new();
+    };
+    if num_rva < 1 || data_dir_off + 8 > opt_off + opt_size {
+        return Vec::new();
+    }
+    // Data Directory[0] = Export Table
+    let Some(export_rva) = read_u32_le(bytes, data_dir_off) else {
+        return Vec::new();
+    };
+    if export_rva == 0 {
+        return Vec::new();
+    }
+
+    let sec_off = opt_off + opt_size;
+    let mut sections: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(num_sections.min(128));
+    for idx in 0..num_sections.min(128) {
+        let base = sec_off + idx * 40;
+        if base + 40 > bytes.len() {
+            break;
+        }
+        let Some(vsize) = read_u32_le(bytes, base + 8) else { break };
+        let Some(vaddr) = read_u32_le(bytes, base + 12) else { break };
+        let Some(rsize) = read_u32_le(bytes, base + 16) else { break };
+        let Some(rptr) = read_u32_le(bytes, base + 20) else { break };
+        sections.push((vaddr, vsize, rptr, rsize));
+    }
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for &(vaddr, vsize, rptr, rsize) in &sections {
+            let span = vsize.max(rsize);
+            if rva >= vaddr && rva < vaddr.saturating_add(span) {
+                let delta = rva - vaddr;
+                if delta < rsize {
+                    let off = rptr.checked_add(delta)? as usize;
+                    if off < bytes.len() {
+                        return Some(off);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let Some(exp_off) = rva_to_off(export_rva) else {
+        return Vec::new();
+    };
+    if exp_off.saturating_add(40) > bytes.len() {
+        return Vec::new();
+    }
+    let Some(num_names) = read_u32_le(bytes, exp_off + 24).map(|n| (n as usize).min(512)) else {
+        return Vec::new();
+    };
+    let Some(names_rva) = read_u32_le(bytes, exp_off + 32) else {
+        return Vec::new();
+    };
+    if num_names == 0 || names_rva == 0 {
+        return Vec::new();
+    }
+    let Some(names_off) = rva_to_off(names_rva) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(num_names.min(64));
+    for i in 0..num_names {
+        let Some(ptr_off) = names_off.checked_add(i * 4) else { break };
+        let Some(sym_rva) = read_u32_le(bytes, ptr_off) else { break };
+        if let Some(sym_off) = rva_to_off(sym_rva) {
+            let slice = &bytes[sym_off..bytes.len().min(sym_off + 256)];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            if end > 0
+                && let Ok(name) = std::str::from_utf8(&slice[..end])
+            {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `bytes` is a PE binary built exclusively for the VISE plugin loader
+/// (exports `vise_plugin_init` or `vise_menu_get_ext_v1` without importing `ViceHook.dll`
+/// or `ScriptHookVI.dll`).
+pub fn is_vise_only_plugin_bytes(bytes: &[u8]) -> bool {
+    let exports = pe_exported_symbols_from_bytes(bytes);
+    let has_vise_export = exports.iter().any(|e| {
+        e.eq_ignore_ascii_case("vise_plugin_init")
+            || e.eq_ignore_ascii_case("vise_menu_get_ext_v1")
+    });
+    if !has_vise_export {
+        return false;
+    }
+    let imports = pe_imported_dlls_from_bytes(bytes);
+    !imports.iter().any(|dll| {
+        dll.eq_ignore_ascii_case("vicehook.dll") || dll.eq_ignore_ascii_case("scripthookvi.dll")
+    })
+}
+
+/// Returns `true` when the `.asi` / `.dll` at `path` is a VISE-only plugin that will not
+/// initialize under Hurricane's ViceHook / ScriptHookVI loader.
+pub fn is_vise_only_plugin(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    is_vise_only_plugin_bytes(&bytes)
+}
+
 /// Returns known Hurricane mod runtime dependency IDs (`"vicehook"`, `"scripthookvi"`)
 /// directly imported by the PE binary at `path`.
 pub fn required_runtime_deps(path: &Path) -> Vec<String> {
@@ -549,6 +708,23 @@ fn is_runtime_dll_name(name: &str) -> bool {
     low == "vicehook.dll" || low == "scripthookvi.dll"
 }
 
+fn is_root_doc_txt(filename: &str) -> bool {
+    let p = Path::new(filename);
+    if !p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+    {
+        return false;
+    }
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    ROOT_DOC_TXT_PREFIXES.iter().any(|&pre| stem.starts_with(pre))
+}
+
 fn should_skip_file(filename: &str, is_root_level: bool) -> bool {
     if is_blocked_proxy_dll(filename) {
         return true;
@@ -561,7 +737,7 @@ fn should_skip_file(filename: &str, is_root_level: bool) -> bool {
     if ALWAYS_SKIP_EXTS.iter().any(|&e| e == ext) {
         return true;
     }
-    if is_root_level && ROOT_SKIP_EXTS.iter().any(|&e| e == ext) {
+    if is_root_level && (ROOT_SKIP_EXTS.iter().any(|&e| e == ext) || is_root_doc_txt(filename)) {
         return true;
     }
     false
@@ -683,6 +859,39 @@ fn dir_has_mod_binary(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Rejects a staged mod directory cleanly if it contains mod binaries and every single one
+/// of them is a VISE-only plugin (requires VISE loader rather than ViceHook / ScriptHookVI).
+fn reject_if_all_vise_only(dir: &Path) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut total_bins = 0usize;
+    let mut vise_names = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if low.ends_with(".asi") || is_standalone_mod_dll(&low) {
+            total_bins += 1;
+            if is_vise_only_plugin(&p) {
+                vise_names.push(name.to_owned());
+            }
+        }
+    }
+    if total_bins > 0 && vise_names.len() == total_bins {
+        return Err(format!(
+            "Skipped {}: VISE-only plugin (requires the VISE loader, not ViceHook / ScriptHookVI) and will not run under Hurricane.",
+            vise_names.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Copies a single file into `mods_dir/rel_path`, removing any stale `.disabled` counterpart
@@ -815,6 +1024,7 @@ pub fn install_stage_dir_to_mods(
             }
         }
         if !dependency_only {
+            reject_if_all_vise_only(&sub_mods)?;
             copy_tree_filtered(&sub_mods, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
         }
         if !installed.is_empty() {
@@ -835,13 +1045,30 @@ pub fn install_stage_dir_to_mods(
         && let Some(bin_dir) = find_child_dir_ci(&src, "bin")
         && dir_has_mod_binary(&bin_dir)
     {
+        reject_if_all_vise_only(&bin_dir)?;
         copy_tree_filtered(&bin_dir, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
         if !installed.is_empty() {
             return Ok(installed);
         }
     }
 
+    // Case 4b: Archive wraps `.asi` / `.dll` plugins inside `asi/` (ViceMod layout) or `plugins/`.
+    if !dir_has_mod_binary(&src) {
+        for sub_name in ["asi", "plugins"] {
+            if let Some(sub_dir) = find_child_dir_ci(&src, sub_name)
+                && dir_has_mod_binary(&sub_dir)
+            {
+                reject_if_all_vise_only(&sub_dir)?;
+                copy_tree_filtered(&sub_dir, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
+                if !installed.is_empty() {
+                    return Ok(installed);
+                }
+            }
+        }
+    }
+
     // Case 5: Flat archive or folder containing `.asi`, non-proxy `.dll`, and companion folders.
+    reject_if_all_vise_only(&src)?;
     copy_tree_filtered(&src, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
 
     if installed.is_empty() {
@@ -1099,6 +1326,32 @@ fn collect_package_mod_filenames(dir: &Path, depth: usize, out: &mut HashSet<Str
             out.insert(low);
         }
     }
+}
+
+/// Searches `<root>\mod-installers\<slug>\` for a preserved installer package containing
+/// `Uninstall.bat` that ships a plugin file matching `mod_name` (case-insensitive).
+/// Acts as a fallback when a mod was installed by `Install.bat` without a manifest entry.
+pub fn find_installer_slug_for_mod(root_dir: &Path, mod_name: &str) -> Option<String> {
+    let base = root_dir.join(INSTALLERS_DIR);
+    let rd = fs::read_dir(&base).ok()?;
+    let target = mod_name.to_ascii_lowercase();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if find_child_file_ci(&dir, "Uninstall.bat").is_none() {
+            continue;
+        }
+        let mut names = HashSet::new();
+        collect_package_mod_filenames(&dir, 0, &mut names);
+        if names.contains(&target)
+            && let Some(slug) = dir.file_name().and_then(|s| s.to_str())
+        {
+            return Some(slug.to_owned());
+        }
+    }
+    None
 }
 
 type ModFileSig = (String, u64, Option<SystemTime>);
@@ -1620,6 +1873,11 @@ where
             let _ = fs::remove_dir_all(&tmp_dir);
             installed = res?;
         } else if low.ends_with(".asi") || low.ends_with(".dll") {
+            if is_vise_only_plugin(picked) {
+                return Err(format!(
+                    "Skipped {display_name}: VISE-only plugin (requires the VISE loader, not ViceHook / ScriptHookVI) and will not run under Hurricane."
+                ));
+            }
             is_runtime_install = is_runtime_dll_name(&display_name);
             on_progress(format!("Copying {display_name} into mods\\..."));
             copy_file_to_mods(
@@ -1778,15 +2036,36 @@ where
             })
     });
 
-    if let Some(idx) = rec_idx
-        && let Some(slug) = records[idx].installer_dir.clone()
-    {
-        let rec = records[idx].clone();
+    let installer_match: Option<(Option<usize>, String, String, Vec<String>)> =
+        if let Some(idx) = rec_idx
+            && let Some(slug) = records[idx].installer_dir.clone()
+        {
+            Some((
+                Some(idx),
+                slug,
+                records[idx].name.clone(),
+                records[idx].files.clone(),
+            ))
+        } else {
+            find_installer_slug_for_mod(root_dir, mod_name).map(|slug| {
+                let mut pkg_names = HashSet::new();
+                collect_package_mod_filenames(&root_dir.join(INSTALLERS_DIR).join(&slug), 0, &mut pkg_names);
+                let mut files: Vec<String> = pkg_names.into_iter().collect();
+                files.sort();
+                let name = Path::new(mod_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(mod_name)
+                    .to_owned();
+                (rec_idx, slug, name, files)
+            })
+        };
+
+    if let Some((matched_idx, slug, rec_name, rec_files)) = installer_match {
         let installer_dir = root_dir.join(INSTALLERS_DIR).join(&slug);
         let Some(uninstall_bat) = find_child_file_ci(&installer_dir, "Uninstall.bat") else {
             return Err(format!(
-                "{} was installed by an installer package, but {INSTALLERS_DIR}\\{slug}\\Uninstall.bat is missing — re-drop the mod archive to restore it before removing.",
-                rec.name
+                "{rec_name} was installed by an installer package, but {INSTALLERS_DIR}\\{slug}\\Uninstall.bat is missing — re-drop the mod archive to restore it before removing."
             ));
         };
         let uninst_name = uninstall_bat
@@ -1796,8 +2075,7 @@ where
             .to_owned();
 
         // Collect all non-runtime relative paths owned by this installer package.
-        let mut owned_files: Vec<String> = rec
-            .files
+        let mut owned_files: Vec<String> = rec_files
             .iter()
             .filter(|rel| {
                 let base = Path::new(rel)
@@ -1826,8 +2104,7 @@ where
         }
 
         on_progress(format!(
-            "Running {} uninstaller — follow the console window...",
-            rec.name
+            "Running {rec_name} uninstaller — follow the console window..."
         ));
         let exit_code = match runner(&installer_dir, &uninst_name, root_dir) {
             Ok(code) => code,
@@ -1851,21 +2128,21 @@ where
                 }
             }
             return Err(format!(
-                "{} is still present in mods\\ after {uninst_name} (exit code {exit_code}) — cancelled or incomplete; nothing was force-deleted.",
-                rec.name
+                "{rec_name} is still present in mods\\ after {uninst_name} (exit code {exit_code}) — cancelled or incomplete; nothing was force-deleted."
             ));
         }
 
-        records.remove(idx);
-        let _ = save_manifest(root_dir, &records);
+        if let Some(idx) = matched_idx {
+            records.remove(idx);
+            let _ = save_manifest(root_dir, &records);
+        }
         if exit_code == 0 {
             let _ = fs::remove_dir_all(&installer_dir);
             let _ = fs::remove_dir(root_dir.join(INSTALLERS_DIR));
-            return Ok(format!("Uninstalled {} via {uninst_name}", rec.name));
+            return Ok(format!("Uninstalled {rec_name} via {uninst_name}"));
         }
         return Ok(format!(
-            "Removed {} ({uninst_name} exited with code {exit_code})",
-            rec.name
+            "Removed {rec_name} ({uninst_name} exited with code {exit_code})"
         ));
     }
 
@@ -3201,6 +3478,122 @@ mod tests {
         fs::write(evil_pkg.join("game_scarlett_master.exe"), b"evil").unwrap();
         let evil_res = install_local_mod_with_runner(&root, &evil_pkg, &[], |_| {}, |_, _, _| Ok(0));
         assert!(evil_res.is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Builds a minimal PE32+ binary with both optional imports and optional exported symbols.
+    fn build_synthetic_pe64_with_exports(dll_names: &[&str], export_names: &[&str]) -> Vec<u8> {
+        let mut buf = build_synthetic_pe64(dll_names);
+        if export_names.is_empty() {
+            return buf;
+        }
+        // DataDirectory[0] = Export Table at RVA 0x2200 (file offset 0x400 inside `.rdata`)
+        let opt = 0x80usize + 24;
+        buf[opt + 112..opt + 116].copy_from_slice(&0x2200u32.to_le_bytes());
+        buf[opt + 116..opt + 120].copy_from_slice(&0x180u32.to_le_bytes());
+        // IMAGE_EXPORT_DIRECTORY at file offset 0x400 (RVA 0x2200)
+        let exp = 0x400usize;
+        buf[exp + 24..exp + 28].copy_from_slice(&(export_names.len() as u32).to_le_bytes()); // NumberOfNames
+        buf[exp + 32..exp + 36].copy_from_slice(&0x2240u32.to_le_bytes()); // AddressOfNames -> file 0x440
+        let mut str_off = 0x480usize;
+        for (i, sym) in export_names.iter().enumerate() {
+            let rva = 0x2000 + (str_off - 0x200) as u32;
+            buf[0x440 + i * 4..0x440 + i * 4 + 4].copy_from_slice(&rva.to_le_bytes());
+            let sb = sym.as_bytes();
+            buf[str_off..str_off + sb.len()].copy_from_slice(sb);
+            buf[str_off + sb.len()] = 0;
+            str_off += sb.len() + 1;
+        }
+        buf
+    }
+
+    #[test]
+    fn smart_installer_flattens_asi_and_plugins_subfolders_and_blocks_vise_only() {
+        let base = std::env::temp_dir().join(format!("hurricane_flat_vise_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+
+        // 1. `asi/` ViceMod layout (`asi/FairMod.asi` + `vicemod.json`) flattens cleanly to `mods\FairMod.asi`
+        let asi_stage = base.join("stage_asi");
+        fs::create_dir_all(asi_stage.join("asi")).unwrap();
+        let vh_pe = build_synthetic_pe64(&["ViceHook.dll", "KERNEL32.dll"]);
+        fs::write(asi_stage.join("asi").join("FairMod.asi"), &vh_pe).unwrap();
+        fs::write(asi_stage.join("vicemod.json"), b"{\"id\":\"fair\"}").unwrap();
+        let asi_files = install_stage_dir_to_mods(&asi_stage, &root, false, false).unwrap();
+        assert_eq!(asi_files, vec!["FairMod.asi"]);
+        assert!(root.join("mods").join("FairMod.asi").is_file());
+        assert!(!root.join("mods").join("asi").exists());
+        assert!(!root.join("mods").join("vicemod.json").exists());
+
+        // 2. `plugins/` layout with a standalone `.asi` flattens cleanly to `mods\`
+        let plug_stage = base.join("stage_plug");
+        fs::create_dir_all(plug_stage.join("plugins")).unwrap();
+        let standalone_pe = build_synthetic_pe64(&["KERNEL32.dll"]);
+        fs::write(plug_stage.join("plugins").join("TrunkMod.asi"), &standalone_pe).unwrap();
+        fs::write(plug_stage.join("plugins").join("TrunkMod.txt"), b"trunk=10").unwrap();
+        fs::write(plug_stage.join("README.txt"), b"readme").unwrap();
+        let plug_files = install_stage_dir_to_mods(&plug_stage, &root, false, false).unwrap();
+        assert!(plug_files.iter().any(|f| f == "TrunkMod.asi"));
+        assert!(plug_files.iter().any(|f| f == "TrunkMod.txt"));
+        assert!(root.join("mods").join("TrunkMod.asi").is_file());
+        assert!(!root.join("mods").join("plugins").exists());
+
+        // 3. VISE-only plugin (exports `vise_plugin_init`, no ViceHook import) is detected and rejected cleanly
+        let vise_pe = build_synthetic_pe64_with_exports(&["KERNEL32.dll"], &["vise_plugin_init", "vise_menu_get_ext_v1"]);
+        assert!(is_vise_only_plugin_bytes(&vise_pe));
+        let dual_pe = build_synthetic_pe64_with_exports(&["ViceHook.dll", "KERNEL32.dll"], &["vise_plugin_init"]);
+        assert!(!is_vise_only_plugin_bytes(&dual_pe));
+
+        let vise_stage = base.join("stage_vise");
+        fs::create_dir_all(vise_stage.join("plugins")).unwrap();
+        fs::write(vise_stage.join("plugins").join("ViseOnly.asi"), &vise_pe).unwrap();
+        let err = install_stage_dir_to_mods(&vise_stage, &root, false, false).unwrap_err();
+        assert!(err.contains("VISE-only"), "unexpected err: {err}");
+        assert!(!root.join("mods").join("ViseOnly.asi").exists());
+
+        // 4. Direct `.asi` drop of a VISE-only plugin is also rejected cleanly
+        let direct_err = install_local_mod_with_runner(
+            &root,
+            &vise_stage.join("plugins").join("ViseOnly.asi"),
+            &[],
+            |_| {},
+            |_, _, _| Ok(0),
+        )
+        .unwrap_err();
+        assert!(direct_err.contains("VISE-only"), "unexpected err: {direct_err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fallback_installer_slug_links_unmanifested_mod_to_uninstaller() {
+        let base = std::env::temp_dir().join(format!("hurricane_inst_fallback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let mods_dir = root.join("mods");
+        let inst_dir = root.join(INSTALLERS_DIR).join("sample-suite");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(inst_dir.join("mods")).unwrap();
+        fs::write(inst_dir.join("Uninstall.bat"), b"@echo off\r\n").unwrap();
+        fs::write(inst_dir.join("mods").join("SuitePlugin.asi"), b"asi").unwrap();
+        fs::write(mods_dir.join("SuitePlugin.asi"), b"asi").unwrap();
+
+        // No mods-manifest.json at all, yet fallback discovers `sample-suite` and invokes Uninstall.bat
+        assert_eq!(find_installer_slug_for_mod(&root, "SuitePlugin.asi").as_deref(), Some("sample-suite"));
+        let msg = uninstall_mod_with_progress_and_runner(
+            &root,
+            "SuitePlugin.asi",
+            |_| {},
+            |_, script, r| {
+                assert_eq!(script, "Uninstall.bat");
+                fs::remove_file(r.join("mods").join("SuitePlugin.asi")).unwrap();
+                Ok(0)
+            },
+        )
+        .unwrap();
+        assert!(msg.contains("Uninstall.bat"));
+        assert!(!inst_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

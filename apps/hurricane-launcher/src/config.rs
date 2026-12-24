@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v1.1.8",
+    _ => "Hurricane-v1.1.9",
 };
 
 /// True only in personal admin builds (`cargo build -p hurricane-launcher --features admin-tools`).
@@ -426,6 +426,7 @@ pub struct ModEntry {
     pub missing_deps: Vec<String>,
     pub version: Option<String>,
     pub installer_dir: Option<String>,
+    pub vise_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2376,7 +2377,10 @@ impl LauncherConfig {
             let version = matched_rec
                 .map(|r| r.version.clone())
                 .filter(|v| !v.is_empty() && v != "local" && v != "installer");
-            let installer_dir = matched_rec.and_then(|r| r.installer_dir.clone());
+            let installer_dir = matched_rec
+                .and_then(|r| r.installer_dir.clone())
+                .or_else(|| crate::mods::find_installer_slug_for_mod(&self.root_dir, &name));
+            let vise_only = crate::mods::is_vise_only_plugin(&path);
             self.mods.push(ModEntry {
                 name,
                 path,
@@ -2385,6 +2389,7 @@ impl LauncherConfig {
                 missing_deps,
                 version,
                 installer_dir,
+                vise_only,
             });
         }
         self.mods.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
@@ -5119,6 +5124,7 @@ mod tests {
             missing_deps: Vec::new(),
             version: None,
             installer_dir: None,
+            vise_only: false,
         });
         assert_eq!(cfg_3440.ultrawide_launch_env(&hw_3440), None);
 

@@ -1138,6 +1138,12 @@ impl App {
                     self.repaint();
                     return;
                 }
+                if self.ui.mod_busy.is_some() {
+                    self.ui.status_text = "Finish or close the running mod installer before launching the game".to_owned();
+                    self.ui.status_is_error = true;
+                    self.repaint();
+                    return;
+                }
                 self.maybe_auto_fix_nvidia_heap();
                 match self.cfg.spawn_game(&self.hw) {
                     Ok((mut child, swapped_pgo)) => {

@@ -3537,7 +3537,7 @@ impl Canvas {
                 }
 
                 // Left status dot + mod name + PE dependency check
-                let dot_col = if !m.missing_deps.is_empty() { AMBER } else if m.enabled { MINT } else { DIM };
+                let dot_col = if m.vise_only || !m.missing_deps.is_empty() { AMBER } else if m.enabled { MINT } else { DIM };
                 self.circle(rx0 + s(12.0), rmid, s(3.8), dot_col, 0.98);
 
                 let tx = rx0 + s(24.0);
@@ -3545,7 +3545,9 @@ impl Canvas {
                 let name_fit = self.fitted(&m.name, bold_font, troom);
                 self.text(tx, rmid - s(8.0), &name_fit, bold_font, if m.enabled { WHITE } else { LILAC });
 
-                let dep_line = if !m.missing_deps.is_empty() {
+                let dep_line = if m.vise_only {
+                    "VISE-only plugin — requires VISE loader (will not run under ViceHook)".to_owned()
+                } else if !m.missing_deps.is_empty() {
                     format!("Missing runtime: {} — click Fix Missing Deps above", m.missing_deps.join(", "))
                 } else if m.installer_dir.is_some() {
                     let ver = m.version.as_deref().map(|v| format!("{v} · ")).unwrap_or_default();
@@ -3566,7 +3568,7 @@ impl Canvas {
                     format!("Standalone {kind} detected in mods\\")
                 };
                 let dfit = self.fitted(&dep_line, body_font, troom);
-                self.text(tx, rmid + s(9.5), &dfit, body_font, if !m.missing_deps.is_empty() { AMBER } else { DIM });
+                self.text(tx, rmid + s(9.5), &dfit, body_font, if m.vise_only || !m.missing_deps.is_empty() { AMBER } else { DIM });
 
                 ry += row_h;
             }
@@ -5351,6 +5353,7 @@ mod tests {
                 missing_deps: Vec::new(),
                 version: Some("v1.0".into()),
                 installer_dir: None,
+                vise_only: false,
             });
             cfg.has_vice_hook = true;
         }
@@ -5716,6 +5719,7 @@ mod tests {
             missing_deps: vec!["vicehook".into()],
             version: Some("v0.13.1-alpha".into()),
             installer_dir: None,
+            vise_only: false,
         });
         let mut ui = UiState::new(&cfg, &hw);
         let mut canvas = Canvas::new(BASE_W, BASE_H).expect("canvas");
