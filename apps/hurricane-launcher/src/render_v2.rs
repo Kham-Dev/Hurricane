@@ -474,6 +474,19 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
             }));
 
             items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::FastSimulation,
+                title: "Fast simulation".into(),
+                badge: Some(("CPU Boost".into(), H_SKY_BG, H_SKY)),
+                modified: !cfg.fast_simulation,
+                widget: ControlWidget::Toggle(cfg.fast_simulation),
+                insp_desc: "Throttles distant and off-screen pedestrians, traffic, parked cars, objects, and sound to dramatically reduce CPU bottlenecks in busy streets. Nearby, aimed-at, and fighting entities stay at full rate.".into(),
+                sync_badge: "Next Launch",
+                storage: "settings.ini [picture]",
+                applies: "Next Launch",
+                default_label: "On".into(),
+            }));
+
+            items.push(SettingItem::Row(SettingRowSpec {
                 id: RowId::FullReflections,
                 title: "Full-detail reflections".into(),
                 badge: None,

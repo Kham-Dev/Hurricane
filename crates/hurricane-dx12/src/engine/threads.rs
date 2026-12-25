@@ -35,10 +35,10 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! For async compute each recording thread would have a second context, and
+//! the title can number twelve in all: the three that are left with eight
+//! threads are lent (`super::beside`; `LARP_PC_BESIDE=0` turns async compute
+//! off instead, by the title's own switch).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -64,6 +64,12 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// Where the engine marks which groups of its constants changed, a word for each slot: where the arrays went, or in the program at `base` if it keeps
+/// its own threads.
+pub(super) fn marks_of_constants(s: &Subrender, base: usize) -> usize {
+    LIVE.get().map_or(base + s.tables[s.dirty_words].rva, |live| live.homes[s.dirty_words])
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -898,8 +904,8 @@ pub fn recording_threads(base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+        Ok((replayed, beside)) => tracing::info!(
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; dispatches beside the drawing: {beside}"
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -907,7 +913,7 @@ pub fn recording_threads(base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<(usize, String), String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -1009,7 +1015,18 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
+    let beside = match super::beside::asked(&kinds, s.beside.all_kinds) {
+        None => Err("not wanted".to_string()),
+        Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },
+    };
+    let beside = match beside {
+        Ok(contexts) => format!("{contexts} contexts to lend"),
+        Err(why) => {
+            patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+            format!("off ({why})")
+        }
+    };
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    Ok((s.replay.len(), beside))
 }

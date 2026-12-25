@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.1.1",
+    _ => "Hurricane-v2.2.1",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
@@ -520,6 +520,7 @@ pub struct LauncherConfig {
     pub adaptive_vrs: bool,     // Adaptive Tier 2 VRS on flat tiles (settings.ini [picture] adaptive_vrs; OFF by default)
     pub full_reflections: bool, // Full-detail car paint reflections (settings.ini full_reflections; OFF by default, ON in PS5 Pro)
     pub shadow_smoothing: bool, // Smooth 49-tap local lamp shadow filter (settings.ini [picture] shadow_smoothing; OFF by default)
+    pub fast_simulation: bool,  // Throttle distant/off-screen ped, traffic, and sound simulation (settings.ini [picture] fast_simulation; ON by default)
     pub independent_flip: bool, // Borderless Independent Flip topmost Z-order (hurricane.ini; ON by default)
     pub scope_precision: bool,  // FOV-scaled optical scope mouse aim (hurricane.ini; OFF by default)
     pub kbm_enabled: bool,      // Enable keyboard & mouse input (hurricane.ini; ON by default; OFF = controller-only)
@@ -1138,6 +1139,7 @@ impl LauncherConfig {
         let adaptive_vrs = ini_on_off(&set_text, "adaptive_vrs", false);
         let full_reflections = ini_on_off(&set_text, "full_reflections", false);
         let shadow_smoothing = ini_on_off(&set_text, "shadow_smoothing", false);
+        let fast_simulation = ini_on_off(&set_text, "fast_simulation", true);
         let reflex = pick_one(
             ini_get(&set_text, "reflex"),
             &["default", "off", "on", "boost"],
@@ -1264,6 +1266,7 @@ impl LauncherConfig {
             adaptive_vrs,
             full_reflections,
             shadow_smoothing,
+            fast_simulation,
             scope_precision,
             kbm_enabled,
             resolution,
@@ -1391,6 +1394,7 @@ impl LauncherConfig {
         "rain_fix",
         "adaptive_vrs",
         "shadow_smoothing",
+        "fast_simulation",
         "hdr",
         "crowd_density",
         "traffic_density",
@@ -1438,6 +1442,7 @@ impl LauncherConfig {
         "texture_sharpness",
         "full_reflections",
         "shadow_smoothing",
+        "fast_simulation",
         "neural_rendering",
         "neural_rendering_preset",
         "neural_rendering_mode",
@@ -3195,6 +3200,12 @@ impl LauncherConfig {
             Some("picture"),
             "shadow_smoothing",
             if self.shadow_smoothing { "on" } else { "off" },
+        );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "fast_simulation",
+            if self.fast_simulation { "on" } else { "off" },
         );
         set_text = ini_upsert(&set_text, Some("picture"), "panel_scale", &self.hud_scale);
         set_text = ini_upsert(&set_text, Some("picture"), "gamma", &self.exposure);

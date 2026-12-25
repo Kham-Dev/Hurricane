@@ -162,17 +162,43 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
     }
 }
 
-/// Runs `f` with the recorder of the context whose open list on the graphics queue is the engine's object `list`. `false`: there is none.
+/// Runs `f` with the recorder of the context whose open list (graphics or async compute) is the engine's object `list`. `false`: there is none.
 pub(super) fn for_list(list: usize, f: impl FnOnce(&mut Recorder)) -> bool {
     let Some(s) = STATE.get().filter(|_| list != 0) else { return false };
-    let ctx = {
+    // SAFETY: contexts of the engine's, which stay alive for the process.
+    let open = |ctx: usize, block: usize| if ctx == 0 { 0 } else { unsafe { get::<usize>(ctx + block + block::LIST) } };
+    let drawing = s.frame_end.context();
+    let second = crate::engine::second_context();
+    let found = if open(drawing, GRAPHICS_BLOCK) == list {
+        Some((drawing, false))
+    } else if open(second, COMPUTE_BLOCK) == list {
+        Some((second, true))
+    } else {
         let all = s.contexts.read().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: contexts of the engine's, which are there for good.
-        all.keys().copied().find(|ctx| unsafe { get::<usize>(ctx + GRAPHICS_BLOCK + block::LIST) } == list)
+        all.keys()
+            .copied()
+            .find_map(|ctx| {
+                if open(ctx, GRAPHICS_BLOCK) == list {
+                    Some((ctx, false))
+                } else if open(ctx, COMPUTE_BLOCK) == list {
+                    Some((ctx, true))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| (drawing != 0 && second == 0 && open(drawing, GRAPHICS_BLOCK) != 0).then_some((drawing, false)))
     };
     let mut ran = false;
-    if let Some(ctx) = ctx {
-        with(ctx, false, "the upscaler", |r| {
+    if let Some((ctx, beside)) = found {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                "PC renderer: the upscaler records in the job at +{:#x}, {}",
+                crate::engine::order::job(),
+                if beside { "beside the drawing" } else { "with the drawing" }
+            );
+        }
+        with(ctx, beside, "the upscaler", |r| {
             ran = true;
             f(r);
         });
@@ -990,6 +1016,7 @@ impl State {
         for line in [crate::system::line(), crate::system::others(), crate::engine::order::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
             tracing::info!("{line}");
         }
+        crate::engine::order::stretch_ends();
         if let Some(clock) = clock::running() {
             tracing::info!("PC renderer: {}", clock.line());
         }

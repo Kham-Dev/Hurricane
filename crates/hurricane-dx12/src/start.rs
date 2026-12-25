@@ -214,6 +214,8 @@ fn set_up() -> Result<Option<usize>, String> {
         // its VirtualQuery IAT and align its SizeOfImage gate before entering the title.
         mods::patch_loaded_module("vise_core.dll");
         let _ = mods::patch_vise_image_size_gate(live_size_of_image);
+        // Install last: verifies whole-function hashes so any earlier engine hooks are respected.
+        engine::fast_simulation::install(base)?;
     }
     let mut libraries = system::libraries().to_vec();
     if let Some(tk) = truekeys {

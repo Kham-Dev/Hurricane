@@ -400,7 +400,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::AdaptiveVrs
         | Target::AnisotropicFiltering
         | Target::FullReflections
-        | Target::ShadowSmoothing => {
+        | Target::ShadowSmoothing
+        | Target::FastSimulation => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -529,6 +530,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::ShadowSmoothing => SHADOW_SMOOTHING.store(value == Some(1.0), Ordering::Relaxed),
+        Target::FastSimulation => {}
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -622,6 +624,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::AnisotropicFiltering
         | Target::FullReflections
         | Target::ShadowSmoothing
+        | Target::FastSimulation
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -1219,6 +1222,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AnisotropicFiltering
             | Target::FullReflections
             | Target::ShadowSmoothing
+            | Target::FastSimulation
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1283,6 +1287,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AnisotropicFiltering
             | Target::FullReflections
             | Target::ShadowSmoothing
+            | Target::FastSimulation
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)

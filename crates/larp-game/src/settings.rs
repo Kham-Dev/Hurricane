@@ -111,6 +111,9 @@ pub enum Target {
     /// Whether ray-traced local/lamp shadows use the softer 49-tap plane-aware filter
     /// instead of the grainy 8-tap dithered pass: 0 off (default), 1 on.
     ShadowSmoothing,
+    /// Whether distant and hidden people, traffic, objects, and sound are updated less often
+    /// to save CPU in crowded streets: 0 off, 1 on (default).
+    FastSimulation,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -198,6 +201,7 @@ impl Target {
             Target::AnisotropicFiltering => Some("on"),
             Target::FullReflections => Some("off"),
             Target::ShadowSmoothing => Some("off"),
+            Target::FastSimulation => Some("on"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -251,6 +255,7 @@ impl Target {
             | Target::AnisotropicFiltering
             | Target::FullReflections
             | Target::ShadowSmoothing
+            | Target::FastSimulation
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1122,6 +1127,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the lamp shadow filter pipeline is selected at start"),
         env: Some("LARP_SHADOW_SMOOTHING"),
+    },
+    Setting {
+        key: "fast_simulation",
+        page: Page::Picture,
+        label: "Fast simulation",
+        about: "Updates distant and off-screen pedestrians, traffic, objects, and sound less often to reduce CPU load in busy streets. Nearby, aimed-at, and fighting entities stay at full rate.",
+        target: Target::FastSimulation,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("simulation rate hooks are installed at start"),
+        env: Some("LARP_FAST_SIMULATION"),
     },
     Setting {
         key: "depth_of_field",

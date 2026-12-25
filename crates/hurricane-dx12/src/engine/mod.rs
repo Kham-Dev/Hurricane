@@ -8,11 +8,14 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod batches;
+mod beside;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
+pub(crate) mod fast_simulation;
 pub mod first_person;
 pub(crate) mod jobs;
+mod loading_frame;
 mod low_latency;
 pub(crate) mod order;
 pub mod rain;
@@ -74,6 +77,15 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
+/// The calling thread's second context, for lists that run beside the drawing (nought: it has none, or none now; [`beside`]).
+pub(crate) fn second_context() -> usize {
+    match (places().ok().and_then(|p| p.subrender), thread_block()) {
+        (None, _) | (_, 0) => 0,
+        // SAFETY: the engine's word in the thread's own block.
+        (Some(s), block) => unsafe { ((block + s.beside.second) as *const usize).read() },
+    }
+}
+
 /// Puts all of them in place.
 ///
 /// # Safety
@@ -88,6 +100,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         low_latency::install(base, hooks)?;
         jobs::install(base)?;
+        loading_frame::install(base, hooks)?;
         batches::install(base)?;
         order::install(base, hooks)?;
         effects::install(base)?;

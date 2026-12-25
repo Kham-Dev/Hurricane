@@ -316,6 +316,12 @@ pub(crate) fn shadow_smoothing() -> bool {
     wanted(Target::ShadowSmoothing) == Some(1.0)
 }
 
+/// Whether distant and hidden people, traffic, objects, and sound are updated less often
+/// (`fast_simulation` / `LARP_FAST_SIMULATION`, enabled by default).
+pub(crate) fn fast_simulation() -> bool {
+    wanted(Target::FastSimulation) != Some(0.0)
+}
+
 /// Internal render scale factor (1.0 when upscaler is off).
 pub(crate) fn drawn_part() -> Option<f32> {
     if wanted(Target::Upscaler) == Some(0.0) {

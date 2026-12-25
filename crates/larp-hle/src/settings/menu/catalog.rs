@@ -239,6 +239,8 @@ options! {
         "crowd_density" => row("Pedestrian density", "Fewer pedestrians take load off the CPU in busy areas.").slider(),
         "traffic_density" => row("Traffic density",
             "Fewer moving and parked vehicles take load off the CPU in busy areas.").slider(),
+        "fast_simulation" => row("Fast simulation",
+            "Updates distant and off-screen pedestrians, traffic, and sound less often to boost CPU FPS. Nearby and active combat stay at full rate. Applies after a restart."),
     }
     EFFECTS("Effects") {
         "motion_blur" => row("Motion blur", "Blurs fast movement."),

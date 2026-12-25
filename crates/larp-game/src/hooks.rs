@@ -842,6 +842,21 @@ pub struct ReadbackCalls {
 /// set its byte rewrites the same table, while one that has finished may be
 /// recording draws that name it. The console reads the entries when the
 /// card runs the draws; we read them when a draw is recorded.
+/// A frame of the loading screens (`loading_screens_render_q`) and the
+/// call in it that can ask frame heap 1 for memory before the heap has any.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadingFrame {
+    /// Call `fn(object, u8)` that updates an object made during start-up.
+    pub update: CallSite,
+    /// `gctx_constants_apply_marked_q(context)`: applies marked global
+    /// constants for the calling thread and clears their marks.
+    pub apply_marked: usize,
+    /// Mark bit of the group whose bind takes from frame heap 1.
+    pub marked: u32,
+    /// Offset in the thread's TLS block of its graphics context pointer.
+    pub context_at: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GlobalTables {
     /// `desc_global_table_bind_gfx_q(context, block)` and
@@ -905,12 +920,14 @@ pub struct RenderPhases {
 #[derive(Debug, Clone, Copy)]
 pub struct PhaseRing {
     pub take: crate::mips::CallSite,
+    pub unlock: crate::mips::CallSite,
     pub task_init: Function,
     pub slots_before: usize,
     pub len: usize,
     pub read_at: usize,
     pub count_at: usize,
     pub task_id: usize,
+    pub number: usize,
     pub threads: usize,
 }
 
@@ -1284,6 +1301,7 @@ pub struct Hooks {
     pub post_frame_token: Option<Function>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
+    pub loading_frame: Option<LoadingFrame>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
@@ -1620,6 +1638,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         ring: PhaseRing {
             take: crate::mips::CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+            unlock: crate::mips::CallSite { rva: 0x43C_42DC, bytes: [0xE8, 0x4F, 0x73, 0xAD, 0x00] },
             task_init: Function {
                 rva: 0x55C_C030,
                 entry: &[0x48, 0x89, 0x11, 0x48, 0xC7, 0x41, 0x10, 0x00, 0x00, 0x00, 0x00],
@@ -1630,6 +1649,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             read_at: 0x1C,
             count_at: 0x20,
             task_id: 8,
+            number: 0x2C,
             threads: 0x9C3_D660,
         },
     }),
@@ -1641,6 +1661,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         written: 0x765_1190,
         blocks: 62,
+    }),
+    loading_frame: Some(LoadingFrame {
+        update: CallSite { rva: 0x4FD_1C39, bytes: [0xE8, 0x52, 0x05, 0x15, 0xFB] },
+        apply_marked: 0x4E3_0830,
+        marked: 8,
+        context_at: 0x12A8,
     }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the
