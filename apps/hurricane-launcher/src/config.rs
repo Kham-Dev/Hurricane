@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.0.4",
+    _ => "Hurricane-v2.1.1",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
@@ -518,6 +518,8 @@ pub struct LauncherConfig {
     pub advanced_info: bool, // false = simple everyday UI (default), true = unlocks Advanced tab + technical details
     pub capture_mode: bool,  // Discord / OBS / Clips-friendly GPU pacing and worker priority (keeps exact borderless + VRR)
     pub adaptive_vrs: bool,     // Adaptive Tier 2 VRS on flat tiles (settings.ini [picture] adaptive_vrs; OFF by default)
+    pub full_reflections: bool, // Full-detail car paint reflections (settings.ini full_reflections; OFF by default, ON in PS5 Pro)
+    pub shadow_smoothing: bool, // Smooth 49-tap local lamp shadow filter (settings.ini [picture] shadow_smoothing; OFF by default)
     pub independent_flip: bool, // Borderless Independent Flip topmost Z-order (hurricane.ini; ON by default)
     pub scope_precision: bool,  // FOV-scaled optical scope mouse aim (hurricane.ini; OFF by default)
     pub kbm_enabled: bool,      // Enable keyboard & mouse input (hurricane.ini; ON by default; OFF = controller-only)
@@ -809,9 +811,24 @@ impl LauncherConfig {
             && pack_ok
     }
 
+    /// True only for genuine ultrawide aspect ratios (`> 16:9`, e.g. 21:9 / 32:9) or an active
+    /// ultrawide mod, so non-ultrawide aspect ratios like 3:2 (`2160x1440`) or 16:10 never falsely
+    /// trip `"Ultrawide active — using Classic Core"` under `EngineMode::Auto`.
+    pub fn is_true_ultrawide(&self, hw: &HardwareInfo) -> bool {
+        if self
+            .mods
+            .iter()
+            .any(|m| m.enabled && m.name.to_ascii_lowercase().contains("ultrawide"))
+        {
+            return true;
+        }
+        let (w, h) = self.effective_resolution_for(hw);
+        h > 0 && u64::from(w) * 9 > u64::from(h) * 16
+    }
+
     /// Resolves which engine core runs on PLAY and returns an optional plain-English status/fallback note.
     pub fn resolved_engine(&self, hw: &HardwareInfo) -> (ResolvedEngine, Option<String>) {
-        let ultrawide_on = self.ultrawide_launch_env(hw).is_some();
+        let ultrawide_on = self.is_true_ultrawide(hw);
         match self.engine_mode {
             EngineMode::Classic => (ResolvedEngine::Classic, None),
             EngineMode::NativeDx12 => {
@@ -1119,6 +1136,8 @@ impl LauncherConfig {
         let motion_blur = ini_on_off(&set_text, "motion_blur", true);
         let rain_fix = ini_on_off(&set_text, "rain_fix", true);
         let adaptive_vrs = ini_on_off(&set_text, "adaptive_vrs", false);
+        let full_reflections = ini_on_off(&set_text, "full_reflections", false);
+        let shadow_smoothing = ini_on_off(&set_text, "shadow_smoothing", false);
         let reflex = pick_one(
             ini_get(&set_text, "reflex"),
             &["default", "off", "on", "boost"],
@@ -1243,6 +1262,8 @@ impl LauncherConfig {
             capture_mode,
             independent_flip,
             adaptive_vrs,
+            full_reflections,
+            shadow_smoothing,
             scope_precision,
             kbm_enabled,
             resolution,
@@ -1369,6 +1390,7 @@ impl LauncherConfig {
         "motion_blur",
         "rain_fix",
         "adaptive_vrs",
+        "shadow_smoothing",
         "hdr",
         "crowd_density",
         "traffic_density",
@@ -1415,6 +1437,7 @@ impl LauncherConfig {
         "anisotropic_filtering",
         "texture_sharpness",
         "full_reflections",
+        "shadow_smoothing",
         "neural_rendering",
         "neural_rendering_preset",
         "neural_rendering_mode",
@@ -1630,6 +1653,7 @@ impl LauncherConfig {
         }
 
         fs::write(&set_path, set_text).map_err(|e| format!("Failed saving settings.ini: {e}"))?;
+        self.full_reflections = preset == GraphicsPreset::Ultra;
         self.save_all()?;
         self.scan_console_overrides();
         Ok(())
@@ -1695,6 +1719,7 @@ impl LauncherConfig {
         fs::write(&set_path, text)
             .map_err(|e| format!("Failed updating settings.ini: {e}"))?;
         self.texture_detail = "full".to_owned();
+        self.full_reflections = false;
         let density_changed = self.ped_density != "100%" || self.vehicle_density != "100%";
         self.ped_density = "100%".to_owned();
         self.vehicle_density = "100%".to_owned();
@@ -3158,6 +3183,19 @@ impl LauncherConfig {
             "adaptive_vrs",
             if self.adaptive_vrs { "on" } else { "off" },
         );
+        if self.full_reflections {
+            set_text = ini_upsert(&set_text, Some("picture"), "full_reflections", "on");
+        } else if ini_get(&set_text, "full_reflections")
+            .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+        {
+            set_text = ini_upsert(&set_text, Some("picture"), "full_reflections", "default");
+        }
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "shadow_smoothing",
+            if self.shadow_smoothing { "on" } else { "off" },
+        );
         set_text = ini_upsert(&set_text, Some("picture"), "panel_scale", &self.hud_scale);
         set_text = ini_upsert(&set_text, Some("picture"), "gamma", &self.exposure);
         set_text = ini_upsert(
@@ -3502,9 +3540,7 @@ impl LauncherConfig {
     pub fn spawn_game(&self, hw: &HardwareInfo) -> Result<(Child, bool), String> {
         self.save_all()?;
         let _ = self.sync_unseeded_preset_overrides();
-        let target_xml_limit = if self.frame_rate == "default"
-            || self.frame_rate.parse::<u32>().is_ok_and(|n| n > 120)
-        {
+        let target_xml_limit = if self.frame_rate.parse::<u32>().is_ok_and(|n| n > 120) {
             240
         } else {
             120
@@ -6515,6 +6551,16 @@ mod truekeys_ini_upgrade_tests {
         cfg.engine_mode = EngineMode::Auto;
         assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
         assert!(!cfg.is_native_dx12_experimental(&nv));
+
+        // 3:2 (`2160x1440`) is not ultrawide and must not silently bounce Auto to Classic.
+        cfg.resolution = "2160x1440".to_owned();
+        assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
+        // True 21:9 ultrawide (`3440x1440`) falls back to Classic Core under Auto.
+        cfg.resolution = "3440x1440".to_owned();
+        let (uw_auto, uw_note) = cfg.resolved_engine(&nv);
+        assert_eq!(uw_auto, ResolvedEngine::Classic);
+        assert!(uw_note.as_deref().is_some_and(|s| s.contains("Ultrawide")));
+        cfg.resolution = "default".to_owned();
 
         let (amd_auto, amd_note) = cfg.resolved_engine(&amd);
         assert_eq!(amd_auto, ResolvedEngine::Classic);

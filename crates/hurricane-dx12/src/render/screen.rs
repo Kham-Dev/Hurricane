@@ -1027,10 +1027,11 @@ impl Pass {
     ) -> Result<(), String> {
         let pipeline = self.pipeline(device, format, true)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
-        let constants = [x, y, width, height, white.to_bits()];
+        let constants = [x, y, width, height, white.to_bits(), 0, 0, 0];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
+            list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, sheet);

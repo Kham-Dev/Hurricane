@@ -65,6 +65,12 @@ impl Program {
         self.of.pixel
     }
 
+    /// Its mesh program's hash, if it has one.
+    #[inline]
+    pub(crate) fn mesh(&self) -> Option<u64> {
+        self.of.mesh
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;

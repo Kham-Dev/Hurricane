@@ -36,10 +36,74 @@ pub(crate) use super::handles::is_handle;
 
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
-/// Of the card's memory, what textures nobody shows leave to everybody else.
+/// Of the card's memory, what textures nobody shows leave to everybody else (minimum floor on 8 GB cards).
 const RESERVE: u64 = 1 << 30;
+/// Adaptive VRAM headroom scaled cleanly above `card::SHORT` (768 MiB) on larger cards.
+fn reserve(budget: u64) -> u64 {
+    if budget >= 15 << 30 {
+        2 << 30
+    } else if budget >= 10 << 30 {
+        1536 << 20
+    } else {
+        RESERVE
+    }
+}
+
+/// Target byte ceiling for `Store` (unused textures kept on the card).
+/// `used` already includes free holes inside live texture heaps; only `reclaimable` holes
+/// above the compaction floor are credited so steady-state fragmentation never eats into
+/// `reserve(budget)` while freshly trimmed textures are not double-evicted during compaction.
+fn kept_limit(budget: u64, used: u64, kept: u64, reclaimable: u64) -> u64 {
+    let others = used.saturating_sub(kept.saturating_add(reclaimable));
+    budget.saturating_sub(reserve(budget)).saturating_sub(others)
+}
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
+/// Default ceiling for unused world textures: 1/8 of the card's DXGI budget, or evicted after 3 minutes.
+const KEPT_PART: u64 = 8;
+const KEPT_LONG_SECS: u64 = 180;
+
+/// Retention policy for unused world textures (`LARP_PC_RENDER_KEPT_MIB`, `LARP_PC_RENDER_KEPT_SECONDS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Keep {
+    /// Hard byte cap (None = `budget / KEPT_PART`).
+    most: Option<u64>,
+    /// Maximum idle age before eviction (None = no age expiry).
+    long: Option<Duration>,
+}
+
+impl Keep {
+    fn told(mib: Option<&str>, seconds: Option<&str>) -> Self {
+        let number = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok());
+        let most = number(mib).map(|n| if n == 0 { u64::MAX } else { n.saturating_mul(1 << 20) });
+        let long = Some(number(seconds).unwrap_or(KEPT_LONG_SECS))
+            .filter(|&n| n > 0)
+            .map(Duration::from_secs);
+        Self { most, long }
+    }
+
+    fn get() -> Self {
+        static KEEP: OnceLock<Keep> = OnceLock::new();
+        *KEEP.get_or_init(|| {
+            let [mib, seconds] = ["LARP_PC_RENDER_KEPT_MIB", "LARP_PC_RENDER_KEPT_SECONDS"]
+                .map(|name| std::env::var(name).ok());
+            let keep = Self::told(mib.as_deref(), seconds.as_deref());
+            tracing::info!(
+                ?keep,
+                "PC renderer: files: unused texture retention (LARP_PC_RENDER_KEPT_MIB, LARP_PC_RENDER_KEPT_SECONDS)"
+            );
+            keep
+        })
+    }
+
+    fn bytes(self, card: Option<(u64, u64)>, kept: u64, reclaimable: u64) -> u64 {
+        let Some((budget, used)) = card else {
+            return self.most.unwrap_or(UNTOLD);
+        };
+        let room = kept_limit(budget, used, kept, reclaimable);
+        room.min(self.most.unwrap_or(budget / KEPT_PART))
+    }
+}
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
 const STAGED: usize = 256 << 20;
 /// Memory for reads that is kept for the next ones, in blocks of two to the power of so much and more.
@@ -226,6 +290,7 @@ struct Stored {
     /// Handles that have it, or are about to. With none it is kept since then ([`Store::kept`]).
     users: u32,
     since: u64,
+    left: Instant,
     bytes: u64,
 }
 
@@ -259,7 +324,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, left: Instant::now(), bytes: 0 });
         true
     }
 
@@ -269,16 +334,18 @@ impl Store {
         s.users -= 1;
         if s.users == 0 {
             self.times += 1;
-            (s.since, s.bytes) = (self.times, tex.bytes());
+            (s.since, s.left, s.bytes) = (self.times, Instant::now(), tex.bytes());
             self.kept.insert(s.since, name);
             self.kept_bytes += s.bytes;
         }
     }
 
-    /// Lets go of those nobody has, but for so many bytes. How many went.
-    fn trim(&mut self, bytes: u64) -> u64 {
+    /// Lets go of those nobody has, keeping at most `bytes` and evicting entries older than `long`.
+    fn trim(&mut self, bytes: u64, long: Option<Duration>) -> u64 {
         let mut n = 0;
-        while self.kept_bytes > bytes
+        let old = |s: &Stored| long.is_some_and(|d| s.left.elapsed() >= d);
+        while let Some((_, name)) = self.kept.first_key_value()
+            && (self.kept_bytes > bytes || self.named.get(name).is_none_or(old))
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
@@ -1176,17 +1243,15 @@ impl Files {
         }
     }
 
-    /// Textures nobody shows go when the card has no room for them.
+    /// Textures nobody shows go when there is no room for them ([`Keep`]), or after their retention window.
     fn trim(&self) {
+        let keep = Keep::get();
         let budget = self.card.budget();
-        let (_, spare) = self.card.memory();
+        let reclaimable = self.card.reclaimable();
         let mut books = self.books();
         let kept = books.store.kept_bytes;
-        let most = budget.map_or(UNTOLD, |(budget, used)| {
-            let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(RESERVE).saturating_sub(others)
-        });
-        let gone = books.store.trim(most);
+        let most = keep.bytes(budget, kept, reclaimable);
+        let gone = books.store.trim(most, keep.long);
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
 

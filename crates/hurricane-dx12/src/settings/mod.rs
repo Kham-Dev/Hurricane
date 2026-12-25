@@ -201,10 +201,11 @@ const fn is_output_size(def: &Setting) -> bool {
 }
 
 /// Hurricane standard engine clock defaults for Native DX12:
-/// - `0x660` (`frame_rate`): 240 Hz safe engine clock when Unlimited (avoids console 30/60 cap & 1000 Hz speed bugs).
+/// - `0x660` (`frame_rate`): 120 Hz safe engine clock when Unlimited (matches Classic's 1.5x DLSS speed fix;
+///   only rises up to 240 Hz when the player explicitly sets a >120 FPS cap).
 /// - `0x49c` (`desired_fps`): locked to 60 so stale console presets never skew frame timers.
 /// - `0x664` (`sync_interval`): 1x full-rate sync (replaces console 30 Hz half-rate `2`).
-const TITLE_FRAME_RATE_LIMIT_DEFAULT: f64 = 240.0;
+const TITLE_FRAME_RATE_LIMIT_DEFAULT: f64 = 120.0;
 const TITLE_DESIRED_FPS_AT: usize = 0x49c;
 const TITLE_DESIRED_FPS_LOCKED: f64 = 60.0;
 const TITLE_SYNC_INTERVAL_AT: usize = 0x664;
@@ -305,6 +306,24 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     wanted(Target::ScreenEffect(effect)) != Some(0.0)
 }
 
+/// Whether full-resolution car-paint reflections are requested (`full_reflections` / `LARP_FULL_REFLECTIONS`).
+pub(crate) fn full_reflections() -> bool {
+    wanted(Target::FullReflections) == Some(1.0)
+}
+
+/// Whether the 49-tap smooth lamp shadow filter is requested (`shadow_smoothing` / `LARP_SHADOW_SMOOTHING`).
+pub(crate) fn shadow_smoothing() -> bool {
+    wanted(Target::ShadowSmoothing) == Some(1.0)
+}
+
+/// Internal render scale factor (1.0 when upscaler is off).
+pub(crate) fn drawn_part() -> Option<f32> {
+    if wanted(Target::Upscaler) == Some(0.0) {
+        return Some(1.0);
+    }
+    wanted(Target::UpscalerScale).map(|v| v as f32).or(Some(2.0 / 3.0))
+}
+
 /// The size of the picture if it is given: the engine has a list of them, and of another size the largest of those in it is taken.
 pub fn output() -> Option<(u32, u32)> {
     let guard = state();
@@ -395,7 +414,6 @@ fn idle(of: &Setting) -> bool {
             | CableAa
             | AdaptiveVrs
             | ColorFilter
-            | FullReflections
             | TextureSharpness
             | AnisotropicFiltering
             | PerfAlerts
@@ -583,7 +601,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 if o.def.key == "frame_rate" && o.value().is_none_or(|x| x <= 0.5) {
-                    ours.push(format!("frame_rate = unlimited (0x660=240, it had {})", o.text(was)));
+                    ours.push(format!("frame_rate = unlimited (0x660=120, it had {})", o.text(was)));
                 } else {
                     ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
                 }
@@ -683,7 +701,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "frame_rate" && o.value().is_none_or(|x| x <= 0.5) {
-            given.push("frame_rate = unlimited (240)".to_owned());
+            given.push("frame_rate = unlimited (120)".to_owned());
         } else {
             given.push(format!("{key} = {}", o.text(v)));
         }
@@ -829,9 +847,10 @@ mod tests {
         assert_eq!(effective_frame_cap(&opts("frame_rate = unlimited\n")), FrameCap::Unlimited);
         assert_eq!(effective_frame_cap(&opts("frame_rate = 120\nframe_pacing = on\n")), FrameCap::Fps(120));
         assert_eq!(effective_frame_cap(&opts("frame_rate = 20\n")), FrameCap::Fps(20));
-        assert_eq!(engine_clock_frame_rate(None), 240.0);
-        assert_eq!(engine_clock_frame_rate(Some(0.0)), 240.0);
+        assert_eq!(engine_clock_frame_rate(None), 120.0);
+        assert_eq!(engine_clock_frame_rate(Some(0.0)), 120.0);
         assert_eq!(engine_clock_frame_rate(Some(60.0)), 60.0);
+        assert_eq!(engine_clock_frame_rate(Some(144.0)), 144.0);
     }
 
     #[test]
@@ -951,7 +970,7 @@ mod tests {
             s.changed.push(key);
         };
         pick(&mut s, "frame_rate", "default");
-        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = unlimited (240)", 240.0));
+        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = unlimited (120)", 120.0));
         pick(&mut s, "frame_rate", "60");
         assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 60", 60.0));
         // How far things are drawn is three fields, except what the player has set by itself.

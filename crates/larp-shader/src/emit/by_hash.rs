@@ -152,11 +152,22 @@ pub(crate) struct WideTile {
 
 const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
 
+thread_local! {
+    static WIDE_TILES_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with 9-bit `WIDE_TILES` code patches disabled on this thread so generated
+/// shaders keep the title's native 8-bit tile ABI (used when emitting Native DX12 overrides).
+pub fn with_wide_tiles_disabled<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&WIDE_TILES_DISABLED, true, f)
+}
+
 fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let disabled = WIDE_TILES_DISABLED.with(|c| c.get());
     WIDE_TILES
         .iter()
         .map(|t| &t.code)
-        .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(move |r| !disabled && r.len == len && r.fnv == fnv)
 }
 
 const S_NOP: u32 = 0xBF80_0000;

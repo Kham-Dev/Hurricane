@@ -20,8 +20,12 @@ pub enum FrameCap {
     Fps(u32),
 }
 
-/// Zero: unlimited (unpaced). Positive: explicit display FPS cap.
+/// Zero: unlimited (120 FPS engine-clock ceiling). Positive: explicit display FPS cap.
 static CAP: AtomicU32 = AtomicU32::new(0);
+/// Incremented whenever the player changes `frame_rate` so `Pace` discards stale pre-change `asked` values.
+static CAP_GEN: AtomicU64 = AtomicU64::new(0);
+/// Frame number through which stale `frames_every` commits from a live `frame_rate` edit are absorbed.
+static LIVE_CAP_UNTIL: AtomicU64 = AtomicU64::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
 
@@ -32,6 +36,11 @@ pub fn limit(cap: FrameCap) {
         FrameCap::Fps(fps) => fps.clamp(1, 1000),
     };
     CAP.store(raw, Relaxed);
+    CAP_GEN.fetch_add(1, Relaxed);
+    let begun = BEGUN.load(Relaxed);
+    if begun > 0 {
+        LIVE_CAP_UNTIL.store(begun.saturating_add(6), Relaxed);
+    }
 }
 
 pub(super) fn cap() -> FrameCap {
@@ -41,9 +50,20 @@ pub(super) fn cap() -> FrameCap {
     }
 }
 
+pub(super) fn cap_gen() -> u64 {
+    CAP_GEN.load(Relaxed)
+}
+
+pub(super) fn in_live_cap_window() -> bool {
+    let until = LIVE_CAP_UNTIL.load(Relaxed);
+    until != 0 && BEGUN.load(Relaxed) <= until
+}
+
 /// Active display-to-base frame generation multiplier (`1` when FG is off, `2..=6` when active).
 pub(super) fn active_fg_multiplier() -> u32 {
-    crate::streamline::active_fg_ratio().map_or(1, |(ratio, _)| (ratio.round() as u32).clamp(1, 6))
+    crate::streamline::active_fg_ratio()
+        .or_else(crate::fsrfg::active_fg_ratio)
+        .map_or(1, |(ratio, _)| (ratio.round() as u32).clamp(1, 6))
 }
 
 /// The number of the frame the engine is at.
@@ -58,6 +78,7 @@ pub fn world_drawn() -> bool {
 
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
+    crate::engine::reflections::keep();
     BEGUN.fetch_add(1, Relaxed) + 1
 }
 

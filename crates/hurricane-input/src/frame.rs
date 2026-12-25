@@ -94,6 +94,7 @@ struct Reader {
     pad_used: bool,
     buttons: Kept,
     keys: Kept,
+    stuck_keys: keys::StuckKeyFilter,
     /// Something of ours had the input in the frame before.
     out: bool,
     /// The next frame shows every press since this one, not only the last.
@@ -118,6 +119,7 @@ impl Reader {
             pad_used: false,
             buttons: Kept::default(),
             keys: Kept::default(),
+            stuck_keys: keys::StuckKeyFilter::default(),
             out: false,
             every_press: false,
         }
@@ -177,16 +179,32 @@ pub(crate) fn next() -> Keys {
     let Pads { all, used } = reader.pads(playstation::mode(), focused, now, playstation::pads_into);
     rumble::route(&reader.motors);
     *lock(&PADS_NOW) = all;
+    let max_axis = all
+        .left_trigger
+        .max(all.right_trigger)
+        .max(all.left_x.abs())
+        .max(all.left_y.abs())
+        .max(all.right_x.abs())
+        .max(all.right_y.abs());
+    let deliberate_pad = focused
+        && !out
+        && (all.buttons != 0 || max_axis >= keys::StuckKeyFilter::PAD_AXIS_THRESHOLD);
     if let Some(input) = used
         && !out
     {
         note_input(input);
         menumouse::on_pad_activity();
+        crate::truekeys::notify_pad_input(all.buttons, max_axis);
         reader.pad_used = true;
     }
     let pad = reader.game_pad(out, all);
 
     let down = if focused { keys::down() } else { Keys::default() };
+    let (down, cleared_stuck) = reader.stuck_keys.filter(down, now, focused, deliberate_pad);
+    if cleared_stuck {
+        keys::forget(reader.stuck_keys.suppressed());
+        crate::truekeys::clear_kbm_cooldown_for_stuck_key();
+    }
     // (Fingers only: the script's presses are not in `used`, and those a scene makes come as messages of the window's.)
     if used.is_some() || !down.is_empty() {
         touched();
@@ -198,7 +216,8 @@ pub(crate) fn next() -> Keys {
     }
     reader.out = out;
     let native = crate::native_controls();
-    let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST })
+        .without(reader.stuck_keys.suppressed());
     let typed = if native {
         None
     } else {

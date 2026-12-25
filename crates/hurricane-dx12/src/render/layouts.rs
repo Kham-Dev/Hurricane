@@ -227,6 +227,27 @@ fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D
     }
 }
 
+/// Global vertex/pixel UAV drain between draws for RDNA 3 mesh-shader stability.
+///
+/// # Safety
+/// `list` must be an open graphics command list.
+pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
+    let shaders = D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    let all = D3D12_GLOBAL_BARRIER {
+        SyncBefore: shaders,
+        SyncAfter: shaders,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+    }];
+    // SAFETY: caller guarantees an open command list and `all` lives for the call.
+    unsafe { list.Barrier(&group) };
+}
+
 /// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
 fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
     if !memory && textures.is_empty() {

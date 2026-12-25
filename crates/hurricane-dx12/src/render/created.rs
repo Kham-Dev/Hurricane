@@ -8,11 +8,31 @@
 //! type in front and with the padding behind. Only the vertex layout is written out, because the engine's has pointers: the number of
 //! elements (u32), for each the name behind its length and six words.
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::desc::{Graphics, Input, Pipeline, Stage};
+
+/// Field-foliage mesh program that can hang AMD RDNA 3 (RX 7000) GPUs without a per-draw UAV drain.
+const PLANTS: u64 = 0xb092_3317_5cb8_6373;
+static PLANTS_WAIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether draws using `mesh` insert a shader drain before issuing (auto ON on AMD RDNA 3 unless `LARP_MESH_DRAIN=0`).
+pub(super) fn waits(mesh: Option<u64>) -> bool {
+    mesh == Some(PLANTS) && PLANTS_WAIT.load(Relaxed)
+}
+
+/// Records adapter IDs so AMD RDNA 3 hardware guards activate automatically.
+pub(super) fn for_card([vendor, device]: [u32; 2]) {
+    let rdna3 = super::card::is_rdna3_device(vendor, device);
+    let wait = rdna3 && std::env::var("LARP_MESH_DRAIN").map_or(true, |v| v.trim() != "0");
+    PLANTS_WAIT.store(wait, Relaxed);
+    if rdna3 {
+        tracing::info!(on = wait, "PC renderer: RDNA 3 field-foliage mesh drain active (LARP_MESH_DRAIN)");
+    }
+}
 
 /// The list of this PC.
 #[cfg(test)]

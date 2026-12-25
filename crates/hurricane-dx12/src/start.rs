@@ -340,6 +340,7 @@ fn load_truekeys(program_dir: &std::path::Path, live_size_of_image: u32) -> Opti
                     tracing::warn!("truekeys: falling back to built-in KB+M controls because SizeOfImage gate could not be aligned");
                     return None;
                 }
+                hurricane_input::register_truekeys_image(img.base(), img.info().size_of_image as usize);
                 tracing::info!(
                     base = format_args!("{:#x}", img.base()),
                     "truekeys: loaded native PC controls from bin\\truekeys\\truekeys.dll"

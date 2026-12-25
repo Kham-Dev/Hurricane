@@ -222,6 +222,13 @@ pub fn full_reflections() -> bool {
     FULL_REFLECTIONS.load(Ordering::Relaxed)
 }
 
+static SHADOW_SMOOTHING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the 49-tap smooth lamp shadow filter is requested.
+pub fn shadow_smoothing() -> bool {
+    SHADOW_SMOOTHING.load(Ordering::Relaxed)
+}
+
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -392,7 +399,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::FramePacing
         | Target::AdaptiveVrs
         | Target::AnisotropicFiltering
-        | Target::FullReflections => {
+        | Target::FullReflections
+        | Target::ShadowSmoothing => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -520,6 +528,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::TextureSharpness => larp_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
         Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::ShadowSmoothing => SHADOW_SMOOTHING.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -612,6 +621,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::TextureSharpness
         | Target::AnisotropicFiltering
         | Target::FullReflections
+        | Target::ShadowSmoothing
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -703,12 +713,13 @@ pub fn prepare_options(path: &Path) {
 }
 
 /// Hurricane standard defaults applied when `settings.ini` leaves an option at `default`:
-/// - `0x660` (`frame_rate`): 240 Hz safe engine clock when Unlimited (avoids console 30/60 cap & 1000 Hz 1.5x DLSS speed bug).
+/// - `0x660` (`frame_rate`): 120 Hz safe engine clock when Unlimited (fixes the 1.5x DLSS speed bug;
+///   rises up to 240 Hz only when an explicit >120 FPS cap is selected).
 /// - `0x49c` (`desired_fps`): locked to 60 so stale menu overrides never skew frame timers.
 /// - `0x4f8` (`bvh_quality`): Medium (`1.0`, strong FPS gain with no visual regression).
 /// - `0x664` (`sync_interval`): 1x full-rate sync (`1.0`, replaces console 30 Hz half-rate `2`).
 const TITLE_FRAME_RATE_LIMIT_AT: usize = 0x660;
-const TITLE_FRAME_RATE_LIMIT_DEFAULT: f64 = 240.0;
+const TITLE_FRAME_RATE_LIMIT_DEFAULT: f64 = 120.0;
 const TITLE_DESIRED_FPS_AT: usize = 0x49c;
 const TITLE_DESIRED_FPS_LOCKED: f64 = 60.0;
 const BVH_QUALITY_DEFAULT_MEDIUM: f64 = 1.0;
@@ -1207,6 +1218,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::ShadowSmoothing
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1270,6 +1282,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::ShadowSmoothing
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1463,11 +1476,11 @@ pub unsafe fn applying(block: *mut u8) {
                         ours.push(format!("sync_interval 1x (the title's {})", o.number(was)));
                     }
                 } else if o.def.key == "frame_rate" {
-                    // Hurricane standard: Unlimited (uncapped frame wait) with 240 Hz safe engine clock.
+                    // Hurricane standard: Unlimited (uncapped frame wait) with 120 Hz safe engine clock.
                     // SAFETY: as above, and writable (the caller).
                     unsafe { put(block, o.def.target, TITLE_FRAME_RATE_LIMIT_DEFAULT) };
                     if first {
-                        ours.push(format!("frame_rate unlimited (0x660=240, the title's {})", o.number(was)));
+                        ours.push(format!("frame_rate unlimited (0x660=120, the title's {})", o.number(was)));
                     }
                 }
             }

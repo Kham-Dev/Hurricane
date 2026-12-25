@@ -4,7 +4,7 @@
 //! The pack goes before: what it has is taken from there.
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU16, Ordering::Relaxed},
+    atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 use super::bindings::{Bindings, Constants, RawBuffer, StaticSampler};
@@ -39,17 +39,25 @@ fn declared_bindings(code: &[u8]) -> Option<Vec<[u32; 4]>> {
 /// Built-in DXIL (+ optional `VSH5` binding) overrides that supersede known-buggy
 /// programs inside `render.pack` (env folder overrides still win).
 ///
-/// 1. The five `CS_TraceShadowRays` passes (`Half`, `Quarter`, `Eighth`,
-///    `FullAdaptive`, and `Full` `07c9`) fix Wave32 cross-wave races on per-tile
-///    atlas entries and tile flags that produce blocky 8x8/16x16 local-light shadows.
+/// 1. The six `CS_TraceShadowRays` passes (`Half`, `Quarter`, `Eighth`,
+///    `FullAdaptive`, `Full` `07c9`, and `Checkerboard` `559d`) fix Wave32 shared-memory
+///    races on per-tile atlas entries, tile flags, and checkerboard depth tiles that
+///    produce blocky 8x8/16x16 or dotted local-light shadows.
 /// 2. The sun-tile depth/pack pass (`2f03a2df10503cef`) and classifier
 ///    (`9991e29feaa26e3e`) supply validated unpromoted DXIL + `VSH5` bindings.
 /// 3. The distant sun-shadow trace (`a1b20bc47e3c9597`) guards committed hits with
-///    `[branch]` while keeping the 8-bit tile ABI.
-/// 4. The two 9-tap local-shadow filter passes (`b1eb5db361c10621`, `c07823591d4c66c0`)
-///    divide the 9-tap sum by 9 so the mean fits the 8-bit shadow atlas.
+///    `[branch]` while keeping the 8-bit tile ABI, and `RTDistantLODLightShadow`
+///    (`b0f711280e298008`) fences its culled light list across active Wave32 lanes.
+/// 4. The two local-shadow filter passes (`b1eb5db361c10621`, `c07823591d4c66c0`)
+///    fix dark 8x8 tiles / edge light leaks via `lit_byte` atlas packing and optionally
+///    use the 49-tap smooth lamp shadow filter (`shadow_smoothing`) on `b1eb`.
 /// 5. The material mask generator (`f0c91b4d2578f5bf`) decodes specular colour with
 ///    `specSq * (2.0 - specSq)`.
+/// 6. The three tiled alpha/hair shadow passes (`ab5455fc6abb804f`, `31d703207b51549a`,
+///    `1d44a723bdebbf27`) replace the stripped 256-thread / 22-25-barrier pack forms
+///    with validated 8-bit `LanePairs` (128-thread, 1-barrier) DXIL + `VSH5` bindings.
+/// 7. AMD-only GPU-hang overrides (`bad01f53f53248e5` on AMD GPUs, `3e28ebd6128bd351`
+///    on RDNA 2 / RX 6000) prevent device hangs (`0x887A0006`) without touching NVIDIA.
 ///
 /// Overrides that share the pack's binding table validate `PSV0` resource declarations
 /// against `pack_code` before substituting so mismatched pack variants stay safe.
@@ -60,35 +68,59 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const HALF: &[u8] = include_bytes!("../../shaders/shadow_002e.dxil");
     const FULL: &[u8] = include_bytes!("../../shaders/shadow_07c9.dxil");
     const QUARTER: &[u8] = include_bytes!("../../shaders/shadow_0e64.dxil");
+    const CHECKERBOARD: &[u8] = include_bytes!("../../shaders/shadow_559d.dxil");
     const EIGHTH: &[u8] = include_bytes!("../../shaders/shadow_96cc.dxil");
     const FULL_ADAPTIVE: &[u8] = include_bytes!("../../shaders/shadow_dbdb.dxil");
     const SUN_TILE_DEPTH_CODE: &[u8] = include_bytes!("../../shaders/shadow_2f03.dxil");
     const SUN_TILE_DEPTH_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_2f03.vsh5");
     const SUN_TILE_CLASSIFY_CODE: &[u8] = include_bytes!("../../shaders/shadow_9991.dxil");
     const SUN_TILE_CLASSIFY_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_9991.vsh5");
+    const SHADOW_CASCADES_ALPHA_CODE: &[u8] = include_bytes!("../../shaders/shadow_ab54.dxil");
+    const SHADOW_CASCADES_ALPHA_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_ab54.vsh5");
+    const SHADOW_MISC_ALPHA_CODE: &[u8] = include_bytes!("../../shaders/shadow_31d7.dxil");
+    const SHADOW_MISC_ALPHA_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_31d7.vsh5");
+    const SHADOW_MISC_HAIR_ALPHA_CODE: &[u8] = include_bytes!("../../shaders/shadow_1d44.dxil");
+    const SHADOW_MISC_HAIR_ALPHA_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_1d44.vsh5");
     const RT_DISTANT_SHADOW_TILED: &[u8] = include_bytes!("../../shaders/shadow_a1b2.dxil");
-    const SHADOW_FILTER_A: &[&[u8]] = &[
-        include_bytes!("../../shaders/shadow_b1eb_tabled.dxil"),
-        include_bytes!("../../shaders/shadow_b1eb.dxil"),
-    ];
-    const SHADOW_FILTER_B: &[&[u8]] = &[
-        include_bytes!("../../shaders/shadow_c078_tabled.dxil"),
-        include_bytes!("../../shaders/shadow_c078.dxil"),
-    ];
+    const RT_DISTANT_LOD_LIGHT: &[u8] = include_bytes!("../../shaders/shadow_b0f7.dxil");
+    const SHADOW_FILTER_A: &[u8] = include_bytes!("../../shaders/shadow_b1eb.dxil");
+    const SHADOW_FILTER_A_SMOOTH: &[u8] = include_bytes!("../../shaders/shadow_b1eb_smooth.dxil");
+    const SHADOW_FILTER_A_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_b1eb.vsh5");
+    const SHADOW_FILTER_B: &[u8] = include_bytes!("../../shaders/shadow_c078.dxil");
+    const SHADOW_FILTER_B_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_c078.vsh5");
+    const AMD_BAD0_CODE: &[u8] = include_bytes!("../../shaders/amd_bad0.dxil");
+    const AMD_BAD0_BINDINGS: &[u8] = include_bytes!("../../shaders/amd_bad0.vsh5");
+    const AMD_3E28_CODE: &[u8] = include_bytes!("../../shaders/amd_3e28.dxil");
+    const AMD_3E28_BINDINGS: &[u8] = include_bytes!("../../shaders/amd_3e28.vsh5");
     const MATERIAL_MASKS: &[&[u8]] = &[include_bytes!("../../shaders/material_f0c9.dxil")];
     static SUN_TILE_DEPTH_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SUN_TILE_CLASSIFY_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static SHADOW_CASCADES_ALPHA_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static SHADOW_MISC_ALPHA_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static SHADOW_MISC_HAIR_ALPHA_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static SHADOW_FILTER_A_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static SHADOW_FILTER_B_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static AMD_BAD0_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
+    static AMD_3E28_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
 
     let match_psv = |forms: &[&'static [u8]]| -> Option<&'static [u8]> {
         let pack_psv = declared_bindings(pack_code)?;
         forms.iter().copied().find(|cand| declared_bindings(cand).as_ref() == Some(&pack_psv))
     };
 
-    let (bit, name, kind, code, bindings): (u16, &'static str, &'static str, &'static [u8], Option<Arc<Bindings>>) = match hash {
-        0x002e_93a6_cc2a_a355 => (1 << 0, "Half", "Wave32 shadow-ray tile-entry fix", HALF, None),
-        0x0e64_f14f_ae06_0d04 => (1 << 1, "Quarter", "Wave32 shadow-ray tile-entry fix", QUARTER, None),
-        0x96cc_b14e_f981_fd85 => (1 << 2, "Eighth", "Wave32 shadow-ray tile-entry fix", EIGHTH, None),
-        0xdbdb_f362_9872_7135 => (1 << 3, "FullAdaptive", "Wave32 shadow-ray tile-entry fix", FULL_ADAPTIVE, None),
+    let amd_own_override = |default_on: bool| -> bool {
+        match std::env::var("LARP_PC_RENDER_OWN").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => default_on,
+        }
+    };
+
+    let (bit, name, kind, code, bindings): (u32, &'static str, &'static str, &'static [u8], Option<Arc<Bindings>>) = match hash {
+        0x002e_93a6_cc2a_a355 => (1 << 0, "Half", "Wave32 shadow-ray + atlas-byte fix", HALF, None),
+        0x0e64_f14f_ae06_0d04 => (1 << 1, "Quarter", "Wave32 shadow-ray + atlas-byte fix", QUARTER, None),
+        0x96cc_b14e_f981_fd85 => (1 << 2, "Eighth", "Wave32 shadow-ray + atlas-byte fix", EIGHTH, None),
+        0xdbdb_f362_9872_7135 => (1 << 3, "FullAdaptive", "Wave32 shadow-ray + atlas-byte fix", FULL_ADAPTIVE, None),
         0x2f03_a2df_1050_3cef => {
             let b = SUN_TILE_DEPTH_PARSED
                 .get_or_init(|| Arc::new(Bindings::read(SUN_TILE_DEPTH_BINDINGS).expect("embedded 2f03 VSH5")))
@@ -108,20 +140,80 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             RT_DISTANT_SHADOW_TILED,
             None,
         ),
-        0x07c9_3bfb_77fe_cebb => (1 << 7, "Full", "local-light shadow tile-flags fix", match_psv(&[FULL])?, None),
-        0xb1eb_5db3_61c1_0621 => (1 << 8, "ShadowFilterA", "9-tap shadow filter mean fix", match_psv(SHADOW_FILTER_A)?, None),
-        0xc078_2359_1d4c_66c0 => (1 << 9, "ShadowFilterB", "9-tap shadow filter mean fix", match_psv(SHADOW_FILTER_B)?, None),
+        0x07c9_3bfb_77fe_cebb => (1 << 7, "Full", "local-light shadow tile-flags + atlas-byte fix", match_psv(&[FULL])?, None),
+        0xb1eb_5db3_61c1_0621 => {
+            let b = SHADOW_FILTER_A_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(SHADOW_FILTER_A_BINDINGS).expect("embedded b1eb VSH5")))
+                .clone();
+            let smooth = crate::settings::shadow_smoothing();
+            let (code, kind) = if smooth {
+                (SHADOW_FILTER_A_SMOOTH, "49-tap smooth lamp shadows + atlas-byte fix")
+            } else {
+                (SHADOW_FILTER_A, "9-tap shadow filter mean + atlas-byte fix")
+            };
+            (1 << 8, "ShadowFilterA", kind, code, Some(b))
+        }
+        0xc078_2359_1d4c_66c0 => {
+            let b = SHADOW_FILTER_B_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(SHADOW_FILTER_B_BINDINGS).expect("embedded c078 VSH5")))
+                .clone();
+            (1 << 9, "ShadowFilterB", "9-tap shadow filter mean + atlas-byte fix", SHADOW_FILTER_B, Some(b))
+        }
         0xf0c9_1b4d_2578_f5bf => (1 << 10, "GenerateMaterialMasks", "material mask specular curve fix", match_psv(MATERIAL_MASKS)?, None),
+        0x559d_9f01_84e1_5fe3 => (
+            1 << 11,
+            "Checkerboard",
+            "Wave32 checkerboard shadow-ray barrier + tile-entry fix",
+            match_psv(&[CHECKERBOARD])?,
+            None,
+        ),
+        0xb0f7_1128_0e29_8008 => (
+            1 << 12,
+            "RTDistantLODLightShadow",
+            "Wave32 distant light-list shared-memory barrier fix",
+            match_psv(&[RT_DISTANT_LOD_LIGHT])?,
+            None,
+        ),
+        0xab54_55fc_6abb_804f => {
+            let b = SHADOW_CASCADES_ALPHA_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(SHADOW_CASCADES_ALPHA_BINDINGS).expect("embedded ab54 VSH5")))
+                .clone();
+            (1 << 13, "ShadowTiledCascadesAlpha", "8-bit LanePairs tiled alpha shadow fix", SHADOW_CASCADES_ALPHA_CODE, Some(b))
+        }
+        0x31d7_0320_7b51_549a => {
+            let b = SHADOW_MISC_ALPHA_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(SHADOW_MISC_ALPHA_BINDINGS).expect("embedded 31d7 VSH5")))
+                .clone();
+            (1 << 14, "ShadowTiledMiscAlpha", "8-bit LanePairs tiled misc alpha shadow fix", SHADOW_MISC_ALPHA_CODE, Some(b))
+        }
+        0x1d44_a723_bdeb_bf27 => {
+            let b = SHADOW_MISC_HAIR_ALPHA_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(SHADOW_MISC_HAIR_ALPHA_BINDINGS).expect("embedded 1d44 VSH5")))
+                .clone();
+            (1 << 15, "ShadowTiledMiscHairAlpha", "8-bit LanePairs tiled hair alpha shadow fix", SHADOW_MISC_HAIR_ALPHA_CODE, Some(b))
+        }
+        0xbad0_1f53_f532_48e5 if amd_own_override(super::card::is_amd()) => {
+            let b = AMD_BAD0_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(AMD_BAD0_BINDINGS).expect("embedded bad0 VSH5")))
+                .clone();
+            (1 << 16, "AmdIdleLdsFix", "AMD RDNA uninitialized LDS hang fix", AMD_BAD0_CODE, Some(b))
+        }
+        0x3e28_ebd6_128b_d351 if amd_own_override(super::card::is_rdna2()) => {
+            let b = AMD_3E28_PARSED
+                .get_or_init(|| Arc::new(Bindings::read(AMD_3E28_BINDINGS).expect("embedded 3e28 VSH5")))
+                .clone();
+            (1 << 17, "AmdRdna2SafeFix", "AMD RDNA 2 / RX 6000 stability fix", AMD_3E28_CODE, Some(b))
+        }
         _ => return None,
     };
-    static LOGGED: AtomicU16 = AtomicU16::new(0);
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::info!(
             hash = format_args!("{hash:016x}"),
             pass = name,
             kind,
             bytes = code.len(),
-            unpromoted_bindings = bindings.is_some(),
+            custom_bindings = bindings.is_some(),
             "PC renderer: built-in shader override active"
         );
     }
@@ -224,8 +316,13 @@ mod tests {
             assert!(bindings.is_none());
             assert!(override_program(hash, Stage::Pixel, &[]).is_none());
         }
-        for hash in [0x2f03_a2df_1050_3cef, 0x9991_e29f_eaa2_6e3e] {
-            let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("sun tile override");
+        for hash in [
+            0x2f03_a2df_1050_3cef,
+            0x9991_e29f_eaa2_6e3e,
+            0xb1eb_5db3_61c1_0621,
+            0xc078_2359_1d4c_66c0,
+        ] {
+            let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("unpromoted override");
             let len = u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize;
             assert!(code.starts_with(b"DXBC") && len == code.len(), "{hash:016x}");
             let b = bindings.expect("unpromoted VSH5 bindings");
@@ -235,16 +332,41 @@ mod tests {
             assert!(!sig.bytes.is_empty(), "{hash:016x}");
             assert!(override_program(hash, Stage::Pixel, &[]).is_none());
         }
+        // Validate 49-tap smooth lamp shadows DXIL + AMD GPU-hang overrides + root signatures.
+        for (name, code, vsh5) in [
+            ("shadow_b1eb_smooth", include_bytes!("../../shaders/shadow_b1eb_smooth.dxil").as_slice(), include_bytes!("../../shaders/shadow_b1eb.vsh5").as_slice()),
+            ("amd_bad0", include_bytes!("../../shaders/amd_bad0.dxil").as_slice(), include_bytes!("../../shaders/amd_bad0.vsh5").as_slice()),
+            ("amd_3e28", include_bytes!("../../shaders/amd_3e28.dxil").as_slice(), include_bytes!("../../shaders/amd_3e28.vsh5").as_slice()),
+        ] {
+            let len = u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize;
+            assert!(code.starts_with(b"DXBC") && len == code.len(), "{name}");
+            let b = Bindings::read(vsh5).expect(name);
+            assert_eq!(b.stage, Stage::Compute, "{name}");
+            let sig = super::super::rootsig::build(&[(Stage::Compute, &b)], false).expect("root signature");
+            assert!(!sig.bytes.is_empty(), "{name}");
+        }
+        for hash in [0xab54_55fc_6abb_804f, 0x31d7_0320_7b51_549a, 0x1d44_a723_bdeb_bf27] {
+            let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("tiled alpha shadow override");
+            let len = u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize;
+            assert!(code.starts_with(b"DXBC") && len == code.len(), "{hash:016x}");
+            let b = bindings.expect("embedded VSH5 bindings");
+            assert_eq!(b.stage, Stage::Compute);
+            let sig = super::super::rootsig::build(&[(Stage::Compute, &b)], false).expect("root signature");
+            assert!(!sig.bytes.is_empty(), "{hash:016x}");
+            assert!(override_program(hash, Stage::Pixel, &[]).is_none());
+        }
         // PSV0-checked overrides refuse empty/mismatched pack code and match their own PSV0 forms.
         let psv_cases: [(u64, &[&[u8]]); 4] = [
             (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/shadow_07c9.dxil")]),
-            (0xb1eb_5db3_61c1_0621, &[include_bytes!("../../shaders/shadow_b1eb_tabled.dxil"), include_bytes!("../../shaders/shadow_b1eb.dxil")]),
-            (0xc078_2359_1d4c_66c0, &[include_bytes!("../../shaders/shadow_c078_tabled.dxil"), include_bytes!("../../shaders/shadow_c078.dxil")]),
+            (0x559d_9f01_84e1_5fe3, &[include_bytes!("../../shaders/shadow_559d.dxil")]),
+            (0xb0f7_1128_0e29_8008, &[include_bytes!("../../shaders/shadow_b0f7.dxil")]),
             (0xf0c9_1b4d_2578_f5bf, &[include_bytes!("../../shaders/material_f0c9.dxil")]),
         ];
         for (hash, forms) in psv_cases {
             assert!(override_program(hash, Stage::Compute, &[]).is_none(), "{hash:016x} must reject empty pack code");
             for &form in forms {
+                let len = u32::from_le_bytes(form[24..28].try_into().unwrap()) as usize;
+                assert!(form.starts_with(b"DXBC") && len == form.len(), "{hash:016x}");
                 let (code, bindings) = override_program(hash, Stage::Compute, form).expect("matching PSV0 override");
                 assert_eq!(code, form, "{hash:016x}");
                 assert!(bindings.is_none());
@@ -259,9 +381,17 @@ mod tests {
         let Some(gpu) = super::super::testgpu::Gpu::get() else {
             return;
         };
-        for hash in [0x2f03_a2df_1050_3cef, 0x9991_e29f_eaa2_6e3e] {
-            let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("sun tile override");
-            let b = bindings.expect("unpromoted VSH5 bindings");
+        for hash in [
+            0x2f03_a2df_1050_3cef,
+            0x9991_e29f_eaa2_6e3e,
+            0xb1eb_5db3_61c1_0621,
+            0xc078_2359_1d4c_66c0,
+            0xab54_55fc_6abb_804f,
+            0x31d7_0320_7b51_549a,
+            0x1d44_a723_bdeb_bf27,
+        ] {
+            let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("embedded override");
+            let b = bindings.expect("embedded VSH5 bindings");
             let sig = super::super::rootsig::build(&[(Stage::Compute, &b)], false).expect("rootsig");
             let rs: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &sig.bytes) }.expect("CreateRootSignature");
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -273,18 +403,40 @@ mod tests {
             let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
             pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {hash:016x}: {e}"));
         }
+        // Also verify 49-tap smooth lamp shadows and RDNA 2 safe shader compile cleanly on live D3D12 device.
+        for (name, code, vsh5) in [
+            ("shadow_b1eb_smooth", include_bytes!("../../shaders/shadow_b1eb_smooth.dxil").as_slice(), include_bytes!("../../shaders/shadow_b1eb.vsh5").as_slice()),
+            ("amd_3e28", include_bytes!("../../shaders/amd_3e28.dxil").as_slice(), include_bytes!("../../shaders/amd_3e28.vsh5").as_slice()),
+        ] {
+            let b = Bindings::read(vsh5).expect(name);
+            let sig = super::super::rootsig::build(&[(Stage::Compute, &b)], false).expect("rootsig");
+            let rs: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &sig.bytes) }.expect("CreateRootSignature");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: Result<ID3D12PipelineState, _> = unsafe { gpu.device.CreateComputePipelineState(&desc) };
+            let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+            pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {name}: {e}"));
+        }
         let live_pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).ok();
         if let Some(ref pack) = live_pack {
             for hash in [
                 0x002e_93a6_cc2a_a355,
                 0x07c9_3bfb_77fe_cebb,
                 0x0e64_f14f_ae06_0d04,
+                0x559d_9f01_84e1_5fe3,
                 0x96cc_b14e_f981_fd85,
                 0xdbdb_f362_9872_7135,
                 0xa1b2_0bc4_7e3c_9597,
+                0xb0f7_1128_0e29_8008,
                 0xb1eb_5db3_61c1_0621,
                 0xc078_2359_1d4c_66c0,
                 0xf0c9_1b4d_2578_f5bf,
+                0xab54_55fc_6abb_804f,
+                0x31d7_0320_7b51_549a,
+                0x1d44_a723_bdeb_bf27,
             ] {
                 let prog = pack.program(hash, Stage::Compute).expect("pack + override program");
                 assert!(prog.code.is_own(), "{hash:016x} must come from override_program");

@@ -30,7 +30,8 @@ use super::fast::Map;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
-use super::layouts::{Bound, Range, Tracker};
+use super::created;
+use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
@@ -1064,6 +1065,11 @@ impl Recorder {
                 self.tracker.memory();
             }
             self.tracker.emit(&list);
+            if self.program.as_ref().is_some_and(|(_, p)| created::waits(p.mesh())) {
+                layouts::after_the_draws(&list);
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!("PC renderer: RDNA 3 field-foliage mesh drain fired"));
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();

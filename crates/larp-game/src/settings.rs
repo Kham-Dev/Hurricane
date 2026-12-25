@@ -108,6 +108,9 @@ pub enum Target {
     /// Whether reflections are traced on the full grid at every quality level, as the
     /// title's Ultra does (`apps/larp`, `gi_ultra`): 0 the level's own, 1 the full grid.
     FullReflections,
+    /// Whether ray-traced local/lamp shadows use the softer 49-tap plane-aware filter
+    /// instead of the grainy 8-tap dithered pass: 0 off (default), 1 on.
+    ShadowSmoothing,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -194,6 +197,7 @@ impl Target {
             Target::TextureSharpness => Some("sharp"),
             Target::AnisotropicFiltering => Some("on"),
             Target::FullReflections => Some("off"),
+            Target::ShadowSmoothing => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -246,6 +250,7 @@ impl Target {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::ShadowSmoothing
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1109,6 +1114,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FULL_REFLECTIONS"),
     },
     Setting {
+        key: "shadow_smoothing",
+        page: Page::Picture,
+        label: "Smooth lamp shadows",
+        about: "Replaces the grainy 3-pixel pattern on ray-traced local lamp shadows above Low with a smoother 49-tap filter.",
+        target: Target::ShadowSmoothing,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the lamp shadow filter pipeline is selected at start"),
+        env: Some("LARP_SHADOW_SMOOTHING"),
+    },
+    Setting {
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
@@ -1422,7 +1437,6 @@ pub const SETTINGS: &[Setting] = &[
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
@@ -1462,6 +1476,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),

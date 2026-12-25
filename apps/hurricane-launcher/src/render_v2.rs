@@ -474,6 +474,32 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
             }));
 
             items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::FullReflections,
+                title: "Full-detail reflections".into(),
+                badge: None,
+                modified: cfg.full_reflections,
+                widget: ControlWidget::Toggle(cfg.full_reflections),
+                insp_desc: "Traces car-paint reflections at full internal resolution instead of half resolution (auto-clamped on AMD at 4K Native for stability).".into(),
+                sync_badge: "Next Launch",
+                storage: "settings.ini [picture]",
+                applies: "Next Launch",
+                default_label: "Off".into(),
+            }));
+
+            items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::ShadowSmoothing,
+                title: "Smooth lamp shadows".into(),
+                badge: Some(("49-tap".into(), H_SKY_BG, H_SKY)),
+                modified: cfg.shadow_smoothing,
+                widget: ControlWidget::Toggle(cfg.shadow_smoothing),
+                insp_desc: "Replaces the grainy 3-pixel dither pattern on ray-traced local lamp shadows above Low with a smoother 49-tap plane-aware filter (~0.2 FPS impact).".into(),
+                sync_badge: "Next Launch",
+                storage: "settings.ini [picture]",
+                applies: "Next Launch",
+                default_label: "Off".into(),
+            }));
+
+            items.push(SettingItem::Row(SettingRowSpec {
                 id: RowId::DepthOfField,
                 title: "Depth of field".into(),
                 badge: Some(("Re-warms".into(), H_BADGE_BG, PEACH)),
@@ -1647,48 +1673,48 @@ impl Canvas {
         let mod_warn_open = !modal_open && ui.tab == Tab::Mods && !ui.mod_warning_accepted;
         let blocked = modal_open;
 
-        // ============================================================ 1. PRIMARY TOP BAR (66px)
-        let top_h = s(66.0);
+        // ============================================================ 1. PRIMARY TOP BAR (52px compact)
+        let top_h = s(52.0);
         self.fill_grad_y(0.0, 0.0, fw, top_h, H_TOPBAR_TOP, H_TOPBAR_BOT, 0.99);
         self.fill(0.0, top_h - one, fw, top_h, H_TOPBAR_BDR, 1.0);
         let top_mid = top_h * 0.5;
 
         // Left: Original 5-petal Hurricane Swirl Icon + HURRICANE | VICE
-        let lx0 = s(22.0);
-        let logo_r = s(15.5);
+        let lx0 = s(18.0);
+        let logo_r = s(13.0);
         self.draw_swirl_icon(lx0 + logo_r, top_mid, logo_r);
 
-        let bx = lx0 + logo_r * 2.0 + s(11.0);
-        let brand_font = (HEAD_FACE, px(18.5), 700);
+        let bx = lx0 + logo_r * 2.0 + s(9.0);
+        let brand_font = (HEAD_FACE, px(16.5), 700);
         self.text(bx, top_mid, "HURRICANE", brand_font, WHITE);
         let w_hur = self.width("HURRICANE", brand_font);
-        self.text(bx + w_hur + s(6.0), top_mid, "|", brand_font, PINK);
+        self.text(bx + w_hur + s(5.0), top_mid, "|", brand_font, PINK);
         let w_bar = self.width("|", brand_font);
-        self.text(bx + w_hur + w_bar + s(12.0), top_mid, "VICE", brand_font, PEACH);
+        self.text(bx + w_hur + w_bar + s(10.0), top_mid, "VICE", brand_font, PEACH);
         let w_vice = self.width("VICE", brand_font);
-        let brand_x1 = bx + w_hur + w_bar + w_vice + s(12.0);
+        let brand_x1 = bx + w_hur + w_bar + w_vice + s(10.0);
 
-        // Right utility button: GitHub ONLY (Fluxer/Discord button removed per user request)
-        let util_h = s(32.0);
+        // Right utility button: GitHub ONLY
+        let util_h = s(27.0);
         let util_y0 = top_mid - util_h * 0.5;
-        let util_font = (BODY_FACE, px(12.5), 600);
-        let gh_w = self.width("GitHub", util_font) + s(28.0);
-        let gh_x1 = fw - s(22.0);
+        let util_font = (BODY_FACE, px(12.0), 600);
+        let gh_w = self.width("GitHub", util_font) + s(24.0);
+        let gh_x1 = fw - s(18.0);
         let gh_x0 = gh_x1 - gh_w;
         let gh_hov = !blocked && ui.hover_action == Some(Action::OpenHurricaneGitHub);
-        self.rounded_rect(gh_x0, util_y0, gh_x1, util_y0 + util_h, s(8.0), if gh_hov { (0x26, 0x18, 0x3A) } else { (0x1B, 0x11, 0x29) }, 1.0);
-        self.rounded_outline(gh_x0, util_y0, gh_x1, util_y0 + util_h, s(8.0), one, if gh_hov { H_PRESET_HOV } else { (0x3A, 0x26, 0x54) }, 1.0);
+        self.rounded_rect(gh_x0, util_y0, gh_x1, util_y0 + util_h, s(7.0), if gh_hov { (0x26, 0x18, 0x3A) } else { (0x1B, 0x11, 0x29) }, 1.0);
+        self.rounded_outline(gh_x0, util_y0, gh_x1, util_y0 + util_h, s(7.0), one, if gh_hov { H_PRESET_HOV } else { (0x3A, 0x26, 0x54) }, 1.0);
         self.text_center((gh_x0 + gh_x1) * 0.5, top_mid, "GitHub", util_font, (0xD4, 0xC4, 0xE6));
         if !blocked {
             hits.push(HitRect { x0: gh_x0, y0: util_y0, x1: gh_x1, y1: util_y0 + util_h, action: Action::OpenHurricaneGitHub, row_idx: None });
         }
 
         // Left-adjacent Slanted (-10deg) Uppercase Primary Navigation Pills
-        let nav_font = (BODY_FACE, px(13.0), 700);
-        let nav_h = s(34.0);
+        let nav_font = (BODY_FACE, px(12.2), 700);
+        let nav_h = s(28.0);
         let nav_y0 = top_mid - nav_h * 0.5;
         let nav_y1 = nav_y0 + nav_h;
-        let mut nx = brand_x1 + s(26.0);
+        let mut nx = brand_x1 + s(20.0);
         let (setup_lvl, ok_checks, tot_checks) = ui.setup_report.overall_summary(cfg, hw, ui.heap_status);
         let upd_avail = matches!(ui.update_state, crate::updater::UpdateState::Available(_));
 
@@ -1736,11 +1762,11 @@ impl Canvas {
             nx += pw + s(9.0);
         }
 
-        // ============================================================ 2. SECONDARY FULL-WIDTH SUB-BAR (50px)
-        let foot_h = s(70.0);
+        // ============================================================ 2. SECONDARY FULL-WIDTH SUB-BAR (40px compact)
+        let foot_h = s(54.0);
         let foot_y0 = fh - foot_h;
         let show_subbar = !matches!(ui.tab, Tab::Mods);
-        let sub_h = if show_subbar { s(50.0) } else { 0.0 };
+        let sub_h = if show_subbar { s(40.0) } else { 0.0 };
         if show_subbar {
             self.paint_v2_subbar(0.0, top_h, fw, top_h + sub_h, cfg, hw, ui, k, blocked, &mut hits);
         }
@@ -1771,11 +1797,11 @@ impl Canvas {
             }
         }
 
-        // ============================================================ 4. PERSISTENT PLAY FOOTER (70px)
+        // ============================================================ 4. PERSISTENT PLAY FOOTER (54px compact)
         self.fill_grad_y(0.0, foot_y0, fw, fh, H_FOOTER_TOP, H_FOOTER_BOT, 0.99);
         self.fill(0.0, foot_y0, fw, foot_y0 + one, H_FOOTER_BDR, 1.0);
         let fmid = (foot_y0 + fh) * 0.5;
-        let fpad = s(22.0);
+        let fpad = s(18.0);
 
         // Footer Left Block 1: Hurricane v1.1.2 [ZEN 5 | x64-v3] + Check for updates
         let ver_txt = format!("Hurricane {}", short_version_tag(BUILD_TAG));
@@ -1801,24 +1827,24 @@ impl Canvas {
         let v_block_w = (vw + s(8.0) + pgo_w).max(self.width(&upd_sub, sub_font));
         let upd_act = if upd_avail { Action::OpenUpdateTab } else { Action::CheckUpdates };
         let upd_hov = !blocked && ui.hover_action == Some(upd_act);
-        self.text(fpad, fmid - s(10.0), &ver_txt, v_font, WHITE);
+        self.text(fpad, fmid - s(8.5), &ver_txt, v_font, WHITE);
         let pgo_x0 = fpad + vw + s(7.0);
-        self.rounded_rect(pgo_x0, fmid - s(18.5), pgo_x0 + pgo_w, fmid - s(1.5), s(5.0), MINT_BG, 1.0);
-        self.rounded_outline(pgo_x0, fmid - s(18.5), pgo_x0 + pgo_w, fmid - s(1.5), s(5.0), one, H_MINT_BDR, 1.0);
-        self.text_center(pgo_x0 + pgo_w * 0.5, fmid - s(10.0), arch_badge, pgo_font, MINT);
+        self.rounded_rect(pgo_x0, fmid - s(16.0), pgo_x0 + pgo_w, fmid - s(1.0), s(5.0), MINT_BG, 1.0);
+        self.rounded_outline(pgo_x0, fmid - s(16.0), pgo_x0 + pgo_w, fmid - s(1.0), s(5.0), one, H_MINT_BDR, 1.0);
+        self.text_center(pgo_x0 + pgo_w * 0.5, fmid - s(8.5), arch_badge, pgo_font, MINT);
         let upd_col = if upd_avail { MINT } else if upd_hov { PEACH } else { H_TEXT_MUTED };
-        self.text(fpad, fmid + s(10.5), &upd_sub, sub_font, upd_col);
+        self.text(fpad, fmid + s(9.0), &upd_sub, sub_font, upd_col);
         if !blocked {
-            hits.push(HitRect { x0: fpad, y0: foot_y0 + s(8.0), x1: fpad + v_block_w + s(6.0), y1: fh - s(8.0), action: upd_act, row_idx: None });
+            hits.push(HitRect { x0: fpad, y0: foot_y0 + s(5.0), x1: fpad + v_block_w + s(6.0), y1: fh - s(5.0), action: upd_act, row_idx: None });
         }
 
         // Vertical divider
-        let div_x = fpad + v_block_w + s(20.0);
-        self.fill(div_x, fmid - s(16.0), div_x + one, fmid + s(16.0), H_TOPBAR_BDR, 1.0);
+        let div_x = fpad + v_block_w + s(16.0);
+        self.fill(div_x, fmid - s(13.0), div_x + one, fmid + s(13.0), H_TOPBAR_BDR, 1.0);
 
-        // Right CTA: Clean Single Slanted (-10deg) ▶ PLAY Button (no little arrow button!)
-        let play_w = s(170.0);
-        let play_h = s(44.0);
+        // Right CTA: Clean Single Slanted (-10deg) ▶ PLAY Button
+        let play_w = s(154.0);
+        let play_h = s(36.0);
         let play_y0 = fmid - play_h * 0.5;
         let play_y1 = play_y0 + play_h;
         let play_x1 = fw - fpad - s(4.0);
@@ -1844,12 +1870,12 @@ impl Canvas {
             };
             (c_col, "Ready to play", c_txt, c_col)
         };
-        self.circle(stat_x0 + s(4.5), fmid - s(10.0), s(4.2), dot_col, 1.0);
-        let r_font = (BODY_FACE, px(13.0), 600);
-        self.text(stat_x0 + s(15.0), fmid - s(10.0), ready_lbl, r_font, WHITE);
+        self.circle(stat_x0 + s(4.5), fmid - s(8.5), s(3.8), dot_col, 1.0);
+        let r_font = (BODY_FACE, px(12.5), 600);
+        self.text(stat_x0 + s(14.0), fmid - s(8.5), ready_lbl, r_font, WHITE);
         let rw = self.width(ready_lbl, r_font);
-        let c_fit = self.fitted(&checks_lbl, sub_font, (stat_room - rw - s(22.0)).max(s(40.0)));
-        self.text(stat_x0 + s(15.0) + rw + s(7.0), fmid - s(10.0), &c_fit, sub_font, checks_col);
+        let c_fit = self.fitted(&checks_lbl, sub_font, (stat_room - rw - s(20.0)).max(s(40.0)));
+        self.text(stat_x0 + s(14.0) + rw + s(6.0), fmid - s(8.5), &c_fit, sub_font, checks_col);
 
         let sum_line = if ui.status_is_error && !ui.status_text.is_empty() {
             ui.status_text.clone()
@@ -1857,7 +1883,7 @@ impl Canvas {
             footer_config_summary(cfg, hw)
         };
         let sum_fit = self.fitted(&sum_line, sub_font, stat_room);
-        self.text(stat_x0, fmid + s(10.5), &sum_fit, sub_font, if ui.status_is_error { WARN_RED } else { H_TEXT_MUTED });
+        self.text(stat_x0, fmid + s(9.0), &sum_fit, sub_font, if ui.status_is_error { WARN_RED } else { H_TEXT_MUTED });
         if !blocked {
             hits.push(HitRect {
                 x0: stat_x0,
@@ -1979,11 +2005,11 @@ impl Canvas {
             },
             _ => format!("{console_lbl} · {}", compact_gpu_short(hw)),
         };
-        let chip_font = (BODY_FACE, px(12.2), 600);
-        let chip_w = self.width(&chip_txt, chip_font) + s(32.0);
-        let cx1 = x1 - pad;
+        let chip_font = (BODY_FACE, px(11.6), 600);
+        let chip_w = self.width(&chip_txt, chip_font) + s(28.0);
+        let cx1 = x1 - s(18.0);
         let cx0 = cx1 - chip_w;
-        let ch = s(32.0);
+        let ch = s(26.0);
         let cy0 = mid - ch * 0.5;
         self.rounded_rect(cx0, cy0, cx1, cy0 + ch, s(8.0), (0x16, 0x0E, 0x22), 1.0);
         self.rounded_outline(cx0, cy0, cx1, cy0 + ch, s(8.0), one, H_INPUT_BDR, 1.0);
@@ -2115,33 +2141,33 @@ impl Canvas {
         let px = |css_px: f32| (css_px * 1.28 * k).round().max(11.0) as u32;
         let one = s(1.0).max(1.0);
 
-        let pad_x = s(22.0);
-        let pad_y = s(18.0);
-        let col_gap = s(22.0);
-        let insp_w = s(332.0).clamp(s(260.0), (x1 - x0) * 0.32);
+        let pad_x = s(18.0);
+        let pad_y = s(10.0);
+        let col_gap = s(18.0);
+        let insp_w = s(316.0).clamp(s(250.0), (x1 - x0) * 0.31);
         let insp_x1 = x1 - pad_x;
         let insp_x0 = insp_x1 - insp_w;
         let lx0 = x0 + pad_x;
         let lx1 = insp_x0 - col_gap;
 
         let mut cy = y0 + pad_y;
-        let content_y1 = y1 - s(14.0);
+        let content_y1 = y1 - s(10.0);
         let searching = !ui.settings_search.trim().is_empty() || ui.filter_modified_only;
 
-        // ---- Graphics Preset Header + 5 Slanted (-9deg) Preset Cards + Console Strip
+        // ---- Compact Graphics Preset Header + 6 Slanted (-9deg) Preset Cards + Console Strip
         if ui.sub_tab == SettingsSubTab::Graphics && !searching {
             let (rec_name, _) = recommended_preset_for_hw(hw);
-            let h_font = (BODY_FACE, px(19.5), 700);
+            let h_font = (BODY_FACE, px(15.5), 700);
             let prefix = format!("{rec_name} fits your ");
             let pw_pre = self.width(&prefix, h_font);
             let gpu_fit = self.fitted(&hw.gpu_name, h_font, (lx1 - lx0 - pw_pre - s(8.0)).max(s(60.0)));
-            self.text(lx0 + s(2.0), cy + s(12.0), &prefix, h_font, WHITE);
-            self.text(lx0 + s(2.0) + pw_pre, cy + s(12.0), &gpu_fit, h_font, PEACH);
-            cy += s(36.0);
+            self.text(lx0 + s(2.0), cy + s(9.0), &prefix, h_font, WHITE);
+            self.text(lx0 + s(2.0) + pw_pre, cy + s(9.0), &gpu_fit, h_font, PEACH);
+            cy += s(24.0);
 
             // 6 Slanted (-9deg) Vice Preset Cards: Max FPS | Performance | Balanced | Quality | PS5 Pro | Custom
-            let gap = s(9.0);
-            let p_h = s(58.0);
+            let gap = s(7.0);
+            let p_h = s(44.0);
             let presets: [(&str, &str, bool, Action); 6] = [
                 (
                     "Max FPS",
@@ -2184,41 +2210,41 @@ impl Canvas {
             ];
             let card_pad = s(4.0);
             let pw = (lx1 - lx0 - card_pad * 2.0 - gap * 5.0) / 6.0;
-            let pt_font = (BODY_FACE, px(12.2), 700);
-            let ps_font = (BODY_FACE, px(9.5), 500);
+            let pt_font = (BODY_FACE, px(11.4), 700);
+            let ps_font = (BODY_FACE, px(9.0), 500);
             for (i, &(label, sub, active, act)) in presets.iter().enumerate() {
                 let px0 = lx0 + card_pad + i as f32 * (pw + gap);
                 let px1 = px0 + pw;
                 let hov = !blocked && ui.hover_action == Some(act);
                 if active {
-                    self.slanted_glow(px0, cy, px1, cy + p_h, s(10.0), -9.0, s(13.0), PINK, 0.34);
-                    self.slanted_rounded_rect_grad_diag(px0, cy, px1, cy + p_h, s(10.0), -9.0, PINK, H_ROSE_PRESET_R, 1.0);
-                    self.slanted_rounded_outline(px0, cy, px1, cy + p_h, s(10.0), -9.0, one, PEACH, 0.95);
+                    self.slanted_glow(px0, cy, px1, cy + p_h, s(8.0), -9.0, s(10.0), PINK, 0.34);
+                    self.slanted_rounded_rect_grad_diag(px0, cy, px1, cy + p_h, s(8.0), -9.0, PINK, H_ROSE_PRESET_R, 1.0);
+                    self.slanted_rounded_outline(px0, cy, px1, cy + p_h, s(8.0), -9.0, one, PEACH, 0.95);
                 } else {
                     let (t_c, b_c) = if hov { (H_CARD_HOV, (0x18, 0x0E, 0x26)) } else { (H_PRESET_TOP, H_PRESET_BOT) };
-                    self.slanted_rounded_rect_grad_y(px0, cy, px1, cy + p_h, s(10.0), -9.0, t_c, b_c, 0.99);
-                    self.slanted_rounded_outline(px0, cy, px1, cy + p_h, s(10.0), -9.0, one, if hov { H_PRESET_HOV } else { H_PRESET_BDR }, 1.0);
+                    self.slanted_rounded_rect_grad_y(px0, cy, px1, cy + p_h, s(8.0), -9.0, t_c, b_c, 0.99);
+                    self.slanted_rounded_outline(px0, cy, px1, cy + p_h, s(8.0), -9.0, one, if hov { H_PRESET_HOV } else { H_PRESET_BDR }, 1.0);
                 }
                 // Delicate 5-petal Hurricane swirl watermark on right side
                 let wm_col = if active { SELECT_INK } else { LILAC };
                 let wm_a = if active { 0.14 } else { 0.08 };
-                self.draw_swirl_watermark(px1 - s(17.0), cy + p_h * 0.5, s(13.0), wm_col, wm_a);
+                self.draw_swirl_watermark(px1 - s(14.0), cy + p_h * 0.5, s(10.5), wm_col, wm_a);
 
-                let text_w = (pw - s(22.0)).max(s(40.0));
+                let text_w = (pw - s(18.0)).max(s(36.0));
                 let lfit = self.fitted(label, pt_font, text_w);
                 let sfit = self.fitted(sub, ps_font, text_w);
-                self.text(px0 + s(13.0), cy + p_h * 0.36, &lfit, pt_font, if active { SELECT_INK } else { H_TEXT_ROW });
-                self.text(px0 + s(13.0), cy + p_h * 0.69, &sfit, ps_font, if active { SELECT_INK } else { H_TEXT_MUTED });
+                self.text(px0 + s(11.0), cy + p_h * 0.35, &lfit, pt_font, if active { SELECT_INK } else { H_TEXT_ROW });
+                self.text(px0 + s(11.0), cy + p_h * 0.70, &sfit, ps_font, if active { SELECT_INK } else { H_TEXT_MUTED });
                 if !blocked {
                     hits.push(HitRect { x0: px0, y0: cy, x1: px1, y1: cy + p_h, action: act, row_idx: None });
                 }
             }
-            cy += p_h + s(13.0);
+            cy += p_h + s(8.0);
 
-            // Compact Console Baseline Strip (44px)
-            let strip_h = s(44.0);
-            self.rounded_rect(lx0, cy, lx1, cy + strip_h, s(11.0), H_CARD_BOT, 0.98);
-            self.rounded_outline(lx0, cy, lx1, cy + strip_h, s(11.0), one, H_TOPBAR_BDR, 1.0);
+            // Compact Console Baseline Strip (34px)
+            let strip_h = s(34.0);
+            self.rounded_rect(lx0, cy, lx1, cy + strip_h, s(9.0), H_CARD_BOT, 0.98);
+            self.rounded_outline(lx0, cy, lx1, cy + strip_h, s(9.0), one, H_TOPBAR_BDR, 1.0);
             let smid = cy + strip_h * 0.5;
 
             // Right 3-pill toggle: Series S | Series X | Custom PC
@@ -2227,10 +2253,10 @@ impl Canvas {
                 (GraphicsMode::SeriesX, "Series X"),
                 (GraphicsMode::Custom, "Custom PC"),
             ];
-            let m_font = (BODY_FACE, px(12.2), 600);
-            let m_widths: Vec<f32> = modes.iter().map(|(_, l)| self.width(l, m_font) + s(24.0)).collect();
+            let m_font = (BODY_FACE, px(11.5), 600);
+            let m_widths: Vec<f32> = modes.iter().map(|(_, l)| self.width(l, m_font) + s(20.0)).collect();
             let track_w: f32 = m_widths.iter().sum::<f32>() + s(10.0);
-            let track_h = s(32.0);
+            let track_h = s(26.0);
             let tx1 = lx1 - s(7.0);
             let tx0 = tx1 - track_w;
             let ty0 = smid - track_h * 0.5;
@@ -2268,7 +2294,7 @@ impl Canvas {
             if !sn_fit.is_empty() {
                 self.text(lx0 + s(14.0) + cb_w + s(8.0), smid, &sn_fit, (BODY_FACE, px(11.5), 400), DIM);
             }
-            cy += strip_h + s(16.0);
+            cy += strip_h + s(10.0);
         } else if searching {
             let hdr_txt = if !ui.settings_search.trim().is_empty() {
                 format!("Search results for \"{}\"", ui.settings_search.trim())
@@ -2289,19 +2315,19 @@ impl Canvas {
             if !blocked {
                 hits.push(HitRect { x0: lx1 - clr_w - s(4.0), y0: cy - s(2.0), x1: lx1, y1: cy + s(22.0), action: clr_act, row_idx: None });
             }
-            cy += s(28.0);
+            cy += s(24.0);
         }
 
-        // ---- Visible Spacious Borderless Setting Rows (50px rows, 5px gap!)
+        // ---- Compact Borderless Setting Rows (38px rows, 2.5px gap — fits ~8-9 rows cleanly!)
         let items = collect_visible_items(cfg, hw, ui);
         let item_height = |it: &SettingItem| -> f32 {
             match it {
-                SettingItem::Group(_) => s(28.0),
-                SettingItem::Row(_) => s(50.0),
-                SettingItem::KeybindsGrid => s(192.0),
+                SettingItem::Group(_) => s(20.0),
+                SettingItem::Row(_) => s(38.0),
+                SettingItem::KeybindsGrid => s(176.0),
             }
         };
-        let gap_y = s(4.0);
+        let gap_y = s(2.5);
         let avail_h = (content_y1 - cy).max(s(120.0));
         let total_h: f32 = items.iter().map(|it| item_height(it) + gap_y).sum();
         let needs_scroll = total_h > avail_h + 2.0;
@@ -2322,10 +2348,10 @@ impl Canvas {
         self.list_visible_rows = items.len().saturating_sub(max_scroll).max(1);
 
         let rx1 = if needs_scroll { lx1 - s(14.0) } else { lx1 };
-        let grp_font = (BODY_FACE, px(11.2), 700);
-        let title_font = (BODY_FACE, px(13.5), 500);
-        let bdg_font = (BODY_FACE, px(10.2), 600);
-        let val_font = (BODY_FACE, px(12.6), 600);
+        let grp_font = (BODY_FACE, px(10.5), 700);
+        let title_font = (BODY_FACE, px(12.8), 500);
+        let bdg_font = (BODY_FACE, px(9.8), 600);
+        let val_font = (BODY_FACE, px(12.0), 600);
 
         if items.is_empty() {
             let eh = s(84.0);
@@ -2402,9 +2428,9 @@ impl Canvas {
                         // Right-side Control Widget
                         let ctrl_x0 = match &spec.widget {
                             ControlWidget::Stepper { value, index, count, has_picker } => {
-                                let sw = s(244.0).min((rx1 - lx0) * 0.45);
-                                let sh = s(40.0);
-                                let sx1 = rx1 - s(10.0);
+                                let sw = s(226.0).min((rx1 - lx0) * 0.44);
+                                let sh = s(31.0);
+                                let sx1 = rx1 - s(8.0);
                                 let sx0 = sx1 - sw;
                                 let sy0 = rmid - sh * 0.5;
                                 let sy1 = sy0 + sh;
@@ -2420,34 +2446,34 @@ impl Canvas {
                                 let h_c = !blocked && ui.hover_action == Some(act_c);
                                 let any_h = h_l || h_r || h_c;
 
-                                self.rounded_rect(sx0, sy0, sx1, sy1, s(10.0), H_INPUT_BG, 1.0);
-                                self.rounded_outline(sx0, sy0, sx1, sy1, s(10.0), one, if any_h { H_INPUT_HOV } else { H_INPUT_BDR }, 1.0);
+                                self.rounded_rect(sx0, sy0, sx1, sy1, s(8.0), H_INPUT_BG, 1.0);
+                                self.rounded_outline(sx0, sy0, sx1, sy1, s(8.0), one, if any_h { H_INPUT_HOV } else { H_INPUT_BDR }, 1.0);
 
-                                let arrow_w = s(30.0);
+                                let arrow_w = s(26.0);
                                 if h_l {
-                                    self.rounded_rect(sx0 + s(4.0), sy0 + s(5.0), sx0 + arrow_w, sy1 - s(5.0), s(6.0), TAB_ACTIVE, 1.0);
+                                    self.rounded_rect(sx0 + s(3.0), sy0 + s(3.5), sx0 + arrow_w, sy1 - s(3.5), s(5.0), TAB_ACTIVE, 1.0);
                                 }
-                                self.chevron(sx0 + arrow_w * 0.5 + s(2.0), rmid, s(8.0), -1.0, if h_l { WHITE } else { LILAC }, 0.92);
+                                self.chevron(sx0 + arrow_w * 0.5 + s(1.5), rmid, s(7.0), -1.0, if h_l { WHITE } else { LILAC }, 0.92);
 
                                 if h_r {
-                                    self.rounded_rect(sx1 - arrow_w, sy0 + s(5.0), sx1 - s(4.0), sy1 - s(5.0), s(6.0), TAB_ACTIVE, 1.0);
+                                    self.rounded_rect(sx1 - arrow_w, sy0 + s(3.5), sx1 - s(3.0), sy1 - s(3.5), s(5.0), TAB_ACTIVE, 1.0);
                                 }
-                                self.chevron(sx1 - arrow_w * 0.5 - s(2.0), rmid, s(8.0), 1.0, if h_r { WHITE } else { LILAC }, 0.92);
+                                self.chevron(sx1 - arrow_w * 0.5 - s(1.5), rmid, s(7.0), 1.0, if h_r { WHITE } else { LILAC }, 0.92);
 
                                 let mid_w = (sw - arrow_w * 2.0 - s(8.0)).max(s(40.0));
                                 let vfit = self.fitted(value, val_font, mid_w);
                                 let has_ticks = *count >= 2 && *count <= 8;
-                                let label_y = if has_ticks { rmid - s(4.0) } else { rmid };
+                                let label_y = if has_ticks { rmid - s(3.2) } else { rmid };
                                 self.text_center((sx0 + sx1) * 0.5, label_y, &vfit, val_font, WHITE);
 
                                 if has_ticks {
-                                    let tick_h = s(2.8).max(2.0);
-                                    let act_w = s(15.0);
-                                    let off_w = s(8.5);
-                                    let t_gap = s(4.0);
+                                    let tick_h = s(2.4).max(2.0);
+                                    let act_w = s(13.0);
+                                    let off_w = s(7.5);
+                                    let t_gap = s(3.5);
                                     let tot_tw = (*count - 1) as f32 * off_w + act_w + (*count - 1) as f32 * t_gap;
                                     let mut tx = (sx0 + sx1 - tot_tw) * 0.5;
-                                    let ty = sy1 - s(8.5);
+                                    let ty = sy1 - s(6.2);
                                     for ti in 0..*count {
                                         let is_cur = ti == *index;
                                         let tw = if is_cur { act_w } else { off_w };
@@ -2461,12 +2487,12 @@ impl Canvas {
                                     hits.push(HitRect { x0: sx1 - arrow_w - s(2.0), y0: sy0, x1: sx1, y1: sy1, action: act_r, row_idx: None });
                                     hits.push(HitRect { x0: sx0 + arrow_w + s(2.0), y0: sy0, x1: sx1 - arrow_w - s(2.0), y1: sy1, action: act_c, row_idx: None });
                                 }
-                                sx0 - s(14.0)
+                                sx0 - s(12.0)
                             }
                             ControlWidget::Toggle(on) => {
-                                let sw_w = s(46.0);
-                                let sw_h = s(25.0);
-                                let sx1 = rx1 - s(10.0);
+                                let sw_w = s(40.0);
+                                let sw_h = s(22.0);
+                                let sx1 = rx1 - s(8.0);
                                 let sx0 = sx1 - sw_w;
                                 let sy0 = rmid - sw_h * 0.5;
                                 if *on {
@@ -2476,36 +2502,36 @@ impl Canvas {
                                     self.round_pill(sx0, sy0, sx1, sy0 + sw_h, TRACK_BG, 1.0);
                                     self.rounded_outline(sx0, sy0, sx1, sy0 + sw_h, sw_h * 0.5, one, (0x38, 0x25, 0x52), 1.0);
                                 }
-                                let kr = s(9.2);
+                                let kr = s(8.0);
                                 let kx = if *on { sx1 - sw_h * 0.5 } else { sx0 + sw_h * 0.5 };
                                 self.circle(kx, rmid, kr, WHITE, 0.98);
                                 if !blocked {
                                     hits.push(HitRect { x0: sx0 - s(6.0), y0: ry0, x1: rx1, y1: ry1, action: Action::ToggleSetting(spec.id), row_idx: None });
                                 }
-                                sx0 - s(14.0)
+                                sx0 - s(12.0)
                             }
                             ControlWidget::PathButton { value, valid, action } => {
-                                let bw = s(244.0).min((rx1 - lx0) * 0.45);
-                                let bx1 = rx1 - s(10.0);
+                                let bw = s(226.0).min((rx1 - lx0) * 0.44);
+                                let bx1 = rx1 - s(8.0);
                                 let bx0 = bx1 - bw;
-                                let bh = s(34.0);
+                                let bh = s(28.0);
                                 let by0 = rmid - bh * 0.5;
                                 let phov = !blocked && ui.hover_action == Some(*action);
-                                self.rounded_rect(bx0, by0, bx1, by0 + bh, s(8.0), H_INPUT_BG, 1.0);
-                                self.rounded_outline(bx0, by0, bx1, by0 + bh, s(8.0), one, if phov { PINK } else if *valid { MINT } else { AMBER }, 0.72);
-                                let vfit = self.fitted(value, (BODY_FACE, px(11.8), 600), bw - s(22.0));
-                                self.text(bx0 + s(11.0), rmid, &vfit, (BODY_FACE, px(11.8), 600), if *valid { BODY_TEXT } else { AMBER });
+                                self.rounded_rect(bx0, by0, bx1, by0 + bh, s(7.0), H_INPUT_BG, 1.0);
+                                self.rounded_outline(bx0, by0, bx1, by0 + bh, s(7.0), one, if phov { PINK } else if *valid { MINT } else { AMBER }, 0.72);
+                                let vfit = self.fitted(value, (BODY_FACE, px(11.4), 600), bw - s(20.0));
+                                self.text(bx0 + s(10.0), rmid, &vfit, (BODY_FACE, px(11.4), 600), if *valid { BODY_TEXT } else { AMBER });
                                 if !blocked {
                                     hits.push(HitRect { x0: bx0, y0: by0, x1: bx1, y1: by0 + bh, action: *action, row_idx: None });
                                 }
-                                bx0 - s(14.0)
+                                bx0 - s(12.0)
                             }
                             ControlWidget::ActionButton { label, action, danger } => {
-                                let bf = (BODY_FACE, px(12.2), 600);
-                                let bw = (self.width(label, bf) + s(28.0)).max(s(128.0));
-                                let bx1 = rx1 - s(10.0);
+                                let bf = (BODY_FACE, px(11.8), 600);
+                                let bw = (self.width(label, bf) + s(24.0)).max(s(118.0));
+                                let bx1 = rx1 - s(8.0);
                                 let bx0 = bx1 - bw;
-                                let bh = s(34.0);
+                                let bh = s(28.0);
                                 let by0 = rmid - bh * 0.5;
                                 let hov = !blocked && ui.hover_action == Some(*action);
                                 let (bg, bdr, fg) = if *danger {
@@ -2579,29 +2605,29 @@ impl Canvas {
         let mut iy = y0 + pad_y;
         let iw = insp_x1 - insp_x0;
 
-        // ---- Card 1: Live VRAM Card (94px)
-        let vram_h = s(94.0);
-        self.h_card(insp_x0, iy, insp_x1, iy + vram_h, s(12.0), one);
+        // ---- Card 1: Live VRAM Card (78px compact)
+        let vram_h = s(78.0);
+        self.h_card(insp_x0, iy, insp_x1, iy + vram_h, s(11.0), one);
         let (used_gb, max_gb) = cfg.estimated_vram_gb(hw);
         let lo_gb = (used_gb - 0.35).max(3.5);
         let hi_gb = (used_gb + 0.35).min(max_gb);
         let pct = ((used_gb / max_gb) * 100.0).clamp(6.0, 100.0);
 
-        self.text(insp_x0 + s(16.0), iy + s(22.0), "VRAM", (BODY_FACE, px(12.0), 700), LILAC);
+        self.text(insp_x0 + s(14.0), iy + s(19.0), "VRAM", (BODY_FACE, px(11.5), 700), LILAC);
         let of_txt = format!(" of {max_gb:.1} GB");
         let range_txt = format!("{lo_gb:.1}–{hi_gb:.1}");
-        let of_w = self.width(&of_txt, (BODY_FACE, px(12.2), 400));
-        self.text_right(insp_x1 - s(16.0), iy + s(22.0), &of_txt, (BODY_FACE, px(12.2), 400), H_TEXT_MUTED);
-        self.text_right(insp_x1 - s(16.0) - of_w, iy + s(22.0), &range_txt, (BODY_FACE, px(12.6), 700), WHITE);
+        let of_w = self.width(&of_txt, (BODY_FACE, px(11.8), 400));
+        self.text_right(insp_x1 - s(14.0), iy + s(19.0), &of_txt, (BODY_FACE, px(11.8), 400), H_TEXT_MUTED);
+        self.text_right(insp_x1 - s(14.0) - of_w, iy + s(19.0), &range_txt, (BODY_FACE, px(12.2), 700), WHITE);
 
-        let bar_x0 = insp_x0 + s(16.0);
-        let bar_x1 = insp_x1 - s(16.0);
-        let bar_y0 = iy + s(43.0);
-        let bar_y1 = bar_y0 + s(9.0);
+        let bar_x0 = insp_x0 + s(14.0);
+        let bar_x1 = insp_x1 - s(14.0);
+        let bar_y0 = iy + s(35.0);
+        let bar_y1 = bar_y0 + s(8.0);
         self.round_pill(bar_x0, bar_y0, bar_x1, bar_y1, TRACK_BG, 1.0);
         let fill_x1 = bar_x0 + ((bar_x1 - bar_x0) * (pct / 100.0)).max(s(14.0));
         let end_col = if pct > 90.0 { WARN_RED } else { PINK };
-        self.rounded_rect_grad_h(bar_x0, bar_y0, fill_x1, bar_y1, s(4.5), MINT, end_col, 1.0);
+        self.rounded_rect_grad_h(bar_x0, bar_y0, fill_x1, bar_y1, s(4.0), MINT, end_col, 1.0);
         self.fill(bar_x1 - s(11.0), bar_y0, bar_x1 - s(9.0), bar_y1, WHITE, 0.58);
 
         let (v_msg, v_col) = if pct > 90.0 {
@@ -2611,9 +2637,9 @@ impl Canvas {
         } else {
             ("Fits comfortably with headroom", MINT)
         };
-        self.text(bar_x0, iy + s(71.0), v_msg, (BODY_FACE, px(11.5), 400), v_col);
-        self.text_right(bar_x1, iy + s(71.0), "Calibrated", (BODY_FACE, px(11.5), 400), DIM);
-        iy += vram_h + s(14.0);
+        self.text(bar_x0, iy + s(60.0), v_msg, (BODY_FACE, px(11.0), 400), v_col);
+        self.text_right(bar_x1, iy + s(60.0), "Calibrated", (BODY_FACE, px(11.0), 400), DIM);
+        iy += vram_h + s(10.0);
 
         // ---- Card 2: Context Inspector (hovered/selected setting OR active Preset Summary)
         let active_id = ui.hover_inspect.or(ui.selected_inspect);

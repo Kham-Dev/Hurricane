@@ -337,6 +337,8 @@ options! {
         "shadow_long_shadows" => row("Long shadows", "Lets objects cast long shadows."),
         "shadow_particle_shadows" => row("Particle shadows", "Lets particles cast shadows."),
         "shadow_soft_shadows" => row("Soft shadows", "Quality of the soft edges of shadows."),
+        "shadow_smoothing" => row("Smooth lamp shadows",
+            "Replaces the grainy pattern on ray-traced local lamp shadows above Low with a smoother filter. Applies after a restart."),
     }
     LIGHTING("Lighting and fog") {
         "global_illumination_quality" => row("Global illumination", "Quality of light that bounces off surfaces."),

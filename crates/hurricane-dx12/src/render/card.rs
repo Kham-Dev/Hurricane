@@ -101,11 +101,58 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
+/// Larger short-VRAM threshold when frame generation is active, leaving headroom for optical-flow/history buffers.
+const SHORT_FG: u64 = 1024 << 20;
+/// Extra headroom required before exiting the short-VRAM state, preventing threshold oscillation.
+const SHORT_HYSTERESIS: u64 = 256 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+
+/// PCI vendor ID for AMD GPUs.
+pub(super) const AMD: u32 = 0x1002;
+
+/// Whether the active graphics adapter is AMD (`VendorId == 0x1002`).
+pub(super) fn is_amd() -> bool {
+    get().is_some_and(|c| c.vendor_id == AMD)
+}
+
+/// Whether the active graphics adapter is AMD RDNA 2 (RX 6000 family).
+pub(super) fn is_rdna2() -> bool {
+    get().is_some_and(|c| c.vendor_id == AMD && is_rdna2_device(c.device_id))
+}
+
+/// AMD RDNA 2 (Navi 21 / 22 / 23 / 24) PCI device IDs.
+pub(super) fn is_rdna2_device(device: u32) -> bool {
+    matches!(
+        device,
+        0x73a0..=0x73bf | 0x73c0..=0x73df | 0x73e0..=0x73ff | 0x7420..=0x743f
+    )
+}
+
+/// AMD RDNA 3 (Navi 31 / 32 / 33 + RX 7600M XT) PCI device IDs.
+pub(super) fn is_rdna3_device(vendor: u32, device: u32) -> bool {
+    vendor == AMD && matches!(device, 0x73f0 | 0x7440..=0x749f)
+}
+
+/// Whether any frame generator (Streamline DLSS-G or FSR FG) is currently active.
+pub(super) fn framegen_active() -> bool {
+    crate::streamline::generates_now() || crate::fsrfg::active_now()
+}
+
+/// Minimum DXGI local-VRAM headroom before caches and empty heaps shed aggressively.
+pub(super) fn short_margin() -> u64 {
+    if framegen_active() { SHORT_FG } else { SHORT }
+}
+
+/// Updates short-VRAM state with hysteresis so caches do not thrash near the threshold.
+pub(super) fn is_short_now(was_short: bool, used: u64, room: u64) -> bool {
+    let margin = short_margin() + if was_short { SHORT_HYSTERESIS } else { 0 };
+    used + margin > room
+}
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let was = IS_SHORT.load(Relaxed);
+    IS_SHORT.store(memory_used().is_some_and(|[used, room]| is_short_now(was, used, room)), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -297,6 +344,7 @@ pub(super) fn make() -> Result<(), String> {
             device_id: said.DeviceId,
             _samplers: samplers,
         });
+        super::created::for_card([said.VendorId, said.DeviceId]);
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

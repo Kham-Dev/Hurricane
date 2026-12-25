@@ -46,6 +46,7 @@ fn with_own(lists: &[(&Slots, &Slots, &Slots)], setup: impl FnOnce()) -> usize {
 }
 
 extern "system" fn made(reset: usize) {
+    super::reflections::before_makes(reset);
     // SAFETY: the detoured engine function with its original signature.
     let engines: extern "system" fn(usize) = unsafe { std::mem::transmute(SETUP.load(Acquire)) };
     let Some(at) = AT.get() else { return engines(reset) };

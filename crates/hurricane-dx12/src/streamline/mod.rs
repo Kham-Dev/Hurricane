@@ -298,6 +298,10 @@ fn checked(code: i32, what: &str) -> Result<(), String> {
     if code == 0 { Ok(()) } else { Err(format!("{what} ({}, {code})", abi::result_name(code))) }
 }
 
+/// Set whenever Streamline's `flipMetering.cpp` reports `FC feedback: 1` (present-queue /
+/// flip-metering stall), expediting automatic OFF -> ON recovery if DLSS-G drops to 1.00x.
+static FLIP_FEEDBACK_STALL: AtomicBool = AtomicBool::new(false);
+
 /// What the library says of itself.
 unsafe extern "C" fn said(kind: u32, message: *const c_char) {
     static TIMES: AtomicU64 = AtomicU64::new(0);
@@ -306,6 +310,9 @@ unsafe extern "C" fn said(kind: u32, message: *const c_char) {
     }
     // SAFETY: a whole text for as long as the call takes.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    if text.contains("FC feedback: 1") {
+        FLIP_FEEDBACK_STALL.store(true, Relaxed);
+    }
     // (It has more parts than were asked for, and says so of each; and what it does not like it says with every frame.)
     if !text.contains("not requested by the host") && TIMES.fetch_add(1, Relaxed) < 60 {
         tracing::warn!("Streamline says: {}", text.trim_end());
@@ -923,9 +930,11 @@ struct Now {
     status: u32,
     /// Consecutive visible presents where DLSS-G was ON but presented < 2 pictures (stuck 1.00x).
     consecutive_1x: u32,
+    /// True after observing an unfocused/Alt+Tab present so focus return gets a fresh rearm budget.
+    was_unfocused: bool,
     /// Scheduled clean two-frame OFF -> ON cycle to recover from a silent Streamline 1.00x stall.
     rearm_pending: bool,
-    /// Rearm attempts used since the last healthy (>= 2 presented) frame.
+    /// Rearm attempts used since the last healthy (>= 2 presented) frame or focus return.
     rearm_tries: u32,
     /// Earliest instant another automatic rearm cycle is allowed.
     rearm_cooldown_until: Option<Instant>,
@@ -1083,7 +1092,7 @@ impl Now {
             self.rearm_pending = false;
             self.consecutive_1x = 0;
             self.rearm_tries = self.rearm_tries.saturating_add(1);
-            self.rearm_cooldown_until = Some(Instant::now() + Duration::from_secs(15));
+            self.rearm_cooldown_until = Some(Instant::now() + Duration::from_secs(8));
             let between = wanted.min(self.most.max(1));
             // SAFETY: single OFF transition this frame; next frame will transition back to ON.
             let code = unsafe { (parts.options)(&VIEW, &self.options(false, between, formats)) };
@@ -1157,10 +1166,65 @@ impl Now {
         }
     }
 
+    /// Pure watchdog step for detecting silent 1.00x DLSS-G stalls, `FC feedback: 1` metering
+    /// wedges, and Alt+Tab focus-return stalls. Returns the HUD ratio to publish (`Some(x100)`).
+    fn update_stall_watchdog(
+        &mut self,
+        presented: u32,
+        visible: bool,
+        fc_feedback_stall: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        const STUCK_1X_FRAMES: u32 = 45;
+        const POST_FOCUS_STUCK_FRAMES: u32 = 30;
+        const FC_FEEDBACK_STUCK_FRAMES: u32 = 12;
+        const MAX_REARM_TRIES: u32 = 5;
+
+        if self.between < 1 {
+            return None;
+        }
+        if presented >= 2 {
+            if self.consecutive_1x >= 20 {
+                tracing::info!(
+                    stalled_frames = self.consecutive_1x,
+                    presented,
+                    "Streamline: DLSS-G interpolation active again"
+                );
+            }
+            self.consecutive_1x = 0;
+            self.was_unfocused = false;
+            self.rearm_tries = 0;
+            self.rearm_pending = false;
+            return Some((self.between + 1) * 100);
+        }
+        if !visible {
+            self.was_unfocused = true;
+            self.consecutive_1x = 0;
+            return None;
+        }
+        if self.was_unfocused {
+            // Focus just returned from Alt+Tab: reset rearm budget and recover promptly if DLSS-G woke up at 1.00x.
+            self.was_unfocused = false;
+            self.rearm_tries = 0;
+            self.consecutive_1x = self
+                .consecutive_1x
+                .max(STUCK_1X_FRAMES.saturating_sub(POST_FOCUS_STUCK_FRAMES));
+        }
+        if fc_feedback_stall {
+            self.consecutive_1x = self
+                .consecutive_1x
+                .max(STUCK_1X_FRAMES.saturating_sub(FC_FEEDBACK_STUCK_FRAMES));
+        }
+        self.consecutive_1x = self.consecutive_1x.saturating_add(1);
+        let cooling = self.rearm_cooldown_until.is_some_and(|until| now < until);
+        if self.consecutive_1x >= STUCK_1X_FRAMES && !cooling && self.rearm_tries < MAX_REARM_TRIES {
+            self.rearm_pending = true;
+        }
+        if self.consecutive_1x >= 20 { Some(100) } else { None }
+    }
+
     fn count(&mut self, parts: &Parts) {
         const EVERY: u64 = 600;
-        const STUCK_1X_FRAMES: u32 = 90;
-        const MAX_REARM_TRIES: u32 = 3;
         if !self.on {
             return;
         }
@@ -1175,34 +1239,14 @@ impl Now {
             self.status = state.status;
             tracing::warn!("Streamline: frame generation says {}", abi::dlssg_status_text(state.status));
         }
-        // Watchdog: detect silent 1.00x fallback while visible (e.g. after DWM/OBS capture
-        // hook attach or Alt+Tab) and schedule a clean two-frame OFF -> ON rearm.
-        if self.between >= 1 {
-            if state.num_frames_actually_presented >= 2 {
-                if self.consecutive_1x >= 30 {
-                    tracing::info!(
-                        stalled_frames = self.consecutive_1x,
-                        presented = state.num_frames_actually_presented,
-                        "Streamline: DLSS-G interpolation active again"
-                    );
-                }
-                self.consecutive_1x = 0;
-                self.rearm_tries = 0;
-                self.rearm_pending = false;
-                ACTIVE_RATIO_X100.store((self.between + 1) * 100, Relaxed);
-            } else if crate::system::window::visible() {
-                self.consecutive_1x = self.consecutive_1x.saturating_add(1);
-                if self.consecutive_1x >= 30 {
-                    // Reflect real output honestly in the F9 HUD while interpolation is paused.
-                    ACTIVE_RATIO_X100.store(100, Relaxed);
-                }
-                let cooling = self.rearm_cooldown_until.is_some_and(|until| Instant::now() < until);
-                if self.consecutive_1x >= STUCK_1X_FRAMES && !cooling && self.rearm_tries < MAX_REARM_TRIES {
-                    self.rearm_pending = true;
-                }
-            } else {
-                self.consecutive_1x = 0;
-            }
+        let fc_stall = FLIP_FEEDBACK_STALL.swap(false, Relaxed);
+        if let Some(ratio_x100) = self.update_stall_watchdog(
+            state.num_frames_actually_presented,
+            crate::system::window::visible(),
+            fc_stall,
+            Instant::now(),
+        ) {
+            ACTIVE_RATIO_X100.store(ratio_x100, Relaxed);
         }
         LAST[0].store(self.frames as u32, Relaxed);
         LAST[1].store(self.shown as u32, Relaxed);
@@ -1290,5 +1334,42 @@ pub(crate) mod tests {
         assert_eq!(no_hudless.hudless, 0);
         assert_eq!(no_hudless.mvec, DXGI_FORMAT_R16G16_FLOAT.0 as u32);
         assert_eq!(no_hudless.depth, DXGI_FORMAT_D32_FLOAT.0 as u32);
+    }
+
+    #[test]
+    fn stall_watchdog_recovers_steady_fc_feedback_and_alt_tab_stalls() {
+        let now = Instant::now();
+        let mut s = Now { on: true, between: 2, ..Now::default() };
+
+        // Steady visible 1.00x arms rearm at 45 frames.
+        for _ in 0..44 {
+            s.update_stall_watchdog(1, true, false, now);
+            assert!(!s.rearm_pending);
+        }
+        assert_eq!(s.update_stall_watchdog(1, true, false, now), Some(100));
+        assert!(s.rearm_pending);
+
+        // Healthy frame clears all stall/rearm state and restores 3.00x ratio.
+        assert_eq!(s.update_stall_watchdog(3, true, false, now), Some(300));
+        assert!(!s.rearm_pending && s.consecutive_1x == 0 && s.rearm_tries == 0);
+
+        // `FC feedback: 1` expedites rearm to 12 frames.
+        for i in 0..12 {
+            s.update_stall_watchdog(1, true, i == 0, now);
+        }
+        assert!(s.rearm_pending);
+
+        // Alt+Tab resets exhausted rearm budget and arms within 30 frames if still stuck at 1.00x.
+        s.rearm_pending = false;
+        s.rearm_tries = 5;
+        s.update_stall_watchdog(1, false, false, now);
+        assert!(s.was_unfocused);
+        for _ in 0..29 {
+            s.update_stall_watchdog(1, true, false, now);
+            assert!(!s.rearm_pending);
+        }
+        assert_eq!(s.rearm_tries, 0);
+        s.update_stall_watchdog(1, true, false, now);
+        assert!(s.rearm_pending);
     }
 }

@@ -293,6 +293,25 @@ fn format_choice(key: &str, text: &str) -> String {
     }
 }
 
+/// Choice indices offered in Native DX12 F10 for `def`.
+/// Native DX12 renders only the 5 16:9 `TITLE_SIZES` natively, so filter `resolution` to those
+/// sizes (keeping `current` visible if already saved in `settings.ini` so indexing never shifts).
+fn visible_choice_indices(def: &larp_game::settings::Setting, current: Option<usize>) -> Vec<usize> {
+    if def.key != "resolution" {
+        return (0..def.choices.len()).collect();
+    }
+    let indices: Vec<usize> = def
+        .choices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let (w, h) = larp_game::settings::size_of(c.value);
+            (larp_game::settings::title_lists(w, h) || current == Some(i)).then_some(i)
+        })
+        .collect();
+    if indices.is_empty() { (0..def.choices.len()).collect() } else { indices }
+}
+
 fn item(o: &settings::Shown) -> Item {
     use larp_game::settings::When;
     let is = match &o.fixed {
@@ -303,10 +322,15 @@ fn item(o: &settings::Shown) -> Item {
             } else {
                 format!("Default ({})", format_choice(o.def.key, &o.usual))
             };
+            let visible = visible_choice_indices(o.def, o.pick);
             let of = std::iter::once(usual)
-                .chain(o.def.choices.iter().map(|c| format_choice(o.def.key, c.text)))
+                .chain(visible.iter().map(|&i| format_choice(o.def.key, o.def.choices[i].text)))
                 .collect();
-            Is::One { of, at: o.pick.map_or(0, |pick| pick + 1) }
+            let at = o
+                .pick
+                .and_then(|pick| visible.iter().position(|&i| i == pick))
+                .map_or(0, |pos| pos + 1);
+            Is::One { of, at }
         }
     };
     let when = match (o.def.key, o.def.when) {
@@ -588,7 +612,17 @@ fn done(menu: &mut Menu, act: Act) {
         Act::Close => return,
         Act::Listen(on) => return mnk::set_capturing_rebind(on),
         Act::Set { key, to } if controls::has(key) => (key, controls::set(key, to)),
-        Act::Set { key, to } => (key, settings::choose(key, to.checked_sub(1))),
+        Act::Set { key, to } => {
+            let real_pick = to.checked_sub(1).and_then(|vis| {
+                let shown = settings::shown().into_iter().find(|s| s.def.key == key);
+                if let Some(s) = shown {
+                    visible_choice_indices(s.def, s.pick).get(vis).copied()
+                } else {
+                    Some(vis)
+                }
+            });
+            (key, settings::choose(key, real_pick))
+        }
         Act::Bind { key, to } => (key, controls::bind(key, to)),
         Act::Told(key) => (key, controls::told(key)),
     };
@@ -630,5 +664,16 @@ mod tests {
         assert_eq!(pads.read(0, at(900)), None);
         let stick = |left_x, left_y| Pads::buttons(&pad::PadState { left_x, left_y, buttons: pad::X, ..Default::default() });
         assert_eq!([stick(0.0, 0.9), stick(-0.7, 0.3), stick(0.5, -0.5)], [pad::X | pad::UP, pad::X | pad::LEFT, pad::X]);
+    }
+
+    #[test]
+    fn resolution_choices_filter_to_native_16_9_sizes() {
+        let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let vis = visible_choice_indices(def, None);
+        assert_eq!(vis.len(), larp_game::settings::TITLE_SIZES.len());
+        let non169 = def.choices.iter().position(|c| c.text == "2160x1440").unwrap();
+        assert!(!vis.contains(&non169));
+        let vis_existing = visible_choice_indices(def, Some(non169));
+        assert!(vis_existing.contains(&non169));
     }
 }

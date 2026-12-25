@@ -37,8 +37,6 @@ const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (256, 48 << 20)];
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
-/// The card is short of memory when Windows lets us have less than so much more.
-const SHORT: u64 = 768 << 20;
 /// Rows are laid out in buffers of so many bytes, of which there are so many while the card is busy with some.
 const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
@@ -414,6 +412,21 @@ impl Drop for Card {
     }
 }
 
+/// Free bytes a heap kind leaves uncompacted before gentle background compaction starts
+/// reclaiming empty heaps. Capped in absolute bytes so high-VRAM cards (16–24 GB) compact
+/// steadily instead of accumulating gigabytes of holes until low-VRAM panic compaction trips.
+pub(super) fn floor(kind: usize, all: u64, short: bool) -> u64 {
+    let cap = if short { 8 } else { 16 } * HEAP[kind];
+    let frac = all / if short { 16 } else { 8 };
+    (2 * HEAP[kind]).max(frac.min(cap))
+}
+
+/// Whether `h`'s live textures can move into free stretches of the other heaps of its kind.
+fn fits_elsewhere(h: &Heap, free: u64) -> bool {
+    // (Some is lost where the others have it in short stretches.)
+    h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free - (h.bytes - h.used)
+}
+
 impl Card {
     pub(super) fn new(device: &ID3D12Device) -> Result<Arc<Card>, String> {
         // SAFETY: plain creations and queries.
@@ -524,18 +537,41 @@ impl Card {
                 free += h.bytes - h.used;
                 closing += usize::from(h.closing.is_some());
             }
-            if closing >= if short { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if short { 16 } else { 8 }) {
+            if closing >= if short { 3 } else { 1 } || free < floor(kind, all, short) {
                 continue;
             }
-            // (Some is lost where the others have it in short stretches.)
-            let fits = |h: &Heap| h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free - (h.bytes - h.used);
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
-            if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.closing.is_none() && h.used > 0 && fits(h) && rested(h)).min_by_key(|h| h.used) {
+            if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.closing.is_none() && h.used > 0 && fits_elsewhere(h, free) && rested(h)).min_by_key(|h| h.used) {
                 h.closing = Some(Instant::now());
                 moves.extend(h.of.values().cloned());
             }
         }
         lock(&self.moves).extend(moves);
+    }
+
+    /// Free bytes inside live texture heaps that background compaction can return to Windows:
+    /// only holes above each kind's steady-state compaction floor, and only when at least one
+    /// heap is empty, already closing, or able to move. Steady-state holes stay counted against
+    /// the VRAM reserve while freshly trimmed bytes are not double-trimmed during compaction.
+    pub(super) fn reclaimable(&self) -> u64 {
+        let short = self.short.load(Relaxed);
+        let heaps = lock(&self.heaps);
+        let mut sum = 0u64;
+        for (kind, heaps) in heaps.iter().enumerate() {
+            let (mut all, mut free) = (0u64, 0u64);
+            for h in heaps.iter().flatten() {
+                all += h.bytes;
+                free += h.bytes - h.used;
+            }
+            let excess = free.saturating_sub(floor(kind, all, short));
+            if excess == 0 {
+                continue;
+            }
+            if heaps.iter().flatten().any(|h| h.used == 0 || h.closing.is_some() || fits_elsewhere(h, free)) {
+                sum += excess;
+            }
+        }
+        sum
     }
 
     /// Some of the textures that are to move.
@@ -566,7 +602,8 @@ impl Card {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-        self.short.store(info.CurrentUsage + SHORT > info.Budget, Relaxed);
+        let was = self.short.load(Relaxed);
+        self.short.store(super::card::is_short_now(was, info.CurrentUsage, info.Budget), Relaxed);
         Some((info.Budget, info.CurrentUsage))
     }
 
@@ -863,12 +900,23 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
     }
 }
 
+/// Adaptive cleanup cadence based on remaining DXGI local-VRAM headroom.
+fn tidy_interval(headroom: Option<u64>) -> Duration {
+    match headroom {
+        Some(h) if h < (1024 << 20) => Duration::from_millis(25),
+        Some(h) if h < (1536 << 20) => Duration::from_millis(50),
+        Some(h) if h < (2048 << 20) => Duration::from_millis(100),
+        _ => TIDY,
+    }
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
     flights: VecDeque<Flight>,
     idle: Vec<Recorded>,
     tidied: Option<Instant>,
+    interval: Option<Duration>,
 }
 
 impl Worker {
@@ -906,9 +954,12 @@ impl Worker {
             card.counts.alive.fetch_sub(1, Relaxed);
             card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
         }
-        let tidy = self.tidied.is_none_or(|t| t.elapsed() >= TIDY);
+        let interval = self.interval.unwrap_or(TIDY);
+        let tidy = self.tidied.is_none_or(|t| t.elapsed() >= interval);
         if tidy {
             self.tidied = Some(Instant::now());
+            let headroom = card.budget().map(|(budget, used)| budget.saturating_sub(used));
+            self.interval = Some(tidy_interval(headroom));
             Self::tidy(card);
         }
         tidy

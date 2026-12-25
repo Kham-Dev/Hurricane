@@ -72,7 +72,7 @@
 // Slots, bounds and dead writes:
 // - each entry of a table's list (t252, at ((ud + K) >> 5) << 2) is read once, at the start (tl_<table>_<K>), with
 //   no bound: the offset is below 2^29. The console loads each descriptor once into scalar registers (s_load at
-//   the program's start, and table 0 +0x1240 once); the list does not change within a dispatch (larp-gpu
+//   the program's start, and table 0 +0x1240 once); the list does not change within a dispatch (renderer
 //   draw.rs, table_lists);
 // - each shift of a slot (t253) keeps min(e, 2097151) (a root view of the layer's); the min(.., 2147483584) after
 //   it goes: min(e, 2097151) << 2 is at most 8388604;
@@ -100,7 +100,11 @@
 // round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
-// (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// (e6ac855a4cddb16d and eb9a057a81d18c42, crates/shader-emitter/src/emit/by_hash/code.rs) take the same layout.
+//
+// Departure from the console code (atlas byte packing fix
+// the packed byte: shadow_atlas_byte.hlsli says why.
+#include "shadow_atlas_byte.hlsli"
 
 static uint _170;
 
@@ -132,7 +136,7 @@ void comp_main()
     uint _73 = _76 % 8u;
     uint _78 = (_76 / 8u) % 8u;
     uint _79 = _55.y;
-    // Each entry of table 1's list read once (the list does not change within a dispatch: larp-gpu
+    // Each entry of table 1's list read once (the list does not change within a dispatch: renderer
     // draw.rs, table_lists): tl_<table>_<byte offset of the descriptor>.
     uint tl_1_0 = table_lists.Load((_79 >> 5u) << 2u);
     uint tl_1_32 = table_lists.Load(((_79 + 32u) >> 5u) << 2u);
@@ -158,7 +162,7 @@ void comp_main()
     uint _134 = asuint(_132.x);
     uint _136 = asuint(_132.y);
     uint _138 = _55.x;
-    // Each entry of table 0's list read once (the list does not change within a dispatch: larp-gpu
+    // Each entry of table 0's list read once (the list does not change within a dispatch: renderer
     // draw.rs, table_lists): tl_<table>_<byte offset of the descriptor>.
     uint tl_0_768 = table_lists.Load(((_138 + 768u) >> 5u) << 2u);
     uint tl_0_3520 = table_lists.Load(((_138 + 3520u) >> 5u) << 2u);
@@ -415,7 +419,7 @@ void comp_main()
     uint _1055 = _926 ? (_329 + _78) : _179;
     uint _1058 = _926 ? uint(asfloat(_926 ? asuint(_944) : _929)) : _929;
     uint _1066 = _926 ? ((3u < _1058) ? 3u : _1058) : _929;
-    uint _1071 = ((_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? asuint(sqrt(asfloat(_939))) : _930), 0.5f)) : _930)) : _930) << 2u) | _1066;
+    uint _1071 = lit_byte(((_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? asuint(sqrt(asfloat(_939))) : _930), 0.5f)) : _930)) : _930) << 2u) | _1066);
     uint _1072 = _926 ? _1071 : _73;
     uint _1075 = _926 ? ((_78 + (_926 ? (_73 << 3u) : _483)) << 2u) : _930;
     uint _1077 = _926 ? (_328 | _83) : _483;
@@ -1559,7 +1563,7 @@ void comp_main()
     uint _5351 = _4915 ? asuint(_5349) : _4854;
     float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
-    uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
+    uint _5379 = lit_byte(((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351));
     if (_1103)
     {
         heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = float4(asfloat(_1103 ? _5379 : _5305), asfloat(_1103 ? _5379 : _1080), asfloat(_1103 ? _5379 : _1079), asfloat(_1103 ? _5379 : _1078));

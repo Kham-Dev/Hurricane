@@ -223,7 +223,7 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     drop(fine);
     let kept = f.books().store.kept_bytes;
     assert!(kept > 0);
-    assert!(f.books().store.trim(0) > 0);
+    assert!(f.books().store.trim(0, None) > 0);
     f.settle();
     let (all, free) = f.card.memory();
     assert_eq!(all, free);
@@ -584,4 +584,39 @@ fn blocks_of_memory_are_used_again() {
     assert_ne!(other.at, at);
     drop(other);
     assert_eq!(lock(&all.0).1, 8192 + 4096);
+}
+
+#[test]
+fn vram_trim_keeps_headroom_and_avoids_double_eviction() {
+    use super::super::files_card::floor;
+
+    let mib = |n: u64| n << 20;
+    // Adaptive reserve scales above card::SHORT (768 MiB) across 8 / 12 / 16+ GB cards.
+    assert_eq!(reserve(mib(7_200)), mib(1_024));
+    assert_eq!(reserve(mib(11_000)), mib(1_536));
+    assert_eq!(reserve(mib(22_373)), mib(2_048));
+
+    // Compaction floor caps absolute steady-state holes on large cards (512 MiB large, 64 MiB small)
+    // without shrinking the 2-heap minimum on small workloads.
+    assert_eq!(floor(1, mib(200), false), mib(64));
+    assert_eq!(floor(1, mib(13_500), false), mib(512));
+    assert_eq!(floor(1, mib(13_500), true), mib(256));
+    assert_eq!(floor(0, mib(2_000), false), mib(64));
+
+    // Repro of the 24 GB steady-state saturation bug: 22,188 / 22,373 MiB used with 11,300 MiB kept
+    // and steady-state holes below the floor (reclaimable = 0). Trims ~1.86 GiB to restore 2 GiB headroom.
+    let budget = mib(22_373);
+    let used = mib(22_188);
+    let kept = mib(11_300);
+    let most = kept_limit(budget, used, kept, 0);
+    assert_eq!(most, mib(9_437));
+    let trimmed = kept - most;
+    assert_eq!(trimmed, mib(1_863));
+
+    // 250 ms later, while those 1,863 MiB are still waiting for compaction to return heaps to Windows,
+    // `reclaimable` credits those excess holes so the remaining 9.4 GiB cache is NOT double-trimmed.
+    assert_eq!(kept_limit(budget, used, most, trimmed), most);
+
+    // 8 GB card leaves a full 1 GiB free even with steady-state holes inside live heaps.
+    assert_eq!(kept_limit(mib(7_200), mib(6_800), mib(2_000), 0), mib(1_376));
 }

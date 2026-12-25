@@ -27,6 +27,7 @@ mod ps5_trigger;
 mod rumble;
 mod script;
 mod touchpad;
+mod truekeys;
 mod vehicle;
 mod xinput;
 
@@ -37,6 +38,7 @@ use std::sync::{Once, OnceLock};
 use larp_loader::LoadedImage;
 
 use feedback::Feedback;
+pub use truekeys::register_runtime_image as register_truekeys_image;
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
 

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod batches;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
@@ -17,6 +18,7 @@ pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+pub(crate) mod reflections;
 mod reflection_tiles;
 mod small;
 mod tables;
@@ -86,6 +88,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         low_latency::install(base, hooks)?;
         jobs::install(base)?;
+        batches::install(base)?;
         order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
@@ -93,6 +96,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;
+        reflections::install(base)?;
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);

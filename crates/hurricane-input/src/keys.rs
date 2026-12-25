@@ -326,6 +326,102 @@ impl Kept {
     }
 }
 
+/// Suppresses phantom/stuck keyboard keys (e.g. a stuck `VK_NUMPAD2` (`0x62`) continuously
+/// reported down by `GetAsyncKeyState` with no release) once the player sends deliberate
+/// controller input (`buttons != 0` or axis `>= 0.35`) and the key has stayed down for at least
+/// `STUCK_KEY_HOLD_US` with no recent fresh key press. Normal holds (e.g. holding `W` while
+/// driving) are untouched while the controller is idle, and any suppressed key re-enables
+/// immediately once it physically releases while focused.
+pub(crate) struct StuckKeyFilter {
+    held_since_us: [Option<u64>; 256],
+    suppressed: Keys,
+    last_fresh_key_us: u64,
+}
+
+impl Default for StuckKeyFilter {
+    fn default() -> Self {
+        Self {
+            held_since_us: [None; 256],
+            suppressed: Keys::default(),
+            last_fresh_key_us: 0,
+        }
+    }
+}
+
+impl StuckKeyFilter {
+    const STUCK_KEY_HOLD_US: u64 = 800_000;
+    const FRESH_KEY_GRACE_US: u64 = 500_000;
+    pub(crate) const PAD_AXIS_THRESHOLD: f32 = 0.35;
+
+    const fn is_protected_vk(vk: u8) -> bool {
+        // Never suppress Esc, F9 (HUD), or F10 (settings menu).
+        matches!(vk, 0x1B | 0x78 | 0x79)
+    }
+
+    pub(crate) fn suppressed(&self) -> Keys {
+        self.suppressed
+    }
+
+    pub(crate) fn filter(
+        &mut self,
+        down: Keys,
+        now_us: u64,
+        focused: bool,
+        deliberate_pad: bool,
+    ) -> (Keys, bool) {
+        if !focused {
+            // Keep `suppressed` until we observe the key physically up while focused.
+            self.held_since_us = [None; 256];
+            return (down, false);
+        }
+        let kbd = down.without(MOUSE);
+        let mut any_fresh = false;
+        for vk in 0x08u8..0xFF {
+            let idx = usize::from(vk);
+            if kbd.has(vk) {
+                if self.held_since_us[idx].is_none() {
+                    self.held_since_us[idx] = Some(now_us);
+                    if !self.suppressed.has(vk) {
+                        any_fresh = true;
+                    }
+                }
+            } else {
+                self.held_since_us[idx] = None;
+                if self.suppressed.has(vk) {
+                    self.suppressed.remove(vk);
+                    tracing::info!(
+                        vk = format_args!("{vk:#04x}"),
+                        "input: previously suppressed stuck key released"
+                    );
+                }
+            }
+        }
+        if any_fresh {
+            self.last_fresh_key_us = now_us;
+        }
+        let mut newly_suppressed = false;
+        if deliberate_pad && now_us.saturating_sub(self.last_fresh_key_us) >= Self::FRESH_KEY_GRACE_US {
+            for vk in kbd.iter() {
+                if self.suppressed.has(vk) || Self::is_protected_vk(vk) {
+                    continue;
+                }
+                if let Some(since) = self.held_since_us[usize::from(vk)]
+                    && now_us.saturating_sub(since) >= Self::STUCK_KEY_HOLD_US
+                {
+                    self.suppressed.insert(vk);
+                    newly_suppressed = true;
+                    tracing::warn!(
+                        vk = format_args!("{vk:#04x}"),
+                        held_ms = now_us.saturating_sub(since) / 1000,
+                        "input: suppressed stuck/continuously-held key while switching to controller (will re-enable on release)"
+                    );
+                }
+            }
+        }
+        (down.without(self.suppressed), newly_suppressed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +615,25 @@ mod tests {
         assert!(keys(&some).iter().eq(some));
         assert!(Keys::EVERY.iter().eq(0..=255));
         assert_eq!(Keys::default().iter().next(), None);
+    }
+
+    #[test]
+    fn stuck_key_is_suppressed_on_deliberate_pad_input_and_re_enabled_on_release() {
+        let mut filter = StuckKeyFilter::default();
+        let num2 = keys(&[0x62]);
+        // Held continuously with idle pad: untouched.
+        assert_eq!(filter.filter(num2, 100_000, true, false), (num2, false));
+        assert_eq!(filter.filter(num2, 1_500_000, true, false), (num2, false));
+        // Deliberate pad input after >= 800 ms hold and >= 500 ms since last fresh key suppresses `0x62`.
+        assert_eq!(filter.filter(num2, 1_600_000, true, true), (Keys::default(), true));
+        assert_eq!(filter.filter(num2, 1_700_000, true, false), (Keys::default(), false));
+        // Protected keys (Esc, F9, F10) are never suppressed.
+        let esc = keys(&[0x1B]);
+        assert_eq!(filter.filter(esc, 2_000_000, true, false), (esc, false));
+        assert_eq!(filter.filter(esc, 3_500_000, true, true), (esc, false));
+        // Releasing `0x62` while focused re-enables it immediately.
+        assert_eq!(filter.filter(Keys::default(), 3_600_000, true, false), (Keys::default(), false));
+        assert_eq!(filter.filter(num2, 3_700_000, true, false), (num2, false));
     }
 
     #[test]
