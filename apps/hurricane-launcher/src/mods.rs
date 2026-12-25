@@ -59,12 +59,17 @@ const BLOCKED_PROXY_DLLS: &[&str] = &[
     "libxell.dll",
 ];
 
-/// Archive subdirectories that belong to SDKs, alternative loaders, or docs
+/// Archive subdirectories that belong to SDKs, source trees, alternative loaders, or docs
 /// rather than Hurricane's `mods\` folder.
 const SKIP_DIRS: &[&str] = &[
     "sdk",
     "docs",
     "doc",
+    "source",
+    "src",
+    "licenses",
+    "license",
+    "installer",
     "other-names",
     "reshade",
     "vise",
@@ -83,6 +88,21 @@ const ALWAYS_SKIP_EXTS: &[&str] = &[
 
 /// Root-level clutter files skipped when unpacking archives into `mods\`.
 const ROOT_SKIP_EXTS: &[&str] = &["md", "url", "lnk", "exe"];
+
+/// Root-level package manifests & cover art skipped so they never litter `mods\`.
+const ROOT_SKIP_FILENAMES: &[&str] = &[
+    "6mods.json",
+    "vicemod.json",
+    "mod-manifest.json",
+    "cover.jpg",
+    "cover.jpeg",
+    "cover.png",
+    "cover.webp",
+    "thumbnail.jpg",
+    "thumbnail.jpeg",
+    "thumbnail.png",
+    "thumbnail.webp",
+];
 
 const ROOT_DOC_TXT_PREFIXES: &[&str] = &[
     "readme",
@@ -472,7 +492,7 @@ pub fn prettify_mod_name(raw: &str) -> String {
     if s.eq_ignore_ascii_case("vise-menu.asi") || s.eq_ignore_ascii_case("vise-menu") {
         return "VISE Trainer Menu".to_owned();
     }
-    for suffix in [".disabled", ".zip", ".asi", ".dll", ".luau"] {
+    for suffix in [".disabled", ".zip", ".7z", ".rar", ".asi", ".dll", ".luau", ".lua"] {
         if s.len() > suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
             s = &s[..s.len() - suffix.len()];
         }
@@ -919,8 +939,76 @@ pub fn is_standalone_mod_dll(filename: &str) -> bool {
         && !is_engine_support_dll(&low)
 }
 
-/// Returns `true` when `path` looks like a mod drop (`.asi`, mod `.dll`, mod `.zip`,
-/// or mod folder) rather than a Hurricane release/update archive or engine `.exe`.
+/// Ensures `mods\ViceHook.ini` has `[updates]` -> `check=0` whenever `ViceHook.dll` is present,
+/// preventing unimmersive in-game update-check toast popups (Hurricane checks ViceHook updates
+/// directly in the Mods tab). Preserves all other sections, keys, and comments, and writes UTF-8
+/// without BOM (required by ViceHook's INI parser).
+pub fn ensure_vicehook_updates_disabled(root_dir: &Path) {
+    let mods_dir = root_dir.join("mods");
+    if !mods_dir.join("ViceHook.dll").is_file() {
+        return;
+    }
+    let ini_path = mods_dir.join("ViceHook.ini");
+    let raw_bytes = fs::read(&ini_path).ok();
+    let existing = raw_bytes
+        .as_deref()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let stripped = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_updates = false;
+    let mut saw_updates = false;
+    let mut wrote_check = false;
+
+    for raw_line in stripped.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_updates && !wrote_check {
+                out_lines.push("check=0".to_owned());
+                wrote_check = true;
+            }
+            let sec = trimmed[1..trimmed.len() - 1].trim();
+            in_updates = sec.eq_ignore_ascii_case("updates");
+            if in_updates {
+                saw_updates = true;
+            }
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_updates
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("check")
+        {
+            if !wrote_check {
+                out_lines.push("check=0".to_owned());
+                wrote_check = true;
+            }
+            continue;
+        }
+        out_lines.push(line.to_owned());
+    }
+
+    if in_updates && !wrote_check {
+        out_lines.push("check=0".to_owned());
+    } else if !saw_updates {
+        if !out_lines.is_empty() && !out_lines.last().is_some_and(|l| l.is_empty()) {
+            out_lines.push(String::new());
+        }
+        out_lines.push("[updates]".to_owned());
+        out_lines.push("check=0".to_owned());
+    }
+
+    let next_text = format!("{}\r\n", out_lines.join("\r\n"));
+    if raw_bytes.as_deref() != Some(next_text.as_bytes()) {
+        let _ = fs::write(&ini_path, next_text.as_bytes());
+    }
+}
+
+/// Returns `true` when `path` looks like a mod drop (`.asi`, mod `.dll`, `.lua` / `.luau`,
+/// mod `.zip` / `.7z` / `.rar`, or mod folder) rather than a Hurricane release/update archive
+/// or engine `.exe`.
 pub fn is_mod_drop(path: &Path) -> bool {
     if path.is_file() {
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
@@ -931,6 +1019,8 @@ pub fn is_mod_drop(path: &Path) -> bool {
             || low.ends_with(".asi.disabled")
             || low.ends_with(".luau")
             || low.ends_with(".luau.disabled")
+            || low.ends_with(".lua")
+            || low.ends_with(".lua.disabled")
         {
             return true;
         }
@@ -943,8 +1033,8 @@ pub fn is_mod_drop(path: &Path) -> bool {
         {
             return true;
         }
-        if low.ends_with(".zip") {
-            let Ok(entries) = zipio::list_zip_entries(path) else {
+        if zipio::is_supported_archive(path) {
+            let Ok(entries) = zipio::list_archive_entries(path) else {
                 return false;
             };
             let mut has_mod_payload = false;
@@ -967,8 +1057,11 @@ pub fn is_mod_drop(path: &Path) -> bool {
                 }
                 if base.ends_with(".asi")
                     || base.ends_with(".luau")
+                    || base.ends_with(".lua")
                     || base == "vise_core.dll"
                     || base == "vise.mod.json"
+                    || base == "6mods.json"
+                    || base == "vicemod.json"
                     || is_runtime_dll_name(base)
                     || is_standalone_mod_dll(base)
                 {
@@ -1031,8 +1124,11 @@ fn scan_drop_dir(dir: &Path, depth: usize, found_mod: &mut bool, found_hurricane
             }
             if low.ends_with(".asi")
                 || low.ends_with(".luau")
+                || low.ends_with(".lua")
                 || low == "vise_core.dll"
                 || low == "vise.mod.json"
+                || low == "6mods.json"
+                || low == "vicemod.json"
                 || is_runtime_dll_name(&low)
                 || is_standalone_mod_dll(&low)
             {
@@ -1080,6 +1176,10 @@ fn is_root_doc_txt(filename: &str) -> bool {
 
 fn should_skip_file(filename: &str, is_root_level: bool) -> bool {
     if is_blocked_proxy_dll(filename) {
+        return true;
+    }
+    let low = filename.to_ascii_lowercase();
+    if is_root_level && ROOT_SKIP_FILENAMES.iter().any(|&f| f == low) {
         return true;
     }
     let ext = Path::new(filename)
@@ -1154,11 +1254,24 @@ fn unwrap_single_root_dir(start: &Path) -> PathBuf {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            // Do not unwrap semantic target folders (`mods`, `ViceHook`, `bin`, `plugins`, `scripts`, `packages`, `VISE`).
+            // Do not unwrap semantic target folders (`mods`, `ViceHook`, `ScriptHookVI`, `bin`,
+            // `plugins`, `scripts`, `packages`, `VISE`, `game`, `asi`, `lua`) or a ViceLua mod
+            // folder whose direct `main.lua` requires keeping the folder name (`scripts\<mod>\main.lua`).
             if matches!(
                 sub_name.as_str(),
-                "mods" | "vicehook" | "bin" | "plugins" | "scripts" | "packages" | "vise"
-            ) {
+                "mods"
+                    | "vicehook"
+                    | "scripthookvi"
+                    | "bin"
+                    | "plugins"
+                    | "scripts"
+                    | "packages"
+                    | "vise"
+                    | "game"
+                    | "asi"
+                    | "lua"
+            ) || find_child_file_ci(&sub, "main.lua").is_some()
+            {
                 break;
             }
             cur = sub;
@@ -1267,6 +1380,138 @@ fn dir_has_luau_files(dir: &Path, depth: usize) -> bool {
         }
     }
     false
+}
+
+fn dir_has_lua_files(dir: &Path, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if is_skip_dir_name(name) {
+                continue;
+            }
+            if dir_has_lua_files(&p, depth + 1) {
+                return true;
+            }
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lua"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_has_any_installable_payload(dir: &Path, depth: usize) -> bool {
+    if depth > 5 {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if is_skip_dir_name(name) {
+                continue;
+            }
+            if dir_has_any_installable_payload(&p, depth + 1) {
+                return true;
+            }
+        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            let low = name.to_ascii_lowercase();
+            if low.ends_with(".asi")
+                || low.ends_with(".lua")
+                || low.ends_with(".luau")
+                || low == "vise_core.dll"
+                || low == "vise.mod.json"
+                || is_runtime_dll_name(&low)
+                || is_standalone_mod_dll(&low)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Unwraps manifest-packaged mod archives (e.g. `6mods.json` + `game/` payload folder) so both
+/// VISE and native ViceHook/ScriptHookVI routers inspect the true payload root directly.
+/// Rejects `6mods.json` RPF/base-asset patcher packs cleanly when no script/plugin payload exists.
+fn resolve_manifest_payload_root(src: &Path) -> Result<PathBuf, String> {
+    let has_sixmods = find_child_file_ci(src, "6mods.json").is_some();
+    if let Some(game_dir) = find_child_dir_ci(src, "game") {
+        if dir_has_any_installable_payload(&game_dir, 0) {
+            return Ok(unwrap_single_root_dir(&game_dir));
+        }
+        if has_sixmods && !dir_has_any_installable_payload(src, 0) {
+            return Err(
+                "This archive patches base game asset/.rpf files (6mods.json) — Hurricane only installs .asi, .dll, Lua, and Luau script mods and keeps game files untouched."
+                    .to_owned(),
+            );
+        }
+    } else if has_sixmods && !dir_has_any_installable_payload(src, 0) {
+        return Err(
+            "This archive patches base game asset/.rpf files (6mods.json) — Hurricane only installs .asi, .dll, Lua, and Luau script mods and keeps game files untouched."
+                .to_owned(),
+        );
+    }
+    Ok(src.to_path_buf())
+}
+
+/// Fallback payload locator: scans non-skipped subdirectories up to depth 2 and returns the
+/// directory if **exactly one** subdirectory directly contains `.asi` or standalone `.dll` binaries.
+/// Prevents arbitrary author wrapper folders (`PutInGameFolder/`, `x64/Release/`, `files/`, etc.)
+/// from dumping plugins into dead `mods\<wrapper>\` subfolders.
+fn find_single_binary_payload_dir(src: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let low = name.to_ascii_lowercase();
+            if is_skip_dir_name(&low)
+                || matches!(
+                    low.as_str(),
+                    "optional" | "backup" | "backups" | "examples" | "sample" | "samples"
+                )
+            {
+                continue;
+            }
+            if dir_has_mod_binary(&p) {
+                out.push(p);
+            } else {
+                walk(&p, depth + 1, out);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    walk(src, 1, &mut found);
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
 }
 
 // ============================================================================
@@ -1687,7 +1932,7 @@ fn copy_dir_for_vise(
 /// Returns `Ok(None)` when the archive belongs to Hurricane's native `mods\` pipeline instead.
 fn try_install_vise_stage(stage_dir: &Path, root_dir: &Path) -> Result<Option<ViseStageInstall>, String> {
     validate_stage_safety(stage_dir, 0)?;
-    let src = unwrap_single_root_dir(stage_dir);
+    let src = resolve_manifest_payload_root(&unwrap_single_root_dir(stage_dir))?;
 
     // 1. VISE Runner Bundle dropped locally
     if detect_vise_bundle_dir(&src).is_some() {
@@ -1780,9 +2025,12 @@ fn try_install_vise_stage(stage_dir: &Path, root_dir: &Path) -> Result<Option<Vi
         }
     }
 
-    // 4. `plugins/` or `bin/plugins/` containing VISE-only `.asi` plugins (optionally paired with `scripts/` or VFS `mods/`)
+    // 4. `plugins/`, `bin/plugins/`, `asi/`, or a single arbitrary payload subfolder containing
+    //    VISE-only `.asi` plugins (optionally paired with `scripts/` or VFS `mods/`).
     let plugins_src = find_child_dir_ci(&src, "plugins")
-        .or_else(|| find_child_dir_ci(&src, "bin").and_then(|b| find_child_dir_ci(&b, "plugins")));
+        .or_else(|| find_child_dir_ci(&src, "bin").and_then(|b| find_child_dir_ci(&b, "plugins")))
+        .or_else(|| find_child_dir_ci(&src, "asi"))
+        .or_else(|| (!dir_has_mod_binary(&src)).then(|| find_single_binary_payload_dir(&src)).flatten());
     if let Some(ref p_src) = plugins_src
         && dir_is_all_vise_only(p_src)
     {
@@ -1943,6 +2191,21 @@ pub fn uninstall_vise_mod(root_dir: &Path, kind: crate::config::ModKind, name: &
             }
             Ok(format!("Removed VISE script {name}"))
         }
+        crate::config::ModKind::ViceLuaScript => {
+            let scripts_root = root_dir.join("mods").join("scripts");
+            let mod_dir = path
+                .parent()
+                .filter(|p| p.starts_with(&scripts_root) && *p != scripts_root)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| scripts_root.join(name));
+            if mod_dir.is_dir() && mod_dir.starts_with(&scripts_root) {
+                fs::remove_dir_all(&mod_dir)
+                    .map_err(|e| format!("Failed removing ViceLua script {name}: {e}"))?;
+                Ok(format!("Removed ViceLua script {name}"))
+            } else {
+                Err(format!("Could not find ViceLua script {name} in mods\\scripts\\"))
+            }
+        }
         crate::config::ModKind::Native => uninstall_mod(root_dir, name),
     }
 }
@@ -2086,6 +2349,13 @@ fn copy_file_to_mods(
         }
     }
 
+    // If installing ViceHook.dll, automatically keep its in-game update-check toast off.
+    if fname.eq_ignore_ascii_case("ViceHook.dll")
+        && let Some(root_dir) = mods_dir.parent()
+    {
+        ensure_vicehook_updates_disabled(root_dir);
+    }
+
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     if !installed.iter().any(|s| s.eq_ignore_ascii_case(&rel_str)) {
         installed.push(rel_str);
@@ -2125,6 +2395,119 @@ fn copy_tree_filtered(
     Ok(())
 }
 
+/// Installs a ViceLua script package (`scripts/<mod>/main.lua`, `lua/<mod>/main.lua`,
+/// `<mod>/main.lua`, or flat `*.lua`) cleanly into `mods\scripts\<mod>\`.
+fn try_install_vicelua_stage(
+    src: &Path,
+    mods_dir: &Path,
+    slug_hint: Option<&str>,
+    installed: &mut Vec<String>,
+) -> Result<bool, String> {
+    if !dir_has_lua_files(src, 0) {
+        return Ok(false);
+    }
+    let slug = slug_hint
+        .map(installer_slug)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "lua-mod".to_owned());
+
+    // Layout A / B: `scripts/...` or `lua/...` directory -> `mods\scripts\...`
+    for folder in ["scripts", "lua"] {
+        if let Some(sub) = find_child_dir_ci(src, folder)
+            && dir_has_lua_files(&sub, 0)
+        {
+            // If `scripts/` or `lua/` directly holds `main.lua` or flat `.lua` without a `<mod>` subfolder,
+            // wrap inside `mods\scripts\<slug>\` so ViceLua actually discovers `<mod>/main.lua`.
+            let has_direct_lua = first_file_with_ext(&sub, "lua").is_some();
+            if has_direct_lua {
+                let dst_rel = Path::new("scripts").join(&slug);
+                copy_tree_filtered(&sub, mods_dir, &dst_rel, true, false, installed)?;
+                ensure_vicelua_main_entry(mods_dir, &dst_rel, installed)?;
+            } else {
+                copy_tree_filtered(&sub, mods_dir, Path::new("scripts"), false, false, installed)?;
+            }
+            return Ok(!installed.is_empty());
+        }
+    }
+
+    // Layout C: Archive root contains one or more `<mod>/main.lua` subfolders directly.
+    if let Ok(rd) = fs::read_dir(src) {
+        let mut mod_dirs = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && find_child_file_ci(&p, "main.lua").is_some() {
+                mod_dirs.push(p);
+            }
+        }
+        if !mod_dirs.is_empty() {
+            for d in mod_dirs {
+                let dname = d
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&slug);
+                let dst_rel = Path::new("scripts").join(dname);
+                copy_tree_filtered(&d, mods_dir, &dst_rel, false, false, installed)?;
+            }
+            return Ok(!installed.is_empty());
+        }
+    }
+
+    // Layout D: Flat `main.lua` or `*.lua` at archive root -> wrap in `mods\scripts\<slug>\`.
+    if first_file_with_ext(src, "lua").is_some() {
+        let dst_rel = Path::new("scripts").join(&slug);
+        copy_tree_filtered(src, mods_dir, &dst_rel, true, false, installed)?;
+        ensure_vicelua_main_entry(mods_dir, &dst_rel, installed)?;
+        return Ok(!installed.is_empty());
+    }
+
+    Ok(false)
+}
+
+/// If a flat Lua script drop placed a single `foo.lua` into `mods\scripts\<slug>\` without
+/// `main.lua`, rename it to `main.lua` so ViceLua loads it automatically.
+fn ensure_vicelua_main_entry(
+    mods_dir: &Path,
+    dst_rel: &Path,
+    installed: &mut Vec<String>,
+) -> Result<(), String> {
+    let dir = mods_dir.join(dst_rel);
+    if find_child_file_ci(&dir, "main.lua").is_some() {
+        return Ok(());
+    }
+    let lua_files: Vec<String> = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("lua"))
+            {
+                p.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if lua_files.len() == 1 {
+        let only = &lua_files[0];
+        let from = dir.join(only);
+        let to = dir.join("main.lua");
+        fs::rename(&from, &to).map_err(|e| format!("Failed renaming {only} to main.lua: {e}"))?;
+        let old_rel = dst_rel.join(only).to_string_lossy().replace('\\', "/");
+        let new_rel = dst_rel.join("main.lua").to_string_lossy().replace('\\', "/");
+        for item in installed.iter_mut() {
+            if item.eq_ignore_ascii_case(&old_rel) {
+                *item = new_rel.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies smart mod-archive layout rules to install files from an extracted `stage_dir`
 /// into `root_dir\mods\`.
 pub fn install_stage_dir_to_mods(
@@ -2133,8 +2516,19 @@ pub fn install_stage_dir_to_mods(
     is_runtime_install: bool,
     dependency_only: bool,
 ) -> Result<Vec<String>, String> {
+    install_stage_dir_to_mods_with_hint(stage_dir, root_dir, is_runtime_install, dependency_only, None)
+}
+
+fn install_stage_dir_to_mods_with_hint(
+    stage_dir: &Path,
+    root_dir: &Path,
+    is_runtime_install: bool,
+    dependency_only: bool,
+    slug_hint: Option<&str>,
+) -> Result<Vec<String>, String> {
     validate_stage_safety(stage_dir, 0)?;
-    let src = unwrap_single_root_dir(stage_dir);
+    let unwrapped = unwrap_single_root_dir(stage_dir);
+    let src = resolve_manifest_payload_root(&unwrapped)?;
     let mods_dir = root_dir.join("mods");
     fs::create_dir_all(&mods_dir)
         .map_err(|e| format!("Cannot create mods\\ folder: {e}"))?;
@@ -2203,9 +2597,10 @@ pub fn install_stage_dir_to_mods(
         }
     }
 
-    // Case 4b: Archive wraps `.asi` / `.dll` plugins inside `asi/` (ViceMod layout) or `plugins/`.
+    // Case 4b: Archive wraps `.asi` / `.dll` plugins inside `game/` (6mods layout), `asi/`
+    // (ViceMod layout), `plugins/`, or `ScriptHookVI/`.
     if !dir_has_mod_binary(&src) {
-        for sub_name in ["asi", "plugins"] {
+        for sub_name in ["game", "asi", "plugins", "scripthookvi"] {
             if let Some(sub_dir) = find_child_dir_ci(&src, sub_name)
                 && dir_has_mod_binary(&sub_dir)
             {
@@ -2218,7 +2613,34 @@ pub fn install_stage_dir_to_mods(
         }
     }
 
+    // Case 4c: Generalized single-payload-subfolder locator (depth 1-2). Handles arbitrary author
+    // wrapper folders like `PutInGameFolder/`, `x64/Release/`, `files/`, etc., so plugins never
+    // land inside a dead `mods\<wrapper>\` subfolder.
+    if !dir_has_mod_binary(&src)
+        && let Some(payload_dir) = find_single_binary_payload_dir(&src)
+    {
+        reject_if_all_vise_only(&payload_dir)?;
+        copy_tree_filtered(&payload_dir, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
+        if !installed.is_empty() {
+            return Ok(installed);
+        }
+    }
+
+    // Case 4d: Pure ViceLua `.lua` script package (`scripts/<mod>/main.lua`, `lua/<mod>/main.lua`,
+    // `<mod>/main.lua`, or flat `*.lua`).
+    if !dir_has_mod_binary(&src)
+        && try_install_vicelua_stage(&src, &mods_dir, slug_hint, &mut installed)?
+    {
+        return Ok(installed);
+    }
+
     // Case 5: Flat archive or folder containing `.asi`, non-proxy `.dll`, and companion folders.
+    if !dir_has_mod_binary(&src) {
+        return Err(
+            "No installable .asi, .dll, .lua, or .luau mod files found (proxy DLLs like xinput1_4.dll / dxgi.dll and base-game .rpf patches are skipped automatically)."
+                .to_owned(),
+        );
+    }
     reject_if_all_vise_only(&src)?;
     copy_tree_filtered(&src, &mods_dir, Path::new(""), true, is_runtime_install, &mut installed)?;
 
@@ -2232,10 +2654,11 @@ pub fn install_stage_dir_to_mods(
 }
 
 /// Scans every newly installed `.asi` / `.dll` under `mods\` via PE32+ import tables and
-/// combines with `declared_requires` to find missing runtime DLL dependencies.
+/// combines with `declared_requires` (plus ViceLua `.lua` scripts) to find missing runtime DLLs.
 fn collect_missing_deps(root_dir: &Path, installed_rel: &[String], declared_requires: &[String]) -> Vec<String> {
     let mods_dir = root_dir.join("mods");
     let mut needed: Vec<String> = Vec::new();
+    let mut needs_vicelua = false;
     for dep in declared_requires {
         let low = dep.to_ascii_lowercase();
         if runtime_dll_for_dep(&low).is_some() && !needed.iter().any(|d| d == &low) {
@@ -2251,11 +2674,22 @@ fn collect_missing_deps(root_dir: &Path, installed_rel: &[String], declared_requ
                     needed.push(dep);
                 }
             }
+        } else if low.ends_with(".lua") {
+            needs_vicelua = true;
+            if !needed.iter().any(|d| d == "vicehook") {
+                needed.push("vicehook".to_owned());
+            }
         }
     }
     needed
         .into_iter()
-        .filter(|dep| runtime_dll_for_dep(dep).is_some_and(|dll| !mods_dir.join(dll).is_file()))
+        .filter(|dep| {
+            if dep == "vicehook" && needs_vicelua {
+                !mods_dir.join("ViceHook.dll").is_file() || !mods_dir.join("ViceLua.asi").is_file()
+            } else {
+                runtime_dll_for_dep(dep).is_some_and(|dll| !mods_dir.join(dll).is_file())
+            }
+        })
         .collect()
 }
 
@@ -2293,11 +2727,14 @@ fn strip_trailing_version(mut s: &str) -> &str {
 /// the same installer package overwrite in place rather than leaving duplicate folders.
 pub fn installer_slug(raw_name: &str) -> String {
     let trimmed = raw_name.trim();
-    let without_ext = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".zip") {
-        &trimmed[..trimmed.len() - 4]
-    } else {
-        trimmed
-    };
+    let without_ext = [".zip", ".7z", ".rar", ".asi", ".dll", ".luau", ".lua"]
+        .iter()
+        .find_map(|ext| {
+            (trimmed.len() > ext.len()
+                && trimmed[trimmed.len() - ext.len()..].eq_ignore_ascii_case(ext))
+            .then(|| &trimmed[..trimmed.len() - ext.len()])
+        })
+        .unwrap_or(trimmed);
     let base = strip_trailing_version(without_ext);
     let mut out = String::with_capacity(base.len().min(64));
     let mut prev_dash = false;
@@ -3064,7 +3501,7 @@ where
         if let Some(vise_res) = try_install_vise_stage(picked, root_dir)? {
             return Ok(format_vise_outcome(vise_res, &mut on_progress));
         }
-        installed = install_stage_dir_to_mods(picked, root_dir, false, false)?;
+        installed = install_stage_dir_to_mods_with_hint(picked, root_dir, false, false, Some(&display_name))?;
     } else if picked.is_file() {
         let low = display_name.to_ascii_lowercase();
         if low.ends_with(".rpf") {
@@ -3078,16 +3515,18 @@ where
                 "Skipped {display_name}: proxy DLLs are blocked in mods\\. For VISE Loader, click Install VISE or drop the VISE-Runner-Bundle .zip."
             ));
         }
-        if low.ends_with(".zip") {
+        if zipio::is_supported_archive(picked) {
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp_dir = std::env::temp_dir().join(format!(
-                "hurricane-local-mod-{}",
+                "hurricane-local-mod-{}-{seq}",
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&tmp_dir);
             fs::create_dir_all(&tmp_dir)
                 .map_err(|e| format!("Cannot create temp folder: {e}"))?;
             on_progress(format!("Extracting {display_name}..."));
-            let extract_res = zipio::extract_zip_to_dir(picked, &tmp_dir);
+            let extract_res = zipio::extract_archive_to_dir(picked, &tmp_dir);
             if let Err(e) = extract_res {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(e);
@@ -3125,7 +3564,7 @@ where
                 }
                 Ok(None) => {}
             }
-            let res = install_stage_dir_to_mods(&tmp_dir, root_dir, false, false);
+            let res = install_stage_dir_to_mods_with_hint(&tmp_dir, root_dir, false, false, Some(&display_name));
             let _ = fs::remove_dir_all(&tmp_dir);
             installed = res?;
         } else if low.ends_with(".luau") {
@@ -3143,6 +3582,15 @@ where
             return Ok(ModInstallOutcome {
                 message: format!("Installed VISE script {display_name} -> bin\\scripts\\{rt_note}"),
             });
+        } else if low.ends_with(".lua") {
+            let slug = installer_slug(&display_name);
+            let rel = Path::new("scripts").join(&slug).join("main.lua");
+            on_progress(format!("Installing ViceLua script {display_name} -> mods\\scripts\\{slug}\\main.lua..."));
+            copy_file_to_mods(picked, &mods_dir, &rel, false, &mut installed)?;
+            let dis = mods_dir.join("scripts").join(&slug).join("main.lua.disabled");
+            if dis.is_file() {
+                let _ = fs::remove_file(dis);
+            }
         } else if low.ends_with(".asi") || low.ends_with(".dll") {
             if is_vise_only_plugin(picked) {
                 let plugins_dir = root_dir.join("bin").join("plugins");
@@ -3185,21 +3633,24 @@ where
             )?;
         } else {
             return Err(format!(
-                "Unsupported mod file '{display_name}' — pick or drop a .zip, .asi, .dll, .luau, or mod folder."
+                "Unsupported mod file '{display_name}' — pick or drop a .zip, .7z, .rar, .asi, .dll, .lua, .luau, or mod folder."
             ));
         }
     } else {
         return Err("Selected mod path does not exist".to_owned());
     }
 
-    // Scan installed binaries' PE32+ import tables for missing runtimes and auto-install them.
+    // Scan installed binaries' PE32+ import tables (and ViceLua `.lua` scripts) for missing runtimes
+    // and auto-install them.
     let mut installed_deps = Vec::new();
     let mut missing_deps = Vec::new();
+    let needs_vicelua_bundle = installed.iter().any(|f| f.to_ascii_lowercase().ends_with(".lua"));
     let needed = collect_missing_deps(root_dir, &installed, &[]);
     for dep in needed {
         on_progress(format!("Detected missing {} — auto-installing...", runtime_label(&dep)));
         let mut visited = HashSet::new();
-        match install_catalog_mod_inner(root_dir, catalog, &dep, true, &mut visited, &mut on_progress) {
+        let dep_only = !(dep == "vicehook" && needs_vicelua_bundle);
+        match install_catalog_mod_inner(root_dir, catalog, &dep, dep_only, &mut visited, &mut on_progress) {
             Ok(_) => installed_deps.push(runtime_label(&dep).to_owned()),
             Err(_) => missing_deps.push(dep),
         }
@@ -3531,6 +3982,17 @@ fn pick_primary_file(files: &[String], hint: Option<&str>) -> String {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(dll)
+            .to_owned();
+    }
+    if let Some(lua) = files.iter().find(|f| f.to_ascii_lowercase().ends_with(".lua")) {
+        let parts: Vec<&str> = lua.split('/').collect();
+        if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("scripts") {
+            return parts[1].to_owned();
+        }
+        return Path::new(lua)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(lua)
             .to_owned();
     }
     files.first().cloned().unwrap_or_else(|| "mod".to_owned())
@@ -5110,6 +5572,193 @@ mod tests {
         .unwrap();
         assert!(msg.contains("Uninstall.bat"));
         assert!(!inst_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sixmods_game_folder_installs_cleanly_and_rejects_rpf_only_manifests() {
+        let base = std::env::temp_dir().join(format!("hurricane_6mods_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+
+        // 1. Valid `6mods.json` + `game/RealisticTrunks.asi` + `game/RealisticTrunks.ini` + `cover.jpg`
+        let valid_src = base.join("valid_src");
+        fs::create_dir_all(valid_src.join("game")).unwrap();
+        fs::write(
+            valid_src.join("6mods.json"),
+            r#"{"format":1,"cover":"cover.jpg","operations":[{"op":"add","target":"RealisticTrunks.asi"}]}"#,
+        )
+        .unwrap();
+        fs::write(valid_src.join("INSTALL.txt"), b"copy from game").unwrap();
+        fs::write(valid_src.join("cover.jpg"), b"jpg").unwrap();
+        let vh_pe = build_synthetic_pe64(&["ViceHook.dll", "KERNEL32.dll"]);
+        fs::write(valid_src.join("game").join("RealisticTrunks.asi"), &vh_pe).unwrap();
+        fs::write(valid_src.join("game").join("RealisticTrunks.ini"), b"[trunks]\ncapacity=10\n").unwrap();
+        let valid_zip = base.join("realistic-trunks.zip");
+        zipio::create_zip_from_dir(&valid_src, &valid_zip).unwrap();
+
+        assert!(is_mod_drop(&valid_zip));
+        let out = install_local_mod_with_runner(&root, &valid_zip, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(out.message.contains("RealisticTrunks.asi"), "unexpected: {}", out.message);
+        assert!(mods_dir.join("RealisticTrunks.asi").is_file());
+        assert!(mods_dir.join("RealisticTrunks.ini").is_file());
+        assert!(!mods_dir.join("game").exists());
+        assert!(!mods_dir.join("6mods.json").exists());
+        assert!(!mods_dir.join("cover.jpg").exists());
+
+        // 2. RPF/asset-only `6mods.json` archive is recognized as a drop and rejected with a clear error
+        let rpf_src = base.join("rpf_src");
+        fs::create_dir_all(rpf_src.join("game").join("update")).unwrap();
+        fs::write(
+            rpf_src.join("6mods.json"),
+            r#"{"format":1,"operations":[{"op":"replace","target":"update/handling.meta"}]}"#,
+        )
+        .unwrap();
+        fs::write(rpf_src.join("game").join("update").join("handling.meta"), b"<meta/>").unwrap();
+        let rpf_zip = base.join("asset-patch.zip");
+        zipio::create_zip_from_dir(&rpf_src, &rpf_zip).unwrap();
+
+        assert!(is_mod_drop(&rpf_zip));
+        let err = install_local_mod_with_runner(&root, &rpf_zip, &[], |_| {}, |_, _, _| Ok(0)).unwrap_err();
+        assert!(err.contains("6mods.json"), "unexpected err: {err}");
+        assert!(!mods_dir.join("game").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn arbitrary_wrapper_and_vise_in_game_folder_route_correctly() {
+        let base = std::env::temp_dir().join(format!("hurricane_wrap_smart_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+
+        // 1. Arbitrary author subfolder (`README.txt` + `PutInGameFolder/CustomMod.asi` + `.ini`)
+        let wrap = base.join("wrap_src");
+        fs::create_dir_all(wrap.join("PutInGameFolder")).unwrap();
+        fs::create_dir_all(wrap.join("source")).unwrap();
+        fs::write(wrap.join("README.txt"), b"instructions").unwrap();
+        fs::write(wrap.join("source").join("main.cpp"), b"int main(){}").unwrap();
+        let vh_pe = build_synthetic_pe64(&["ViceHook.dll", "KERNEL32.dll"]);
+        fs::write(wrap.join("PutInGameFolder").join("CustomMod.asi"), &vh_pe).unwrap();
+        fs::write(wrap.join("PutInGameFolder").join("CustomMod.ini"), b"k=1").unwrap();
+
+        let files = install_stage_dir_to_mods(&wrap, &root, false, false).unwrap();
+        assert!(files.iter().any(|f| f == "CustomMod.asi"));
+        assert!(files.iter().any(|f| f == "CustomMod.ini"));
+        assert!(mods_dir.join("CustomMod.asi").is_file());
+        assert!(!mods_dir.join("PutInGameFolder").exists());
+        assert!(!mods_dir.join("source").exists());
+
+        // 2. VISE-only `.asi` inside `6mods.json` + `game/` routes cleanly into `bin\plugins\`
+        let vise_6 = base.join("vise_6mods");
+        fs::create_dir_all(vise_6.join("game")).unwrap();
+        fs::write(vise_6.join("6mods.json"), r#"{"format":1,"operations":[]}"#).unwrap();
+        let vise_pe = build_synthetic_pe64_with_exports(&["KERNEL32.dll"], &["vise_plugin_init"]);
+        fs::write(vise_6.join("game").join("ViseInGame.asi"), &vise_pe).unwrap();
+        let out = install_local_mod_with_runner(&root, &vise_6, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(out.message.contains("bin\\plugins\\"), "unexpected: {}", out.message);
+        assert!(root.join("bin").join("plugins").join("ViseInGame.asi").is_file());
+        assert!(!mods_dir.join("ViseInGame.asi").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vicelua_scripts_install_from_multiple_layouts_and_toggle_cleanly() {
+        let base = std::env::temp_dir().join(format!("hurricane_vlua_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let mods_dir = root.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+        fs::write(mods_dir.join("ViceLua.asi"), b"vl").unwrap();
+
+        // 1. `lua/<mod>/main.lua` layout maps to `mods\scripts\<mod>\main.lua`
+        let lua_dir = base.join("lua_layout");
+        fs::create_dir_all(lua_dir.join("lua").join("speed_hud")).unwrap();
+        fs::write(lua_dir.join("vicemod.json"), r#"{"id":"speed_hud"}"#).unwrap();
+        fs::write(lua_dir.join("lua").join("speed_hud").join("main.lua"), b"print('hud')").unwrap();
+        let lua_zip = base.join("speed-hud.zip");
+        zipio::create_zip_from_dir(&lua_dir, &lua_zip).unwrap();
+        assert!(is_mod_drop(&lua_zip));
+        let _ = install_local_mod_with_runner(&root, &lua_zip, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(mods_dir.join("scripts").join("speed_hud").join("main.lua").is_file());
+
+        // 2. Single-folder `<mod>/main.lua` preserves `<mod>` folder name
+        let folder_zip_src = base.join("folder_src");
+        fs::create_dir_all(folder_zip_src.join("weather_ctl")).unwrap();
+        fs::write(folder_zip_src.join("weather_ctl").join("main.lua"), b"print('w')").unwrap();
+        let folder_zip = base.join("weather-ctl.zip");
+        zipio::create_zip_from_dir(&folder_zip_src, &folder_zip).unwrap();
+        let _ = install_local_mod_with_runner(&root, &folder_zip, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(mods_dir.join("scripts").join("weather_ctl").join("main.lua").is_file());
+
+        // 3. Single `.lua` file drop wraps into `mods\scripts\<slug>\main.lua`
+        let single_lua = base.join("quick_tp.lua");
+        fs::write(&single_lua, b"print('tp')").unwrap();
+        assert!(is_mod_drop(&single_lua));
+        let _ = install_local_mod_with_runner(&root, &single_lua, &[], |_| {}, |_, _, _| Ok(0)).unwrap();
+        assert!(mods_dir.join("scripts").join("quick_tp").join("main.lua").is_file());
+
+        // 4. `scan_mods()` detects ViceLua scripts and `toggle_mod` flips `main.lua` <-> `main.lua.disabled`
+        let hw = crate::hw::HardwareInfo {
+            gpu_name: "Test GPU".into(),
+            vendor: crate::hw::GpuVendor::Nvidia,
+            device_id: 0,
+            vram_mb: 16384,
+            shared_vram_mb: 0,
+            cpu_threads: 16,
+            ram_gb: 32,
+            commit_gb: 64,
+            monitor_w: 2560,
+            monitor_h: 1440,
+            native_dx12: Default::default(),
+        };
+        let mut cfg = crate::config::LauncherConfig::load(root.clone(), &hw);
+        let idx = cfg
+            .mods
+            .iter()
+            .position(|m| m.kind == crate::config::ModKind::ViceLuaScript && m.name == "speed_hud")
+            .expect("speed_hud ViceLua script scanned");
+        let _ = cfg.toggle_mod(idx).unwrap();
+        assert!(mods_dir.join("scripts").join("speed_hud").join("main.lua.disabled").is_file());
+        assert!(!mods_dir.join("scripts").join("speed_hud").join("main.lua").exists());
+        let _ = cfg.toggle_mod(idx).unwrap();
+        assert!(mods_dir.join("scripts").join("speed_hud").join("main.lua").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vicehook_ini_updates_disabled_preserves_other_sections_and_strips_bom() {
+        let base = std::env::temp_dir().join(format!("hurricane_vh_ini_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mods_dir = base.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("ViceHook.dll"), b"vh").unwrap();
+
+        // 1. Creates ViceHook.ini with [updates] check=0 when missing
+        ensure_vicehook_updates_disabled(&base);
+        let created = fs::read_to_string(mods_dir.join("ViceHook.ini")).unwrap();
+        assert!(created.contains("[updates]") && created.contains("check=0"), "got: {created}");
+
+        // 2. Strips UTF-8 BOM, rewrites check=1 -> check=0, preserves [keys] and comments
+        let with_bom = "\u{feff}[keys]\r\nconsole_key=F8\r\n\r\n[updates]\r\ncheck=1\r\n; keep comment\r\n";
+        fs::write(mods_dir.join("ViceHook.ini"), with_bom.as_bytes()).unwrap();
+        ensure_vicehook_updates_disabled(&base);
+        let raw = fs::read(mods_dir.join("ViceHook.ini")).unwrap();
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "BOM must be stripped");
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains("console_key=F8"), "lost [keys]: {text}");
+        assert!(text.contains("check=0") && !text.contains("check=1"), "check not disabled: {text}");
+        assert!(text.contains("; keep comment"), "lost comment: {text}");
 
         let _ = fs::remove_dir_all(&base);
     }

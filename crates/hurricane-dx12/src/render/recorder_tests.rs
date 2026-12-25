@@ -390,6 +390,15 @@ fn persistent(d: &Desk) {
     assert!(d.r.views.buffer(21, &bytes(HIGH + 0x500, 12)));
 }
 
+/// Its arguments and what its shaders read come from a dispatch without a barrier of the engine's between them.
+#[test]
+fn only_the_far_windows_wait_unasked() {
+    let indirect = Work::Indirect { kind: 0, address: HIGH };
+    assert!(waits_for_windows(Some(0xa09d_cf11_2c93_45a7), indirect));
+    assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a7), Work::Vertices { count: 3, instances: 1, first: 0 }));
+    assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a6), indirect) && !waits_for_windows(None, indirect));
+}
+
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find
 /// a raw view's shift in a list, and those that find it in the table's word.
 #[test]

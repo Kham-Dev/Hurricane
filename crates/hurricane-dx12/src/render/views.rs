@@ -64,8 +64,10 @@ pub(crate) const SAMPLERS: u32 = 128;
 const SAMPLER_SLOTS: u32 = 2048;
 /// Frames after which no list reads a view that was written over, or a place that was given back.
 pub(super) const FRAMES: u64 = 6;
-/// The same for a block of the ring. (The engine lets the card fall two frames behind at most: it has its ready tables twice.)
-const RING_FRAMES: usize = 4;
+/// The same for a block of the ring: as many frames as [`super::ends::BEHIND`] waits for the card, so a block is given back only
+/// after the card is known to be through every list that could name it. (Keeping one frame more made the ring overflow on heavy
+/// frames: four frames of ~370 blocks did not fit in its 1,535 blocks.)
+const RING_FRAMES: usize = super::ends::BEHIND;
 /// How long after a buffer's views the engine has said that it made the buffer.
 const ANNOUNCED: Duration = Duration::from_micros(200);
 /// The bytes of the persistent records' words at the beginning of the tables' buffer: once plain, once with the shifts of raw views.
@@ -352,6 +354,12 @@ pub(crate) struct Counts {
     copied: AtomicU64,
     copied_bytes: AtomicU64,
     changed: AtomicU64,
+}
+
+/// The decoded outcome of [`Views::raw_view`]: a draw's own buffer view, or one the old path describes.
+pub(crate) enum RawView {
+    Buffer(BufferView),
+    Other,
 }
 
 /// See the module.
@@ -1145,6 +1153,51 @@ impl Views {
         (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
     }
 
+    /// What a record at `record` is, for a draw's own buffer view to be decoded once for both its short address and its
+    /// descriptor.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(crate) unsafe fn raw_view(&self, record: u64) -> RawView {
+        // SAFETY: the caller's.
+        let Some(says) = (unsafe { self.read(record) }) else { return RawView::Other };
+        let (words, memory, unordered) = match says {
+            Says::Shader { resource, desc } => match resource.what() {
+                Some(What::Buffer { address, bytes }) => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address, false),
+                _ => return RawView::Other,
+            },
+            Says::Unordered { resource, desc } => match resource.what() {
+                Some(What::Buffer { address, bytes }) => (desc.unwrap_or_else(|| whole_buffer(bytes, true)), address, true),
+                _ => return RawView::Other,
+            },
+            Says::Placed { unordered, resource, desc } if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let address = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                (desc[..10].try_into().expect("ten"), address, unordered)
+            }
+            _ => return RawView::Other,
+        };
+        // (The old path translated Shader memory once more in `raw_bytes`: leave those to it.)
+        if self.space.title_address(memory) != memory {
+            return RawView::Other;
+        }
+        match decode::buffer(&words, unordered, memory) {
+            Ok(v) => RawView::Buffer(v),
+            Err(_) => RawView::Other,
+        }
+    }
+
+    /// Writes a decoded buffer view into a slot of the ring with the backing check a transient view needs.
+    pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView) {
+        self.counts.buffers.fetch_add(1, Relaxed);
+        let len = v.own_bytes();
+        if !self.space.backed(v.address, len) {
+            if let Err(why) = self.space.show(v.address, len, Wants::Always("a draw's view")) {
+                self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
+            }
+        }
+        self.buffer(slot, v);
+    }
+
     /// The bytes a view shows, whatever its kind and format: their address and number. None of a texture.
     ///
     /// # Safety
@@ -1450,6 +1503,44 @@ impl Views {
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// Copies the views at `from` into a run of the ring beginning at `to`, batching fragmented source ranges.
+    pub(crate) fn copy_run(&self, to: u32, from: &[u32]) {
+        if from.is_empty() {
+            return;
+        }
+        if from.len() == 1 || from.windows(2).all(|w| w[1] == w[0] + 1) {
+            self.copy(to, from[0], from.len() as u32);
+            return;
+        }
+        let mut at = 0;
+        while at < from.len() {
+            let mut dst = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 16];
+            let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 16];
+            let mut sizes = [0u32; 16];
+            let mut n = 0;
+            while at < from.len() && n < 16 {
+                let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
+                dst[n] = self.seen.at(to + at as u32);
+                src[n] = self.plain.at(from[at]);
+                sizes[n] = same as u32;
+                n += 1;
+                at += same;
+            }
+            // SAFETY: slots of our own heaps, the source the plain one; the arrays live for the call.
+            unsafe {
+                self.device.CopyDescriptors(
+                    n as u32,
+                    dst.as_ptr(),
+                    Some(sizes.as_ptr()),
+                    n as u32,
+                    src.as_ptr(),
+                    Some(sizes.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();
@@ -1723,6 +1814,13 @@ mod tests {
         assert_eq!((b.take(), b.over.load(Relaxed)), (2, 2));
     }
 
+    #[test]
+    fn ring_blocks_wait_for_the_same_frames_as_the_cards_check() {
+        // `Ends::frame` only counts a frame once the card is through with lists begun `ends::BEHIND` counted frames ago;
+        // keeping blocks for more counted frames than that lets the ring hand out blocks earlier lists may still read.
+        assert_eq!(RING_FRAMES, super::super::ends::BEHIND);
+    }
+
     /// The heaps, the views every signature has, and buffer views of every kind, with the debug layer's agreement.
     #[test]
     fn the_heap_holds_views_the_card_accepts() {
@@ -1911,6 +2009,32 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         // SAFETY: a plain question.
         unsafe { gpu.device.GetDeviceRemovedReason() }.expect("the card is there");
+    }
+
+    #[test]
+    fn a_clear_of_a_written_typed_view_leaves_what_lies_behind_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let address = (9u64 << 30) + 0x1_0000;
+        space.hold(address, 65536).expect("held");
+        let (window, at) = space.place_of_any(address).expect("a window");
+        gpu.write_buffer(window, at, &[0xaa; 8192]);
+        // 256 numbers of format 42, to be written.
+        v.described_buffer(70, &[42, 1, 0, 0, 256, 0, 0, 0, 0, 0], true, address, &NOTHING, false);
+        gpu.run(|l| {
+            // SAFETY: our own heaps and the view just written, over a buffer that is there.
+            unsafe {
+                l.SetDescriptorHeaps(&v.heaps());
+                l.ClearUnorderedAccessViewUint(v.card(70), v.plain.at(70), window, &[0; 4], &[]);
+            }
+        });
+        let read = gpu.read_buffer(window, at, 8192);
+        assert_eq!(read.iter().position(|&byte| byte != 0), Some(1024));
+        assert!(read[1024..].iter().all(|&byte| byte == 0xaa));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// A slot whose texture the engine streams shows what there is of it, then what comes, and nothing when the engine has given it up. The card

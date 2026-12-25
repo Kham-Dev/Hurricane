@@ -13,18 +13,37 @@ const WORLD: u64 = 1000;
 /// How often the log hears of the rate.
 const SAID: Duration = Duration::from_secs(5);
 
-/// Nought: as many as the engine likes.
-static MOST: AtomicU32 = AtomicU32::new(0);
+/// Player frame-rate limit for the native renderer: uncapped (`Unlimited`) or an explicit display FPS cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameCap {
+    Unlimited,
+    Fps(u32),
+}
+
+/// Zero: unlimited (unpaced). Positive: explicit display FPS cap.
+static CAP: AtomicU32 = AtomicU32::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
 
-/// At most so many frames a second from here on; none: as many as the engine likes.
-pub fn limit(most: Option<u32>) {
-    MOST.store(most.unwrap_or(0), Relaxed);
+/// Sets the frame-rate cap from here on (`Unlimited` or an explicit display FPS cap).
+pub fn limit(cap: FrameCap) {
+    let raw = match cap {
+        FrameCap::Unlimited => 0,
+        FrameCap::Fps(fps) => fps.clamp(1, 1000),
+    };
+    CAP.store(raw, Relaxed);
 }
 
-pub(super) fn most() -> Option<u32> {
-    Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+pub(super) fn cap() -> FrameCap {
+    match CAP.load(Relaxed) {
+        0 => FrameCap::Unlimited,
+        fps => FrameCap::Fps(fps),
+    }
+}
+
+/// Active display-to-base frame generation multiplier (`1` when FG is off, `2..=6` when active).
+pub(super) fn active_fg_multiplier() -> u32 {
+    crate::streamline::active_fg_ratio().map_or(1, |(ratio, _)| (ratio.round() as u32).clamp(1, 6))
 }
 
 /// The number of the frame the engine is at.
@@ -99,6 +118,9 @@ pub(super) fn shown() {
         (past, slow)
     };
     if let Some(past) = past {
+        if let Some(notice) = larp_loader::script_guard_notice() {
+            tracing::warn!("{notice}");
+        }
         let memory = super::card::memory();
         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
@@ -301,9 +323,9 @@ mod tests {
         ends(2899);
         ends(2900);
         assert!(world_drawn());
-        limit(Some(75));
-        assert_eq!(most(), Some(75));
-        limit(None);
-        assert_eq!(most(), None);
+        limit(FrameCap::Fps(75));
+        assert_eq!(cap(), FrameCap::Fps(75));
+        limit(FrameCap::Unlimited);
+        assert_eq!(cap(), FrameCap::Unlimited);
     }
 }

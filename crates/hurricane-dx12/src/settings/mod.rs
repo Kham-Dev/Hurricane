@@ -200,18 +200,31 @@ const fn is_output_size(def: &Setting) -> bool {
     matches!(def.target, Target::OutputSize { .. })
 }
 
-/// Effective frame-rate cap in FPS for the native DX12 renderer.
-/// Hurricane's launcher writes `frame_rate = default` + `frame_pacing = off` (or
-/// `frame_rate = unlimited`, value `0.0`) for Unlimited FPS; treat both as 1000 FPS uncapped
-/// so the engine switches out of its 30 FPS console tick.
-fn effective_frame_rate(opts: &[Opt]) -> Option<u32> {
-    let rate = opts.iter().find(|o| o.def.key == "frame_rate").and_then(Opt::value);
-    let pacing_off = opts.iter().find(|o| o.def.target == Target::FramePacing).and_then(Opt::value) == Some(0.0);
-    match rate {
-        Some(v) if v <= 0.0 => Some(1000),
-        Some(v) => Some(v.round() as u32),
-        None if pacing_off => Some(1000),
-        None => None,
+/// Hurricane standard engine clock defaults for Native DX12:
+/// - `0x660` (`frame_rate`): 240 Hz safe engine clock when Unlimited (avoids console 30/60 cap & 1000 Hz speed bugs).
+/// - `0x49c` (`desired_fps`): locked to 60 so stale console presets never skew frame timers.
+/// - `0x664` (`sync_interval`): 1x full-rate sync (replaces console 30 Hz half-rate `2`).
+const TITLE_FRAME_RATE_LIMIT_DEFAULT: f64 = 240.0;
+const TITLE_DESIRED_FPS_AT: usize = 0x49c;
+const TITLE_DESIRED_FPS_LOCKED: f64 = 60.0;
+const TITLE_SYNC_INTERVAL_AT: usize = 0x664;
+const SYNC_INTERVAL_DEFAULT_FULL: f64 = 1.0;
+
+fn engine_clock_frame_rate(written: Option<f64>) -> f64 {
+    match written {
+        Some(v) if v > 0.5 => v.clamp(20.0, 240.0),
+        _ => TITLE_FRAME_RATE_LIMIT_DEFAULT,
+    }
+}
+
+/// Effective frame-rate mode/cap for the native DX12 renderer.
+/// Both `frame_rate = default` (what Hurricane Launcher writes for Unlimited) and
+/// `frame_rate = unlimited` (`0.0`) run uncapped regardless of `frame_pacing`.
+fn effective_frame_cap(opts: &[Opt]) -> crate::render::frames::FrameCap {
+    use crate::render::frames::FrameCap;
+    match opts.iter().find(|o| o.def.key == "frame_rate").and_then(Opt::value) {
+        Some(v) if v > 0.5 => FrameCap::Fps(v.round() as u32),
+        _ => FrameCap::Unlimited,
     }
 }
 
@@ -240,7 +253,7 @@ pub fn load(path: PathBuf) {
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
-    crate::render::frames::limit(effective_frame_rate(&opts));
+    crate::render::frames::limit(effective_frame_cap(&opts));
     *state() = Some(State { path, unread, opts, output: None, changed: Vec::new() });
 }
 
@@ -255,8 +268,6 @@ pub(crate) fn trouble() -> Option<String> {
 fn tell(o: &Opt) {
     let value = o.value();
     match o.def.target {
-        // (The engine counts its time by the field; how long a frame really takes is the renderer's.)
-        Target::Field { .. } if o.def.key == "frame_rate" => crate::render::frames::limit(value.map(|v| v.round() as u32)),
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
@@ -360,7 +371,11 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
-        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        usual: if o.def.key == "frame_rate" {
+            "unlimited".to_owned()
+        } else {
+            o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default()
+        },
         pick: o.pick,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
     });
@@ -435,8 +450,8 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let def = o.def;
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     tell(o);
-    if def.key == "frame_rate" || def.target == Target::FramePacing {
-        crate::render::frames::limit(effective_frame_rate(&s.opts));
+    if def.key == "frame_rate" {
+        crate::render::frames::limit(effective_frame_cap(&s.opts));
     }
     if def.target.in_block() && !matches!(def.when, When::Start(_)) {
         s.changed.push(def.key);
@@ -554,25 +569,30 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
-    let pacing_off = s.opts.iter().find(|o| o.def.target == Target::FramePacing).and_then(Opt::value) == Some(0.0);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let mut now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
-            if o.def.key == "frame_rate" {
-                now = match now {
-                    Some(v) if v <= 0.0 => Some(1000.0),
-                    None if pacing_off => Some(1000.0),
-                    other => other,
-                };
-            }
+            let now = if o.def.key == "frame_rate" {
+                Some(engine_clock_frame_rate(o.value()))
+            } else {
+                o.value().or_else(|| at_distance(o.def.key, own, scale?))
+            };
             if let Some(v) = now {
                 block.takes(o.def.target, v);
-                ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
+                if o.def.key == "frame_rate" && o.value().is_none_or(|x| x <= 0.5) {
+                    ours.push(format!("frame_rate = unlimited (0x660=240, it had {})", o.text(was)));
+                } else {
+                    ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
+                }
             }
+        }
+        // Keep desired_fps (0x49c) at 60 and sync_interval (0x664) at 1x full rate so console 30 Hz defaults never skew frame pacing.
+        block.put(TITLE_DESIRED_FPS_AT, Kind::U32, TITLE_DESIRED_FPS_LOCKED);
+        if s.opts.iter().find(|o| o.def.key == "sync_interval").and_then(Opt::value).is_none() {
+            block.put(TITLE_SYNC_INTERVAL_AT, Kind::U32, SYNC_INTERVAL_DEFAULT_FULL);
         }
         // The size of the picture is settled once: the engine makes its pictures once.
         if let Some(o) = s.opts.iter().find(|o| is_output_size(o.def)) {
@@ -655,13 +675,18 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let mut v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
-        if key == "frame_rate" && v <= 0.0 {
-            v = 1000.0;
-        }
+        let v = if key == "frame_rate" {
+            engine_clock_frame_rate(o.value())
+        } else {
+            o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own)
+        };
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
-        given.push(format!("{key} = {}", o.text(v)));
+        if key == "frame_rate" && o.value().is_none_or(|x| x <= 0.5) {
+            given.push("frame_rate = unlimited (240)".to_owned());
+        } else {
+            given.push(format!("{key} = {}", o.text(v)));
+        }
     }
     given.join(", ")
 }
@@ -797,11 +822,16 @@ mod tests {
     }
 
     #[test]
-    fn frame_pacing_off_or_unlimited_uncaps_frame_rate() {
-        assert_eq!(effective_frame_rate(&opts("frame_rate = default\nframe_pacing = off\n")), Some(1000));
-        assert_eq!(effective_frame_rate(&opts("frame_rate = unlimited\n")), Some(1000));
-        assert_eq!(effective_frame_rate(&opts("frame_rate = 120\nframe_pacing = off\n")), Some(120));
-        assert_eq!(effective_frame_rate(&opts("frame_rate = default\n")), None);
+    fn default_or_unlimited_uncaps_frame_rate_regardless_of_frame_pacing() {
+        use crate::render::frames::FrameCap;
+        assert_eq!(effective_frame_cap(&opts("frame_rate = default\nframe_pacing = on\n")), FrameCap::Unlimited);
+        assert_eq!(effective_frame_cap(&opts("frame_rate = default\nframe_pacing = off\n")), FrameCap::Unlimited);
+        assert_eq!(effective_frame_cap(&opts("frame_rate = unlimited\n")), FrameCap::Unlimited);
+        assert_eq!(effective_frame_cap(&opts("frame_rate = 120\nframe_pacing = on\n")), FrameCap::Fps(120));
+        assert_eq!(effective_frame_cap(&opts("frame_rate = 20\n")), FrameCap::Fps(20));
+        assert_eq!(engine_clock_frame_rate(None), 240.0);
+        assert_eq!(engine_clock_frame_rate(Some(0.0)), 240.0);
+        assert_eq!(engine_clock_frame_rate(Some(60.0)), 60.0);
     }
 
     #[test]
@@ -921,7 +951,9 @@ mod tests {
             s.changed.push(key);
         };
         pick(&mut s, "frame_rate", "default");
-        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
+        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = unlimited (240)", 240.0));
+        pick(&mut s, "frame_rate", "60");
+        assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 60", 60.0));
         // How far things are drawn is three fields, except what the player has set by itself.
         pick(&mut s, "draw_scale", "50%");
         pick(&mut s, "small_cull_threshold", "4");

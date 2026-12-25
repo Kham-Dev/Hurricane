@@ -7,7 +7,11 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SIG_LOCAL_HEADER: u32 = 0x0403_4b50;
 const SIG_CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -439,6 +443,117 @@ pub fn extract_zip_to_dir(zip_path: &Path, dest_dir: &Path) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// Returns `true` for archive extensions handled by [`list_archive_entries`] /
+/// [`extract_archive_to_dir`] (`.zip`, `.7z`, `.rar`).
+pub fn is_supported_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("zip")
+                || e.eq_ignore_ascii_case("7z")
+                || e.eq_ignore_ascii_case("rar")
+        })
+}
+
+fn system_tar_exe() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_tar = sys_root.join("System32").join("tar.exe");
+    if sys_tar.is_file() {
+        sys_tar
+    } else {
+        PathBuf::from("tar.exe")
+    }
+}
+
+fn list_entries_via_tar(archive_path: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new(system_tar_exe())
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-tf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| format!("Failed launching built-in tar.exe: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let ext = archive_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("archive");
+        return Err(format!(
+            "Built-in Windows tar.exe could not read .{ext} archive ({stderr}) — extract the folder first and drop the folder onto Hurricane."
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_owned())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+fn extract_via_tar(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let entries = list_entries_via_tar(archive_path)?;
+    for name in &entries {
+        let _ = safe_extract_path(dest_dir, name)?;
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", dest_dir.display()))?;
+    let out = Command::new(system_tar_exe())
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .output()
+        .map_err(|e| format!("Failed launching built-in tar.exe: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let ext = archive_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("archive");
+        return Err(format!(
+            "Built-in Windows tar.exe could not extract .{ext} archive ({stderr}) — extract the folder first and drop the folder onto Hurricane."
+        ));
+    }
+    Ok(())
+}
+
+/// Lists entry paths inside `.zip`, `.7z`, or `.rar` archives.
+pub fn list_archive_entries(archive_path: &Path) -> Result<Vec<String>, String> {
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip {
+        list_zip_entries(archive_path).or_else(|_| list_entries_via_tar(archive_path))
+    } else {
+        list_entries_via_tar(archive_path)
+    }
+}
+
+/// Extracts `.zip`, `.7z`, or `.rar` archives safely into `dest_dir` with Zip-Slip path checks.
+pub fn extract_archive_to_dir(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip {
+        match extract_zip_to_dir(archive_path, dest_dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.contains("Unsupported ZIP compression method") => {
+                // Clean any partial files from pure-Rust pass before retrying via libarchive tar.exe.
+                let _ = fs::remove_dir_all(dest_dir);
+                extract_via_tar(archive_path, dest_dir)
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        extract_via_tar(archive_path, dest_dir)
+    }
 }
 
 fn collect_files_recursive(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {

@@ -8,29 +8,51 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::frames::FrameCap;
+
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
 /// The engine begins its frame although the wait's time was up.
 const BEGINS_ANYWAY: u32 = 2;
-/// The shortest frame the engine asks for.
+/// The shortest frame the engine asks for (also the poll cadence while uncapped).
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
+/// Floor on real (base) FPS when dividing a low Display FPS cap by an active 2x..6x FG multiplier.
+const FG_BASE_FLOOR_FPS: u32 = 15;
 
-/// How long a frame is when the engine asks for `asked` and the player wants at most `cap` of them a second. The engine's own settings end at 60,
-/// so what is as short as that is as short as the player likes; what it wants longer (a film of 30 pictures a second) stays so.
-fn length(asked: Duration, cap: Option<u32>) -> Duration {
-    match cap.filter(|&c| c > 0).map(|c| Duration::from_secs(1) / c) {
-        Some(least) if asked > SIXTIETH => asked.max(least),
-        Some(least) => least,
-        None => asked,
+fn interval_of(fps: u32) -> Duration {
+    Duration::from_micros((1_000_000u64 + u64::from(fps) / 2) / u64::from(fps))
+}
+
+/// Base (title) frame interval needed to achieve `display_fps` displayed frames per second under an active
+/// frame-generation multiplier `fg_mult` (`1` = off).
+fn interval_for_display_cap(display_fps: u32, fg_mult: u32) -> Duration {
+    let mult = fg_mult.max(1);
+    if mult == 1 {
+        return interval_of(display_fps);
+    }
+    let us = (1_000_000u64 * u64::from(mult) + u64::from(display_fps) / 2) / u64::from(display_fps);
+    Duration::from_micros(us).min(interval_of(FG_BASE_FLOOR_FPS))
+}
+
+/// Effective pacing interval and whether blocking waits run unpaced (`true` for Unlimited).
+///
+/// The engine's live settings commit reads the *previous* `frame_rate` field right before applying a change
+/// and never re-emits the new interval on its own, so stale `asked` values (e.g. `50000 us` after switching
+/// away from 20 FPS, or `33333 us` after switching away from 30 FPS) must never override `cap`.
+fn length(_asked: Duration, cap: FrameCap, fg_mult: u32) -> (Duration, bool) {
+    match cap {
+        FrameCap::Unlimited => (SIXTIETH, true),
+        FrameCap::Fps(fps) => (interval_for_display_cap(fps.max(1), fg_mult), false),
     }
 }
 
 struct Clock {
     asked: Duration,
-    /// The length of a frame now, since when, and the tick that was then.
+    /// The length of a frame now, whether blocking waits run unpaced, since when, and the tick that was then.
     every: Duration,
+    unpaced: bool,
     since: Instant,
     first: u64,
     /// The tick the last wait for each event ended on.
@@ -38,11 +60,11 @@ struct Clock {
 }
 
 impl Clock {
-    /// Frames are `every` long from `now` on.
-    fn set(&mut self, every: Duration, now: Instant) {
-        // (Ticks only count up.)
+    /// Frames are `every` long (`unpaced`: blocking waits never sleep) from `now` on.
+    fn set(&mut self, every: Duration, unpaced: bool, now: Instant) {
+        // (Ticks only count up; resetting `first`/`since` on unpaced <-> capped avoids built-up tick debt.)
         let first = self.last.into_iter().max().unwrap_or(0);
-        (self.every, self.since, self.first) = (every, now, first);
+        (self.every, self.unpaced, self.since, self.first) = (every, unpaced, now, first);
     }
 
     /// The tick a wait for `event` that begins `now` and lasts `limit` at the most is to end on, and how long that takes. (Longer than `limit`: its
@@ -54,15 +76,24 @@ impl Clock {
         let left = Duration::from_nanos((u128::from(tick - self.first) * every).saturating_sub(gone) as u64);
         // What has happened since the last wait for it ended is not waited for again: a frame that took longer than a tick goes on at once. (Not
         // for a wait that only looks.)
-        if limit >= left && tick > last + 1 { (tick - 1, Duration::ZERO) } else { (tick, left) }
+        if limit >= left && tick > last + 1 {
+            (tick - 1, Duration::ZERO)
+        } else if self.unpaced && limit >= self.every {
+            // Uncapped (Unlimited): blocking waits return immediately while non-blocking polls (`limit < every`, e.g. `0`) keep the 60 Hz threshold.
+            (tick, Duration::ZERO)
+        } else {
+            (tick, left)
+        }
     }
 }
 
 /// See the module.
 pub(super) struct Pace {
     clock: Mutex<Clock>,
-    /// The most frames a second the player wants.
-    cap: fn() -> Option<u32>,
+    /// The frame-rate mode/cap the player wants.
+    cap: fn() -> FrameCap,
+    /// Active frame-generation multiplier (`1` when off, `2..=6` when active).
+    fg_mult: fn() -> u32,
     /// Is told that a frame begins, with the length it should have, and says its number.
     begins: fn(Duration) -> u64,
     /// Waits that ended with their event, of them at once, and with their time; microseconds slept.
@@ -70,9 +101,10 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
-        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
-        Pace { clock: Mutex::new(clock), cap, begins, counts: Default::default() }
+    pub(super) fn new(cap: fn() -> FrameCap, fg_mult: fn() -> u32, begins: fn(Duration) -> u64) -> Pace {
+        let (every, unpaced) = length(SIXTIETH, cap(), fg_mult());
+        let clock = Clock { asked: SIXTIETH, every, unpaced, since: Instant::now(), first: 0, last: [0; 3] };
+        Pace { clock: Mutex::new(clock), cap, fg_mult, begins, counts: Default::default() }
     }
 
     fn clock(&self) -> std::sync::MutexGuard<'_, Clock> {
@@ -82,13 +114,19 @@ impl Pace {
     /// The engine wants frames of so many microseconds (0: as it likes).
     pub(super) fn set(&self, microseconds: u32) {
         let asked = if microseconds == 0 { SIXTIETH } else { Duration::from_micros(microseconds.into()) };
-        let every = length(asked, (self.cap)());
+        let (every, unpaced) = length(asked, (self.cap)(), (self.fg_mult)());
         {
             let mut c = self.clock();
             c.asked = asked;
-            c.set(every, Instant::now());
+            if every != c.every || unpaced != c.unpaced {
+                c.set(every, unpaced, Instant::now());
+            }
         }
-        tracing::info!("PC renderer: the engine wants a frame every {microseconds} microseconds; it gets one every {every:?}");
+        if unpaced {
+            tracing::info!("PC renderer: the engine wants a frame every {microseconds} microseconds; running unlimited (unpaced)");
+        } else {
+            tracing::info!("PC renderer: the engine wants a frame every {microseconds} microseconds; it gets one every {every:?}");
+        }
     }
 
     /// Waits for an event, `milliseconds` at the most. Whether it came, and the number of the frame that begins with it.
@@ -98,10 +136,10 @@ impl Pace {
         let (tick, left, every) = {
             let mut c = self.clock();
             let now = Instant::now();
-            // (The player may have changed it.)
-            let every = length(c.asked, (self.cap)());
-            if every != c.every {
-                c.set(every, now);
+            // (The player or active FG multiplier may have changed.)
+            let (every, unpaced) = length(c.asked, (self.cap)(), (self.fg_mult)());
+            if every != c.every || unpaced != c.unpaced {
+                c.set(every, unpaced, now);
             }
             let (tick, left) = c.next(place, limit, now);
             (tick, left, every)
@@ -122,12 +160,13 @@ impl Pace {
     }
 
     pub(super) fn line(&self) -> String {
-        let (asked, every) = {
+        let (asked, every, unpaced) = {
             let c = self.clock();
-            (c.asked, c.every)
+            (c.asked, c.every, c.unpaced)
         };
         let [with, at_once, without, time] = self.counts.each_ref().map(|c| c.load(Relaxed));
-        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all", time / 1000)
+        let mode = if unpaced { "unlimited (unpaced)".to_owned() } else { format!("a frame every {every:?}") };
+        format!("pace: {mode} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all", time / 1000)
     }
 }
 
@@ -152,18 +191,28 @@ mod tests {
 
     #[test]
     fn a_frame_is_as_long_as_the_engine_and_the_player_want() {
-        let of = |us, cap| length(Duration::from_micros(us), cap).as_micros();
-        assert_eq!([None, Some(0), Some(60), Some(240), Some(40), Some(30)].map(|cap| of(16_667, cap)), [16_667, 16_667, 16_666, 4_166, 25_000, 33_333]);
-        // Shorter than its shortest is no shorter than the player's.
-        assert_eq!((of(8_333, None), of(8_333, Some(60))), (8_333, 16_666));
-        // What it wants longer stays; a player who wants fewer gets fewer.
-        assert_eq!([None, Some(240), Some(20)].map(|cap| of(33_333, cap)), [33_333, 33_333, 50_000]);
+        let of = |us, cap, fg| {
+            let (d, unpaced) = length(Duration::from_micros(us), cap, fg);
+            (d.as_micros(), unpaced)
+        };
+        // Unlimited is always unpaced even when the engine sends stale 33333/50000 us commits.
+        assert_eq!(of(16_667, FrameCap::Unlimited, 1), (16_667, true));
+        assert_eq!(of(33_333, FrameCap::Unlimited, 3), (16_667, true));
+        assert_eq!(of(50_000, FrameCap::Unlimited, 3), (16_667, true));
+        // Explicit caps apply directly regardless of stale engine intervals.
+        assert_eq!(of(50_000, FrameCap::Fps(60), 1), (16_667, false));
+        assert_eq!(of(33_333, FrameCap::Fps(120), 1), (8_333, false));
+        assert_eq!(of(16_667, FrameCap::Fps(20), 1), (50_000, false));
+        // FG-aware display cap divides by active multiplier (floored at 15 real FPS).
+        assert_eq!(of(16_667, FrameCap::Fps(120), 3), (25_000, false));
+        assert_eq!(of(16_667, FrameCap::Fps(120), 2), (16_667, false));
+        assert_eq!(of(16_667, FrameCap::Fps(30), 3), (66_667, false));
     }
 
     #[test]
     fn an_event_happens_once_a_tick_and_lateness_does_not_add_up() {
         let start = Instant::now();
-        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: start, first: 0, last: [0; 3] };
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, unpaced: false, since: start, first: 0, last: [0; 3] };
         let ever = 1000 * MS;
         assert_eq!(c.next(2, ever, start + 3 * MS), (1, 7 * MS));
         c.last[2] = 1;
@@ -179,15 +228,34 @@ mod tests {
         // One that only looks finds nothing unless the tick is that near.
         assert_eq!(c.next(0, Duration::ZERO, start + 34 * MS), (4, 6 * MS));
         // Frames of another length count on from the last tick.
-        c.set(20 * MS, start + 50 * MS);
+        c.set(20 * MS, false, start + 50 * MS);
         assert_eq!(c.next(2, ever, start + 55 * MS), (4, 15 * MS));
         assert_eq!(c.next(0, ever, start + 55 * MS), (3, Duration::ZERO));
     }
 
     #[test]
+    fn unlimited_returns_immediately_and_switching_to_cap_has_no_debt() {
+        let start = Instant::now();
+        let mut c = Clock { asked: Duration::from_micros(50_000), every: SIXTIETH, unpaced: true, since: start, first: 0, last: [0; 3] };
+        let ever = 1000 * MS;
+        // 50 fast unpaced frames at 1 ms each (far faster than 60 Hz) never sleep on blocking waits.
+        for i in 0..50u64 {
+            let now = start + Duration::from_millis(i);
+            let (tick, wait) = c.next(2, ever, now);
+            assert_eq!(wait, Duration::ZERO);
+            c.last[2] = tick;
+            // Non-blocking poll still respects the 60 Hz threshold.
+            assert!(c.next(0, Duration::ZERO, now).1 > Duration::ZERO);
+        }
+        // Switching from Unlimited -> 60 FPS resets tick anchor so there is zero built-up debt.
+        c.set(SIXTIETH, false, start + 50 * MS);
+        assert_eq!(c.next(2, ever, start + 50 * MS).1, SIXTIETH);
+    }
+
+    #[test]
     fn a_frame_is_counted_where_it_begins() {
         static BEGAN: AtomicU64 = AtomicU64::new(0);
-        let p = Pace::new(|| Some(200), |every| {
+        let p = Pace::new(|| FrameCap::Fps(200), || 1, |every| {
             assert_eq!(every, 5 * MS);
             BEGAN.fetch_add(1, Relaxed) + 1
         });

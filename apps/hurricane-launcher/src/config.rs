@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.0.3",
+    _ => "Hurricane-v2.0.4",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
@@ -454,6 +454,8 @@ pub struct SaveCandidate {
 pub enum ModKind {
     /// Native `mods\` `.asi` / standalone `.dll` (ViceHook / ScriptHookVI / standalone).
     Native,
+    /// ViceLua script folder in `mods\scripts\<mod>\main.lua` (toggled via `main.lua.disabled`).
+    ViceLuaScript,
     /// VISE C/C++ `.asi` plugin in `bin\plugins\` (disabled in `bin\plugins\.disabled\`).
     VisePlugin,
     /// VISE Luau script in `bin\scripts\` (disabled in `bin\scripts\.disabled\`).
@@ -2483,6 +2485,9 @@ impl LauncherConfig {
         let dir = self.mods_dir();
         let bin_dir = self.root_dir.join("bin");
         self.has_vice_hook = dir.join("ViceHook.dll").is_file();
+        if self.has_vice_hook {
+            crate::mods::ensure_vicehook_updates_disabled(&self.root_dir);
+        }
         self.has_script_hook_vi = dir.join("ScriptHookVI.dll").is_file();
         self.has_vise = crate::mods::is_vise_installed(&self.root_dir);
         self.vise_enabled = crate::mods::is_vise_enabled(&self.root_dir);
@@ -2606,6 +2611,73 @@ impl LauncherConfig {
                     installer_dir,
                     vise_only,
                 });
+            }
+        }
+
+        // 1b. ViceLua scripts (`mods\scripts\<mod>\main.lua` and `main.lua.disabled`)
+        {
+            let vl_scripts_dir = dir.join("scripts");
+            let vl_missing = if self.has_vice_hook && dir.join("ViceLua.asi").is_file() {
+                Vec::new()
+            } else {
+                vec!["vicehook".to_owned()]
+            };
+            if let Ok(rd) = fs::read_dir(&vl_scripts_dir) {
+                for entry in rd.flatten() {
+                    let mod_dir = entry.path();
+                    if !mod_dir.is_dir() {
+                        continue;
+                    }
+                    let Some(dir_name) = mod_dir.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let low = dir_name.to_ascii_lowercase();
+                    if dir_name.starts_with('.') || matches!(low.as_str(), "lib" | "examples") {
+                        continue;
+                    }
+                    let active = mod_dir.join("main.lua");
+                    let disabled = mod_dir.join("main.lua.disabled");
+                    let (script_path, enabled) = if active.is_file() {
+                        (active, true)
+                    } else if disabled.is_file() {
+                        (disabled, false)
+                    } else {
+                        continue;
+                    };
+                    let matched_rec = manifest.iter().find(|r| {
+                        r.primary_file.eq_ignore_ascii_case(dir_name)
+                            || r.files.iter().any(|f| {
+                                let fl = f.replace('\\', "/").to_ascii_lowercase();
+                                fl == format!("scripts/{low}/main.lua")
+                            })
+                    });
+                    let (group_key, display_name) = if let Some(rec) = matched_rec {
+                        (
+                            format!("rec:{}", rec.id.to_ascii_lowercase()),
+                            crate::mods::prettify_mod_name(&rec.name),
+                        )
+                    } else {
+                        (
+                            format!("solo:vlua:{low}"),
+                            crate::mods::prettify_mod_name(dir_name),
+                        )
+                    };
+                    raw_items.push(RawModItem {
+                        group_key,
+                        display_name,
+                        member: ModMember {
+                            name: dir_name.to_owned(),
+                            path: script_path,
+                            kind: ModKind::ViceLuaScript,
+                            enabled,
+                        },
+                        required_deps: vec!["vicehook".to_owned()],
+                        missing_deps: vl_missing.clone(),
+                        version: None,
+                        installer_dir: None,
+                        vise_only: false,
+                    });
+                }
             }
         }
 
@@ -2896,6 +2968,14 @@ impl LauncherConfig {
                         parent.join(&m.name)
                     } else {
                         parent.join(format!("{}.disabled", m.name))
+                    }
+                }
+                ModKind::ViceLuaScript => {
+                    let parent = m.path.parent().unwrap_or_else(|| Path::new("."));
+                    if target_enabled {
+                        parent.join("main.lua")
+                    } else {
+                        parent.join("main.lua.disabled")
                     }
                 }
                 ModKind::VisePlugin => {
@@ -3430,6 +3510,7 @@ impl LauncherConfig {
             120
         };
         let _ = crate::updater::sanitize_title_settings_xml(&self.root_dir, target_xml_limit);
+        crate::mods::ensure_vicehook_updates_disabled(&self.root_dir);
         if !self.game_dir_valid() {
             return Err(format!(
                 "Game executable not found at {}",

@@ -59,6 +59,12 @@ pub(crate) struct Counts {
 }
 
 impl Program {
+    /// Its pixel program's hash, if it has one.
+    #[inline]
+    pub(crate) fn pixel(&self) -> Option<u64> {
+        self.of.pixel
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;

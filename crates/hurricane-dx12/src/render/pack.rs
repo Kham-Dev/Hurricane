@@ -233,7 +233,8 @@ impl Pack {
             let bindings = self.pack_bindings(entry, hash, stage)?;
             return Ok(Program { code, bindings });
         }
-        if let Some((code, ov_bindings)) = super::own::override_program(hash, stage) {
+        let pack_code = self.code(entry);
+        if let Some((code, ov_bindings)) = super::own::override_program(hash, stage, &pack_code) {
             let bindings = match ov_bindings {
                 Some(b) => b,
                 None => self.pack_bindings(entry, hash, stage)?,
@@ -241,7 +242,7 @@ impl Pack {
             return Ok(Program { code: Code(In::Own(code)), bindings });
         }
         let bindings = self.pack_bindings(entry, hash, stage)?;
-        Ok(Program { code: self.code(entry), bindings })
+        Ok(Program { code: pack_code, bindings })
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.

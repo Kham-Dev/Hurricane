@@ -369,6 +369,12 @@ fn load_truekeys(program_dir: &std::path::Path, live_size_of_image: u32) -> Opti
 fn crashes(at: &Folders, base: usize) {
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(at.data.join("crashes.log"));
+    let frame_ctx_on = larp_loader::enable_frame_batch_take(title::BUILD, base).is_some();
+    tracing::info!("frame-job context recovery is {}", if frame_ctx_on { "on" } else { "not for this build" });
+    if !variable("LARP_SCRIPT_GUARD").is_some_and(|v| v.trim() == "0") {
+        let on = larp_loader::enable_script_guard(title::BUILD, base);
+        tracing::info!("script null-object and entity-search guard is {}", if on { "on" } else { "not for this build" });
+    }
     if variable("LARP_PARACHUTE_GUARD").is_some_and(|on| on.trim() == "1") {
         // (A mission in which the engine reads past the end of what a parachute has.)
         let on = larp_loader::enable_parachute_guard(title::BUILD, base);

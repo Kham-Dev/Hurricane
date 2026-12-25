@@ -1269,7 +1269,7 @@ impl App {
                 if let Some(picked) = pick_mod_file(
                     self.hwnd,
                     start.as_deref(),
-                    "Select Mod Archive (.zip), Binary (.asi / .dll), or VISE Script (.luau)",
+                    "Select Mod Archive (.zip / .7z / .rar), Binary (.asi / .dll), or Script (.lua / .luau)",
                 ) {
                     self.start_local_mod_install(picked);
                 }
@@ -2665,8 +2665,8 @@ fn pick_mod_file(owner: HWND, start: Option<&Path>, title: &str) -> Option<PathB
             dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
             let wtitle = wide(title);
             dialog.SetTitle(PCWSTR(wtitle.as_ptr()))?;
-            let f_name = wide("Mod Archives, Binaries & VISE Scripts (*.zip; *.asi; *.dll; *.luau)");
-            let f_spec = wide("*.zip;*.asi;*.dll;*.luau");
+            let f_name = wide("Mod Archives, Binaries & Scripts (*.zip; *.7z; *.rar; *.asi; *.dll; *.lua; *.luau)");
+            let f_spec = wide("*.zip;*.7z;*.rar;*.asi;*.dll;*.lua;*.luau");
             let filters = [COMDLG_FILTERSPEC {
                 pszName: PCWSTR(f_name.as_ptr()),
                 pszSpec: PCWSTR(f_spec.as_ptr()),

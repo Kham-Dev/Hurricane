@@ -17,6 +17,7 @@ pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod reflection_tiles;
 mod small;
 mod tables;
 mod textures;
@@ -91,6 +92,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
+        reflection_tiles::install(base, hooks)?;
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);

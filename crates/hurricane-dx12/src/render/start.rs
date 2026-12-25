@@ -122,7 +122,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         met: met.clone(),
         // SAFETY: as above.
         memory: unsafe { crate::system::allocator(base) },
-        pace: Pace::new(frames::most, frames::begins),
+        pace: Pace::new(frames::cap, frames::active_fg_multiplier, frames::begins),
     }));
     super::libraries::device_is(made.address());
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);

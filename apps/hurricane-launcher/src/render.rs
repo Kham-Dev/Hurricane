@@ -3473,7 +3473,7 @@ impl Canvas {
         }
 
         let sub_fit = self.fitted(
-            "Drag & drop .zip / .asi / .dll / .luau mods here (ViceHook, ScriptHookVI & VISE). Missing runtimes install automatically.",
+            "Drag & drop .zip / .7z / .rar / .asi / .dll / .lua / .luau mods here (ViceHook, ScriptHookVI & VISE). Missing runtimes install automatically.",
             body_font,
             (rx - x0 - s(12.0)).max(s(120.0)),
         );
@@ -3640,7 +3640,14 @@ impl Canvas {
                 }
 
                 // Left status dot + mod name + PE / VISE dependency check
-                let vise_paused_warn = m.kind != crate::config::ModKind::Native && m.enabled && cfg.has_vise && !cfg.vise_enabled;
+                let vise_paused_warn = matches!(
+                    m.kind,
+                    crate::config::ModKind::VisePlugin
+                        | crate::config::ModKind::ViseScript
+                        | crate::config::ModKind::VisePackage
+                ) && m.enabled
+                    && cfg.has_vise
+                    && !cfg.vise_enabled;
                 let warn_row = m.vise_only || !m.missing_deps.is_empty() || vise_paused_warn;
                 let dot_col = if warn_row { AMBER } else if m.enabled { MINT } else { DIM };
                 self.circle(rx0 + s(12.0), rmid, s(3.8), dot_col, 0.98);
@@ -3688,6 +3695,13 @@ impl Canvas {
                             format!("{ver}VISE Package ({}) · VISE Loader is paused", m.name)
                         } else {
                             format!("{ver}VISE Package · bin\\packages\\{}\\", m.name)
+                        }
+                    }
+                    crate::config::ModKind::ViceLuaScript => {
+                        if !m.missing_deps.is_empty() {
+                            format!("ViceLua Script (mods\\scripts\\{}\\) · Missing ViceHook / ViceLua — click Fix Missing Deps", m.name)
+                        } else {
+                            format!("ViceLua Script · mods\\scripts\\{}\\main.lua", m.name)
                         }
                     }
                     crate::config::ModKind::Native => {
