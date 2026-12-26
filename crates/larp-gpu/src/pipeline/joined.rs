@@ -108,7 +108,7 @@ impl Joined {
     /// `list` is an open list whose compute root signature is the pipeline's.
     pub(crate) unsafe fn bind(&self, list: &ID3D12GraphicsCommandList) {
         // SAFETY: the caller's; a live pipeline.
-        self.first_bind.run(self.pso.as_raw() as usize, || unsafe { list.SetPipelineState(&self.pso) });
+        self.first_bind.run(self.pso.as_raw() as usize, "", || unsafe { list.SetPipelineState(&self.pso) });
     }
 }
 

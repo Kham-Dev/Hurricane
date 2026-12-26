@@ -12,6 +12,7 @@ use super::ahead::{Drawn, Wanted};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
+use super::parts;
 use super::pipelines::{Made, Pipelines};
 use super::slow::{self, On};
 
@@ -28,6 +29,10 @@ pub(crate) struct Program {
     quad: OnceLock<Arc<Made>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// In how many parts its dispatches run whose numbers of groups the card reads ([`super::parts`]).
+    pub(super) parts: u32,
+    /// Where it stands in the list of those.
+    pub(super) whose: u32,
 }
 
 /// The words the engine described an object with.
@@ -36,7 +41,7 @@ pub(crate) type Describe = Box<dyn Fn(usize) -> Option<Arc<[u8]>> + Send + Sync>
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
 pub(crate) struct Programs {
-    pub(crate) pipelines: Pipelines,
+    pub(crate) pipelines: Arc<Pipelines>,
     describe: Describe,
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
@@ -83,7 +88,7 @@ impl Program {
 }
 
 impl Programs {
-    pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
+    pub(crate) fn new(pipelines: Arc<Pipelines>, describe: Describe, wait: Duration) -> Programs {
         Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
@@ -137,7 +142,11 @@ impl Programs {
                 self.note(&of, false, &words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
-                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask }))
+                let (parts, whose) = (
+                    parts::of(of.compute, crate::settings::output().map(|(w, h)| [w, h])),
+                    parts::whose(of.compute),
+                );
+                Some(Arc::new(Program { of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask, parts, whose }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

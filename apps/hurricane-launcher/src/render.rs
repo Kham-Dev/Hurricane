@@ -285,6 +285,7 @@ pub enum RowId {
     FullReflections,
     ShadowSmoothing,
     FastSimulation,
+    TreeLodScale,
     DepthOfField,
     MotionBlur,
     RainFix,
@@ -1562,6 +1563,36 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 current: cur,
             })
         }
+        RowId::TreeLodScale => {
+            let vals = [
+                ("1x", "1x (Default)", "Keep the game's original tree model distances"),
+                ("2x", "2x", "Double 3D tree distance before billboards (light GPU cost)"),
+                ("3x", "3x", "3x 3D tree distance (up to 500 m)"),
+                ("4x", "4x", "4x 3D tree distance (up to 500 m)"),
+                ("5x", "5x", "5x 3D tree distance (up to 500 m)"),
+                ("6x", "6x", "6x 3D tree distance (up to 500 m)"),
+                ("7x", "7x", "7x 3D tree distance (up to 500 m)"),
+                ("8x", "8x", "8x 3D tree distance (up to 500 m)"),
+                ("9x", "9x", "9x 3D tree distance (up to 500 m)"),
+                ("10x", "10x (Max)", "Maximum 3D tree distance (up to 500 m; heaviest GPU cost)"),
+            ];
+            let cur = vals
+                .iter()
+                .position(|(k, _, _)| k.eq_ignore_ascii_case(&cfg.tree_lod_scale))
+                .unwrap_or(0);
+            let options = vals
+                .iter()
+                .enumerate()
+                .map(|(i, (_, lbl, sub))| opt((*lbl).into(), Some((*sub).into()), (i == 0).then(|| "DEFAULT".into()), true, i == cur))
+                .collect();
+            Some(PickerMeta {
+                title: "TREE LOD DISTANCE".into(),
+                subtitle: "Keep full 3D tree models farther out before flat billboards (next launch)".into(),
+                confirm_label: None,
+                options,
+                current: cur,
+            })
+        }
         RowId::UpscalerSharpening => {
             let vals = [
                 ("off", "Off", "No post-upscale sharpening (cleanest default)"),
@@ -1772,6 +1803,11 @@ pub fn apply_picker_index(
         RowId::UpscalerSharpening => {
             if let Some(&v) = ["off", "0.1", "0.2", "0.3", "0.5", "0.7", "1"].get(idx) {
                 cfg.upscaler_sharpening = v.to_owned();
+            }
+        }
+        RowId::TreeLodScale => {
+            if let Some(&v) = ["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"].get(idx) {
+                cfg.tree_lod_scale = v.to_owned();
             }
         }
         RowId::AimSensitivity => {
@@ -2218,6 +2254,13 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
         RowId::FullReflections => cfg.full_reflections = !cfg.full_reflections,
         RowId::ShadowSmoothing => cfg.shadow_smoothing = !cfg.shadow_smoothing,
         RowId::FastSimulation => cfg.fast_simulation = !cfg.fast_simulation,
+        RowId::TreeLodScale => {
+            cfg.tree_lod_scale = cycle_str(
+                &cfg.tree_lod_scale,
+                &["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"],
+                dir,
+            );
+        }
         RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::Hdr => cfg.hdr = !cfg.hdr,
         RowId::PreloadThreads => {
@@ -2279,6 +2322,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         RowId::FullReflections => cfg.full_reflections = false,
         RowId::ShadowSmoothing => cfg.shadow_smoothing = false,
         RowId::FastSimulation => cfg.fast_simulation = true,
+        RowId::TreeLodScale => cfg.tree_lod_scale = "1x".to_owned(),
         RowId::DepthOfField => cfg.depth_of_field = true,
         RowId::MotionBlur => cfg.motion_blur = true,
         RowId::RainFix => cfg.rain_fix = true,
@@ -2364,6 +2408,7 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::FullReflections,
             RowId::ShadowSmoothing,
             RowId::FastSimulation,
+            RowId::TreeLodScale,
             RowId::DepthOfField,
             RowId::MotionBlur,
             RowId::RainFix,

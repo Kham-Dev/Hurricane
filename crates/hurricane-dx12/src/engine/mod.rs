@@ -9,25 +9,33 @@ use larp_game::hooks::{Function, Hooks};
 
 mod batches;
 mod beside;
+pub(crate) mod bones;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
 pub(crate) mod fast_simulation;
 pub mod first_person;
+mod glass;
 pub(crate) mod jobs;
 mod loading_frame;
 mod low_latency;
+mod near_far;
 pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod records;
 pub(crate) mod reflections;
 mod reflection_tiles;
 mod small;
 mod tables;
 mod textures;
 pub mod threads;
+mod trees;
+mod unheld;
 pub mod view_angle;
+mod watchdog;
+mod water_order;
 mod weather;
 
 pub use small::leave_out_levels;
@@ -100,6 +108,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         low_latency::install(base, hooks)?;
         jobs::install(base)?;
+        bones::install(base)?;
+        if let Err(why) = records::install(base) {
+            tracing::warn!(why, "the engine: its records of draws are left as they are");
+        }
         loading_frame::install(base, hooks)?;
         batches::install(base)?;
         order::install(base, hooks)?;
@@ -110,6 +122,18 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;
         reflections::install(base)?;
+        trees::install(base);
+        for (what, done) in [
+            ("ripples", water_order::install(base)),
+            ("the area of full detail", near_far::install(base)),
+            ("glass", glass::install(base)),
+            ("a view's list", unheld::install(base, hooks)),
+            ("its watchdog", watchdog::install(base)),
+        ] {
+            if let Err(why) = done {
+                tracing::warn!(why, "the engine: {what} is left as it is");
+            }
+        }
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);

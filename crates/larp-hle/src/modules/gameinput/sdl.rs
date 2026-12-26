@@ -463,6 +463,16 @@ impl Raw {
     }
 }
 
+/// A mute or handoff can be the last request. Retry a refused stop
+/// once for either motor pair, without renewing the previous effect.
+fn send_rumble((left, right): (u16, u16), mut send: impl FnMut(u16, u16, u32) -> bool) -> bool {
+    if (left, right) == (0, 0) {
+        send(0, 0, 0) || send(0, 0, 0)
+    } else {
+        send(left, right, RUMBLE_HOLD_MS)
+    }
+}
+
 /// Trigger effects can outlast body rumble and stop independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TriggerRumble {
@@ -472,21 +482,12 @@ enum TriggerRumble {
 }
 
 impl TriggerRumble {
-    fn update(&mut self, (left, right): (u16, u16), mut send: impl FnMut(u16, u16, u32) -> bool) -> bool {
-        if *self == Self::Unsupported {
+    fn update(&mut self, levels: (u16, u16), send: impl FnMut(u16, u16, u32) -> bool) -> bool {
+        if *self == Self::Unsupported || (*self == Self::Idle && levels == (0, 0)) {
             return true;
         }
-        if (left, right) != (0, 0) {
-            *self = Self::Active;
-            return send(left, right, RUMBLE_HOLD_MS);
-        }
-        if *self == Self::Idle {
-            return true;
-        }
-        // A mute or handoff can be the last request. Retry a refused stop
-        // once, without keeping the previous effect alive.
-        *self = Self::Idle;
-        send(0, 0, 0) || send(0, 0, 0)
+        *self = if levels == (0, 0) { Self::Idle } else { Self::Active };
+        send_rumble(levels, send)
     }
 }
 
@@ -672,17 +673,12 @@ impl Thread<'_> {
             let Some(request) = request_for(pad.id, asked[slot]).or(held) else {
                 continue;
             };
-            let speeds @ (low, high) = request.speeds();
+            let speeds = request.speeds();
             let stop = speeds == (0, 0);
-            // SAFETY: an open gamepad.
-            let sent = unsafe {
-                (self.api.rumble_gamepad)(
-                    pad.gamepad,
-                    low,
-                    high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
-                )
-            };
+            let sent = send_rumble(speeds, |low, high, duration| {
+                // SAFETY: an open gamepad on the SDL thread.
+                unsafe { (self.api.rumble_gamepad)(pad.gamepad, low, high, duration) }
+            });
             if !sent && !self.rumble_refused {
                 self.rumble_refused = true;
                 tracing::warn!(

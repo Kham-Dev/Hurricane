@@ -52,6 +52,7 @@ pub(super) fn made(d: &Desk, lists: Arc<Submission>, screen: Arc<Screen>, base: 
         met: Arc::new(Met::new(Arc::new(pack("of the device", &[(7, 3, 0, Vec::new(), Vec::new())])))),
         memory: (take, give),
         pace: Pace::new(|| crate::render::frames::FrameCap::Unlimited, || 1, |_| FRAMES.fetch_add(1, Relaxed) + 1),
+        ahead: None,
     })
 }
 

@@ -742,13 +742,21 @@ impl Rays {
     }
 }
 
-/// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
-fn of_nvidia(device: &ID3D12Device) -> bool {
-    // SAFETY: plain queries.
+/// PCI vendor ID for AMD GPUs.
+pub(super) const AMD: u32 = 0x1002;
+
+/// PCI vendor ID of `device`'s adapter (`0` if unavailable).
+pub(super) fn maker(device: &ID3D12Device) -> u32 {
+    // SAFETY: plain DXGI adapter LUID lookup.
     unsafe {
         let of = |f: IDXGIFactory4| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?.GetDesc1();
-        CreateDXGIFactory1().and_then(of).is_ok_and(|d| d.VendorId == 0x10DE)
+        CreateDXGIFactory1().and_then(of).map_or(0, |d| d.VendorId)
     }
+}
+
+/// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
+fn of_nvidia(device: &ID3D12Device) -> bool {
+    maker(device) == 0x10DE
 }
 
 /// Builds a structure without instances, and waits for it: its address.

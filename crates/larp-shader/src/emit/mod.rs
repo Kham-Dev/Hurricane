@@ -282,12 +282,24 @@ pub fn shader_opt() -> u32 {
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
         ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
-    if !host_is_amd() {
+    let rx_9000 = RX_9000.load(std::sync::atomic::Ordering::Relaxed);
+    let mask = if !host_is_amd() {
         passes.other
-    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
+    } else if rx_9000 {
         passes.rx_9000
     } else {
         passes.radeon
+    };
+    passes_of(mask, by_hash::current_lowering(), rx_9000)
+}
+
+/// Effective optimization pass mask for a program with lowering details `of`.
+fn passes_of(mask: u32, of: by_hash::Lowering, rx_9000: bool) -> u32 {
+    const SPREADS_NO_NUMBERS: u32 = FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL;
+    if rx_9000 && of.exact_on_rx_9000 {
+        mask & !SPREADS_NO_NUMBERS
+    } else {
+        mask
     }
 }
 

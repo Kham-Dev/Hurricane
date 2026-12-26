@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.2.1",
+    _ => "Hurricane-v2.3.0",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
@@ -521,6 +521,7 @@ pub struct LauncherConfig {
     pub full_reflections: bool, // Full-detail car paint reflections (settings.ini full_reflections; OFF by default, ON in PS5 Pro)
     pub shadow_smoothing: bool, // Smooth 49-tap local lamp shadow filter (settings.ini [picture] shadow_smoothing; OFF by default)
     pub fast_simulation: bool,  // Throttle distant/off-screen ped, traffic, and sound simulation (settings.ini [picture] fast_simulation; ON by default)
+    pub tree_lod_scale: String, // 3D tree model distance multiplier ("1x".."10x", default "1x")
     pub independent_flip: bool, // Borderless Independent Flip topmost Z-order (hurricane.ini; ON by default)
     pub scope_precision: bool,  // FOV-scaled optical scope mouse aim (hurricane.ini; OFF by default)
     pub kbm_enabled: bool,      // Enable keyboard & mouse input (hurricane.ini; ON by default; OFF = controller-only)
@@ -1140,6 +1141,14 @@ impl LauncherConfig {
         let full_reflections = ini_on_off(&set_text, "full_reflections", false);
         let shadow_smoothing = ini_on_off(&set_text, "shadow_smoothing", false);
         let fast_simulation = ini_on_off(&set_text, "fast_simulation", true);
+        let tree_lod_scale = {
+            let raw = ini_get(&set_text, "tree_lod_scale").unwrap_or_default();
+            let trimmed = raw.trim().trim_end_matches(['x', 'X']);
+            match trimmed.parse::<u32>() {
+                Ok(n @ 1..=10) => format!("{n}x"),
+                _ => "1x".to_owned(),
+            }
+        };
         let reflex = pick_one(
             ini_get(&set_text, "reflex"),
             &["default", "off", "on", "boost"],
@@ -1267,6 +1276,7 @@ impl LauncherConfig {
             full_reflections,
             shadow_smoothing,
             fast_simulation,
+            tree_lod_scale,
             scope_precision,
             kbm_enabled,
             resolution,
@@ -1395,6 +1405,7 @@ impl LauncherConfig {
         "adaptive_vrs",
         "shadow_smoothing",
         "fast_simulation",
+        "tree_lod_scale",
         "hdr",
         "crowd_density",
         "traffic_density",
@@ -1443,6 +1454,7 @@ impl LauncherConfig {
         "full_reflections",
         "shadow_smoothing",
         "fast_simulation",
+        "tree_lod_scale",
         "neural_rendering",
         "neural_rendering_preset",
         "neural_rendering_mode",
@@ -3207,6 +3219,12 @@ impl LauncherConfig {
             "fast_simulation",
             if self.fast_simulation { "on" } else { "off" },
         );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "tree_lod_scale",
+            &self.tree_lod_scale,
+        );
         set_text = ini_upsert(&set_text, Some("picture"), "panel_scale", &self.hud_scale);
         set_text = ini_upsert(&set_text, Some("picture"), "gamma", &self.exposure);
         set_text = ini_upsert(
@@ -3549,6 +3567,14 @@ impl LauncherConfig {
     /// Spawns `bin\larp-hurricane.exe` with the exact tuned Hurricane environment and logs to `logs\play.log`.
     /// Returns `(Child, swapped_pgo_binary)` so the watcher restores `larp-hurricane.exe` when PGO-Gen ends.
     pub fn spawn_game(&self, hw: &HardwareInfo) -> Result<(Child, bool), String> {
+        self.spawn_game_with_relaunch(hw, true)
+    }
+
+    pub fn spawn_game_with_relaunch(
+        &self,
+        hw: &HardwareInfo,
+        allow_amd_cache_relaunch: bool,
+    ) -> Result<(Child, bool), String> {
         self.save_all()?;
         let _ = self.sync_unseeded_preset_overrides();
         let target_xml_limit = if self.frame_rate.parse::<u32>().is_ok_and(|n| n > 120) {
@@ -3628,7 +3654,11 @@ impl LauncherConfig {
                 .env("LARP_CONSOLE", &self.console)
                 .env("LARP_FSR_PATH", bin_dir.join("fsr"))
                 .env("LARP_BORDERLESS_COMPOSED", self.borderless_composed_env())
-                .env("LARP_TRUEKEYS", if self.truekeys_enabled { "1" } else { "0" });
+                .env("LARP_TRUEKEYS", if self.truekeys_enabled { "1" } else { "0" })
+                .env(
+                    "HURRICANE_STARTS_AGAIN",
+                    if allow_amd_cache_relaunch { "1" } else { "0" },
+                );
             let xess_dir = bin_dir.join("xess");
             if xess_dir.join("libxess.dll").is_file() {
                 cmd.env("LARP_XESS_PATH", &xess_dir);

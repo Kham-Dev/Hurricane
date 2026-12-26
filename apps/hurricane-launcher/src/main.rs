@@ -131,6 +131,7 @@ struct App {
     mod_watching: Option<(String, String, std::time::SystemTime)>,
     rpc_stop: Option<Arc<AtomicBool>>,
     shader_prep_handle: Option<shaders::ShaderPrepHandle>,
+    native_relaunch_pending: bool,
 }
 
 impl Drop for App {
@@ -171,6 +172,60 @@ fn has_standalone_rpc_mod(mods_dir: &Path) -> bool {
 }
 
 impl App {
+    fn spawn_and_watch_game(&mut self, allow_amd_cache_relaunch: bool) {
+        let (resolved_eng, _) = self.cfg.resolved_engine(&self.hw);
+        match self.cfg.spawn_game_with_relaunch(&self.hw, allow_amd_cache_relaunch) {
+            Ok((mut child, swapped_pgo)) => {
+                let pid = child.id();
+                self.ui.running_pid = Some(pid);
+                self.ui.status_text = if swapped_pgo {
+                    format!("Running PGO-Gen capture (PID {pid}) — close game after 2–3 min to flush")
+                } else if resolved_eng == crate::config::ResolvedEngine::NativeDx12 {
+                    format!("Running {BUILD_TAG} · Native DX12 Core (PID {pid}) — logging to logs\\play.log")
+                } else {
+                    format!("Running {BUILD_TAG} · Classic Core (PID {pid}) — logging to logs\\play.log")
+                };
+                self.ui.status_is_error = false;
+                self.repaint();
+                unsafe {
+                    AllowSetForegroundWindow(pid);
+                    ShowWindow(self.hwnd, SW_MINIMIZE);
+                }
+
+                let stop_rpc = Arc::new(AtomicBool::new(false));
+                if let Some(prev) = self.rpc_stop.replace(Arc::clone(&stop_rpc)) {
+                    prev.store(true, Ordering::Release);
+                }
+                if self.cfg.discord_rpc && !has_standalone_rpc_mod(&self.cfg.mods_dir()) {
+                    rpc::spawn(pid, self.cfg.logs_dir(), Arc::clone(&stop_rpc));
+                }
+
+                let hwnd_raw = self.hwnd as usize;
+                let updates = Arc::clone(&self.updates);
+                let root = self.cfg.root_dir.clone();
+                std::thread::spawn(move || {
+                    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                    stop_rpc.store(true, Ordering::Release);
+                    if swapped_pgo {
+                        restore_pgo_binary(&root);
+                    }
+                    {
+                        let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
+                        u.child_exit = Some(code);
+                    }
+                    unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
+                    }
+                });
+            }
+            Err(e) => {
+                self.ui.status_text = e;
+                self.ui.status_is_error = true;
+                self.repaint();
+            }
+        }
+    }
+
     fn repaint(&mut self) {
         self.hits = self.canvas.paint(&self.cfg, &self.hw, &self.ui);
         unsafe {
@@ -728,6 +783,17 @@ impl App {
         }
         if let Some(code) = exit_code {
             self.ui.running_pid = None;
+            // Native DX12 exits with 75 after AMD shader-cache precompilation so the fresh
+            // process loads the newly written driver `.parc` files cleanly on the first frame.
+            if code == 75 && !self.native_relaunch_pending {
+                self.native_relaunch_pending = true;
+                self.ui.status_text = "AMD shader cache refreshed — relaunching Hurricane…".to_owned();
+                self.ui.status_is_error = false;
+                self.repaint();
+                self.spawn_and_watch_game(false);
+                return;
+            }
+            self.native_relaunch_pending = false;
             if code == 0 {
                 if let Some(advisory) = config::check_last_session_advisory(&self.cfg.logs_dir()) {
                     self.ui.status_text = advisory;
@@ -1143,58 +1209,8 @@ impl App {
                     self.repaint();
                 }
                 self.maybe_auto_fix_nvidia_heap();
-                match self.cfg.spawn_game(&self.hw) {
-                    Ok((mut child, swapped_pgo)) => {
-                        let pid = child.id();
-                        self.ui.running_pid = Some(pid);
-                        self.ui.status_text = if swapped_pgo {
-                            format!("Running PGO-Gen capture (PID {pid}) — close game after 2–3 min to flush")
-                        } else if resolved_eng == crate::config::ResolvedEngine::NativeDx12 {
-                            format!("Running {BUILD_TAG} · Native DX12 Core (PID {pid}) — logging to logs\\play.log")
-                        } else {
-                            format!("Running {BUILD_TAG} · Classic Core (PID {pid}) — logging to logs\\play.log")
-                        };
-                        self.ui.status_is_error = false;
-                        self.repaint();
-                        // Grant larp.exe foreground activation rights and yield focus cleanly
-                        // so the game owns GetForegroundWindow() on boot (fixes F9/keyboard until Alt+Tab).
-                        unsafe {
-                            AllowSetForegroundWindow(pid);
-                            ShowWindow(self.hwnd, SW_MINIMIZE);
-                        }
-
-                        let stop_rpc = Arc::new(AtomicBool::new(false));
-                        if let Some(prev) = self.rpc_stop.replace(Arc::clone(&stop_rpc)) {
-                            prev.store(true, Ordering::Release);
-                        }
-                        if self.cfg.discord_rpc && !has_standalone_rpc_mod(&self.cfg.mods_dir()) {
-                            rpc::spawn(pid, self.cfg.logs_dir(), Arc::clone(&stop_rpc));
-                        }
-
-                        let hwnd_raw = self.hwnd as usize;
-                        let updates = Arc::clone(&self.updates);
-                        let root = self.cfg.root_dir.clone();
-                        std::thread::spawn(move || {
-                            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-                            stop_rpc.store(true, Ordering::Release);
-                            if swapped_pgo {
-                                restore_pgo_binary(&root);
-                            }
-                            {
-                                let mut u = updates.lock().unwrap_or_else(|e| e.into_inner());
-                                u.child_exit = Some(code);
-                            }
-                            unsafe {
-                                PostMessageW(hwnd_raw as HWND, WM_APP_REFRESH, 0, 0);
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        self.ui.status_text = e;
-                        self.ui.status_is_error = true;
-                        self.repaint();
-                    }
-                }
+                self.native_relaunch_pending = false;
+                self.spawn_and_watch_game(true);
             }
             Action::OpenMods => {
                 let d = self.cfg.mods_dir();
@@ -3343,6 +3359,7 @@ fn main() {
         mod_watching: None,
         rpc_stop: None,
         shader_prep_handle: None,
+        native_relaunch_pending: false,
     });
     app.repaint();
     let ptr = Box::into_raw(app);

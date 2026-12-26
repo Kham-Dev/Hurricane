@@ -374,6 +374,9 @@ fn crashes(at: &Folders, base: usize) {
     larp_loader::log_crashes_to(at.data.join("crashes.log"));
     let frame_ctx_on = larp_loader::enable_frame_batch_take(title::BUILD, base).is_some();
     tracing::info!("frame-job context recovery is {}", if frame_ctx_on { "on" } else { "not for this build" });
+    if !larp_loader::wait_for_pools(base) {
+        tracing::warn!("early frame-pool startup guard is not active for this build");
+    }
     if !variable("LARP_SCRIPT_GUARD").is_some_and(|v| v.trim() == "0") {
         let on = larp_loader::enable_script_guard(title::BUILD, base);
         tracing::info!("script null-object and entity-search guard is {}", if on { "on" } else { "not for this build" });

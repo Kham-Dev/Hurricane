@@ -322,6 +322,11 @@ pub(crate) fn fast_simulation() -> bool {
     wanted(Target::FastSimulation) != Some(0.0)
 }
 
+/// 3D tree model distance multiplier (`tree_lod_scale` / `LARP_TREE_LOD_SCALE`, default `1.0`).
+pub(crate) fn tree_distance() -> Option<f32> {
+    wanted(Target::TreeLodScale).map(|v| v as f32)
+}
+
 /// Internal render scale factor (1.0 when upscaler is off).
 pub(crate) fn drawn_part() -> Option<f32> {
     if wanted(Target::Upscaler) == Some(0.0) {

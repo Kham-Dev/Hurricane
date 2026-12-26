@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
 
 use super::ahead::{Drawn, Wanted};
 use super::card;
 use super::compiled::{self, Compiled};
+use super::desc::Pipeline;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -41,8 +43,16 @@ const LOAD_THREADS: usize = 2;
 const WAIT: Duration = Duration::from_secs(5);
 /// A turn of the pipelines ([`Pipelines::turn`]).
 const TURN: Duration = Duration::from_secs(1);
+/// When the driver compiled so many again that it had finished, it has lost some.
+const LOST: u64 = 12;
+
+/// Compute pipelines are prepared as soon as the engine creates them, behind what draws wait for.
+fn compute_ahead() -> bool {
+    std::env::var("LARP_PC_RENDER_COMPUTE_AHEAD").map_or(true, |v| v.trim() != "0")
+}
 
 /// Where this renderer finds its things.
+#[derive(Clone)]
 pub struct Places {
     /// The pack with the PC programs ([`super::pack`]). Beside it, with the ending `pipelines`, lies the list of the engine's pipelines.
     pub programs: PathBuf,
@@ -94,7 +104,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
+    let pipelines = Arc::new(Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).leaving(prepare::fallen(&device, places)));
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -102,8 +112,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
-    let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    let wait = std::env::var("LARP_PC_RENDER_WAIT").ok().and_then(|ms| ms.trim().parse().ok()).map_or(WAIT, Duration::from_millis);
+    let programs = Programs::new(pipelines.clone(), Box::new(device::described), wait).noted_in(drawn);
     super::clock::start(&device);
     {
         let space = space.clone();
@@ -123,10 +133,23 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         // SAFETY: as above.
         memory: unsafe { crate::system::allocator(base) },
         pace: Pace::new(frames::cap, frames::active_fg_multiplier, frames::begins),
+        ahead: compute_ahead().then(|| -> Box<dyn Fn(&Pipeline) + Send + Sync> {
+            Box::new(move |of| {
+                drop(pipelines.prepare(of, false));
+            })
+        }),
     }));
     super::libraries::device_is(made.address());
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
+        let rank = rank(&name, std::env::var("LARP_PC_RANKS").ok().as_deref());
+        let f = move || {
+            if rank != 0 {
+                // SAFETY: the thread's own priority.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(rank)) };
+            }
+            f();
+        };
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
     {
@@ -159,9 +182,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     {
         let (r, lists) = (r.clone(), lists.clone());
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
+        // AMD's driver keeps finished pipelines in separate cache files and may drop entries.
+        let mut watched = (super::rays::maker(&device) == 0x1002).then(|| places.clone());
         let turns = move || {
             loop {
                 std::thread::sleep(TURN);
+                if r.programs.pipelines.stats().compiled_again >= LOST
+                    && let Some(places) = watched.take()
+                {
+                    prepare::look_again(&places);
+                }
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
                     tell = None;
@@ -180,6 +210,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
+            tracing::info!("PC renderer: the driver and Windows have open here: {}", driver::said(&driver::files()));
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
@@ -192,4 +223,32 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())
+}
+
+/// Thread priorities for renderer worker threads so title workers cannot starve them for 10-20 ms.
+fn rank(name: &str, asked: Option<&str>) -> i32 {
+    const OWN: &[(&str, i32)] = &[("pc-mapping", 15), ("pc-files", 2), ("pc-memory", 1), ("pc-loads", 1)];
+    let asked = asked
+        .into_iter()
+        .flat_map(|a| a.split(','))
+        .filter_map(|a| a.split_once('='))
+        .filter_map(|(n, r)| Some((n.trim(), r.trim().parse::<i32>().ok()?)));
+    let known = |r: &i32| (-2..=2).contains(r) || *r == 15;
+    asked
+        .filter(|(n, r)| name.starts_with(n) && known(r))
+        .map(|(_, r)| r)
+        .last()
+        .or_else(|| OWN.iter().find(|(n, _)| name.starts_with(n)).map(|&(_, r)| r))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_stands_as_high_as_somebody_asks() {
+        let asked = Some("pc-mapping=15, pc-loads=1,pc-files=3,pc-x,pc-loads-1=-1");
+        assert_eq!(["pc-mapping", "pc-loads-0", "pc-loads-1", "pc-files", "pc-x"].map(|n| rank(n, asked)), [15, 1, -1, rank("pc-files", None), 0]);
+    }
 }

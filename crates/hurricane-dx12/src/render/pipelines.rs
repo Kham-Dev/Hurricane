@@ -21,7 +21,7 @@
 //! * **Blending into whole numbers** ([`blend`]).
 //!
 //! What the driver's compiler made of a pipeline is kept on disk ([`super::compiled`]) and given back to it the next time.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -290,6 +290,8 @@ pub struct Stats {
     /// Of those made, the ones the driver had only to be given back, and the time those took.
     pub from_disk: u64,
     pub from_disk_milliseconds: f64,
+    /// And of these the ones it took so long over that it must have compiled them again.
+    pub compiled_again: u64,
     pub made: u64,
     pub failed: u64,
     /// Asked for and not made yet.
@@ -311,8 +313,17 @@ pub struct Pipelines {
     most: usize,
 }
 
+/// The programs of a pipeline: the first one, the pixel program or 0, and whether it is the form for quads.
+pub(super) type Pair = (u64, u64, bool);
+
+pub(super) fn pair(of: &Pipeline, quad: bool) -> Pair {
+    (of.compute.or(of.mesh).or(of.vertex).unwrap_or(0), of.pixel.unwrap_or(0), quad)
+}
+
 struct Shared {
     device: ID3D12Device2,
+    /// Those the driver's compiler falls over on this PC ([`Pipelines::leaving`]).
+    fallen: OnceLock<HashSet<Pair>>,
     pack: Arc<Pack>,
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
@@ -334,6 +345,7 @@ struct Shared {
     longest_micros: AtomicU64,
     from_disk: AtomicU64,
     from_disk_micros: AtomicU64,
+    compiled_again: AtomicU64,
     /// The log has the first pipeline that cannot be kept.
     said: AtomicBool,
     /// Those a draw waited [`LONG`] for.
@@ -371,6 +383,7 @@ impl Pipelines {
     pub(crate) fn with(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             device: device.cast().map_err(|e| format!("a device without pipeline streams: {e}"))?,
+            fallen: OnceLock::new(),
             pack,
             compiled,
             finished: OnceLock::new(),
@@ -387,6 +400,7 @@ impl Pipelines {
             longest_micros: AtomicU64::new(0),
             from_disk: AtomicU64::new(0),
             from_disk_micros: AtomicU64::new(0),
+            compiled_again: AtomicU64::new(0),
             said: AtomicBool::new(false),
             long: AtomicU64::new(0),
             turn: AtomicU32::new(1),
@@ -406,6 +420,14 @@ impl Pipelines {
     pub(super) fn finishing(self, finished: Option<Finished>) -> Self {
         if let Some(finished) = finished {
             let _ = self.shared.finished.set(finished);
+        }
+        self
+    }
+
+    /// None is made with the programs of `fallen`: the driver's compiler has fallen over them here ([`super::prepare`]), and a game would with it.
+    pub(super) fn leaving(self, fallen: HashSet<Pair>) -> Self {
+        if !fallen.is_empty() {
+            let _ = self.shared.fallen.set(fallen);
         }
         self
     }
@@ -438,6 +460,7 @@ impl Pipelines {
         Stats {
             from_disk: s.from_disk.load(Ordering::Acquire),
             from_disk_milliseconds: s.from_disk_micros.load(Ordering::Acquire) as f64 / 1000.0,
+            compiled_again: s.compiled_again.load(Ordering::Acquire),
             made,
             failed,
             waiting: asked.saturating_sub(made + failed),
@@ -634,6 +657,9 @@ impl Shared {
 
     /// What a pipeline reads, and what it is made of.
     fn recipe(&self, of: &Pipeline, quad: bool) -> Result<(Arc<Plan>, Recipe), String> {
+        if self.fallen.get().is_some_and(|fallen| fallen.contains(&pair(of, quad))) {
+            return Err(format!("the driver's compiler falls over {:016x} with {:016x}", pair(of, quad).0, pair(of, quad).1));
+        }
         let programs = Programs::of(&self.pack, of, quad)?;
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
@@ -743,15 +769,16 @@ impl Shared {
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
-                Ok((_, true)) => "from disk",
+                Ok((_, Some(_))) => "from disk",
                 Ok(_) => "compiled",
                 Err(_) => "refused",
             };
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
         let result = result.map(|(state, from_disk)| {
-            if from_disk {
+            if let Some(driver) = from_disk {
                 self.from_disk.fetch_add(1, Ordering::AcqRel);
+                self.compiled_again.fetch_add(u64::from(driver >= super::prepare::COMPILED), Ordering::AcqRel);
                 self.from_disk_micros.fetch_add(micros, Ordering::AcqRel);
             }
             state
@@ -931,18 +958,19 @@ struct Recipe {
 
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, Option<Duration>), String> {
         let make = || {
             let (first, pixel) = self.programs.code(pack)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, None)) };
             let name = self.name_with(&first, pixel.as_deref());
             if let Some(blob) = compiled.get(name) {
+                let began = Instant::now();
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
-                    return Ok((state, true));
+                    return Ok((state, Some(began.elapsed())));
                 }
                 compiled.refused();
             }
-            self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, false))
+            self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, None))
         };
         make().map_err(|why: String| format!("{}: {why}", self.programs))
     }
@@ -1617,7 +1645,7 @@ pub(crate) mod tests {
         };
         let all: Vec<Arc<[u8]>> = (1..=OF as u32).map(words).collect();
         let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
-        let programs = Programs::new(Pipelines::new(&device, pack, 3).unwrap().at_most(8), describe, Duration::from_secs(20));
+        let programs = Programs::new(Arc::new(Pipelines::new(&device, pack, 3).unwrap().at_most(8)), describe, Duration::from_secs(20));
         /// How often a thread came round, and the state it draws with now.
         #[derive(Default)]
         struct At(AtomicU64, AtomicPtr<std::ffi::c_void>);

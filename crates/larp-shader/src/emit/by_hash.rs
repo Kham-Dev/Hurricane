@@ -764,6 +764,8 @@ pub(super) struct Lowering {
     pub cable_aa: Option<CableAa>,
     /// [`CABLE_AA_DITHER`]: instruction offset of deferred cable IGN dither `v_fract_f32`.
     pub cable_aa_dither: Option<usize>,
+    /// [`EXACT_ON_RX_9000`] and ray-tracing programs (`sites::listed`): skip fast FP/legacy-mul passes on RX 9000.
+    pub exact_on_rx_9000: bool,
 }
 
 /// Instruction byte offsets of a main-camera cable mesh shader's Phone-Wire AA
@@ -777,6 +779,7 @@ pub(super) struct CableAa {
 
 const CABLE_AA: &[(u64, CableAa)] = include!("by_hash/cable_aa.rs");
 const CABLE_AA_DITHER: &[(u64, usize)] = include!("by_hash/cable_aa_dither.rs");
+const EXACT_ON_RX_9000: &[u64] = include!("by_hash/exact_on_rx_9000.rs");
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -804,6 +807,7 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: classifier_flags(h, classifier_uint()),
         cable_aa: CABLE_AA.iter().find(|e| e.0 == h).map(|e| e.1),
         cable_aa_dither: CABLE_AA_DITHER.iter().find(|e| e.0 == h).map(|e| e.1),
+        exact_on_rx_9000: EXACT_ON_RX_9000.contains(&h) || super::sites::listed(h),
     }
 }
 
@@ -864,6 +868,7 @@ thread_local! {
             uint_buffer: None,
             cable_aa: None,
             cable_aa_dither: None,
+            exact_on_rx_9000: false,
         }) };
 }
 
@@ -1061,7 +1066,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points,
-            submerged_volume_columns, uint_buffer, cable_aa, cable_aa_dither,
+            submerged_volume_columns, uint_buffer, cable_aa, cable_aa_dither, exact_on_rx_9000,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1110,6 +1115,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if let Some(off) = cable_aa_dither {
             f.u64(18);
             f.usize(off);
+        }
+        if exact_on_rx_9000 && super::host_rx_9000() {
+            f.u64(19);
         }
         any = true;
     }

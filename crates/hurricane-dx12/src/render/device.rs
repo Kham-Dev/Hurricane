@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1, IDXGIDevice2};
 use windows::core::{GUID, Interface};
 
 use super::created;
+use super::desc::Pipeline;
 use super::files::{self, Asked, Files};
 use super::met::Met;
 use super::objects::{self, DEVICE, DISPLAY, DONE, HEAP, Head, Method, NOT_THERE, Objects, PIPELINE, Table, fine, given, kept, none, object, one_of, stays, thing};
@@ -57,6 +58,8 @@ pub(super) struct Parts {
     /// The title's functions for memory.
     pub(super) memory: (Take, Give),
     pub(super) pace: Pace,
+    /// Hears of each compute pipeline as the engine creates it.
+    pub(super) ahead: Option<Box<dyn Fn(&Pipeline) + Send + Sync>>,
 }
 
 static DEVICES: Table<160> = Table({
@@ -488,6 +491,12 @@ extern "system" fn compute_pipeline(this: &Device, desc: *const u8, _settings: u
     }
     // SAFETY: the engine's description, there for the call with all it names.
     let words = unsafe { created::of_compute(desc, &mut |stage, hash, code| this.of.met.program(stage, hash, code)) };
+    // Compute dispatches cannot be skipped, so prepare their pipelines as soon as the engine describes them.
+    if let Some(ahead) = &this.of.ahead
+        && let Ok(of) = created::pipeline(&words)
+    {
+        ahead(&of);
+    }
     with_description(this, words, out)
 }
 

@@ -56,6 +56,42 @@ const T_GATE_US: usize = 1;
 const T_GATE_BUSY: usize = 2;
 const T_PEAK_PENDING: usize = 3;
 
+fn residency_env_enabled(name: &str) -> bool {
+    !std::env::var(name).ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Pins the GPU copy of the title's graphics heap (~174 MB read every frame)
+/// at HIGH residency priority so Windows does not evict it to system RAM on
+/// 8 GB or full-VRAM GPUs. `LARP_RESIDENCY_TITLE_HEAP=0` leaves it at default.
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let on = residency_env_enabled("LARP_RESIDENCY_ALIAS_POOL")
+        && residency_env_enabled("LARP_RESIDENCY_TITLE_HEAP");
+    let result = if on {
+        let value = D3D12_RESIDENCY_PRIORITY_HIGH;
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            // SAFETY: one whole heap, never a placed resource.
+            unsafe { d.SetResidencyPriority(1, [Some(heap.cast::<ID3D12Pageable>()?)].as_ptr(), &value) }
+        })
+    } else {
+        Ok(())
+    };
+    FIRST.call_once(|| {
+        tracing::info!(
+            class = "TitleHeap",
+            requested = if on { "high" } else { "default" },
+            applied = on && result.is_ok(),
+            "target residency priority"
+        );
+    });
+    if let Err(error) = result {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(class = "TitleHeap", %error, "target residency priority unavailable"));
+    }
+}
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }

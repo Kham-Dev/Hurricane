@@ -33,6 +33,7 @@ use super::crash;
 use super::created;
 use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
+use super::parts::{self, Parts};
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
@@ -170,6 +171,7 @@ pub(crate) struct Renderer {
     queries: Queries,
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
+    parts: Parts,
     nothing: Mapped,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
@@ -287,6 +289,7 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
+            parts: Parts::new(device)?,
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
@@ -636,6 +639,9 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
+    /// Where the numbers of groups of a dispatch go that is cut into parts, and the first group of the part that is recorded.
+    cuts: Option<parts::Room>,
+    first_group: u32,
     /// Words gathered for a table before they are copied into the tables' buffer.
     word_scratch: Vec<u32>,
     /// Barriers gathered for one call before they are dealt with.
@@ -705,6 +711,8 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
+            cuts: None,
+            first_group: 0,
             word_scratch: Vec::new(),
             said: Vec::new(),
             last_view: None,
@@ -1103,6 +1111,42 @@ impl Recorder {
         }
     }
 
+    /// Cuts the numbers of groups the card reads at a title address into `parts` ([`super::parts`]): where the first of them is. `None`: they are nowhere. (The list
+    /// has neither the pipeline nor the arguments of a dispatch any more.)
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn cut(&mut self, list: &ID3D12GraphicsCommandList7, address: u64, [parts, whose]: [u32; 2]) -> Option<(ID3D12Resource, u64)> {
+        let r = self.shared();
+        let address = r.space.title_address(address);
+        self.reach("arguments of the card's", address, parts::EACH);
+        let from = r.space.va(address);
+        if from == 0 {
+            r.why("arguments of the card's outside the space");
+            return None;
+        }
+        if self.cuts.is_none() {
+            match parts::Room::new(&r.device) {
+                Ok(room) => self.cuts = Some(room),
+                Err(why) => {
+                    r.why(&why);
+                    return None;
+                }
+            }
+        }
+        let room = self.cuts.as_mut()?;
+        let at = room.take(parts);
+        let (buffer, to) = (room.buffer.clone(), room.va + at);
+        self.tracker.memory();
+        self.tracker.emit(list);
+        // SAFETY: a list of ours; bytes that were seen to be there, and room for the parts.
+        unsafe { r.parts.cut(list, from, to, parts, whose) };
+        self.tracker.memory();
+        self.state = 0;
+        self.sets[1] = Set::default();
+        Some((buffer, at))
+    }
+
     /// Records a dispatch with the state in the context; `indirect`: the card reads the numbers of groups at a title address.
     ///
     /// # Safety
@@ -1141,19 +1185,48 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            // More groups than Direct3D promises go in parts when the shader accepts FirstGroupX.
+            let (most, whose) = self.program.as_ref().map_or((1, 0), |(_, p)| (p.parts, p.whose));
+            if most > 1 && indirect.is_some() && !made.plan.in_parts() {
+                r.why_of("a large dispatch whose program knows of no parts", || made.past().to_string());
+            }
+            let mut parts = match indirect {
+                _ if !made.plan.in_parts() => 1,
+                None => groups[0].div_ceil(parts::MOST).max(1),
+                Some(_) => most,
+            };
+            let cut = indirect.filter(|_| parts > 1).and_then(|address| self.cut(&list, address, [parts, whose]));
+            if indirect.is_some() && cut.is_none() {
+                parts = 1;
+            }
             self.tracker.emit(&list);
             let began = slow::begins();
-            match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
-                Some(address) => {
-                    if !self.indirect(&list, 2, address) {
-                        return;
+            for part in 0..parts {
+                if part != 0 || cut.is_some() {
+                    self.first_group = part * parts::MOST;
+                    self.arguments(&list, pipe, made, 0);
+                }
+                match (indirect, &cut) {
+                    (None, _) if parts > 1 => list.Dispatch((groups[0] - part * parts::MOST).min(parts::MOST), groups[1], groups[2]),
+                    (None, _) => list.Dispatch(groups[0], groups[1], groups[2]),
+                    (Some(_), Some((buffer, at))) => {
+                        list.ExecuteIndirect(&r.signatures[2], 1, buffer, at + parts::EACH * u64::from(part), None, 0);
+                        self.tally.indirect += 1;
+                    }
+                    (Some(address), None) => {
+                        if !self.indirect(&list, 2, address) {
+                            return;
+                        }
                     }
                 }
             }
+            self.first_group = 0;
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if listing::on() {
-                let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
+                let mut what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
+                if parts > 1 {
+                    what += &format!(" in {parts} parts");
+                }
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
             }
             if listing::watches() {
@@ -2116,7 +2189,8 @@ impl Recorder {
                             0
                         }
                     },
-                    Source::Zero | Source::FirstGroupX => 0,
+                    Source::Zero => 0,
+                    Source::FirstGroupX => self.first_group,
                     Source::Address { slot, entry, high } => {
                         let at = roots.table_at(slot).and_then(|i| self.structure_named(n, i, entry)).unwrap_or(0);
                         if high { (at >> 32) as u32 } else { at as u32 }

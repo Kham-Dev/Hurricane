@@ -149,3 +149,14 @@ pub struct Plan {
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
 }
+
+impl Plan {
+    /// Whether any stage reads [`Source::FirstGroupX`] so oversized dispatches can run in parts.
+    pub(crate) fn in_parts(&self) -> bool {
+        self.stages.iter().any(|s| {
+            s.words
+                .as_ref()
+                .is_some_and(|w| w.from.iter().any(|(_, from)| matches!(from, Source::FirstGroupX)))
+        })
+    }
+}

@@ -87,6 +87,12 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
                 _ => None,
             }
         }
+        Target::TreeLodScale => t
+            .trim()
+            .trim_end_matches(['x', 'X'])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (1.0..=10.0).contains(v)),
         Target::DisplayMode => match t.to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless"

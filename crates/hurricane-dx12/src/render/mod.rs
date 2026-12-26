@@ -61,6 +61,7 @@ mod objects;
 mod on256;
 mod own;
 mod pace;
+mod parts;
 pub mod pictures;
 mod present;
 mod listing;

@@ -233,6 +233,8 @@ options! {
              after a restart, which prepares some shaders again."),
         "full_reflections" => row("Full-detail reflections",
             "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
+        "tree_lod_scale" => row("Tree LOD distance",
+            "Keeps full 3D tree models visible farther away before flat billboards stand in. Native DX12 only. Applies after a restart."),
         "draw_scale" => row("Draw distance",
             "How far away objects and grass keep their detail. Below 100%, the game also hides more small objects.")
             .slider(),

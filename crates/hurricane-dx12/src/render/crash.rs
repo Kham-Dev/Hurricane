@@ -76,6 +76,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     if on() {
         text += &lists_of(device);
     }
+    text += &super::parts::most();
     text
 }
 

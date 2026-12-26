@@ -223,7 +223,7 @@ impl Desk {
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
         let descriptions: Vec<Arc<[u8]>> = objects.iter().map(description).collect();
         let programs = Programs::new(
-            Pipelines::new(&gpu.device, Arc::new(pack(name, programs)), 2).expect("pipelines"),
+            Arc::new(Pipelines::new(&gpu.device, Arc::new(pack(name, programs)), 2).expect("pipelines")),
             // (The objects are numbers from one.)
             Box::new(move |o| descriptions.get(o.checked_sub(1)?).cloned()),
             Duration::from_secs(20),

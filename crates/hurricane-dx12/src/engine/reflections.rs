@@ -1,8 +1,8 @@
 //! Traces car-paint reflections at full internal resolution instead of half resolution
 //! when `full_reflections` (`LARP_FULL_REFLECTIONS=1`) is enabled.
 //!
-//! Includes a safety ceiling (`MOST_POINTS = 2960 * 1664`) on AMD GPUs so 4K native
-//! sessions stay on half-size reflections and never hit a `0x887A0006` device hang.
+//! Oversized 4K/ultrawide reflection resolve dispatches (`>65,535` groups) are split into
+//! chunks by `render::parts`, so full-resolution car reflections work cleanly at any size.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use larp_loader::callhook::{self, Regs};
@@ -21,14 +21,6 @@ const FREES: usize = 0x0358_D170;
 const FREES_BEGINS: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
 const TEXTURES: usize = 0x0876_E640;
 const SHARED: [usize; 6] = [0, 1, 2, 4, 5, 6];
-
-/// Maximum internal pixel count safe for full-res solid reflections on AMD GPUs (2960 x 1664).
-const MOST_POINTS: u64 = 2960 * 1664;
-
-fn has_room(output: (u32, u32), part: f32) -> bool {
-    let [w, h] = [output.0, output.1].map(|side| (f64::from(side) * f64::from(part.clamp(0.0, 1.0))).ceil() as u64);
-    w * h <= MOST_POINTS
-}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -102,18 +94,6 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     if !crate::settings::full_reflections() {
         return Ok(());
     }
-    let (output, part) = (
-        crate::settings::output().unwrap_or((3840, 2160)),
-        crate::settings::drawn_part().unwrap_or(1.0),
-    );
-    if !has_room(output, part)
-        && std::env::var_os("LARP_FULL_REFLECTIONS_ANY_SIZE").is_none_or(|v| v != "1")
-    {
-        tracing::warn!(
-            "reflections: keeping half-resolution car reflections ({part:.2} of {output:?} exceeds safe full-res reflection budget)"
-        );
-        return Ok(());
-    }
     // SAFETY: engine global byte validated before patching.
     if unsafe { ((base + SWITCH) as *const u8).read() } != 1 {
         return Err("the engine: reflection resize switch has unexpected initial byte".into());
@@ -142,14 +122,6 @@ mod tests {
         assert_eq!(once(&mut t), 2);
         assert_eq!(t, [0, 2, 0, 4, 0, 0, 0, 0, 1, 3, 0, 4, 0, 0, 5, 0]);
         assert_eq!(once(&mut t), 0);
-    }
-
-    #[test]
-    fn four_k_native_is_clamped_for_stability() {
-        assert!(has_room((2560, 1440), 1.0));
-        assert!(has_room((3840, 2160), 0.77));
-        assert!(has_room((3840, 2160), 2.0 / 3.0));
-        assert!(!has_room((3840, 2160), 1.0));
     }
 
     #[test]

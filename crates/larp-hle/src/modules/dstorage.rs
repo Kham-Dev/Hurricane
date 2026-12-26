@@ -870,12 +870,12 @@ fn scheduler() -> Option<&'static Scheduler> {
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
         let (workers, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
+        let dedicated = dedicated_ecores(std::env::var("LARP_DSTORAGE_ECORES").ok().as_deref(), ecores);
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
-            ecores,
+            dedicated,
             explicit.is_some(),
-            policy.topology_v2,
         );
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
@@ -885,6 +885,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
+                    if dedicated {
+                        crate::modules::placement::bind_background_ecores(true);
+                    }
                     work(scheduler, helper, reader.0, guard && guard_reader(helper, reader.0, workers));
                 })
                 .is_ok();
@@ -981,10 +984,25 @@ enum ReadBoost {
 }
 
 // The automatic shared-core pool alone needs a priority escape. Respect
-// configured worker counts and dedicated background placement.
-fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool, topology_v2: bool) -> bool {
-    !explicit && (threads <= 12 || (topology_v2 && threads <= 16)) && ecores == 0
-        && storage_default_on(value)
+// configured worker counts and dedicated background placement. Up to 16
+// threads: `work` gives the leading readers their boost only above that, so
+// 13 to 16 had neither.
+fn starvation_guard(value: Option<&str>, threads: usize, dedicated: bool, explicit: bool) -> bool {
+    !explicit && threads <= 16 && !dedicated && storage_default_on(value)
+}
+
+/// Fewest efficiency cores required before pinning storage readers solely to E-cores.
+const DEDICATED_ECORES: usize = 8;
+
+/// Whether storage readers are pinned exclusively to efficiency cores. On 6P+4E
+/// hybrid CPUs (4 E-cores), binding readers to E-cores alone starves texture streaming.
+/// `LARP_DSTORAGE_ECORES=1` forces binding on any hybrid CPU; `0` disables it.
+fn dedicated_ecores(value: Option<&str>, ecores: usize) -> bool {
+    if storage_opt_in(value) {
+        ecores != 0
+    } else {
+        storage_default_on(value) && ecores >= DEDICATED_ECORES
+    }
 }
 
 // Reader slots count successful spawns, so the first helper always follows
@@ -1081,7 +1099,6 @@ fn land_read(
 
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) {
-    crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
         let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
@@ -3484,20 +3501,22 @@ mod queue_tests {
 
     #[test]
     fn priority_guard_is_limited_to_the_automatic_shared_pool() {
-        for topology_v2 in [false, true] {
-            assert!(starvation_guard(None, 12, 0, false, topology_v2));
-            assert!(starvation_guard(Some("1"), 8, 0, false, topology_v2));
-            for threads in 13..=16 {
-                assert_eq!(starvation_guard(None, threads, 0, false, topology_v2), topology_v2);
-            }
-            assert!(!starvation_guard(None, 17, 0, false, topology_v2));
-            let limit = if topology_v2 { 16 } else { 12 };
-            for off in ["0", " off ", "FALSE", "no"] {
-                assert!(!starvation_guard(Some(off), limit, 0, false, topology_v2));
-            }
-            assert!(!starvation_guard(None, limit, 4, false, topology_v2));
-            assert!(!starvation_guard(None, limit, 0, true, topology_v2));
+        assert!(starvation_guard(None, 12, false, false));
+        assert!(starvation_guard(Some("1"), 8, false, false));
+        for threads in 13..=16 {
+            assert!(starvation_guard(None, threads, false, false));
         }
+        assert!(!starvation_guard(None, 17, false, false));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!starvation_guard(Some(off), 16, false, false));
+        }
+        assert!(!starvation_guard(None, 16, true, false));
+        assert!(!starvation_guard(None, 16, false, true));
+        assert!(!dedicated_ecores(None, 0));
+        assert!(!dedicated_ecores(None, 4));
+        assert!(dedicated_ecores(None, 8));
+        assert!(dedicated_ecores(Some("1"), 4));
+        assert!(!dedicated_ecores(Some("0"), 8));
         for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
             let age = Duration::from_millis(ms);
             for reader in 0..4 {

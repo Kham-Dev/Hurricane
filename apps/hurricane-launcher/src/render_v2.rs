@@ -486,13 +486,37 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 default_label: "On".into(),
             }));
 
+            let tree_keys = &["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"];
+            let tree_lbl = if cfg.tree_lod_scale.eq_ignore_ascii_case("1x") {
+                "1x (Default)".to_owned()
+            } else {
+                cfg.tree_lod_scale.clone()
+            };
+            items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::TreeLodScale,
+                title: "Tree LOD distance".into(),
+                badge: None,
+                modified: !cfg.tree_lod_scale.eq_ignore_ascii_case("1x"),
+                widget: ControlWidget::Stepper {
+                    value: tree_lbl,
+                    index: opt_index(&cfg.tree_lod_scale, tree_keys),
+                    count: tree_keys.len(),
+                    has_picker: true,
+                },
+                insp_desc: "Keeps full 3D tree models farther out (up to 500 m) before flat billboards stand in for them. Default 1x keeps original distances; higher values use more GPU.".into(),
+                sync_badge: "Next Launch",
+                storage: "settings.ini [picture]",
+                applies: "Next Launch",
+                default_label: "1x (Default)".into(),
+            }));
+
             items.push(SettingItem::Row(SettingRowSpec {
                 id: RowId::FullReflections,
                 title: "Full-detail reflections".into(),
                 badge: None,
                 modified: cfg.full_reflections,
                 widget: ControlWidget::Toggle(cfg.full_reflections),
-                insp_desc: "Traces car-paint reflections at full internal resolution instead of half resolution (auto-clamped on AMD at 4K Native for stability).".into(),
+                insp_desc: "Traces car-paint reflections at full internal resolution instead of half resolution (oversized 4K/ultrawide dispatches are split automatically).".into(),
                 sync_badge: "Next Launch",
                 storage: "settings.ini [picture]",
                 applies: "Next Launch",

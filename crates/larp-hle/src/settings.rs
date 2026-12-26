@@ -408,6 +408,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 _ => None,
             }
         }
+        Target::TreeLodScale => text
+            .trim()
+            .trim_end_matches(['x', 'X'])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (1.0..=10.0).contains(v)),
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
@@ -530,7 +536,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::ShadowSmoothing => SHADOW_SMOOTHING.store(value == Some(1.0), Ordering::Relaxed),
-        Target::FastSimulation => {}
+        Target::FastSimulation | Target::TreeLodScale => {}
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -625,6 +631,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::FullReflections
         | Target::ShadowSmoothing
         | Target::FastSimulation
+        | Target::TreeLodScale
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -1223,6 +1230,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FullReflections
             | Target::ShadowSmoothing
             | Target::FastSimulation
+        | Target::TreeLodScale
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1288,6 +1296,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FullReflections
             | Target::ShadowSmoothing
             | Target::FastSimulation
+        | Target::TreeLodScale
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)

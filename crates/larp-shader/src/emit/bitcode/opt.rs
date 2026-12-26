@@ -2452,6 +2452,75 @@ impl Module {
             self.dedup_barriers();
             self.narrow_barrier_modes();
         }
+        static BOTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *BOTH.get_or_init(|| crate::emit::lower::env_switch_on("LARP_BOTH_BALLOT_WORDS")) {
+            self.look_at_both_ballot_words();
+        }
+    }
+
+    /// A 32-lane console shader takes the first active lane from the low 32 bits of a ballot alone.
+    /// On hosts whose pixel waves run 64 lanes wide (AMD RDNA), lanes 32..63 yield no bit in word 0,
+    /// producing black square blocks. Extend single-word ballot scans to inspect word 1 as well.
+    fn look_at_both_ballot_words(&mut self) {
+        if crate::emit::lower::host_max_wave() <= 32 {
+            return;
+        }
+        let mut readers: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &i in self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)) {
+            super::for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(of) = v {
+                    readers.entry(of).or_default().push(i);
+                }
+            });
+        }
+        let mut found: HashMap<u32, (V, u32)> = HashMap::new();
+        for &word in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Extract(ballot @ V::Inst(at), 0) = self.insts[word as usize].op else {
+                continue;
+            };
+            let Some(&[bit]) = readers.get(&word).map(Vec::as_slice) else {
+                continue;
+            };
+            if self.call_args(ballot, "dx.op.waveActiveBallot").is_some()
+                && self.unary_arg(V::Inst(bit), "dx.op.unaryBits.i32", 32) == Some(V::Inst(word))
+                && !readers[&at].iter().any(|&i| matches!(self.insts[i as usize].op, Op::Extract(_, 1)))
+            {
+                found.insert(bit, (ballot, word));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let (i1t, i32t, zero, n32) = (self.int(1), self.int(32), self.i32(0), self.i32(32));
+        for b in 0..self.blocks.len() {
+            if !self.blocks[b].body.iter().any(|i| found.contains_key(i)) {
+                continue;
+            }
+            let old = std::mem::take(&mut self.blocks[b].body);
+            let mut body = Vec::with_capacity(old.len() + 5);
+            for i in old {
+                if let Some(&(ballot, word)) = found.get(&i) {
+                    let Op::Call(f, args) = self.insts[i as usize].op.clone() else {
+                        unreachable!()
+                    };
+                    let word = V::Inst(word);
+                    let mut new = |ty, op| {
+                        let at = self.insts.len() as u32;
+                        self.insts.push(Inst { ty, op });
+                        body.push(at);
+                        V::Inst(at)
+                    };
+                    let second = new(i32t, Op::Extract(ballot, 1));
+                    let low = new(i32t, Op::Call(f, vec![args[0], word]));
+                    let high = new(i32t, Op::Call(f, vec![args[0], second]));
+                    let high = new(i32t, Op::Bin(Bin::Add, high, n32));
+                    let in_low = new(i1t, Op::Cmp(pred::NE, word, zero));
+                    self.insts[i as usize].op = Op::Select(in_low, low, high);
+                }
+                body.push(i);
+            }
+            self.blocks[b].body = body;
+        }
     }
 
     fn relax_class_products(&mut self) -> bool {

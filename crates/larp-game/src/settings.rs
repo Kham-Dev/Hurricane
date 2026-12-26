@@ -114,6 +114,8 @@ pub enum Target {
     /// Whether distant and hidden people, traffic, objects, and sound are updated less often
     /// to save CPU in crowded streets: 0 off, 1 on (default).
     FastSimulation,
+    /// Distance multiplier for 3D tree models before flat billboards stand in for them (`1..=10`, default `1`).
+    TreeLodScale,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -202,6 +204,7 @@ impl Target {
             Target::FullReflections => Some("off"),
             Target::ShadowSmoothing => Some("off"),
             Target::FastSimulation => Some("on"),
+            Target::TreeLodScale => Some("1x"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -256,6 +259,7 @@ impl Target {
             | Target::FullReflections
             | Target::ShadowSmoothing
             | Target::FastSimulation
+            | Target::TreeLodScale
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1137,6 +1141,27 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("simulation rate hooks are installed at start"),
         env: Some("LARP_FAST_SIMULATION"),
+    },
+    Setting {
+        key: "tree_lod_scale",
+        page: Page::Picture,
+        label: "Tree LOD distance",
+        about: "Keeps full 3D tree models farther out before flat billboards replace them (up to 500 m). Default 1x keeps game distances; higher values use more GPU.",
+        target: Target::TreeLodScale,
+        choices: &[
+            c("1x", 1.0),
+            c("2x", 2.0),
+            c("3x", 3.0),
+            c("4x", 4.0),
+            c("5x", 5.0),
+            c("6x", 6.0),
+            c("7x", 7.0),
+            c("8x", 8.0),
+            c("9x", 9.0),
+            c("10x", 10.0),
+        ],
+        when: When::Start("tree distance hooks are installed at start"),
+        env: Some("LARP_TREE_LOD_SCALE"),
     },
     Setting {
         key: "depth_of_field",
