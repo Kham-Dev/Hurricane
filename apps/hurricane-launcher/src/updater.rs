@@ -1273,19 +1273,45 @@ pub fn check_latest_release(current_tag: &str) -> CheckOutcome {
     }
 }
 
-/// Cleans up `Hurricane.exe.old` (and legacy `Khamcity.exe.old`) left behind after a self-update relaunch.
-/// Retries briefly when the exiting previous launcher process is still releasing its image lock.
+fn remove_file_with_retry(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    for attempt in 0..10 {
+        if fs::remove_file(path).is_ok() || !path.exists() {
+            break;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// Cleans up `Hurricane.exe.old`, legacy `Khamcity.exe.old`, and any locked runtime
+/// `*.old` files (such as `bin\D3D12\D3D12Core.dll.old`) left behind after a self-update
+/// relaunch. Retries briefly while the exiting previous launcher releases its image locks.
 pub fn cleanup_old_launcher(root_dir: &Path) {
     for name in ["Hurricane.exe.old", "Khamcity.exe.old"] {
-        let old = root_dir.join(name);
-        if old.is_file() {
-            for attempt in 0..10 {
-                if fs::remove_file(&old).is_ok() || !old.exists() {
-                    break;
-                }
-                if attempt < 9 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
+        remove_file_with_retry(&root_dir.join(name));
+    }
+    let bin = root_dir.join("bin");
+    for dir in [
+        bin.clone(),
+        bin.join("D3D12"),
+        bin.join("dlss"),
+        bin.join("fsr"),
+        bin.join("xess"),
+        bin.join("streamline"),
+    ] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".old"))
+            {
+                remove_file_with_retry(&p);
             }
         }
     }
@@ -1351,6 +1377,56 @@ fn is_valid_zip(path: &Path) -> bool {
     std::io::Read::read_exact(&mut f, &mut hdr).is_ok() && hdr[0] == b'P' && hdr[1] == b'K'
 }
 
+fn is_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33)) || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn old_sidecar_path(target: &Path, with_pid: bool) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("file"));
+    if with_pid {
+        name.push(format!(".{}.old", std::process::id()));
+    } else {
+        name.push(".old");
+    }
+    target.with_file_name(name)
+}
+
+/// Copies `from` to `to` safely even when `to` is a DLL mapped into the running
+/// launcher (for example `bin\D3D12\D3D12Core.dll` loaded by the Agility SDK probe):
+/// 1. Skips overwriting when `to` is already byte-for-byte identical.
+/// 2. If Windows returns a sharing/access violation on a changed DLL, atomically
+///    renames `to` aside to `<name>.old` (cleaned up on next launch) before copying.
+fn copy_file_safe(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.is_file() && files_identical(from, to) {
+        return Ok(());
+    }
+    match fs::copy(from, to) {
+        Ok(_) => Ok(()),
+        Err(err) if to.is_file() && is_sharing_or_lock_error(&err) => {
+            let mut backup = old_sidecar_path(to, false);
+            let _ = fs::remove_file(&backup);
+            if backup.exists() {
+                backup = old_sidecar_path(to, true);
+                let _ = fs::remove_file(&backup);
+            }
+            if fs::rename(to, &backup).is_err() {
+                return Err(err);
+            }
+            match fs::copy(from, to) {
+                Ok(_) => Ok(()),
+                Err(copy_err) => {
+                    let _ = fs::rename(&backup, to);
+                    Err(copy_err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
     fs::create_dir_all(dst)?;
     let mut count = 0usize;
@@ -1360,7 +1436,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
         if from.is_dir() {
             count += copy_dir_recursive(&from, &to)?;
         } else if from.is_file() {
-            fs::copy(&from, &to)?;
+            copy_file_safe(&from, &to)?;
             count += 1;
         }
     }
@@ -1368,13 +1444,31 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
 }
 
 fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
     let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else { return false };
     if ma.len() != mb.len() {
         return false;
     }
-    match (fs::read(a), fs::read(b)) {
-        (Ok(ba), Ok(bb)) => ba == bb,
-        _ => false,
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else { return false };
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut buf_a) else { return false };
+        if na == 0 {
+            let Ok(nb) = fb.read(&mut buf_b[..1]) else { return false };
+            return nb == 0;
+        }
+        let mut filled = 0usize;
+        while filled < na {
+            let Ok(nb) = fb.read(&mut buf_b[filled..na]) else { return false };
+            if nb == 0 {
+                return false;
+            }
+            filled += nb;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return false;
+        }
     }
 }
 
@@ -1654,7 +1748,7 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
                                 || e.eq_ignore_ascii_case("pipelines")
                         }) || name_str.eq_ignore_ascii_case("SDL3-LICENSE.txt"))
                     {
-                        fs::copy(&p, bin_dir.join(name)).map_err(|e| {
+                        copy_file_safe(&p, &bin_dir.join(name)).map_err(|e| {
                             format!("Failed updating bin\\{name_str} (is the game closed?): {e}")
                         })?;
                         updated_parts += 1;
@@ -1686,7 +1780,7 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
         }
         for runtime_file in ["SDL3.dll", "SDL3-LICENSE.txt"] {
             if let Some(found) = find_file_named(stage, &runtime_file.to_ascii_lowercase(), 3) {
-                fs::copy(&found, bin_dir.join(runtime_file)).map_err(|e| {
+                copy_file_safe(&found, &bin_dir.join(runtime_file)).map_err(|e| {
                     format!("Failed updating bin\\{runtime_file}: {e}")
                 })?;
                 updated_parts += 1;
@@ -1699,14 +1793,14 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
         if let Some(found_dll) = find_file_named(stage, xess_dll, 4) {
             let xess_dir = bin_dir.join("xess");
             fs::create_dir_all(&xess_dir).map_err(|e| format!("Cannot create bin\\xess\\: {e}"))?;
-            fs::copy(&found_dll, xess_dir.join(xess_dll))
+            copy_file_safe(&found_dll, &xess_dir.join(xess_dll))
                 .map_err(|e| format!("Failed updating bin\\xess\\{xess_dll}: {e}"))?;
             updated_parts += 1;
             if xess_dll == "libxess.dll"
                 && let Some(parent) = found_dll.parent()
             {
                 for rel in [parent.join("LICENSE.txt"), parent.parent().map_or_else(|| parent.join("LICENSE.txt"), |p| p.join("LICENSE.txt"))] {
-                    if rel.is_file() && fs::copy(&rel, xess_dir.join("LICENSE.txt")).is_ok() {
+                    if rel.is_file() && copy_file_safe(&rel, &xess_dir.join("LICENSE.txt")).is_ok() {
                         updated_parts += 1;
                         break;
                     }
@@ -1721,7 +1815,7 @@ pub fn apply_staged_dir(root_dir: &Path, stage: &Path, tag: &str) -> Result<Appl
     }
 
     if let Some(src_bat) = find_file_named(stage, "update-hurricane.bat", 3) {
-        fs::copy(&src_bat, root_dir.join("Update-Hurricane.bat"))
+        copy_file_safe(&src_bat, &root_dir.join("Update-Hurricane.bat"))
             .map_err(|e| format!("Failed updating Update-Hurricane.bat: {e}"))?;
         updated_parts += 1;
     }
@@ -2613,5 +2707,84 @@ mod tests {
         assert_eq!(read_engine_build_tag(&tmp).as_deref(), Some("Hurricane-v1.1.1"));
         assert_eq!(read_engine_cpu_arch(&tmp).as_deref(), Some("znver5"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn files_identical_streams_across_chunk_boundaries() {
+        let base = std::env::temp_dir().join(format!("hurricane_stream_eq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let a = base.join("a.bin");
+        let b = base.join("b.bin");
+        let mut data = vec![0x5Au8; 150 * 1024];
+        fs::write(&a, &data).unwrap();
+        fs::write(&b, &data).unwrap();
+        assert!(files_identical(&a, &b));
+
+        // Differ only on the very last byte past two 64 KiB chunks.
+        *data.last_mut().unwrap() ^= 0xFF;
+        fs::write(&b, &data).unwrap();
+        assert!(!files_identical(&a, &b));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_file_safe_handles_locked_identical_and_changed_d3d12_dlls() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        let base = std::env::temp_dir().join(format!("hurricane_d3d12_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("install");
+        let stage = base.join("stage");
+        let dst_d3d12 = root.join("bin\\D3D12");
+        let src_d3d12 = stage.join("bin\\D3D12");
+        fs::create_dir_all(&dst_d3d12).unwrap();
+        fs::create_dir_all(&src_d3d12).unwrap();
+
+        let dst_dll = dst_d3d12.join("D3D12Core.dll");
+        let src_dll = src_d3d12.join("D3D12Core.dll");
+
+        // 1. Identical file held open without write sharing (exact Agility SDK mapped-DLL scenario).
+        fs::write(&dst_dll, b"AGILITY_620_BYTES").unwrap();
+        fs::write(&src_dll, b"AGILITY_620_BYTES").unwrap();
+        {
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(&dst_dll)
+                .expect("open locked dst dll");
+            // Prove plain fs::copy fails with os error 32 (ERROR_SHARING_VIOLATION).
+            let raw_err = fs::copy(&src_dll, &dst_dll).expect_err("plain fs::copy must hit sharing violation");
+            assert_eq!(raw_err.raw_os_error(), Some(32));
+
+            // Safe copy skips identical file without even creating a .old sidecar.
+            copy_dir_recursive(&src_d3d12, &dst_d3d12).expect("copy_dir_recursive must skip identical locked DLL");
+            assert!(!dst_d3d12.join("D3D12Core.dll.old").exists());
+        }
+
+        // 2. Changed file held open without write sharing -> atomically renames aside to .old and copies new DLL.
+        fs::write(&src_dll, b"AGILITY_621_UPDATED_BYTES").unwrap();
+        {
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(&dst_dll)
+                .expect("open locked dst dll for upgrade");
+            copy_dir_recursive(&src_d3d12, &dst_d3d12).expect("copy_dir_recursive must rename-aside locked changed DLL");
+            assert_eq!(fs::read(&dst_dll).unwrap(), b"AGILITY_621_UPDATED_BYTES");
+            assert_eq!(fs::read(dst_d3d12.join("D3D12Core.dll.old")).unwrap(), b"AGILITY_620_BYTES");
+        }
+
+        // 3. Relaunched Hurricane.exe cleans up bin\D3D12\D3D12Core.dll.old before hardware probe.
+        cleanup_old_launcher(&root);
+        assert!(!dst_d3d12.join("D3D12Core.dll.old").exists());
+        assert_eq!(fs::read(&dst_dll).unwrap(), b"AGILITY_621_UPDATED_BYTES");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
