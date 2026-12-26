@@ -192,6 +192,8 @@ fn set_up() -> Result<Option<usize>, String> {
     };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
+        engine::fast_simulation::verify_before_reloc(base);
+        engine::scene_queue::room(base);
         engine::threads::recording_threads(base);
         streamline::start(&at.program);
         render::card()?;
@@ -201,6 +203,7 @@ fn set_up() -> Result<Option<usize>, String> {
         }
         dlss::start(&at.program, &at.kept("temp")?);
         scale::install(base)?;
+        start_ultrawide(base, &at.program, &at.game);
         hurricane_sound::install(base, hurricane_sound::Host::from_env())?;
         engine::install(base)?;
         settings::install(base)?;
@@ -227,6 +230,57 @@ fn set_up() -> Result<Option<usize>, String> {
     tracing::info!("everything is in place; the game begins");
     // SAFETY: all that the program and its libraries ask for is filled in.
     unsafe { image.enter(&libraries, || {}) }.map(Some).map_err(said)
+}
+
+/// Applies built-in `larp-ultrawide` any-resolution/aspect/HUD/pause-map patches synchronously
+/// in-process for non-`TITLE_SIZES` outputs (21:9, 32:9, 16:10, 3:2, 4:3) or `LARP_ULTRAWIDE=1`.
+/// Leaves render pools/budgets owned by `system::memory` & `engine::budget` (`hosted = true`)
+/// and skips `D3D12XboxCreateDevice` lighting shader hooks (`render.pack` handles <= 4096 px wide).
+fn start_ultrawide(base: usize, program_dir: &std::path::Path, game_dir: &std::path::Path) {
+    let toggled = variable("LARP_ULTRAWIDE").is_some_and(|v| v.trim() == "1");
+    let requested = settings::requested_output();
+    let custom = match requested {
+        Some((w, h)) if larp_game::settings::title_lists(w, h) => {
+            if toggled {
+                tracing::info!("ultrawide: explicit {w}x{h} is a listed 16:9 size; LARP_ULTRAWIDE ignored");
+            }
+            return;
+        }
+        Some(size) => Some(size),
+        None if toggled => None,
+        None => return,
+    };
+    if let Some((w, h)) = custom
+        && !larp_ultrawide::host_covers_size((w, h))
+    {
+        tracing::warn!(
+            width = w,
+            height = h,
+            "ultrawide: {w}x{h} exceeds hosted Native DX12 pool limits; keeping listed resolution"
+        );
+        return;
+    }
+    let dir = program_dir.join("ultrawide");
+    let started = larp_ultrawide::apply_in_process(base, dir, Some(game_dir.to_path_buf()), custom, true);
+    if started.patching
+        && let Some(output) = started.res
+    {
+        let ui = started.ui.unwrap_or(output);
+        settings::set_ultrawide(output, ui);
+        tracing::info!(
+            output = format_args!("{}x{}", output.0, output.1),
+            ui = format_args!("{}x{}", ui.0, ui.1),
+            hosted = started.hosted,
+            toggled,
+            "ultrawide: in-process Native DX12 patches active (camera aspect, HUD scale, pause map)"
+        );
+    } else {
+        tracing::warn!(
+            res = ?started.res,
+            hosted = started.hosted,
+            "ultrawide: patches were not applied in Native DX12; falling back to listed output size"
+        );
+    }
 }
 
 /// Reads live `OptionalHeader.SizeOfImage` from a mapped PE image base.

@@ -250,8 +250,55 @@ unsafe fn put_first(slots: *mut usize, len: usize, read: usize, chosen: usize) {
     }
 }
 
-/// The calling thread goes before the engine's others from now on. What it was before, if it has to be put back.
-fn raise() -> Option<i32> {
+/// Bitmask of highest-efficiency-class (P-core) logical processors on hybrid CPUs (`None` on uniform CPUs).
+fn pcore_mask() -> Option<usize> {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+        let mut len = 0u32;
+        // SAFETY: length query.
+        unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        // SAFETY: buffer has `len` bytes.
+        if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut len) } == 0 {
+            return None;
+        }
+        let bytes = &buf[..len as usize];
+        let mut cores = Vec::new();
+        let mut at = 0usize;
+        while at + 48 <= bytes.len() {
+            let rel = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
+            if size < 48 || at + size > bytes.len() {
+                return None;
+            }
+            if rel == RelationProcessorCore as u32 {
+                let eff = bytes[at + 9];
+                let group_count = u16::from_le_bytes(bytes[at + 30..at + 32].try_into().ok()?);
+                let group = u16::from_le_bytes(bytes[at + 40..at + 42].try_into().ok()?);
+                let mask = usize::from_le_bytes(bytes[at + 32..at + 40].try_into().ok()?);
+                if group_count == 1 && group == 0 && mask != 0 {
+                    cores.push((eff, mask));
+                }
+            }
+            at += size;
+        }
+        let (min_eff, max_eff) = (cores.iter().map(|c| c.0).min()?, cores.iter().map(|c| c.0).max()?);
+        if min_eff >= max_eff {
+            return None;
+        }
+        let p_mask = cores.iter().filter(|c| c.0 == max_eff).fold(0usize, |a, c| a | c.1);
+        let all_mask = cores.iter().fold(0usize, |a, c| a | c.1);
+        (p_mask != 0 && p_mask != all_mask).then_some(p_mask)
+    })
+}
+
+/// The calling thread goes before the engine's others from now on (and prefers P-cores on hybrid CPUs).
+/// Returns `(old_priority, old_affinity)` to restore after the long job finishes.
+fn raise() -> (Option<i32>, Option<usize>) {
     static RANK: OnceLock<THREAD_PRIORITY> = OnceLock::new();
     // (Where there are few processors the driver's own threads need one too.)
     let rank = *RANK.get_or_init(|| if std::thread::available_parallelism().map_or(1, |n| n.get()) > 12 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST });
@@ -259,7 +306,12 @@ fn raise() -> Option<i32> {
     unsafe {
         let me = GetCurrentThread();
         let own = GetThreadPriority(me);
-        ((-15..rank.0).contains(&own) && SetThreadPriority(me, rank).is_ok()).then_some(own)
+        let prio = ((-15..rank.0).contains(&own) && SetThreadPriority(me, rank).is_ok()).then_some(own);
+        let aff = pcore_mask().and_then(|mask| {
+            let prev = windows_sys::Win32::System::Threading::SetThreadAffinityMask(me.0, mask);
+            (prev != 0 && prev != mask).then_some(prev)
+        });
+        (prio, aff)
     }
 }
 
@@ -436,16 +488,20 @@ impl State {
         let began = self.now();
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
-        let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
+        let (own_prio, own_aff) = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { (None, None) };
         let answer = f();
         if let (Some(b), Some(number)) = (self.beside, took.speaks_for) {
             // SAFETY: just recorded, by this thread and without a second context. (What the engine does from here on with the job leaves no marks: it
             // passes the turn on for a second context at this place.)
             unsafe { b.nothing(number) };
         }
-        if let Some(own) = own {
+        if let Some(own) = own_prio {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
+        }
+        if let Some(prev) = own_aff {
+            // SAFETY: restoring the calling thread's prior affinity mask.
+            unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(GetCurrentThread().0, prev) };
         }
         let ended = self.now();
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)

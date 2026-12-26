@@ -128,9 +128,14 @@ pub(super) fn is_rdna2_device(device: u32) -> bool {
     )
 }
 
-/// AMD RDNA 3 (Navi 31 / 32 / 33 + RX 7600M XT) PCI device IDs.
+/// AMD RDNA 3 (Navi 31 / 32 / 33 + RX 7600M XT) and RDNA 3 / 3.5 APU
+/// (Phoenix 740M-780M, Hawk Point, Strix 880M/890M, Strix Halo 8060S, Krackan) PCI device IDs.
 pub(super) fn is_rdna3_device(vendor: u32, device: u32) -> bool {
-    vendor == AMD && matches!(device, 0x73f0 | 0x7440..=0x749f)
+    vendor == AMD
+        && matches!(
+            device,
+            0x73f0 | 0x7440..=0x749f | 0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901 | 0x150e | 0x1586 | 0x1114 | 0x1902
+        )
 }
 
 /// Whether any frame generator (Streamline DLSS-G or FSR FG) is currently active.
@@ -367,6 +372,14 @@ mod tests {
         let said = |object, slot| kind(&format!("ID3D12Device::CreateView: Resource (0x{object:016X}:'window {object:#x}') in slot {slot} is no 2D texture"));
         assert_eq!(said(0x255_B8B8_5D10_u64, 7), said(0x9, 341_573));
         assert_ne!(said(9, 7), kind("ID3D12Device::CreateView: Resource (0x9:'window 0x9') in slot 7 is no 3D texture"));
+    }
+
+    #[test]
+    fn rdna3_includes_discrete_and_apu_ids() {
+        assert!([0x744c, 0x747e, 0x7480, 0x73f0].iter().all(|&d| is_rdna3_device(AMD, d)));
+        assert!([0x150e, 0x1586, 0x1114, 0x15bf, 0x1900, 0x15c8, 0x164f, 0x1901, 0x1902].iter().all(|&d| is_rdna3_device(AMD, d)));
+        assert!([0x163f, 0x1681, 0x164e, 0x73bf, 0x7550].iter().all(|&d| !is_rdna3_device(AMD, d)));
+        assert!(!is_rdna3_device(0x10de, 0x744c));
     }
 
     #[test]

@@ -221,10 +221,24 @@ pub(crate) fn render_size(output: [i32; 2]) -> [i32; 2] {
 
 static SHOWN_SIZE: Mutex<Option<([i32; 2], [i32; 2])>> = Mutex::new(None);
 
+/// Maximum internal render width supported by the precompiled `render.pack` tiled-lighting grid.
+const MAX_NATIVE_RENDER_WIDTH: i32 = 4096;
+
 fn size(output: [i32; 2], scale: f64) -> [i32; 2] {
+    // Clamp effective scale when output width > 4096 (e.g. 5120x1440 switched to Native AA live in F10)
+    // so internal render width never exceeds the precompiled tiled-lighting 4096-px ceiling.
+    let eff_scale = if output[0] > MAX_NATIVE_RENDER_WIDTH && f64::from(output[0]) * scale > f64::from(MAX_NATIVE_RENDER_WIDTH) {
+        f64::from(MAX_NATIVE_RENDER_WIDTH) / f64::from(output[0])
+    } else {
+        scale
+    };
     // (Without scaling it is every line, also of an output that is no whole number of squares.)
-    let grid = if scale == 1.0 { 1 } else { GRID };
-    output.map(|side| (((f64::from(side) * scale / f64::from(grid)).round() as i32).min(side / grid)).max(1) * grid)
+    let grid = if eff_scale == 1.0 { 1 } else { GRID };
+    let mut drawn = output.map(|side| (((f64::from(side) * eff_scale / f64::from(grid)).round() as i32).min(side / grid)).max(1) * grid);
+    if drawn[0] > MAX_NATIVE_RENDER_WIDTH {
+        drawn[0] = (MAX_NATIVE_RENDER_WIDTH / grid) * grid;
+    }
+    drawn
 }
 
 /// Ours in the place of a function of the FidelityFX library.
@@ -622,6 +636,10 @@ mod tests {
         assert_eq!(of(Some("native"), [1920, 1080]), [1920, 1080]);
         assert_eq!(of(Some("balanced"), [3840, 2160]), [2224, 1248]);
         assert_eq!(of(Some("performance"), [3840, 2160]), [1920, 1088]);
+        // Ultrawide <= 4096 stays native; > 4096 clamps render width safely at 4096 px.
+        assert_eq!(of(Some("native"), [3440, 1440]), [3440, 1440]);
+        assert_eq!(of(Some("quality"), [5120, 1440]), [3408, 960]);
+        assert_eq!(of(Some("native"), [5120, 1440]), [4096, 1152]);
         assert_eq!(of(None, [8, 8]), [16, 16]);
         assert_eq!(scale(Some("best")), None);
         set_preset(5);

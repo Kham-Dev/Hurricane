@@ -49,6 +49,12 @@ impl Opt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ultrawide {
+    output: (u32, u32),
+    ui: (u32, u32),
+}
+
 struct State {
     path: PathBuf,
     /// Why nothing of what stands in the file counts.
@@ -56,6 +62,8 @@ struct State {
     opts: Vec<Opt>,
     /// The size of the pictures the engine makes, once its first settings are current.
     output: Option<(u32, u32)>,
+    /// Active in-process `larp-ultrawide` output & UI dimensions (unclamped outside `TITLE_SIZES`).
+    ultrawide: Option<Ultrawide>,
     /// What of the engine's own the player changed, and the engine has not heard of.
     changed: Vec<&'static str>,
 }
@@ -255,7 +263,7 @@ pub fn load(path: PathBuf) {
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
     crate::render::frames::limit(effective_frame_cap(&opts));
-    *state() = Some(State { path, unread, opts, output: None, changed: Vec::new() });
+    *state() = Some(State { path, unread, opts, output: None, ultrawide: None, changed: Vec::new() });
 }
 
 /// What the player should know of the file.
@@ -335,10 +343,35 @@ pub(crate) fn drawn_part() -> Option<f32> {
     wanted(Target::UpscalerScale).map(|v| v as f32).or(Some(2.0 / 3.0))
 }
 
-/// The size of the picture if it is given: the engine has a list of them, and of another size the largest of those in it is taken.
-pub fn output() -> Option<(u32, u32)> {
+/// The raw output size asked for in `LARP_RESOLUTION` or `settings.ini`, before clamping to `TITLE_SIZES`.
+pub(crate) fn requested_output() -> Option<(u32, u32)> {
     let guard = state();
     let given = guard.as_ref()?.opts.iter().find(|o| is_output_size(o.def))?.value()?;
+    Some(size_of(given))
+}
+
+/// Records that `larp-ultrawide`'s any-resolution patches are active in memory for `(output, ui)`,
+/// allowing unlisted aspect ratios (`21:9`, `32:9`, `16:10`, `3:2`, `4:3`) without clamping to `TITLE_SIZES`.
+pub(crate) fn set_ultrawide(output: (u32, u32), ui: (u32, u32)) {
+    if let Some(s) = state().as_mut() {
+        s.ultrawide = Some(Ultrawide { output, ui });
+    }
+}
+
+/// Active ultrawide UI-plane dimensions when `larp-ultrawide` patches are active.
+pub(crate) fn ultrawide_ui() -> Option<(u32, u32)> {
+    state().as_ref()?.ultrawide.map(|u| u.ui)
+}
+
+/// The size of the picture if it is given: the engine has a list of them, and of another size the largest of those in it is taken
+/// unless `larp-ultrawide`'s any-resolution patches are active.
+pub fn output() -> Option<(u32, u32)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    if let Some(uw) = s.ultrawide {
+        return Some(uw.output);
+    }
+    let given = s.opts.iter().find(|o| is_output_size(o.def))?.value()?;
     let (w, h) = size_of(given);
     Some(listed(w, h))
 }
@@ -625,8 +658,13 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         }
         // The size of the picture is settled once: the engine makes its pictures once.
         if let Some(o) = s.opts.iter().find(|o| is_output_size(o.def)) {
-            let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
-            let (w, h) = *s.output.get_or_insert(if title_lists(w, h) { (w, h) } else { listed(w, h) });
+            let chosen = if let Some(uw) = s.ultrawide {
+                uw.output
+            } else {
+                let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
+                if title_lists(w, h) { (w, h) } else { listed(w, h) }
+            };
+            let (w, h) = *s.output.get_or_insert(chosen);
             block.takes(o.def.target, size(w, h));
             interface(block, (w, h));
             ours.push(format!("the picture is {w}x{h}"));
@@ -661,17 +699,17 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
     let told = state().as_mut().map(|s| {
-        let given = s.opts.iter().any(|o| is_output_size(o.def) && o.value().is_some());
+        let given = s.ultrawide.is_some() || s.opts.iter().any(|o| is_output_size(o.def) && o.value().is_some());
         // SAFETY: the engine's settings, which it is about to copy.
         let said = unsafe { applying(s, Block(block)) };
-        (said, s.output.filter(|_| !given))
+        (said, s.output.filter(|_| !given), s.ultrawide.map(|u| u.ui))
     });
-    if let Some((Some(said), output)) = told {
+    if let Some((Some(said), output, uw_ui)) = told {
         tracing::info!("settings: the engine's first ones: {said}");
         // (A size it kept itself is not known before.)
         if let (Some((w, h)), Some(&base)) = (output, BASE.get()) {
             // SAFETY: the program of this build, which makes its pictures after this.
-            if let Err(why) = unsafe { engine::budget::fit(base, w, h) } {
+            if let Err(why) = unsafe { engine::budget::fit_with_ui(base, w, h, uw_ui) } {
                 tracing::error!("{why}");
             }
         }
@@ -779,7 +817,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
     unsafe {
         if let Some((w, h)) = output() {
-            engine::budget::fit(base, w, h)?;
+            engine::budget::fit_with_ui(base, w, h, ultrawide_ui())?;
         }
         let ours = [(f, apply as *const () as usize, &ORIGINAL), (&manager.needs_update, asked as *const () as usize, &ASKED)];
         for (f, ours, original) in ours {
@@ -925,7 +963,7 @@ mod tests {
                 b.put(0x638, Kind::Bool, 0.0);
             };
             fill();
-            let mut s = State { path: PathBuf::new(), unread: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new() };
+            let mut s = State { path: PathBuf::new(), unread: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, ultrawide: None, changed: Vec::new() };
             opt(&mut s.opts, "draw_scale").env = Some(0.5);
             let said = applying(&mut s, b).unwrap();
             assert!(said.contains("frame_rate = 60 (it had 30)") && said.contains("the picture is 1920x1080"), "{said}");
@@ -943,11 +981,24 @@ mod tests {
             near(b.get(lod.0, lod.1), 0.5);
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
             // As large as the interface's picture: it needs none.
-            let mut s = State { path: PathBuf::new(), unread: None, opts: opts(""), output: None, changed: Vec::new() };
+            let mut s = State { path: PathBuf::new(), unread: None, opts: opts(""), output: None, ultrawide: None, changed: Vec::new() };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            // With larp-ultrawide active, unlisted 21:9/32:9 sizes stay unclamped and keep the 4K UI plane flag.
+            let mut uw_s = State {
+                path: PathBuf::new(),
+                unread: None,
+                opts: opts("resolution = 3440x1440\n"),
+                output: None,
+                ultrawide: Some(Ultrawide { output: (3440, 1440), ui: (5160, 2160) }),
+                changed: Vec::new(),
+            };
+            let uw_said = applying(&mut uw_s, b).unwrap();
+            assert!(uw_said.contains("the picture is 3440x1440"), "{uw_said}");
+            assert_eq!((b.get(width_at, Kind::U32), b.get(height_at, Kind::U32)), (3440.0, 1440.0));
+            assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 3840.0, 2160.0]);
         }
         assert_eq!([(2560, 1600), (3440, 1440), (1680, 1050), (800, 600)].map(|(w, h)| listed(w, h)), [(2560, 1440), (2560, 1440), (1664, 936), (1280, 720)]);
     }
@@ -966,7 +1017,7 @@ mod tests {
         put("frame_rate", 30.0);
         put("lod_scale", 1.0);
         put("small_cull_threshold", 1.0);
-        let mut s = State { path: PathBuf::new(), unread: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new() };
+        let mut s = State { path: PathBuf::new(), unread: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), ultrawide: None, changed: Vec::new() };
         // SAFETY: as above.
         let turn = |s: &mut State| unsafe { changing(s, block) };
         // (What the engine had by itself is known from its first settings.)

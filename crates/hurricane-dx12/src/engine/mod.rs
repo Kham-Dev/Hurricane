@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod aim;
 mod batches;
 mod beside;
 pub(crate) mod bones;
@@ -19,14 +20,19 @@ mod glass;
 pub(crate) mod jobs;
 mod loading_frame;
 mod low_latency;
+#[cfg(test)]
+mod mapped;
 mod near_far;
 pub(crate) mod order;
+mod phase_room;
+mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
 mod records;
 pub(crate) mod reflections;
 mod reflection_tiles;
+pub mod scene_queue;
 mod small;
 mod tables;
 mod textures;
@@ -129,6 +135,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("glass", glass::install(base)),
             ("a view's list", unheld::install(base, hooks)),
             ("its watchdog", watchdog::install(base)),
+            ("aiming", aim::install(base)),
+            ("a queue's put", queue_put::install(base)),
+            ("the room for recording jobs", phase_room::install(base)),
+            ("its list of what to draw", scene_queue::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "the engine: {what} is left as it is");

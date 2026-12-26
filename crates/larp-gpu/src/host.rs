@@ -3844,6 +3844,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
     match value.trim() {
         "" | "default" => None,
+        // The default mode with an action, made by `background_action`.
+        "commit" | "discard" => None,
         "allowed" => Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED),
         "no-work" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
         "no-profiling" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM),
@@ -3876,10 +3878,59 @@ pub(crate) fn apply_background_mode(host: &Host) {
     });
 }
 
+/// `LARP_D3D12_BG_MODE=commit|discard`, both allowed without Developer Mode;
+/// defaults to `commit` on NVIDIA cards to prevent background shader compiler
+/// crashes while DLSS frame generation presents (`nvwgf2umx.dll`).
+/// `commit` tells the driver that it has measured enough and may finish its
+/// shader work; `discard` drops prior measurements. Invoked in-world at most
+/// every 10 s; the driver may continue measuring in between.
+pub(crate) fn background_action() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ACTION: OnceLock<Option<D3D12_MEASUREMENTS_ACTION>> = OnceLock::new();
+    let asked = || parse_bg_action(&std::env::var("LARP_D3D12_BG_MODE").unwrap_or_default(), crate::vendor::nvidia());
+    let Some(action) = *ACTION.get_or_init(asked) else { return };
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT_MS.load(Ordering::Relaxed);
+    if now < next || NEXT_MS.compare_exchange(next, now + 10_000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let mut further = windows::core::BOOL(0);
+    let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
+        // SAFETY: a live device, no completion event, and a value of ours for the answer.
+        unsafe {
+            device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, action, None, Some(&mut further))
+        }
+    });
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+        tracing::info!(action = action.0, further_wanted = further.as_bool(), ?result, "D3D12 background work: action asked of the driver");
+    }
+}
+
+fn parse_bg_action(value: &str, nvidia: bool) -> Option<D3D12_MEASUREMENTS_ACTION> {
+    match value.trim() {
+        "" if nvidia => Some(D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS),
+        "commit" => Some(D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS),
+        "discard" => Some(D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS),
+        _ => None,
+    }
+}
+
 #[test]
 fn bg_mode_only_overrides_the_driver_for_explicit_modes() {
     for value in ["", "default", "invalid"] {
         assert_eq!(parse_bg_mode(value), None);
+        assert_eq!(parse_bg_action(value, false), None);
+    }
+    assert_eq!(parse_bg_action("", true), Some(D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS));
+    for value in ["default", "allowed", "no-work", "invalid"] {
+        assert_eq!(parse_bg_action(value, true), None);
+    }
+    for (value, action) in [("commit", D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS), (" discard ", D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS)] {
+        assert_eq!((parse_bg_mode(value), parse_bg_action(value, false)), (None, Some(action)));
     }
     assert_eq!(parse_bg_mode("allowed"), Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED));
     assert_eq!(parse_bg_mode("no-work"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));

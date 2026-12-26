@@ -238,13 +238,14 @@ impl Recorder {
             }
             self.put(at::WORKED, 1u8);
             self.barriers();
-            let (r, list) = (self.shared(), self.list());
-            if let Err(why) = self.bind_targets(&list) {
+            let r = self.shared();
+            if let Err(why) = self.bind_targets() {
                 r.why(&format!("a clear: {why}"));
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
-            self.tracker.emit(&list);
+            let list = commands(&self.open);
+            self.tracker.emit(list);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);

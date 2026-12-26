@@ -17,6 +17,8 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 mod ahead;
+pub(crate) mod between_car;
+pub(crate) mod between_passes;
 pub mod bindings;
 pub(crate) mod bright;
 pub(crate) mod buffers;

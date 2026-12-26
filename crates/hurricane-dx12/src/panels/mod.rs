@@ -294,8 +294,8 @@ fn format_choice(key: &str, text: &str) -> String {
 }
 
 /// Choice indices offered in Native DX12 F10 for `def`.
-/// Native DX12 renders only the 5 16:9 `TITLE_SIZES` natively, so filter `resolution` to those
-/// sizes (keeping `current` visible if already saved in `settings.ini` so indexing never shifts).
+/// Offers all 16:9 `TITLE_SIZES` plus every non-16:9 / ultrawide preset covered by in-process
+/// `larp-ultrawide` hosted pools (keeping `current` visible if saved so indexing never shifts).
 fn visible_choice_indices(def: &larp_game::settings::Setting, current: Option<usize>) -> Vec<usize> {
     if def.key != "resolution" {
         return (0..def.choices.len()).collect();
@@ -306,7 +306,10 @@ fn visible_choice_indices(def: &larp_game::settings::Setting, current: Option<us
         .enumerate()
         .filter_map(|(i, c)| {
             let (w, h) = larp_game::settings::size_of(c.value);
-            (larp_game::settings::title_lists(w, h) || current == Some(i)).then_some(i)
+            (larp_game::settings::title_lists(w, h)
+                || larp_ultrawide::host_covers_size((w, h))
+                || current == Some(i))
+            .then_some(i)
         })
         .collect();
     if indices.is_empty() { (0..def.choices.len()).collect() } else { indices }
@@ -667,13 +670,12 @@ mod tests {
     }
 
     #[test]
-    fn resolution_choices_filter_to_native_16_9_sizes() {
+    fn resolution_choices_include_native_and_hosted_ultrawide_sizes() {
         let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         let vis = visible_choice_indices(def, None);
-        assert_eq!(vis.len(), larp_game::settings::TITLE_SIZES.len());
-        let non169 = def.choices.iter().position(|c| c.text == "2160x1440").unwrap();
-        assert!(!vis.contains(&non169));
-        let vis_existing = visible_choice_indices(def, Some(non169));
-        assert!(vis_existing.contains(&non169));
+        for want in ["2560x1440", "3440x1440", "5120x1440", "2560x1080", "3840x1600", "2160x1440"] {
+            let idx = def.choices.iter().position(|c| c.text == want).unwrap();
+            assert!(vis.contains(&idx), "expected {want} in Native DX12 F10 choices");
+        }
     }
 }

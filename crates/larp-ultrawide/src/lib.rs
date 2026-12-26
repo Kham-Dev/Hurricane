@@ -94,6 +94,42 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
     Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
 }
 
+/// Synchronously applies the ultrawide/any-resolution patches to an already-mapped
+/// in-process title image at `base` (used by Native DX12 Core before engine/settings hooks install).
+///
+/// When `skip_lighting_hook` is true, `D3D12XboxCreateDevice` (`DEVICE_THUNK`) is left untouched
+/// and unhosted configurations (which would rewrite the host-owned heap/page pools) are declined.
+pub fn apply_in_process(
+    base: usize,
+    dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    custom: Option<(u32, u32)>,
+    skip_lighting_hook: bool,
+) -> Started {
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = sys::DIR.set(dir.clone());
+    if let Some(game) = game_dir
+        && std::env::var_os("HURRICANE_UW_GAME_DIR").is_none()
+    {
+        set_env("HURRICANE_UW_GAME_DIR", &game.to_string_lossy());
+    }
+    patches::restore_exe();
+    let o = resolve_options(custom, options::options);
+    let ui = patches::ui_size(&o);
+    if o.disable_upscaling != options::DisableUpscaling::Off {
+        set_env("HURRICANE_UW_RENDER_SCALE", "1");
+    }
+    let patching = patches::apply_in_process(base, &o, skip_lighting_hook);
+    if patching && o.borderless != options::Borderless::Off {
+        let (mode, res) = (o.borderless, o.res);
+        std::thread::Builder::new()
+            .name("ultrawide-window".into())
+            .spawn(move || window::borderless_watcher(mode, res))
+            .ok();
+    }
+    Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+}
+
 /// upstream: whether the patches [`start_at`] asked for are in the game, for
 /// sizing memory from them: true once every patch of its list is written
 /// (waiting while they are being written); otherwise false, and the

@@ -468,6 +468,8 @@ struct Described {
     /// Where the console's has a packet that sets it, for code of the engine's that does not run.
     console: [u64; 14],
     words: Arc<[u8]>,
+    /// Cached resolved [`super::programs::Program`] for lock-free per-draw/dispatch lookups.
+    program: std::sync::OnceLock<Option<Arc<super::programs::Program>>>,
 }
 
 static PIPELINES: Table<30> = Table(object::<Described, 30>(none!(PIPELINE: 0 1 2)));
@@ -478,10 +480,21 @@ pub(super) fn described(object: usize) -> Option<Arc<[u8]>> {
     unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| p.words.clone())
 }
 
+/// Lock-free lookup/init of the resolved [`super::programs::Program`] inline on [`Described`].
+/// Returns `None` if `object` is not a [`Described`] (e.g., synthetic test objects).
+pub(super) fn described_program(
+    object: usize,
+    build: impl FnOnce(&Arc<[u8]>) -> Option<Arc<super::programs::Program>>,
+) -> Option<Option<Arc<super::programs::Program>>> {
+    // SAFETY: the engine names objects it holds.
+    let d = unsafe { one_of::<Described, 30>(object, &PIPELINES) }?;
+    Some(d.program.get_or_init(|| build(&d.words)).clone())
+}
+
 fn with_description(this: &Device, words: Vec<u8>, out: *mut usize) -> i32 {
     let words: Arc<[u8]> = words.into();
     this.of.met.pipeline(&words);
-    answer(out, given(Described { head: Head::new(&PIPELINES), console: [0; 14], words }))
+    answer(out, given(Described { head: Head::new(&PIPELINES), console: [0; 14], words, program: std::sync::OnceLock::new() }))
 }
 
 /// `D3D12_COMPUTE_PIPELINE_STATE_DESC`, and settings for the console's card.

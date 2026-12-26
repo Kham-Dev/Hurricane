@@ -457,8 +457,9 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    larp_hle::vehicle::know_image(&hash, image.base());
+    larp_gpu::frame::on_pause_menu(larp_hle::vehicle::is_pause_menu_active);
     if larp_hle::modules::gameinput::native_controls() {
-        larp_hle::vehicle::know_image(&hash, image.base());
         tracing::info!(
             "truekeys: native controls active — skipping built-in mouselook, vehicle, native_actions, and prompt hooks"
         );

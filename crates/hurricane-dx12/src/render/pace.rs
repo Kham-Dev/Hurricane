@@ -20,6 +20,8 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// so menus and loading screens cannot spike to 200-450 FPS and trigger `fwTimer` fast-forward
 /// while adding zero wait whenever real gameplay is <= 120 FPS.
 const UNLIMITED_ENGINE_FLOOR: Duration = Duration::from_micros(8_333);
+/// 30 FPS pacing floor while the in-game Start / Pause menu or Map is open.
+const PAUSE_MENU_FLOOR: Duration = Duration::from_micros(33_333);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
 /// Floor on real (base) FPS when dividing a low Display FPS cap by an active 2x..6x FG multiplier.
@@ -40,15 +42,17 @@ fn interval_for_display_cap(display_fps: u32, fg_mult: u32) -> Duration {
     Duration::from_micros(us).min(interval_of(FG_BASE_FLOOR_FPS))
 }
 
-/// Effective pacing interval for `(asked, cap, fg_mult)`.
+/// Effective pacing interval for `(asked, cap, fg_mult, paused)`.
 ///
 /// - `FrameCap::Unlimited`: preserves genuine slower title intervals (`asked > SIXTIETH`, e.g. 30 FPS
 ///   cutscenes/movies) and otherwise floors frame interval at `UNLIMITED_ENGINE_FLOOR` (120 FPS, matching
 ///   `0x660 = 120`) so loading screens/menus cannot fast-forward `fwTimer` while gameplay <= 120 FPS never waits.
 /// - `FrameCap::Fps(n)`: enforces the display FPS cap divided by active FG multiplier (floored at 15 real FPS),
 ///   preserving slower title intervals (`asked > SIXTIETH`) when they exceed the cap.
-fn length(asked: Duration, cap: FrameCap, fg_mult: u32) -> Duration {
-    match cap {
+/// - `paused == true` (in-game Start/Pause menu or Map): floors interval at `PAUSE_MENU_FLOOR` (30 FPS),
+///   preserving any slower user cap (e.g. 20 FPS -> 50 ms).
+fn length(asked: Duration, cap: FrameCap, fg_mult: u32, paused: bool) -> Duration {
+    let base = match cap {
         FrameCap::Unlimited => {
             if asked > SIXTIETH {
                 asked
@@ -60,7 +64,8 @@ fn length(asked: Duration, cap: FrameCap, fg_mult: u32) -> Duration {
             let target = interval_for_display_cap(fps.max(1), fg_mult);
             if asked > SIXTIETH { asked.max(target) } else { target }
         }
-    }
+    };
+    if paused { base.max(PAUSE_MENU_FLOOR) } else { base }
 }
 
 struct Clock {
@@ -107,6 +112,8 @@ pub(super) struct Pace {
     cap: fn() -> FrameCap,
     /// Active frame-generation multiplier (`1` when off, `2..=6` when active).
     fg_mult: fn() -> u32,
+    /// Whether the in-game Start/Pause menu 30 FPS cap is active right now.
+    paused: fn() -> bool,
     /// Is told that a frame begins, with the length it should have, and says its number.
     begins: fn(Duration) -> u64,
     /// Waits that ended with their event, of them at once, and with their time; microseconds slept.
@@ -114,8 +121,8 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    pub(super) fn new(cap: fn() -> FrameCap, fg_mult: fn() -> u32, begins: fn(Duration) -> u64) -> Pace {
-        let every = length(SIXTIETH, cap(), fg_mult());
+    pub(super) fn new(cap: fn() -> FrameCap, fg_mult: fn() -> u32, paused: fn() -> bool, begins: fn(Duration) -> u64) -> Pace {
+        let every = length(SIXTIETH, cap(), fg_mult(), paused());
         let clock = Clock {
             asked: SIXTIETH,
             cap_gen: super::frames::cap_gen(),
@@ -124,7 +131,7 @@ impl Pace {
             first: 0,
             last: [0; 3],
         };
-        Pace { clock: Mutex::new(clock), cap, fg_mult, begins, counts: Default::default() }
+        Pace { clock: Mutex::new(clock), cap, fg_mult, paused, begins, counts: Default::default() }
     }
 
     fn clock(&self) -> std::sync::MutexGuard<'_, Clock> {
@@ -137,7 +144,7 @@ impl Pace {
         // Absorb stale pre-change `33333/50000 us` echoes emitted right after a live F10 `frame_rate` edit.
         let asked = if super::frames::in_live_cap_window() && raw_asked > SIXTIETH { SIXTIETH } else { raw_asked };
         let cap = (self.cap)();
-        let every = length(asked, cap, (self.fg_mult)());
+        let every = length(asked, cap, (self.fg_mult)(), (self.paused)());
         {
             let mut c = self.clock();
             c.cap_gen = super::frames::cap_gen();
@@ -166,8 +173,8 @@ impl Pace {
                 // Discard any stale pre-change `asked` (e.g. 50000 us from a previous 20 FPS cap).
                 c.asked = SIXTIETH;
             }
-            // (The player or active FG multiplier may have changed.)
-            let every = length(c.asked, (self.cap)(), (self.fg_mult)());
+            // (The player, active FG multiplier, or pause-menu state may have changed.)
+            let every = length(c.asked, (self.cap)(), (self.fg_mult)(), (self.paused)());
             if every != c.every {
                 c.set(every, now);
             }
@@ -225,20 +232,25 @@ mod tests {
 
     #[test]
     fn a_frame_is_as_long_as_the_engine_and_the_player_want() {
-        let of = |us, cap, fg| length(Duration::from_micros(us), cap, fg).as_micros();
+        let of = |us, cap, fg, paused| length(Duration::from_micros(us), cap, fg, paused).as_micros();
         // Unlimited floors gameplay/menus at 120 FPS (8333 us, matching 0x660=120) and preserves genuine 30 FPS cutscenes.
-        assert_eq!(of(16_667, FrameCap::Unlimited, 1), 8_333);
-        assert_eq!(of(8_333, FrameCap::Unlimited, 3), 8_333);
-        assert_eq!(of(33_333, FrameCap::Unlimited, 3), 33_333);
+        assert_eq!(of(16_667, FrameCap::Unlimited, 1, false), 8_333);
+        assert_eq!(of(8_333, FrameCap::Unlimited, 3, false), 8_333);
+        assert_eq!(of(33_333, FrameCap::Unlimited, 3, false), 33_333);
         // Explicit caps apply directly and still preserve slower 30 FPS cutscenes when slower than the cap.
-        assert_eq!(of(16_667, FrameCap::Fps(60), 1), 16_667);
-        assert_eq!(of(16_667, FrameCap::Fps(120), 1), 8_333);
-        assert_eq!(of(33_333, FrameCap::Fps(120), 1), 33_333);
-        assert_eq!(of(16_667, FrameCap::Fps(20), 1), 50_000);
+        assert_eq!(of(16_667, FrameCap::Fps(60), 1, false), 16_667);
+        assert_eq!(of(16_667, FrameCap::Fps(120), 1, false), 8_333);
+        assert_eq!(of(33_333, FrameCap::Fps(120), 1, false), 33_333);
+        assert_eq!(of(16_667, FrameCap::Fps(20), 1, false), 50_000);
         // FG-aware display cap divides by active multiplier (floored at 15 real FPS).
-        assert_eq!(of(16_667, FrameCap::Fps(120), 3), 25_000);
-        assert_eq!(of(16_667, FrameCap::Fps(120), 2), 16_667);
-        assert_eq!(of(16_667, FrameCap::Fps(30), 3), 66_667);
+        assert_eq!(of(16_667, FrameCap::Fps(120), 3, false), 25_000);
+        assert_eq!(of(16_667, FrameCap::Fps(120), 2, false), 16_667);
+        assert_eq!(of(16_667, FrameCap::Fps(30), 3, false), 66_667);
+        // In-game Start/Pause menu caps at 30 FPS (33_333 us) across Unlimited/60/120 while preserving slower user caps.
+        assert_eq!(of(16_667, FrameCap::Unlimited, 1, true), 33_333);
+        assert_eq!(of(16_667, FrameCap::Fps(60), 1, true), 33_333);
+        assert_eq!(of(16_667, FrameCap::Fps(120), 1, true), 33_333);
+        assert_eq!(of(16_667, FrameCap::Fps(20), 1, true), 50_000);
     }
 
     #[test]
@@ -289,7 +301,7 @@ mod tests {
     #[test]
     fn a_frame_is_counted_where_it_begins() {
         static BEGAN: AtomicU64 = AtomicU64::new(0);
-        let p = Pace::new(|| FrameCap::Fps(200), || 1, |every| {
+        let p = Pace::new(|| FrameCap::Fps(200), || 1, || false, |every| {
             assert_eq!(every, 5 * MS);
             BEGAN.fetch_add(1, Relaxed) + 1
         });

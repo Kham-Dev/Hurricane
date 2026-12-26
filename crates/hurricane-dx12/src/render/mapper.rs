@@ -85,6 +85,45 @@ fn calls(rows: &[(usize, usize, Row)]) -> Vec<(usize, Vec<Row>)> {
     of_a_call.map(whole).collect()
 }
 
+/// Keep every slice alive until the queue has consumed it. Small groups fit on the stack.
+/// Unmapping takes one NULL range covering all regions, with no heap offsets.
+fn with_mapping(
+    rows: &[Row],
+    mapped: bool,
+    send: impl FnOnce(&[D3D12_TILED_RESOURCE_COORDINATE], &[D3D12_TILE_REGION_SIZE], Option<&[u32]>, &[u32]),
+) {
+    let start = |r: &Row| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() };
+    let size = |r: &Row| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() };
+    const SMALL: usize = 8;
+    let n = rows.len();
+    if n <= SMALL {
+        let mut starts = [D3D12_TILED_RESOURCE_COORDINATE::default(); SMALL];
+        let mut sizes = [D3D12_TILE_REGION_SIZE::default(); SMALL];
+        let mut from = [0; SMALL];
+        let mut tiles = [0; SMALL];
+        for (i, r) in rows.iter().enumerate() {
+            starts[i] = start(r);
+            sizes[i] = size(r);
+            from[i] = r.from;
+            tiles[i] = r.tiles;
+        }
+        if mapped {
+            send(&starts[..n], &sizes[..n], Some(&from[..n]), &tiles[..n]);
+        } else {
+            send(&starts[..n], &sizes[..n], None, &[tiles[..n].iter().sum()]);
+        }
+        return;
+    }
+    let starts: Vec<_> = rows.iter().map(start).collect();
+    let sizes: Vec<_> = rows.iter().map(size).collect();
+    if mapped {
+        let (from, tiles): (Vec<_>, Vec<_>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
+        send(&starts, &sizes, Some(&from), &tiles);
+    } else {
+        send(&starts, &sizes, None, &[rows.iter().map(|r| r.tiles).sum()]);
+    }
+}
+
 impl Mapper {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Mapper>, String> {
         // SAFETY: plain creations.
@@ -158,29 +197,25 @@ impl Mapper {
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
-        let starts: Vec<_> = rows.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() }).collect();
-        let sizes: Vec<_> = rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }).collect();
-        let (from, tiles): (Vec<u32>, Vec<u32>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
-        let (nothing, all) = (D3D12_TILE_RANGE_FLAG_NULL, tiles.iter().sum::<u32>());
-        let (ranges, flags, from, tiles) = match heap {
-            Some(_) => (rows.len() as u32, None, Some(from.as_ptr()), tiles.as_ptr()),
-            None => (1, Some(&raw const nothing), None, &raw const all),
-        };
-        // SAFETY: tiles inside the caller's buffer and heap; the arrays live for the call and are as long as it is told.
-        unsafe {
-            self.queue.UpdateTileMappings(
-                buffer,
-                rows.len() as u32,
-                Some(starts.as_ptr()),
-                Some(sizes.as_ptr()),
-                heap,
-                ranges,
-                flags,
-                from,
-                Some(tiles),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        with_mapping(rows, heap.is_some(), |starts, sizes, from, tiles| {
+            let nothing = D3D12_TILE_RANGE_FLAG_NULL;
+            let flags = from.is_none().then_some(&raw const nothing);
+            // SAFETY: tiles inside the caller's buffer and heap. The slices live through the call.
+            unsafe {
+                self.queue.UpdateTileMappings(
+                    buffer,
+                    starts.len() as u32,
+                    Some(starts.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    heap,
+                    tiles.len() as u32,
+                    flags,
+                    from.map(<[u32]>::as_ptr),
+                    Some(tiles.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        });
         self.calls.fetch_add(1, Relaxed);
     }
 
@@ -269,6 +304,33 @@ pub(super) mod tests {
         let told = [(1, vec![row(12, 0, 1), row(14, 0, 1), row(17, 0, 2)]), (0, vec![row(10, 0, 2), row(15, 5, 2)]), (2, vec![row(13, 5, 1)])];
         assert_eq!(calls(&asked), told);
         assert!(calls(&[]).is_empty());
+    }
+
+    #[test]
+    fn mapping_arguments_keep_every_region_but_only_one_null_range() {
+        let rows: Vec<_> = (0..17).map(|i| Row { to: 11 + 5 * i, from: 64 - 3 * i, tiles: 1 + i % 3 }).collect();
+        for n in [1, 2, 7, 8, 9, 17] {
+            for mapped in [false, true] {
+                let mut sent = 0;
+                let rows = &rows[..n];
+                with_mapping(rows, mapped, |starts, sizes, from, tiles| {
+                    sent += 1;
+                    assert_eq!((starts.len(), sizes.len()), (n, n));
+                    for (i, r) in rows.iter().enumerate() {
+                        assert_eq!(starts[i], D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() });
+                        assert_eq!(sizes[i], D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() });
+                    }
+                    if mapped {
+                        assert_eq!(from.unwrap(), rows.iter().map(|r| r.from).collect::<Vec<_>>());
+                        assert_eq!(tiles, rows.iter().map(|r| r.tiles).collect::<Vec<_>>());
+                    } else {
+                        assert!(from.is_none());
+                        assert_eq!(tiles, [rows.iter().map(|r| r.tiles).sum::<u32>()]);
+                    }
+                });
+                assert_eq!(sent, 1);
+            }
+        }
     }
 
     #[test]

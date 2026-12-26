@@ -136,6 +136,41 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Mapped title image base recorded unconditionally at input startup (even when TrueKeys
+/// owns KB+M input and skips mouselook hooks), used for read-only pause-menu state queries.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn set_image_base(base: usize) {
+    IMAGE_BASE.store(base, Ordering::Release);
+}
+
+/// Whether the title's in-game Start / Pause menu or full-screen Map is open
+/// (requires a loaded local player so boot/loading screens stay uncapped, and excludes shops).
+pub(super) fn pause_menu_active() -> bool {
+    let base = IMAGE_BASE.load(Ordering::Acquire).max(BASE.load(Ordering::Acquire));
+    if base == 0 {
+        return false;
+    }
+    if map_active() {
+        return true;
+    }
+    // SAFETY: read-only `.data` globals of the validated 1.0.2.1 title image.
+    unsafe {
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        let byte = |rva: usize| *((base + rva) as *const u8);
+        if let Some((entries, count)) = hud_table(base) {
+            if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
+                return false;
+            }
+            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {
+                return true;
+            }
+        }
+        byte(UI_FRONTEND_ACTIVE) != 0 || byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0
+    }
+}
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);

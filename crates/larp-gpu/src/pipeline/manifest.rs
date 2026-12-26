@@ -73,6 +73,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    "LARP_PAUSE_FPS_CAP",
     "LARP_LOADED_DETILE",
     "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",
@@ -184,6 +185,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SL_REFLEX_MARKERS_OPT",
     "LARP_SL_REFLEX_SLEEP",
     "LARP_D3D12_BG_MODE",
+    "LARP_SKIP_AIM_PREFETCH",
+    "LARP_QUEUE_PUT_YIELD",
+    "LARP_PHASE_QUEUE_WAIT",
+    "LARP_SCENE_QUEUE_ROOM",
+    "LARP_FG_CAR_FIX",
+    "LARP_FG_EDGE_FIX",
     "LARP_REFLEX_WITH_XEFG",
     "LARP_REFLEX_CPU_SLEEP",
     "LARP_THIN_TRACE_MS",
@@ -1460,7 +1467,10 @@ mod tests {
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
-            "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
+            "LARP_D3D12_BG_MODE",
+            "LARP_SKIP_AIM_PREFETCH", "LARP_QUEUE_PUT_YIELD", "LARP_PHASE_QUEUE_WAIT",
+            "LARP_SCENE_QUEUE_ROOM", "LARP_FG_CAR_FIX", "LARP_FG_EDGE_FIX",
+            "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

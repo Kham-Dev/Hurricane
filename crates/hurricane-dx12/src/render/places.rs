@@ -66,6 +66,20 @@ impl Places {
         lock(&self.lent[lender as usize % SHARDS])
     }
 
+    /// Lock-free check for the common case where `place` already borrows `lender`'s current view.
+    #[inline]
+    pub(crate) fn already_borrowed(&self, place: u32, lender: u32, sum: u64) -> bool {
+        if place == lender || sum == 0 {
+            return false;
+        }
+        let Some(from) = self.from.get(lender as usize) else { return false };
+        if self.of[place as usize].load(Acquire) != lender + 1 || from.load(Acquire) != sum {
+            return false;
+        }
+        let changed = self.changed[lender as usize].load(Relaxed);
+        changed == 0 || self.frame.load(Relaxed).wrapping_sub(changed) >= RESTLESS
+    }
+
     /// `place` holds words with this sum, a copy of what was once written to `lender`: it borrows that one's slot, if the view there is made
     /// from the same. `None`: it needs a view of its own. `Some(true)`: it borrows anew.
     pub(crate) fn borrow(&self, place: u32, lender: u32, sum: u64) -> Option<bool> {

@@ -11,22 +11,27 @@ const SQUARE_BYTES: u64 = 64 << 10;
 /// What is left must be less than this.
 const STEP: u64 = 2 << 20;
 
-fn bytes(width: u32, height: u32) -> Option<u32> {
+fn bytes(width: u32, height: u32, ui: Option<(u32, u32)>) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == (3840, 2160) { 0 } else { picture(ui_plane(width, height)) };
+    let interface = if ui.is_none() && (width, height) == (3840, 2160) {
+        0
+    } else {
+        picture(ui.unwrap_or_else(|| ui_plane(width, height)))
+    };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
-/// Makes the block fit an output of this size.
+/// Makes the block fit an output of this size, optionally overriding the UI plane dimensions
+/// (for custom `uw-options.ini` `hud_scale` runs).
 ///
 /// # Safety
 /// The program of this build is mapped at `base` and has not made its back buffers yet. (That happens once, after its first settings.)
-pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
+pub unsafe fn fit_with_ui(base: usize, width: u32, height: u32, ui: Option<(u32, u32)>) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
-    let bytes = bytes(width, height).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes(width, height, ui).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     for (rva, opcode, stock) in sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
@@ -36,8 +41,17 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
         // SAFETY: by contract: only making the back buffers runs this code.
         unsafe { super::change(base, rva, &code(stock), &code(bytes), "the back buffers' block") }?;
     }
-    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}", bytes >> 20);
+    tracing::info!(ui = ?ui, "the engine: {} MiB for the back buffers of an output of {width}x{height}", bytes >> 20);
     Ok(())
+}
+
+/// Makes the block fit an output of this size.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and has not made its back buffers yet. (That happens once, after its first settings.)
+pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
+    // SAFETY: delegated to `fit_with_ui` with the same preconditions.
+    unsafe { fit_with_ui(base, width, height, None) }
 }
 
 #[cfg(test)]
@@ -47,10 +61,13 @@ mod tests {
     #[test]
     fn the_block_fits_each_output() {
         // The engine's own two numbers: two pictures of 3840x2160 on one console, two of 1920x1080 and the interface's on the other.
-        assert_eq!((bytes(3840, 2160), bytes(1920, 1080)), (Some(0x0400_0000), Some(0x0520_0000)));
-        assert_eq!([(2560, 1440), (1664, 936), (1280, 720)].map(|(w, h)| bytes(w, h)), [Some(0x05E0_0000), Some(0x04E0_0000), Some(0x0480_0000)]);
+        assert_eq!((bytes(3840, 2160, None), bytes(1920, 1080, None)), (Some(0x0400_0000), Some(0x0520_0000)));
+        assert_eq!([(2560, 1440), (1664, 936), (1280, 720)].map(|(w, h)| bytes(w, h, None)), [Some(0x05E0_0000), Some(0x04E0_0000), Some(0x0480_0000)]);
         // Outputs of another shape have a larger plane for the interface.
-        assert_eq!([(2560, 1600), (1920, 1200), (3840, 2400)].map(|(w, h)| bytes(w, h)), [Some(0x0680_0000), Some(0x05A0_0000), Some(0x0920_0000)]);
-        assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
+        assert_eq!([(2560, 1600), (1920, 1200), (3840, 2400)].map(|(w, h)| bytes(w, h, None)), [Some(0x0680_0000), Some(0x05A0_0000), Some(0x0920_0000)]);
+        // Ultrawide outputs include their scaled UI plane (plus custom hud_scale overrides).
+        assert!(bytes(3440, 1440, None).unwrap() > 0x05E0_0000);
+        assert!(bytes(3440, 1440, Some((6450, 2700))).unwrap() > bytes(3440, 1440, None).unwrap());
+        assert_eq!((bytes(0, 1440, None), bytes(2560, 0, None)), (None, None));
     }
 }

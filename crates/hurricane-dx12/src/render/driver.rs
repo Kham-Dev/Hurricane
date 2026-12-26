@@ -15,6 +15,7 @@
 //! own and reads all there are. They go when somebody resets the shader cache, and the driver lets go of old ones; so they count as well ([`Beside`]).
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ use windows::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORM
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
 use windows::core::Interface;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use crate::d3d::err;
 
@@ -192,6 +194,32 @@ pub(super) fn said(names: &[String]) -> String {
 
 const WINDOWS: &str = r"D3DSCache\";
 const AMD: &str = r"AMD\DxcCache\";
+/// So much memory has to be left for the game and everybody else.
+const FOR_THE_GAME: u64 = 12 << 30;
+
+fn free_memory() -> u64 {
+    // SAFETY: a plain question; the structure says how large it is.
+    unsafe {
+        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullAvailPhys }
+    }
+}
+
+/// Reads a file of no more than so many bytes for nothing but that Windows has it in memory then.
+fn read_through(file: &Path, most: u64) -> std::io::Result<Option<u64>> {
+    let mut file = std::fs::File::open(file)?;
+    if file.metadata()?.len() > most {
+        return Ok(None);
+    }
+    let (mut some, mut all) = (vec![0u8; 4 << 20], 0);
+    loop {
+        match file.read(&mut some)? {
+            0 => return Ok(Some(all)),
+            n => all += n as u64,
+        }
+    }
+}
 
 fn number(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
@@ -285,11 +313,27 @@ impl Place {
     }
 
     fn now(local: &Path, folder: &str) -> Option<Place> {
+        Self::file(local, folder).map(|(_, file)| Place {
+            name: folder.to_owned(),
+            made: file.creation_time(),
+            bytes: file.len(),
+            beside: Beside::default(),
+        })
+    }
+
+    /// The file itself.
+    fn file(local: &Path, folder: &str) -> Option<(PathBuf, std::fs::Metadata)> {
         let all = std::fs::read_dir(local.join(WINDOWS).join(folder)).ok()?.flatten().map(|file| file.path());
         // (There is one more for Direct3D's own. Both begin with the same length.)
         let of_card = |path: &PathBuf| path.extension().is_some_and(|e| e == "dxcache") && path.to_string_lossy().contains("_VEN_");
-        let file = all.filter(of_card).filter_map(|path| std::fs::metadata(path).ok()).max_by_key(std::fs::Metadata::len)?;
-        Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len(), beside: Beside::default() })
+        all.filter(of_card).filter_map(|path| std::fs::metadata(&path).ok().map(|file| (path, file))).max_by_key(|(_, file)| file.len())
+    }
+
+    /// Reads the file sequentially into Windows' standby cache when enough free RAM remains for the game,
+    /// avoiding hundreds of small blocking disk reads on first draw. Returns `Ok(None)` when RAM is tight.
+    pub(super) fn read_ahead(&self) -> std::io::Result<Option<u64>> {
+        let file = local().and_then(|local| Self::file(&local, &self.name)).ok_or(std::io::ErrorKind::NotFound)?.0;
+        read_through(&file, free_memory().saturating_sub(FOR_THE_GAME))
     }
 
     /// It is there still, with all that was in it.
@@ -395,6 +439,18 @@ mod tests {
         for name in others {
             assert!(local.join(name).exists(), "{name}");
         }
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn a_file_is_read_through_if_there_is_room_for_it() {
+        let local = crate::render::compiled::tests::folder("through");
+        std::fs::create_dir_all(&local).unwrap();
+        let file = local.join("some.dxcache");
+        std::fs::write(&file, vec![3; (4 << 20) + 5]).unwrap();
+        assert_eq!(read_through(&file, 5 << 20).unwrap(), Some((4 << 20) + 5));
+        assert_eq!(read_through(&file, 4 << 20).unwrap(), None);
+        assert!(read_through(&local.join("none"), u64::MAX).is_err() && free_memory() > 0);
         let _ = std::fs::remove_dir_all(&local);
     }
 

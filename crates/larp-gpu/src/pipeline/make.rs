@@ -4185,6 +4185,7 @@ fn spawn_worker(
                 let bulk = bulk_building();
                 sync_worker_priority(bulk, &mut current_bulk);
                 if !bulk {
+                    crate::host::background_action();
                     sync_driver_compiler_priority(false);
                 }
                 let asked = Instant::now();

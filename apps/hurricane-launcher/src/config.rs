@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.3.0",
+    _ => "Hurricane-v2.3.1",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
@@ -813,24 +813,64 @@ impl LauncherConfig {
             && pack_ok
     }
 
-    /// True only for genuine ultrawide aspect ratios (`> 16:9`, e.g. 21:9 / 32:9) or an active
-    /// ultrawide mod, so non-ultrawide aspect ratios like 3:2 (`2160x1440`) or 16:10 never falsely
-    /// trip `"Ultrawide active — using Classic Core"` under `EngineMode::Auto`.
-    pub fn is_true_ultrawide(&self, hw: &HardwareInfo) -> bool {
-        if self
-            .mods
+    /// True when an enabled external ultrawide mod DLL/ASI is present in `Larp\mods\`.
+    pub fn has_external_ultrawide_mod(&self) -> bool {
+        self.mods
             .iter()
             .any(|m| m.enabled && m.name.to_ascii_lowercase().contains("ultrawide"))
-        {
+    }
+
+    /// True only for genuine ultrawide aspect ratios (`> 16:9`, e.g. 21:9 / 32:9) or an active
+    /// external ultrawide mod.
+    pub fn is_true_ultrawide(&self, hw: &HardwareInfo) -> bool {
+        if self.has_external_ultrawide_mod() {
             return true;
         }
         let (w, h) = self.effective_resolution_for(hw);
         h > 0 && u64::from(w) * 9 > u64::from(h) * 16
     }
 
+    /// Estimates the internal render scale factor from launcher upscaler settings
+    /// (used to check Native DX12's 4096-px tiled-lighting render-width ceiling).
+    fn estimated_render_scale(&self) -> f64 {
+        if self.upscaler.eq_ignore_ascii_case("off") {
+            return 2.0 / 3.0;
+        }
+        match self.upscaler_mode.to_ascii_lowercase().as_str() {
+            "native" | "dlaa" => 1.0,
+            "ultra_quality" => 0.77,
+            "balanced" => 0.58,
+            "performance" => 0.50,
+            "ultra_performance" => 0.33,
+            _ => 2.0 / 3.0,
+        }
+    }
+
+    /// Returns a plain-English reason if ultrawide/resolution settings require Classic Core under
+    /// `EngineMode::Auto`; returns `None` when Native DX12 handles the resolution natively.
+    pub fn native_dx12_ultrawide_fallback_reason(&self, hw: &HardwareInfo) -> Option<String> {
+        if self.has_external_ultrawide_mod() {
+            return Some("External ultrawide mod active — using Classic Core".to_owned());
+        }
+        let (w, h) = self.effective_resolution_for(hw);
+        let scale = self.estimated_render_scale();
+        let est_render_w = (f64::from(w) * scale).round() as u32;
+        if est_render_w > 4096 {
+            return Some(format!(
+                "Render width > 4096 px ({w}×{h} at {:.0}%) — using Classic Core",
+                scale * 100.0
+            ));
+        }
+        if u64::from(w) * u64::from(h) > 14_400_000 {
+            return Some(format!(
+                "Output {w}×{h} exceeds Native DX12 pool limit — using Classic Core"
+            ));
+        }
+        None
+    }
+
     /// Resolves which engine core runs on PLAY and returns an optional plain-English status/fallback note.
     pub fn resolved_engine(&self, hw: &HardwareInfo) -> (ResolvedEngine, Option<String>) {
-        let ultrawide_on = self.is_true_ultrawide(hw);
         match self.engine_mode {
             EngineMode::Classic => (ResolvedEngine::Classic, None),
             EngineMode::NativeDx12 => {
@@ -859,11 +899,8 @@ impl LauncherConfig {
                 }
             }
             EngineMode::Auto => {
-                if ultrawide_on {
-                    (
-                        ResolvedEngine::Classic,
-                        Some("Ultrawide active — using Classic Core".to_owned()),
-                    )
+                if let Some(reason) = self.native_dx12_ultrawide_fallback_reason(hw) {
+                    (ResolvedEngine::Classic, Some(reason))
                 } else if hw.vendor != GpuVendor::Nvidia {
                     (
                         ResolvedEngine::Classic,
@@ -6593,14 +6630,41 @@ mod truekeys_ini_upgrade_tests {
         assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
         assert!(!cfg.is_native_dx12_experimental(&nv));
 
-        // 3:2 (`2160x1440`) is not ultrawide and must not silently bounce Auto to Classic.
+        // 3:2 (`2160x1440`), 21:9 (`3440x1440`), and 32:9 (`5120x1440` with upscaling <= 4096 px wide)
+        // all run natively on Native DX12 under Auto on NVIDIA.
         cfg.resolution = "2160x1440".to_owned();
         assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
-        // True 21:9 ultrawide (`3440x1440`) falls back to Classic Core under Auto.
         cfg.resolution = "3440x1440".to_owned();
-        let (uw_auto, uw_note) = cfg.resolved_engine(&nv);
-        assert_eq!(uw_auto, ResolvedEngine::Classic);
-        assert!(uw_note.as_deref().is_some_and(|s| s.contains("Ultrawide")));
+        assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
+        cfg.resolution = "5120x1440".to_owned();
+        cfg.upscaler = "dlss".to_owned();
+        cfg.upscaler_mode = "quality".to_owned();
+        assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::NativeDx12, None));
+        // 5120x1440 at Native AA (render width 5120 > 4096) routes cleanly to Classic Core under Auto.
+        cfg.upscaler_mode = "native".to_owned();
+        let (wide_auto, wide_note) = cfg.resolved_engine(&nv);
+        assert_eq!(wide_auto, ResolvedEngine::Classic);
+        assert!(wide_note.as_deref().is_some_and(|s| s.contains("4096")));
+        cfg.upscaler_mode = "quality".to_owned();
+        // External ultrawide mod enabled still routes to Classic Core under Auto.
+        cfg.resolution = "3440x1440".to_owned();
+        cfg.mods.push(ModEntry {
+            name: "VI-Ultrawide.asi".to_owned(),
+            display_name: "VI Ultrawide".to_owned(),
+            path: dir.join("mods").join("VI-Ultrawide.asi"),
+            enabled: true,
+            kind: ModKind::Native,
+            members: Vec::new(),
+            required_deps: Vec::new(),
+            missing_deps: Vec::new(),
+            version: None,
+            installer_dir: None,
+            vise_only: false,
+        });
+        let (ext_auto, ext_note) = cfg.resolved_engine(&nv);
+        assert_eq!(ext_auto, ResolvedEngine::Classic);
+        assert!(ext_note.as_deref().is_some_and(|s| s.contains("External ultrawide")));
+        cfg.mods.clear();
         cfg.resolution = "default".to_owned();
 
         let (amd_auto, amd_note) = cfg.resolved_engine(&amd);

@@ -33,6 +33,8 @@ const EVENT_KINDS: usize = 3;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// 30 FPS pacing floor while the in-game Start / Pause menu is open.
+const PAUSE_MENU_INTERVAL: Duration = Duration::from_micros(33_333);
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
 /// Windows `sleep()` timer overshoot (~0.5-1.5 ms) for smooth 30/40/60/120 FPS
 /// cap frame pacing.
@@ -301,6 +303,8 @@ struct FrameClock {
     title_asked_us: u32,
     /// Active displayed frame-generation multiplier last applied to the cap (1 = off).
     fg_mult: u32,
+    /// Whether the in-game Start / Pause menu 30 FPS cap is currently latched on the clock.
+    pause_capped: bool,
     live: Option<Live>,
     mip_sample: Option<mip_limits::Sample>,
 }
@@ -311,9 +315,38 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     configured_fps: None,
     title_asked_us: 0,
     fg_mult: 1,
+    pause_capped: false,
     live: None,
     mip_sample: None,
 });
+static PAUSE_MENU: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Registers the pause-menu detector used to cap the Start / Pause menu at 30 FPS.
+pub fn on_pause_menu(check: fn() -> bool) {
+    let _ = PAUSE_MENU.set(check);
+}
+
+fn pause_cap_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_PAUSE_FPS_CAP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn pause_menu_capped() -> bool {
+    if !pause_cap_enabled() {
+        return false;
+    }
+    let active = PAUSE_MENU.get().is_some_and(|check| check());
+    if active {
+        static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
+            tracing::info!("frame pacing: Start/Pause menu 30 FPS cap active");
+        }
+    }
+    active
+}
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
 // Separate from the title interval used by adaptive pacing, streaming and divisor selection.
@@ -450,6 +483,29 @@ impl FrameClock {
         false
     }
 
+    /// Reconcile the base timer interval whenever the Start / Pause menu 30 FPS cap
+    /// engages or releases. Returns `true` if the clock restarted.
+    fn sync_pause_cap(&mut self, paused: bool, frame: u64) -> bool {
+        if self.pause_capped == paused {
+            return false;
+        }
+        self.pause_capped = paused;
+        let mult = self.fg_mult.max(1);
+        let base = if self.title_asked_us != 0 {
+            self.effective_interval_us(self.title_asked_us, frame, mult)
+        } else if let Some(fps) = self.configured_fps.filter(|&f| f > 0) {
+            interval_for_display_cap(fps, mult)
+        } else {
+            SIXTIETH
+        };
+        let interval = if paused { base.max(PAUSE_MENU_INTERVAL) } else { base };
+        if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
+            self.restart(interval);
+            return true;
+        }
+        false
+    }
+
     fn restart(&mut self, interval: Duration) {
         // A new interval starts from now, after the last tick handed out.
         let first = self.last.iter().copied().max().unwrap_or(0);
@@ -479,7 +535,8 @@ impl FrameClock {
         let mult = fg_mult.max(1);
         self.title_asked_us = asked_us;
         self.fg_mult = mult;
-        let interval = self.effective_interval_us(asked_us, frame, mult);
+        let base = self.effective_interval_us(asked_us, frame, mult);
+        let interval = if self.pause_capped { base.max(PAUSE_MENU_INTERVAL) } else { base };
         if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
             self.restart(interval);
         }
@@ -865,14 +922,17 @@ pub(crate) extern "system" fn wait(
     let replay_env = false;
     let index = (kind as usize).min(EVENT_KINDS - 1);
     let fg_mult = active_fg_multiplier();
+    let paused = pause_menu_capped();
     let (start, interval_us, generation, mut plan, now, pacer, reserve) = {
         let mut clock = clock();
-        if clock.sync_fg_multiplier(fg_mult, current()) {
+        let fg_changed = clock.sync_fg_multiplier(fg_mult, current());
+        let pause_changed = clock.sync_pause_cap(paused, current());
+        if fg_changed || pause_changed {
             cadence::GATE_ARMED.store(false, Ordering::Relaxed);
             framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
             hold_to_vblanks(None);
         }
-        let replay = replay_env || clock.configured_fps == Some(0);
+        let replay = replay_env || (clock.configured_fps == Some(0) && !paused);
         let gate_enabled = kind == FLIP && !replay && cadence::enabled();
         let pacing = Pacing {
             replay,
@@ -1952,5 +2012,33 @@ mod tests {
         clock.apply(None, Some(40), 304, 1);
         assert_eq!(clock.effective_interval_us(16_667, 304, 1), Duration::from_millis(25));
         assert_eq!(clock.effective_interval_us(16_667, 309, 1), SIXTIETH);
+    }
+
+    #[test]
+    fn pause_menu_caps_to_30fps_and_restores_cleanly_on_unpause() {
+        // Unlimited FPS: entering Pause caps to 33_333 us (30 FPS); leaving restores SIXTIETH.
+        let mut clock = FrameClock::default();
+        clock.apply(Some(0), None, 10, 1);
+        assert!(clock.sync_pause_cap(true, 20));
+        assert_eq!(clock.timer.as_ref().unwrap().interval, PAUSE_MENU_INTERVAL);
+        assert!(!clock.sync_pause_cap(true, 21));
+        assert!(clock.sync_pause_cap(false, 22));
+        assert_eq!(clock.timer.as_ref().unwrap().interval, SIXTIETH);
+
+        // Slower explicit cap (20 FPS = 50 ms) is preserved while paused.
+        let mut slow = FrameClock::default();
+        slow.apply(Some(20), None, 10, 1);
+        assert!(!slow.sync_pause_cap(true, 20));
+        assert_eq!(slow.timer.as_ref().unwrap().interval, Duration::from_millis(50));
+        assert!(!slow.sync_pause_cap(false, 25));
+        assert_eq!(slow.timer.as_ref().unwrap().interval, Duration::from_millis(50));
+
+        // 120 FPS cap: drops to 30 FPS while paused and returns to 8_333 us on unpause.
+        let mut fast = FrameClock::default();
+        fast.apply(Some(120), None, 10, 1);
+        assert!(fast.sync_pause_cap(true, 20));
+        assert_eq!(fast.timer.as_ref().unwrap().interval, PAUSE_MENU_INTERVAL);
+        assert!(fast.sync_pause_cap(false, 25));
+        assert_eq!(fast.timer.as_ref().unwrap().interval, Duration::from_micros(8_333));
     }
 }

@@ -69,6 +69,12 @@ struct Configure {
 }
 
 #[repr(C)]
+struct DistortedBetween {
+    header: Header,
+    field: Resource,
+}
+
+#[repr(C)]
 struct PrepareV2 {
     header: Header,
     frame: u64,
@@ -108,6 +114,7 @@ struct Generate {
 const _: () = {
     assert!(size_of::<CreateDesc>() == 40);
     assert!(size_of::<Configure>() == 144);
+    assert!(size_of::<DistortedBetween>() == 64);
     assert!(size_of::<PrepareV2>() == 232);
     assert!(size_of::<Generate>() == 312);
 };
@@ -144,6 +151,8 @@ struct FsrContext {
     next_frame: u64,
     provider: String,
     interp_out: ID3D12Resource,
+    ours: crate::render::between_passes::Ours,
+    car: Option<crate::render::between_car::Car>,
 }
 
 // SAFETY: accessed only under `GEN` mutex on the screen present thread.
@@ -454,18 +463,30 @@ fn create_context(
         format: fmt,
     };
     let mut handle: rt::Context = std::ptr::null_mut();
-    // SAFETY: descriptor chain alive for call duration.
-    let code = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    let wanted = crate::render::between_passes::wanted();
+    // SAFETY: descriptor chain alive for call duration; vtable hook is scoped to `create`.
+    let (code, ours) = crate::render::between_passes::making(device, flags & DEPTH_INVERTED != 0, wanted, || unsafe {
+        (api.create)(&mut handle, &mut desc.header, std::ptr::null())
+    });
     if code != rt::OK || handle.is_null() {
         return Err(format!("FSR FG ffxCreateContext failed ({code})"));
     }
     let provider = rt::provider(&mut handle).unwrap_or_else(|| "3.1".into());
     let interp_out = make_interp_output(device, size, format)?;
+    let car = if ours.car() {
+        crate::render::between_car::Car::new(device)
+            .inspect_err(|why| tracing::warn!("FSR FG: car-ghosting mask init failed: {why}"))
+            .ok()
+    } else {
+        None
+    };
     tracing::info!(
         version = %provider,
         size = ?size,
         format = format.0,
         flags = format_args!("{flags:#x}"),
+        car_fix = car.is_some(),
+        edge_fix = wanted.edge && ours.mixed,
         "FSR FG: frame generation context active (2x)"
     );
     Ok(FsrContext {
@@ -476,6 +497,8 @@ fn create_context(
         next_frame: 0,
         provider,
         interp_out,
+        ours,
+        car,
     })
 }
 
@@ -558,8 +581,48 @@ pub(crate) fn generate(
     // SAFETY: open command list, resources in COMMON before and restored to COMMON after.
     unsafe { list.ResourceBarrier(&pre) };
 
+    let motion_scale = scene.motion_scale.map(|v| if v == 0.0 { 1.0 } else { v });
+    let car_field = if ctx.ours.car() {
+        ctx.car
+            .as_mut()
+            .map(|c| {
+                // SAFETY: `list` is open; `depth_tex` and `motion_tex` are in NON_PIXEL_SHADER_RESOURCE.
+                unsafe {
+                    c.find(
+                        &rt_state.device,
+                        list,
+                        &crate::render::between_car::Of {
+                            depth: &depth_tex,
+                            motion: &motion_tex,
+                            render: scene.render,
+                            motion_scale,
+                            flags,
+                            angle: scene.fov,
+                            reset: scene.reset || frame_id == 0,
+                        },
+                    )
+                }
+            })
+            .transpose()
+            .unwrap_or_else(|why| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("FSR FG: car-ghosting mask skipped: {why}"));
+                None
+            })
+    } else {
+        None
+    };
+
+    // Register (or clear) the car-mask distortion resource on every frame when patched passes are active.
+    let mut distort = ctx.ours.car().then(|| DistortedBetween {
+        header: Header::new(rt::CONFIGURE_FRAMEGENERATION_DISTORTION),
+        field: car_field.as_ref().map_or(Resource::NONE, |f| rt::resource(f, rt::STATE_COMPUTE_READ)),
+    });
     let configure = Configure {
-        header: Header::new(rt::CONFIGURE_FRAMEGENERATION),
+        header: Header {
+            kind: rt::CONFIGURE_FRAMEGENERATION,
+            next: distort.as_mut().map_or(std::ptr::null_mut(), |d| &raw mut d.header),
+        },
         swap_chain,
         present_callback: std::ptr::null(),
         present_callback_context: std::ptr::null_mut(),
@@ -583,7 +646,7 @@ pub(crate) fn generate(
         list: list.as_raw(),
         render: scene.render,
         jitter: scene.jitter,
-        vectors_scale: scene.motion_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+        vectors_scale: motion_scale,
         frame_ms: scene.frame_ms,
         reset: scene.reset || frame_id == 0,
         near: scene.planes[0],
@@ -623,6 +686,10 @@ pub(crate) fn generate(
             r = (api.dispatch)(&mut ctx.handle, &generate_desc.header);
         }
         list.ResourceBarrier(&post);
+        if let Some(ref field) = car_field {
+            let field_post = [legacy(field, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)];
+            list.ResourceBarrier(&field_post);
+        }
         r
     };
     if res != rt::OK {
@@ -849,7 +916,8 @@ mod tests {
             .expect("texture");
             r.unwrap()
         };
-        let depth = tex(640, 360, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let depth_stencil = tex(640, 360, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let depth_only = tex(640, 360, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
         let motion = tex(640, 360, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
         let hudless = tex(960, 540, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         let scene = SceneInfo {
@@ -868,11 +936,25 @@ mod tests {
         for frame in 0..3 {
             let mut produced = None;
             gpu.run(|list| {
-                capture_inputs(list, &depth, &motion, SceneInfo { reset: frame == 0, ..scene });
+                capture_inputs(list, &depth_stencil, &motion, SceneInfo { reset: frame == 0, ..scene });
                 produced = generate(list, std::ptr::null_mut(), &hudless, [960, 540], DXGI_FORMAT_R8G8B8A8_UNORM)
-                    .expect("fsrfg::generate");
+                    .expect("fsrfg::generate with depth+stencil");
             });
             assert!(produced.is_some(), "frame {frame} should produce interpolated texture");
+        }
+        {
+            let guard = GEN.lock().unwrap_or_else(PoisonError::into_inner);
+            let ctx = guard.as_ref().expect("context active");
+            assert!(ctx.ours.car() && ctx.car.is_some(), "car-ghosting fix should engage on FidelityFX 4.0.2.4555");
+        }
+        for frame in 0..2 {
+            let mut produced = None;
+            gpu.run(|list| {
+                capture_inputs(list, &depth_only, &motion, SceneInfo { reset: frame == 0, ..scene });
+                produced = generate(list, std::ptr::null_mut(), &hudless, [960, 540], DXGI_FORMAT_R8G8B8A8_UNORM)
+                    .expect("fsrfg::generate without stencil");
+            });
+            assert!(produced.is_some(), "fallback frame {frame} should produce interpolated texture");
         }
         reset_resources();
         let complaints = gpu.complaints();

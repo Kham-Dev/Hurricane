@@ -66,6 +66,27 @@ pub(super) fn active_fg_multiplier() -> u32 {
         .map_or(1, |(ratio, _)| (ratio.round() as u32).clamp(1, 6))
 }
 
+/// Whether the Start / Pause menu 30 FPS cap should apply on this frame
+/// (enabled by default; opt out via `LARP_PAUSE_FPS_CAP=0`).
+pub(super) fn pause_menu_cap() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_PAUSE_FPS_CAP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if !enabled || !world_drawn() {
+        return false;
+    }
+    let active = hurricane_input::pause_menu_active();
+    if active {
+        static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+        if !HEARTBEAT.load(Relaxed) && !HEARTBEAT.swap(true, Relaxed) {
+            tracing::info!("PC renderer: Start/Pause menu 30 FPS cap active");
+        }
+    }
+    active
+}
+
 /// The number of the frame the engine is at.
 pub fn now() -> u64 {
     BEGUN.load(Relaxed)

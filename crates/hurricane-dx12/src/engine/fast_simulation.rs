@@ -441,6 +441,12 @@ unsafe fn place_all(base: usize) -> Result<(), ReplaceError> {
     }
 }
 
+/// Captures pre-relocation function digests for hooks whose targets have data displacements
+/// rewritten by `scene_queue::room()`.
+pub(crate) unsafe fn verify_before_reloc(base: usize) {
+    unsafe { seen::verify_before_reloc(base) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

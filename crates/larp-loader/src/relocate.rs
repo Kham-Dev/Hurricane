@@ -53,7 +53,18 @@ pub struct Moved {
     /// outside it (`[object + index * n + disp]`, the object staying where
     /// it is): the offset in the image of each 32-bit field, and its value.
     pub fields: &'static [(u32, i32)],
+    /// As [`Moved::fields`], for a 32-bit field that carries the distance
+    /// the other way (`lea reg, [pointer - disp]`, `add reg, -imm`: from an
+    /// address in the range back to an offset in it): it changes by the
+    /// opposite of the range's move.
+    pub negated: &'static [(u32, i32)],
 }
+
+/// The fields of the code earlier moves rewrote, by the image's base, as
+/// offsets in it. What a rewritten displacement of [`Moved::fields`] says
+/// now depends on where the block of ours lies, and could by chance be an
+/// offset inside another range: a later search does not judge it by that.
+static REWRITTEN: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Debug, thiserror::Error)]
 pub enum MoveError {
@@ -123,7 +134,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         let end = at + size as usize;
         while at + 8 <= end {
             let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 {
+            if block < 8 || at + block > end {
                 break;
             }
             for e in (at + 8..at + block).step_by(2) {
@@ -152,6 +163,8 @@ fn holder(ranges: &[(u32, u32, usize)], rva: u32) -> Option<usize> {
 pub struct Site {
     pub field: u32,
     pub range: usize,
+    /// It changes by the opposite of the range's move ([`Moved::negated`]).
+    pub negate: bool,
 }
 
 /// Decodes `[begin, end)` of the image and calls `each` with every
@@ -233,6 +246,10 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
     }
 
     // The instructions around them, function by function.
+    let rewritten: Vec<u32> = {
+        let all = REWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().filter(|&&(of, _)| of == base).map(|&(_, field)| field).collect()
+    };
     let mut sites: Vec<Site> = Vec::new();
     let mut counts = vec![0u32; moved.len()];
     let mut done_until = 0u32;
@@ -266,18 +283,19 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                 let offsets = decoder.get_constant_offsets(ins);
                 if ins.is_ip_rel_memory_operand() {
                     let to = ins.ip_rel_memory_address().wrapping_sub(base as u64);
-                    if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to)) {
-                        if offsets.displacement_size() == 4 {
-                            sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
-                            counts[range] += 1;
-                        }
+                    if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to))
+                        && offsets.displacement_size() == 4
+                    {
+                        sites.push(Site { field: rva + offsets.displacement_offset() as u32, range, negate: false });
+                        counts[range] += 1;
                     }
                 } else if ins.memory_base() != Register::None || ins.memory_index() != Register::None {
                     let displacement = ins.memory_displacement64();
-                    if offsets.displacement_size() == 4 {
-                        if let Some(range) = holder(&ranges, displacement as u32) {
-                            image_relative.get_or_insert((rva, range));
-                        }
+                    if offsets.displacement_size() == 4
+                        && !rewritten.contains(&(rva + offsets.displacement_offset() as u32))
+                        && let Some(range) = holder(&ranges, displacement as u32)
+                    {
+                        image_relative.get_or_insert((rva, range));
                     }
                 }
             });
@@ -311,14 +329,15 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                     field = Some(at + offsets.displacement_offset() as u32);
                 }
             }
-            outside.push(Site { field: field.ok_or(MoveError::Extra(at, range))?, range });
+            outside.push(Site { field: field.ok_or(MoveError::Extra(at, range))?, range, negate: false });
         }
-        for &(field, value) in m.fields {
+        let named = m.fields.iter().map(|&f| (f, false)).chain(m.negated.iter().map(|&f| (f, true)));
+        for ((field, value), negate) in named {
             // SAFETY: four bytes of the mapped image, by the table.
             if unsafe { ((base + field as usize) as *const i32).read_unaligned() } != value {
                 return Err(MoveError::Extra(field, range));
             }
-            outside.push(Site { field, range });
+            outside.push(Site { field, range, negate });
         }
     }
     sites.append(&mut outside);
@@ -357,12 +376,15 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     let aimed: Vec<(u32, i32)> = sites
         .iter()
         .map(|s| {
-            let delta = homes[s.range] as i64 - (base + moved[s.range].rva as usize) as i64;
+            let by = homes[s.range] as i64 - (base + moved[s.range].rva as usize) as i64;
+            let delta = if s.negate { -by } else { by };
             // SAFETY: a displacement field of the image's code, found above.
             let old = unsafe { ((base + s.field as usize) as *const i32).read_unaligned() };
             i32::try_from(old as i64 + delta).map(|new| (s.field, new)).map_err(|_| MoveError::Reach(s.field))
         })
         .collect::<Result<_, _>>()?;
+
+    REWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).extend(aimed.iter().map(|&(field, _)| (base, field)));
 
     // SAFETY: the image's code, made writable section by section for the
     // fields found in it and given its protection back; the ranges' bytes

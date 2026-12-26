@@ -113,7 +113,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
     let wait = std::env::var("LARP_PC_RENDER_WAIT").ok().and_then(|ms| ms.trim().parse().ok()).map_or(WAIT, Duration::from_millis);
-    let programs = Programs::new(pipelines.clone(), Box::new(device::described), wait).noted_in(drawn);
+    let programs = Programs::new(pipelines.clone(), Box::new(device::described), wait).with_described_cache().noted_in(drawn);
     super::clock::start(&device);
     {
         let space = space.clone();
@@ -132,7 +132,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         met: met.clone(),
         // SAFETY: as above.
         memory: unsafe { crate::system::allocator(base) },
-        pace: Pace::new(frames::cap, frames::active_fg_multiplier, frames::begins),
+        pace: Pace::new(frames::cap, frames::active_fg_multiplier, frames::pause_menu_cap, frames::begins),
         ahead: compute_ahead().then(|| -> Box<dyn Fn(&Pipeline) + Send + Sync> {
             Box::new(move |of| {
                 drop(pipelines.prepare(of, false));

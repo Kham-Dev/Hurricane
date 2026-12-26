@@ -188,24 +188,42 @@ struct Pending {
     before: Vec<usize>,
 }
 
+/// Changes in this group affect disjoint subresources. Only older pending changes can overlap.
+struct Disjoint<'a> {
+    pending: &'a mut Pending,
+    earlier: usize,
+}
+
 impl Pending {
+    fn disjoint(&mut self) -> Disjoint<'_> {
+        Disjoint { earlier: self.changes.len(), pending: self }
+    }
+}
+
+impl Disjoint<'_> {
     /// `true`: two changes of a part took each other back, but what was written between must still be seen.
     fn push(&mut self, c: Change) -> bool {
-        if let Some(i) = self.changes[self.batch..].iter().position(|o| o.resource == c.resource && o.meets(&c)) {
-            let i = self.batch + i;
-            if self.changes[i].range == c.range {
-                debug_assert_eq!(self.changes[i].to, c.from);
-                self.changes[i].to = c.to;
-                if self.changes[i].from == c.to {
-                    self.changes.swap_remove(i);
+        let p = &mut *self.pending;
+        if p.batch < self.earlier
+            && let Some(i) = p.changes[p.batch..self.earlier].iter().position(|o| o.resource == c.resource && o.meets(&c))
+        {
+            let i = p.batch + i;
+            if p.changes[i].range == c.range {
+                debug_assert_eq!(p.changes[i].to, c.from);
+                p.changes[i].to = c.to;
+                if p.changes[i].from == c.to {
+                    p.changes.swap_remove(i);
+                    // The last entry can move into the prefix. Keep searching it if it was older.
+                    self.earlier = self.earlier.min(p.changes.len());
                     return true;
                 }
                 return false;
             }
-            self.before.push(self.batch);
-            self.batch = self.changes.len();
+            p.before.push(p.batch);
+            p.batch = p.changes.len();
+            self.earlier = p.batch;
         }
-        self.changes.push(c);
+        p.changes.push(c);
         false
     }
 }
@@ -336,6 +354,8 @@ pub(crate) struct Counts {
 pub(crate) struct Tracker {
     states: Map<u32, State>,
     bound: Vec<Bound>,
+    /// Reusable swap buffer for `bind()` to avoid per-target-change heap allocations.
+    prev_bound: Vec<Bound>,
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
@@ -349,52 +369,63 @@ pub(crate) struct Tracker {
 
 impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
-    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
+    /// A single turn visits each subresource at most once.
+    /// Read the engine requests separately from the current layouts being changed.
+    fn turn(pending: &mut Disjoint<'_>, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(&[Layout], usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
         let of = [mips, slices];
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
-        let (from, target) = (state.now[first], to(first));
-        let alike = each.all(|i| state.now[i] == from && to(i) == target);
+        let (want, now) = (&state.want[..], &mut state.now[..]);
+        if state.tex.in_place.is_some() && !state.wrote {
+            state.wrote = range.each(mips, slices).any(|i| to(want, i) != Layout::Home);
+        }
+        let (from, target) = (now[first], to(want, first));
+        let alike = each.all(|i| now[i] == from && to(want, i) == target);
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
                 *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
-                range.each(mips, slices).for_each(|i| state.now[i] = target);
+                range.each(mips, slices).for_each(|i| now[i] = target);
             }
             return;
         }
         for i in range.each(mips, slices) {
-            let (from, to) = (state.now[i], to(i));
+            let (from, to) = (now[i], to(want, i));
             if from != to {
                 *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
-                state.now[i] = to;
+                now[i] = to;
             }
         }
     }
 
-    fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
-        self.states.entry(tex.id).or_insert_with(|| {
+    fn state_of<'a>(states: &'a mut Map<u32, State>, tex: &Arc<Tex>) -> &'a mut State {
+        states.entry(tex.id).or_insert_with(|| {
             let n = shape(tex).iter().product::<u32>() as usize;
             State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
         })
+    }
+
+    fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
+        Self::state_of(&mut self.states, tex)
     }
 
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
     /// being recorded, and it is no target the part becomes, which binding it sees to).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
-        if to == Layout::Home && !self.states.contains_key(&tex.id) {
-            return;
-        }
+        let state = if to == Layout::Home {
+            let Some(state) = self.states.get_mut(&tex.id) else { return };
+            state
+        } else {
+            Self::state_of(&mut self.states, tex)
+        };
         let [mips, slices, _] = shape(tex);
-        let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
         if now {
-            Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, |_, _| to);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
@@ -415,16 +446,19 @@ impl Tracker {
         }
         if !same {
             // What is no target any more goes back; what stays one keeps its layout.
-            let before = std::mem::take(&mut self.bound);
-            for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
-                self.back(b);
+            std::mem::swap(&mut self.bound, &mut self.prev_bound);
+            self.bound.clear();
+            self.bound.extend_from_slice(targets);
+            for b in self.prev_bound.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
+                if let Some(state) = self.states.get_mut(&b.tex.id) {
+                    Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, |want, i| want[i]);
+                }
             }
-            self.bound = targets.to_vec();
+            self.prev_bound.clear();
         }
         for b in targets {
-            self.entry(&b.tex);
-            let state = self.states.get_mut(&b.tex.id).expect("just there");
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |_| b.layout);
+            let state = Self::state_of(&mut self.states, &b.tex);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, |_, _| b.layout);
         }
         self.settled = true;
     }
@@ -440,23 +474,21 @@ impl Tracker {
 
     fn back(&mut self, b: &Bound) {
         if let Some(state) = self.states.get_mut(&b.tex.id) {
-            let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |i| want[i]);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, |want, i| want[i]);
         }
     }
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |_| Layout::Home);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, |_, _| Layout::Home);
         }
     }
 
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            let want = state.want.clone();
-            Self::turn(&mut self.pending, &mut self.memory, state, range, |i| want[i]);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, |want, i| want[i]);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
@@ -481,11 +513,13 @@ impl Tracker {
         self.memory = true;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
+        // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
+        let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
                 self.counts.entered += 1;
-                let (whole, want) = (Range::whole(&state.tex), state.want.clone());
-                Self::turn(&mut self.pending, &mut self.memory, state, whole, |i| want[i]);
+                let whole = Range::whole(&state.tex);
+                Self::turn(&mut pending, &mut self.memory, state, whole, |want, i| want[i]);
             }
         }
     }
@@ -496,9 +530,10 @@ impl Tracker {
         self.bound.clear();
         self.settled = false;
         self.memory = true;
+        let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
-            Self::turn(&mut self.pending, &mut self.memory, state, whole, |_| Layout::Home);
+            Self::turn(&mut pending, &mut self.memory, state, whole, |_, _| Layout::Home);
         }
         written
     }
@@ -539,21 +574,18 @@ impl Tracker {
             }
             return;
         }
-        let changes = std::mem::take(&mut self.pending.changes);
-        let mut starts = std::mem::take(&mut self.pending.before);
-        starts.push(self.pending.batch);
-        let mut before = std::mem::take(&mut self.before);
-        let mut after = std::mem::take(&mut self.after);
-        for (n, &from) in starts.iter().enumerate() {
-            let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
+        let changes_len = self.pending.changes.len();
+        let emit_batch = |of: &[Change], memory: bool, before: &mut Vec<D3D12_TEXTURE_BARRIER>, after: &mut Vec<D3D12_TEXTURE_BARRIER>, counts: &mut Counts| {
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
             before.clear();
             after.clear();
+            let mut hands = 0u64;
             for c in of {
                 if !c.hands_over() {
                     before.push(barrier(c.resource, c.from, c.to, c.range));
                     continue;
                 }
+                hands += 1;
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
                         before.extend(c.of_twins(Layout::Written, Layout::Home));
@@ -569,17 +601,26 @@ impl Tracker {
                     }
                 }
             }
-            let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
+            counts.emitted += u64::from(put(list, memory || hands != 0, before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
-                self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, true, &after));
+                counts.handed += hands;
+                counts.emitted += u64::from(put(list, true, after));
             }
+        };
+        if self.pending.before.is_empty() {
+            emit_batch(&self.pending.changes, self.memory, &mut self.before, &mut self.after, &mut self.counts);
+        } else {
+            self.pending.before.push(self.pending.batch);
+            let starts = &self.pending.before;
+            for (n, &from) in starts.iter().enumerate() {
+                let to = starts.get(n + 1).copied().unwrap_or(changes_len);
+                emit_batch(&self.pending.changes[from..to], self.memory && n == 0, &mut self.before, &mut self.after, &mut self.counts);
+            }
+            self.pending.before.clear();
         }
-        self.before = before;
-        self.after = after;
-        self.counts.textures += changes.len() as u64;
+        self.pending.changes.clear();
+        self.counts.textures += changes_len as u64;
         self.memory = false;
         self.pending.batch = 0;
     }
@@ -610,6 +651,55 @@ mod tests {
         // Past the end: what there is of it.
         assert_eq!(Range::of_barrier([4, 9, 2, 9, 0, 9], &t), r([4, 1], [2, 1], [0, 1]));
         assert_eq!(r([1, 2], [1, 2], [0, 1]).each(5, 3).collect::<Vec<_>>(), [6, 7, 11, 12]);
+    }
+
+    #[test]
+    fn disjoint_changes_find_older_entries_after_cancellations() {
+        let change = |resource| Change { resource, twins: [0; 2], of: [1, 1], from: Layout::Home, to: Layout::Target, range: None };
+        let home = |resource| Change { from: Layout::Target, to: Layout::Home, ..change(resource) };
+        let mut p = Pending::default();
+        {
+            let mut group = p.disjoint();
+            for resource in 1..=3 {
+                assert!(!group.push(change(resource)));
+            }
+            assert_eq!(group.earlier, 0);
+        }
+        {
+            let mut next = p.disjoint();
+            // The last entry moves into the first slot and can still cancel.
+            assert!(next.push(home(1)));
+            assert!(next.push(home(3)));
+            assert!(next.push(home(2)));
+        }
+        assert!(p.changes.is_empty());
+        for resource in 1..=3 {
+            p.disjoint().push(change(resource));
+        }
+        let mut next = p.disjoint();
+        assert!(!next.push(change(4)));
+        // A newer entry moves into the prefix. Its last older neighbour still matters.
+        assert!(next.push(home(1)));
+        assert!(next.push(home(3)));
+        assert_eq!(p.changes, [change(4), change(2)]);
+        assert!(p.before.is_empty());
+    }
+
+    #[test]
+    fn disjoint_mips_split_from_a_whole_texture_only_once() {
+        let whole = Change { resource: 7, twins: [8, 0], of: [4, 1], from: Layout::Home, to: Layout::Written, range: None };
+        let mip = |i| Change { range: Some(Range::one(i, 4, 1)), from: Layout::Written, to: Layout::Home, ..whole };
+        let mut p = Pending::default();
+        p.disjoint().push(whole);
+        let mut group = p.disjoint();
+        assert!(!group.push(mip(0)));
+        assert!(!group.push(mip(2)));
+        assert_eq!(p.before, [0]);
+        assert_eq!(p.batch, 1);
+        assert_eq!(p.changes, [whole, mip(0), mip(2)]);
+        // A separate request can touch a mip from the previous group.
+        assert!(!p.disjoint().push(Change { from: Layout::Home, to: Layout::Depth, ..mip(0) }));
+        assert_eq!(p.changes, [whole, Change { to: Layout::Depth, ..mip(0) }, mip(2)]);
     }
 
     /// Goes through what a frame does to textures; the debug layer checks every barrier against the ones before it.

@@ -934,19 +934,37 @@ fn image_id(read: Read) -> Option<(u32, u32)> {
     Some((u32_at(pe + 8)?, u32_at(pe + 0x50)?))
 }
 
-/// True if the mapped PE image is a game executable rather than a large host/driver DLL (e.g. nvgpucomp64.dll).
-fn is_game_image(id: (u32, u32), read: Read) -> bool {
-    if BUILDS.iter().any(|b| (b.0, b.1) == id) {
-        return true;
-    }
+/// True if the mapped PE image carries a `.xbld` section header (title executables, including extended PC images).
+fn has_xbld_section(read: Read) -> bool {
     let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
     let Some(fh) = read(pe + 4, 20) else { return false };
     let nsec = u16::from_le_bytes(fh[2..4].try_into().unwrap()) as usize;
     let opt_sz = u16::from_le_bytes(fh[16..18].try_into().unwrap()) as usize;
     let sec_off = pe + 24 + opt_sz;
-    if (0..nsec.min(64)).any(|i| read(sec_off + i * 40, 8).is_some_and(|n| n.starts_with(b".xbld\0"))) {
+    (0..nsec.min(64)).any(|i| read(sec_off + i * 40, 8).is_some_and(|n| n.starts_with(b".xbld\0")))
+}
+
+/// Supported build version for `(TimeDateStamp, SizeOfImage)`: matches either the stock console
+/// executable or an extended Native DX12 executable (same `TimeDateStamp`, `.xbld` present, and
+/// `SizeOfImage` slightly larger from appended `.pcdata`/`.pctext` sections).
+fn build_version(id: (u32, u32), read: Read) -> Option<&'static str> {
+    if let Some(b) = BUILDS.iter().find(|b| (b.0, b.1) == id) {
+        return Some(b.2);
+    }
+    if let Some(b) = BUILDS.iter().find(|b| b.0 == id.0 && id.1 > b.1 && id.1 <= b.1.saturating_add(0x20_0000))
+        && has_xbld_section(read)
+    {
+        return Some(b.2);
+    }
+    None
+}
+
+/// True if the mapped PE image is a game executable rather than a large host/driver DLL (e.g. nvgpucomp64.dll).
+fn is_game_image(id: (u32, u32), read: Read) -> bool {
+    if build_version(id, read).is_some() || has_xbld_section(read) {
         return true;
     }
+    let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
     let Some(exp_dir) = read(pe + 24 + 112, 4) else { return false };
     let exp_rva = u32::from_le_bytes(exp_dir.try_into().unwrap()) as usize;
     if exp_rva != 0
@@ -996,9 +1014,9 @@ fn identity_version(t: &str) -> Option<String> {
 }
 
 /// Logs the game version; false = leave the game alone (not a supported build and ignore_gamever off).
-fn version_ok(o: &Options, id: (u32, u32)) -> bool {
-    if let Some(b) = BUILDS.iter().find(|b| (b.0, b.1) == id) {
-        eprintln!("uw: game version {}", b.2);
+fn version_ok(o: &Options, id: (u32, u32), read: Read) -> bool {
+    if let Some(ver) = build_version(id, read) {
+        eprintln!("uw: game version {ver}");
         return true;
     }
     let supported = BUILDS.iter().map(|b| b.2).collect::<Vec<_>>().join(", ");
@@ -1145,7 +1163,7 @@ pub fn memory_patcher(o: Options) {
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
                     None => {
-                        let ok = is_game_image(id, &read) && version_ok(&o, id);
+                        let ok = is_game_image(id, &read) && version_ok(&o, id, &read);
                         seen.push((base, id, ok));
                         ok
                     }
@@ -1209,6 +1227,93 @@ pub fn memory_patcher(o: Options) {
     }
 }
 
+
+/// Synchronously patches an already-mapped in-process title image (used by Native DX12 Core,
+/// where the title image IS the process's main executable and has not started running yet).
+///
+/// When `skip_lighting_hook` is true (Native DX12 uses precompiled `render.pack` shaders and
+/// owns render pools/budgets), refuses unhosted configurations so host memory hooks never collide,
+/// and leaves `D3D12XboxCreateDevice` (`DEVICE_THUNK`) untouched.
+pub fn apply_in_process(base: usize, o: &Options, skip_lighting_hook: bool) -> bool {
+    if base == 0 || !wanted(o) {
+        return false;
+    }
+    if skip_lighting_hook && !o.hosted {
+        eprintln!("uw: configuration exceeds hosted render-pool limits for Native DX12; skipping ultrawide patches");
+        return false;
+    }
+    let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
+    if read(0, 2).as_deref() != Some(b"MZ") {
+        return false;
+    }
+    let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
+        return false;
+    };
+    if !is_game_image(id, &read) || !version_ok(o, id, &read) {
+        return false;
+    }
+    let hud_at = if hud_k(o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+        let mem = alloc_near(base, &read, HUD_MEM);
+        if mem.is_none() {
+            eprintln!("uw: no memory near the game for the HUD scale");
+        }
+        mem.map(|m| m.wrapping_sub(base))
+    } else {
+        None
+    };
+    let pages_at = if !o.hosted && pool_px(o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+        let mem = alloc_near(base, &read, PAGES_MEM);
+        if mem.is_none() {
+            eprintln!("uw: no memory near the game for the page pool");
+        }
+        mem.map(|m| m.wrapping_sub(base))
+    } else {
+        None
+    };
+    let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
+    let mut extra = memory_only(o, hud_at, pages_at);
+    if !skip_lighting_hook {
+        extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
+    }
+    let extra_bad = differing(&extra, &read);
+    let list = match patch_list(o, &read) {
+        Ok(mut l) => {
+            if extra_bad.is_empty() {
+                l.extend(extra);
+            } else {
+                eprintln!(
+                    "uw: game code differs at {}; HUD scale, menu and page pool patches left out",
+                    offsets(&extra_bad)
+                );
+            }
+            l
+        }
+        Err(bad) => {
+            if bad.is_empty() {
+                eprintln!("uw: game image unreadable at {base:#x}; no ultrawide patches");
+            } else {
+                eprintln!("uw: game code differs at {}; no ultrawide patches", offsets(&bad));
+            }
+            return false;
+        }
+    };
+    if !GATE.begin() {
+        eprintln!("uw: patch gate already closed; none made");
+        return false;
+    }
+    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
+    for (at, _, new) in &list {
+        let (to, mut old) = (base.wrapping_add(*at), 0u32);
+        unsafe {
+            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
+            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
+            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
+        }
+    }
+    GATE.finish();
+    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -1474,6 +1579,26 @@ mod tests {
         assert_eq!(patches[1], (0x007e_9426, super::hex("909090"), super::hex("0f45c1")));
         assert_eq!(patches[2].0, 0x028e_f69a);
         assert_eq!(super::disable_fsr_4k(&read, false).len(), 4);
+    }
+    #[test]
+    fn extended_native_dx12_image_is_accepted_when_xbld_present() {
+        let mut img = vec![0u8; 0x400];
+        img[0x3c] = 0x80;
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        img[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        img[0x188..0x188 + 6].copy_from_slice(b".xbld\0");
+        let read = |rva: usize, n: usize| img.get(rva..rva + n).map(|b| b.to_vec());
+        // Native DX12 executable appends `.pcdata`/`.pctext`, growing SizeOfImage from 0xB06D000 to 0xB073000.
+        assert_eq!(super::build_version((0x6AF783D4, 0xB073000), &read), Some("1.0.2.1"));
+        // Out-of-range growth is still rejected.
+        assert_eq!(super::build_version((0x6AF783D4, 0xC000000), &read), None);
+        // Same timestamp without `.xbld` is rejected.
+        img[0x188..0x188 + 6].copy_from_slice(b".text\0");
+        assert_eq!(super::build_version((0x6AF783D4, 0xB073000), &|rva, n| img.get(rva..rva + n).map(|b| b.to_vec())), None);
+        // Unhosted configs are declined when skip_lighting_hook (Native DX12 mode) is set.
+        let unhosted = crate::options::Options { res: Some((7680, 2160)), hosted: false, ..Default::default() };
+        assert!(!super::apply_in_process(0x1000, &unhosted, true));
     }
 }
 

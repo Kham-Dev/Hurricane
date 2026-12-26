@@ -43,6 +43,8 @@ type Known = (Arc<[u8]>, Option<Arc<Program>>);
 pub(crate) struct Programs {
     pub(crate) pipelines: Arc<Pipelines>,
     describe: Describe,
+    /// True when `describe` is [`super::device::described`] so `object` is a live `Described*` carrying an inline `OnceLock<Program>`.
+    use_described_cache: bool,
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
@@ -89,7 +91,13 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Arc<Pipelines>, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, describe, use_described_cache: false, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+    }
+
+    /// Enables the lock-free inline cache on [`super::device::Described`] objects (only when `describe` is `device::described`).
+    pub(crate) fn with_described_cache(mut self) -> Programs {
+        self.use_described_cache = true;
+        self
     }
 
     /// Writes down from now on what is drawn with.
@@ -128,18 +136,11 @@ impl Programs {
         }
     }
 
-    /// What an API object of the engine's draws with. `None`: nobody knows it.
-    pub(crate) fn of(&self, object: usize) -> Option<Arc<Program>> {
-        let words = (self.describe)(object)?;
-        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
-            && Arc::ptr_eq(w, &words)
-        {
-            return p.clone();
-        }
-        let program = match created::pipeline(&words) {
+    fn build(&self, words: &Arc<[u8]>) -> Option<Arc<Program>> {
+        match created::pipeline(words) {
             Ok(of) => {
                 let whole = self.pipelines.get(&of, false);
-                self.note(&of, false, &words);
+                self.note(&of, false, words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let (parts, whose) = (
@@ -153,7 +154,23 @@ impl Programs {
                 self.say(&format!("a pipeline's description: {why}"));
                 None
             }
-        };
+        }
+    }
+
+    /// What an API object of the engine's draws with. `None`: nobody knows it.
+    pub(crate) fn of(&self, object: usize) -> Option<Arc<Program>> {
+        if self.use_described_cache
+            && let Some(cached) = super::device::described_program(object, |w| self.build(w))
+        {
+            return cached;
+        }
+        let words = (self.describe)(object)?;
+        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
+            && Arc::ptr_eq(w, &words)
+        {
+            return p.clone();
+        }
+        let program = self.build(&words);
         self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
     }

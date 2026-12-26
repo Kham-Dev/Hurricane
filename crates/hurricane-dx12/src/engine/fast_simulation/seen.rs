@@ -4,7 +4,6 @@ use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-const FIRST: usize = 0x940_bff0;
 const LIST_END: usize = 0x957_f170;
 const NEW_END: usize = 0x76b_8fa8;
 const STARTS: usize = 0x957_f178;
@@ -52,9 +51,25 @@ impl Seen {
 type Sort = unsafe extern "win64" fn();
 
 static SORT: OnceLock<Sort> = OnceLock::new();
+/// Cached result of verifying `0x547_be70..0x547_c10a` before `scene_queue::room()` relocates its displacements.
+static PRE_RELOC_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     static PLACES: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Verifies the stock bytes of `0x547_be70..0x547_c10a` before `scene_queue::room()` rewrites
+/// its draw-queue displacements.
+pub(crate) unsafe fn verify_before_reloc(base: usize) {
+    let ok = unsafe {
+        same(
+            base,
+            0x547_be70,
+            0x547_c10a,
+            "5df9fdf55e6aa02e506b5e1f7fa8201b06f56ecacda8435a9da51cbcdb1f8772",
+        )
+    };
+    PRE_RELOC_OK.store(ok, std::sync::atomic::Ordering::Release);
 }
 
 unsafe fn listed<'a>(base: usize) -> Option<&'a mut [Seen]> {
@@ -63,7 +78,7 @@ unsafe fn listed<'a>(base: usize) -> Option<&'a mut [Seen]> {
         if end == 0 {
             end = ((base + LIST_END) as *const usize).read();
         }
-        let first = base + FIRST;
+        let first = crate::engine::scene_queue::addr(base);
         let count = end.wrapping_sub(first) / size_of::<Seen>();
         (2..=MANY)
             .contains(&count)
@@ -146,19 +161,23 @@ unsafe extern "win64" fn sort() {
 pub(super) unsafe fn install(base: usize) -> Result<(), ReplaceError> {
     const TARGET: usize = 0x547_be70;
     let same = |start, end, expected| unsafe { same(base, start, end, expected) };
-    let known = same(
-        TARGET,
-        0x547_c10a,
-        "5df9fdf55e6aa02e506b5e1f7fa8201b06f56ecacda8435a9da51cbcdb1f8772",
-    ) && same(
-        0x547_c110,
-        0x547_cb65,
-        "52ae5aa949b969c8007b7c516274b335050d937db4d8d2244ed5493179fc942e",
-    ) && same(
-        0xb5_f960,
-        0xb5_f985,
-        "b13151034884843b848c96c5b876130ae852b3e02cbd08cd9ed0dd03526e713b",
-    );
+    let first_ok = PRE_RELOC_OK.load(std::sync::atomic::Ordering::Acquire)
+        || same(
+            TARGET,
+            0x547_c10a,
+            "5df9fdf55e6aa02e506b5e1f7fa8201b06f56ecacda8435a9da51cbcdb1f8772",
+        );
+    let known = first_ok
+        && same(
+            0x547_c110,
+            0x547_cb65,
+            "52ae5aa949b969c8007b7c516274b335050d937db4d8d2244ed5493179fc942e",
+        )
+        && same(
+            0xb5_f960,
+            0xb5_f985,
+            "b13151034884843b848c96c5b876130ae852b3e02cbd08cd9ed0dd03526e713b",
+        );
     if !known {
         tracing::warn!("seen entities: keeping the title's own");
         return Ok(());

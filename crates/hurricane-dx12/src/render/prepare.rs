@@ -134,19 +134,27 @@ impl Ready {
     }
 
     /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
-    fn is(&self) -> bool {
+    fn place(&self) -> Option<Place> {
         let have = std::fs::read(&self.file).unwrap_or_default();
         let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
-        let Some(([len, made, bytes], text)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, text)| {
+        let ([len, made, bytes], text) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, text)| {
             let [len, made, bytes] = [0, 8, 16].map(|at| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("eight bytes")));
             ([len, made, bytes], String::from_utf8_lossy(text).into_owned())
-        }) else {
-            return false;
-        };
+        })?;
+        if len == 0 || self.kept() < len {
+            return None;
+        }
         // (The name of Windows' folder, and behind it the driver's files.)
         let (name, files) = text.split_once('\n').unwrap_or((&text, ""));
-        let there = || Beside::of_lines(files).is_some_and(|beside| Place { name: name.into(), made, bytes, beside }.is_there());
-        len > 0 && self.kept() >= len && (name.is_empty() || there())
+        if name.is_empty() {
+            return Some(Place::default());
+        }
+        let place = Place { name: name.into(), made, bytes, beside: Beside::of_lines(files)? };
+        place.is_there().then_some(place)
+    }
+
+    fn is(&self) -> bool {
+        self.place().is_some()
     }
 
     /// `place`: where Windows keeps its half, if that is known.
@@ -398,12 +406,27 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     let Ok(program) = std::env::current_exe() else { return };
     let ready = Ready::new(&folder, &program, &head, &depends(places));
-    if ready.is() {
+    if let Some(place) = ready.place() {
         let before = looked_again(&folder, ready.of);
         let _ = LOOKED.set((before, ready.of));
         if before < IN_A_ROW {
             // (The last run was content.)
             let _ = std::fs::remove_file(folder.join(AGAINS));
+        }
+        if !place.name.is_empty() {
+            let read = move || {
+                let began = Instant::now();
+                match place.read_ahead() {
+                    Ok(Some(bytes)) => tracing::info!(
+                        "PC renderer: the finished programs' {} MiB are read, in {:.0} ms",
+                        bytes >> 20,
+                        began.elapsed().as_secs_f64() * 1000.0
+                    ),
+                    Ok(None) => tracing::info!("PC renderer: the finished programs are not read ahead: the PC has too little memory for that"),
+                    Err(why) => tracing::info!("PC renderer: the finished programs are not read ahead: {why}"),
+                }
+            };
+            let _ = std::thread::Builder::new().name("pc-reads-programs".into()).spawn(read);
         }
         return;
     }

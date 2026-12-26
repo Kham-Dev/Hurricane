@@ -69,6 +69,12 @@ pub(crate) fn native_controls() -> bool {
     NATIVE_CONTROLS.load(Ordering::Acquire)
 }
 
+/// Whether the title's in-game Start / Pause menu or full-screen Map is currently open
+/// (works identically with TrueKeys or built-in KB+M; false during boot/loading and shop menus).
+pub fn pause_menu_active() -> bool {
+    mouselook::pause_menu_active()
+}
+
 fn held_out() -> bool {
     HOST.get().is_some_and(|host| (host.held_out)())
 }
@@ -93,6 +99,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     unsafe { engine::install(base) }?;
     let native_controls = host.native_controls;
     NATIVE_CONTROLS.store(native_controls, Ordering::Release);
+    mouselook::set_image_base(base);
     // The engine's functions being ours now, this is the first time.
     let _ = HOST.set(host);
     frame::begin(script::load());

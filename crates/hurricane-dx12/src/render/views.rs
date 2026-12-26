@@ -577,10 +577,17 @@ impl Views {
         let of = self.of(place);
         let (plain, packed) = (self.word(of, false), self.word(of, true));
         let both = u64::from(plain) | u64::from(packed) << 32;
-        if self.told[place as usize].swap(both, Relaxed) != both {
+        if self.told[place as usize].swap(both, Release) != both {
             self.tables.put(place, plain);
             self.tables.put(place + TITLE, packed);
         }
+    }
+
+    /// Cached table word for persistent `place` in a single atomic load (avoids reading `of`, `va_of`, `short_of`, `shift_of`).
+    #[inline]
+    pub(crate) fn told_word(&self, place: u32, packed: bool) -> u32 {
+        let both = self.told[place as usize].load(Acquire);
+        if packed { (both >> 32) as u32 } else { both as u32 }
     }
 
     /// The slot with the view of persistent place `place`: its own, or that of the record it holds a copy of.
@@ -873,8 +880,15 @@ impl Views {
         if place < TITLE
             && let Some(lender) = records::origin(&w)
         {
+            let sum = records::sum(&w);
+            if self.places.already_borrowed(place, lender, sum)
+                && self.told[place as usize].load(Acquire) == self.told[lender as usize].load(Acquire)
+            {
+                self.counts.same.fetch_add(1, Relaxed);
+                return;
+            }
             let making = self.places.making(place);
-            if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
+            if let Some(anew) = self.places.borrow(place, lender, sum) {
                 self.counts.same.fetch_add(1, Relaxed);
                 if anew {
                     self.tell(place);
@@ -897,7 +911,9 @@ impl Views {
     /// As [`Self::read`].
     pub(crate) unsafe fn record(&self, place: u32, record: u64) {
         self.counts.records.fetch_add(1, Relaxed);
-        self.counts.highest.fetch_max(u64::from(place), Relaxed);
+        if u64::from(place) > self.counts.highest.load(Relaxed) {
+            self.counts.highest.fetch_max(u64::from(place), Relaxed);
+        }
         if place >= TITLE {
             self.counts.beyond.fetch_add(1, Relaxed);
             return;
@@ -1176,10 +1192,7 @@ impl Views {
             }
             _ => return RawView::Other,
         };
-        // (The old path translated Shader memory once more in `raw_bytes`: leave those to it.)
-        if self.space.title_address(memory) != memory {
-            return RawView::Other;
-        }
+        let memory = self.space.title_address(memory);
         match decode::buffer(&words, unordered, memory) {
             Ok(v) => RawView::Buffer(v),
             Err(_) => RawView::Other,
@@ -1269,7 +1282,7 @@ impl Views {
 
     /// Buffer views whose memory nobody has said anything about since they were written show the title's own memory from now on.
     pub(crate) fn settle(&self) {
-        if !self.any_bare.swap(false, Relaxed) {
+        if !self.any_bare.load(Relaxed) || !self.any_bare.swap(false, Relaxed) {
             return;
         }
         let bare = {
@@ -1503,7 +1516,8 @@ impl Views {
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
-    /// Copies the views at `from` into a run of the ring beginning at `to`, batching fragmented source ranges.
+    /// Copies the views at `from` into a run of the ring beginning at `to`, batching fragmented source ranges
+    /// into one contiguous destination range per D3D12 call.
     pub(crate) fn copy_run(&self, to: u32, from: &[u32]) {
         if from.is_empty() {
             return;
@@ -1512,26 +1526,29 @@ impl Views {
             self.copy(to, from[0], from.len() as u32);
             return;
         }
+        const BATCH: usize = 64;
         let mut at = 0;
         while at < from.len() {
-            let mut dst = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 16];
-            let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 16];
-            let mut sizes = [0u32; 16];
+            let batch_start = at;
+            let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; BATCH];
+            let mut sizes = [0u32; BATCH];
             let mut n = 0;
-            while at < from.len() && n < 16 {
+            let mut total = 0u32;
+            while at < from.len() && n < BATCH {
                 let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                dst[n] = self.seen.at(to + at as u32);
                 src[n] = self.plain.at(from[at]);
                 sizes[n] = same as u32;
+                total += same as u32;
                 n += 1;
                 at += same;
             }
+            let dst = self.seen.at(to + batch_start as u32);
             // SAFETY: slots of our own heaps, the source the plain one; the arrays live for the call.
             unsafe {
                 self.device.CopyDescriptors(
-                    n as u32,
-                    dst.as_ptr(),
-                    Some(sizes.as_ptr()),
+                    1,
+                    &raw const dst,
+                    Some(&raw const total),
                     n as u32,
                     src.as_ptr(),
                     Some(sizes.as_ptr()),

@@ -775,11 +775,41 @@ impl Space {
         if !Self::holds(address, len) {
             return false;
         }
+        if let Some(a) = self.arena.get()
+            && address >= a.address
+            && address + len <= a.address + a.len
+        {
+            return true;
+        }
         if let Some(s) = self.shown(address) {
             return address + len <= s.to;
         }
-        Self::touched(address, len)
-            .all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g)))
+        let own = address / STEP;
+        let first = address / GRANULE;
+        let last = (address + len.max(1) - 1) / GRANULE;
+        let mut g = first;
+        while g <= last {
+            let step = g / PER;
+            let Some(p) = self.part(step) else { return false };
+            let start = (g % PER) as usize;
+            let end = last.min((step + 1) * PER - 1);
+            let stop = (end % PER) as usize;
+            if step == own {
+                for slot in &p.granules[start..=stop] {
+                    if slot.load(Acquire) == 0 {
+                        return false;
+                    }
+                }
+            } else {
+                for (slot, before) in p.granules[start..=stop].iter().zip(&p.also_before[start..=stop]) {
+                    if slot.load(Acquire) == 0 || !before.load(Acquire) {
+                        return false;
+                    }
+                }
+            }
+            g = end + 1;
+        }
+        true
     }
 
     /// Shows the title's own memory at these bytes to the card in place: from now on both see what the other writes there. Where memory of
