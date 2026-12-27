@@ -216,12 +216,30 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     {
         let (r, own) = (r.clone(), prepare::own_list(places));
         let ahead = move || {
-            r.programs.ahead(&before);
+            let mut pending = r.programs.ahead(&before);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
             tracing::info!("PC renderer: the driver and Windows have open here: {}", driver::said(&driver::files()));
+            if !pending.is_empty() {
+                let total = pending.len();
+                for _ in 0..45 {
+                    if pending.is_empty() || frames::world_drawn() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    pending = r.programs.ahead(&pending);
+                }
+                let queued = total - pending.len();
+                if queued > 0 {
+                    tracing::info!(
+                        queued,
+                        remaining = pending.len(),
+                        "PC renderer: pre-warmed AMD-native world pipelines during menu"
+                    );
+                }
+            }
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");

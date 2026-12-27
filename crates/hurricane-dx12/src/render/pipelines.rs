@@ -388,6 +388,8 @@ struct Shared {
     /// States taken away, and when: lists begun before that may still have them.
     going: Mutex<VecDeque<(Instant, Vec<Box<State>>)>>,
     gone: AtomicU64,
+    /// Last `made` count logged by the periodic compiler progress heartbeat.
+    last_heartbeat_made: AtomicU64,
 }
 
 #[derive(Default)]
@@ -418,14 +420,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
-            // On AMD, `amdxc64` PSO compiles can take multiple seconds each; keep speculative
-            // `ahead` workers <= 2 so live `NOW` draws always have dedicated free threads.
-            most_ahead: if threads > 2 {
-                let limit = threads - 2;
-                if super::card::is_amd() { limit.min(2) } else { limit }
-            } else {
-                usize::MAX
-            },
+            most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -445,6 +440,7 @@ impl Pipelines {
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
+            last_heartbeat_made: AtomicU64::new(0),
         });
         let start = |n| {
             let shared = shared.clone();
@@ -588,6 +584,19 @@ impl Pipelines {
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
         let now = s.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        if now.is_multiple_of(5) {
+            let st = self.stats();
+            let prev = s.last_heartbeat_made.swap(st.made, Ordering::Relaxed);
+            if st.waiting > 0 || (st.made > prev && st.made - prev >= 16) {
+                tracing::info!(
+                    made = st.made,
+                    waiting = st.waiting,
+                    failed = st.failed,
+                    longest_ms = st.longest_milliseconds as u64,
+                    "PC renderer: pipeline compiler progress"
+                );
+            }
+        }
         let free: Vec<_> = {
             let mut going = lock(&s.going);
             let count = going.iter().take_while(|(when, _)| through(*when)).count();
@@ -783,6 +792,17 @@ impl Shared {
         }
     }
 
+    /// Effective speculative `ahead` worker cap: during menus/loading allow all `most_ahead`
+    /// threads so cold AMD compute + saved graphics pipelines warm quickly; once in live 3D
+    /// gameplay on AMD, cap `ahead` to 2 threads so live `NOW` draws always have dedicated workers.
+    fn most_ahead_now(&self) -> usize {
+        if super::card::is_amd() && super::frames::world_drawn() {
+            self.most_ahead.min(2)
+        } else {
+            self.most_ahead
+        }
+    }
+
     /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
     fn next(&self) -> Option<(Arc<Made>, bool)> {
         let mut q = lock(&self.queues);
@@ -793,7 +813,7 @@ impl Shared {
             if let Some(made) = q.now.pop_front() {
                 return Some((made, false));
             }
-            if q.at_ahead < self.most_ahead
+            if q.at_ahead < self.most_ahead_now()
                 && let Some(made) = q.ahead.pop_front()
             {
                 q.at_ahead += 1;

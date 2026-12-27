@@ -18,6 +18,11 @@ use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+/// Maximum total time spent waiting on cold graphics PSO compiles during a single frame on AMD
+/// (prevents hundreds of sequential 100–2,500 ms `amdxc64` compiles from freezing frame 1).
+const AMD_GFX_FRAME_BUDGET_US: u64 = 250_000;
+/// Maximum wait for any single cold graphics PSO on AMD before letting worker threads finish in parallel.
+const AMD_GFX_ONE_WAIT: Duration = Duration::from_millis(50);
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -48,6 +53,11 @@ pub(crate) struct Programs {
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
+    /// Per-frame graphics compile wait tracker (active on AMD so cold world loads never freeze the window).
+    gfx_wait_frame: AtomicU64,
+    gfx_wait_us: AtomicU64,
+    gfx_budget_us: u64,
+    force_gfx_budget: bool,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
@@ -91,7 +101,24 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Arc<Pipelines>, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, use_described_cache: false, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        let gfx_budget_us = std::env::var("LARP_AMD_GFX_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(AMD_GFX_FRAME_BUDGET_US, |ms| ms.saturating_mul(1000));
+        Programs {
+            pipelines,
+            describe,
+            use_described_cache: false,
+            by_object: RwLock::default(),
+            wait,
+            gfx_wait_frame: AtomicU64::new(u64::MAX),
+            gfx_wait_us: AtomicU64::new(0),
+            gfx_budget_us,
+            force_gfx_budget: false,
+            drawn: None,
+            counts: Counts::default(),
+            failed: Mutex::default(),
+        }
     }
 
     /// Enables the lock-free inline cache on [`super::device::Described`] objects (only when `describe` is `device::described`).
@@ -106,12 +133,18 @@ impl Programs {
     }
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
-    pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before
-            .iter()
-            .filter(|(of, quad)| self.pipelines.pack_ready(of, *quad))
-            .take(self.pipelines.most() * 3 / 4)
-            .for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+    /// Returns any entries skipped because AMD-native bytecode had not arrived yet so startup can retry them once shaders load.
+    pub(crate) fn ahead(&self, before: &[Wanted]) -> Vec<Wanted> {
+        let limit = self.pipelines.most() * 3 / 4;
+        let mut deferred = Vec::new();
+        for (of, quad) in before.iter().take(limit) {
+            if self.pipelines.pack_ready(of, *quad) {
+                drop(self.pipelines.prepare(of, *quad));
+            } else {
+                deferred.push((of.clone(), *quad));
+            }
+        }
+        deferred
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -202,15 +235,39 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
             return None;
         }
+        // On AMD, cold world loads hit hundreds of brand-new graphics PSOs (~100-2,500 ms each in amdxc64).
+        // Bound per-frame graphics compile waits so Present() never freezes while all worker threads
+        // compile the queued NOW pipelines in parallel. Compute dispatches keep full wait budget.
+        let budgeted_gfx = (self.force_gfx_budget || super::card::is_amd()) && p.of.compute.is_none();
+        let wait_limit = if budgeted_gfx {
+            let frame = super::frames::now();
+            if self.gfx_wait_frame.swap(frame, Relaxed) != frame {
+                self.gfx_wait_us.store(0, Relaxed);
+            }
+            let spent = self.gfx_wait_us.load(Relaxed);
+            if spent >= self.gfx_budget_us {
+                self.counts.late.fetch_add(1, Relaxed);
+                return None;
+            }
+            let rem = Duration::from_micros(self.gfx_budget_us - spent);
+            self.wait.min(AMD_GFX_ONE_WAIT).min(rem)
+        } else {
+            self.wait
+        };
         let began = Instant::now();
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
-        self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        let there = !wait_limit.is_zero() && made.wait(wait_limit).is_some();
+        let elapsed = began.elapsed();
+        let elapsed_us = elapsed.as_micros() as u64;
+        self.counts.waited_us.fetch_add(elapsed_us, Relaxed);
+        if budgeted_gfx {
+            self.gfx_wait_us.fetch_add(elapsed_us, Relaxed);
+        }
+        slow::spent(On::Programs, elapsed);
         if !there {
-            if !self.wait.is_zero() && made.mark_timed_out() {
+            if !budgeted_gfx && !wait_limit.is_zero() && made.mark_timed_out() {
                 tracing::warn!(
                     pipeline = %made.programs_label(),
-                    waited_ms = self.wait.as_millis() as u64,
+                    waited_ms = wait_limit.as_millis() as u64,
                     "PC renderer: pipeline still compiling past timeout; skipping draw non-blocking until ready"
                 );
             }
@@ -294,5 +351,41 @@ mod tests {
         let repeat = t1.elapsed();
         assert!(repeat < Duration::from_millis(20), "subsequent frames re-blocked for {repeat:?}");
         assert_eq!(programs.counts.late.load(Relaxed), 11);
+    }
+
+    #[test]
+    fn amd_graphics_compile_budget_prevents_multi_second_frame_freeze() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        use crate::render::bindings::tests::{PIXEL, VERTEX};
+        let mut entries = Vec::new();
+        for i in 0..20u64 {
+            entries.push((0x100 + i, 1, 0, Data::of(VERTEX).written(), b"vs".to_vec()));
+            entries.push((0x200 + i, 2, 0, Data::of(PIXEL).written(), b"ps".to_vec()));
+        }
+        let pk = Arc::new(pack("gfx_budget", &entries));
+        let pipelines = Arc::new(Pipelines::new(&gpu.device, pk, 0).expect("pipelines"));
+        let mut words_list: Vec<Arc<[u8]>> = Vec::new();
+        for i in 0..20u64 {
+            let mut w = vec![2u8, 0];
+            w.extend((0x100 + i).to_le_bytes());
+            w.push(1);
+            w.extend((0x200 + i).to_le_bytes());
+            w.push(0);
+            words_list.push(w.into());
+        }
+        let wl = words_list.clone();
+        let mut programs = Programs::new(pipelines, Box::new(move |obj| wl.get(obj - 1).cloned()), Duration::from_secs(5));
+        programs.force_gfx_budget = true;
+        programs.gfx_budget_us = 120_000; // 120 ms frame cap
+
+        let progs: Vec<_> = (1..=20).map(|i| programs.of(i).expect("gfx program")).collect();
+        let t0 = Instant::now();
+        for p in &progs {
+            assert!(programs.ready(p, false).is_none());
+        }
+        let elapsed = t0.elapsed();
+        // 20 cold graphics PSOs with 5 s timeout would block 100 s unbudgeted; budgeted cap stays < 400 ms!
+        assert!(elapsed < Duration::from_millis(400), "20 cold gfx draws froze frame for {elapsed:?}");
+        assert_eq!(programs.counts.late.load(Relaxed), 20);
     }
 }

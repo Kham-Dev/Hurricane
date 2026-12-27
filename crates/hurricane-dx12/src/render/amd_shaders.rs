@@ -152,8 +152,8 @@ const KEEP_PACK_OR_OWN: &[u64] = &[
     0xeae3_498e_6553_afa8,
     0xecbd_c68c_0c21_db6f,
     0xf0c9_1b4d_2578_f5bf,
-    0xf22a_76fc_967e_e559,
-    0xf607_780a_8e50_2d00,
+    0xf22a_76fc_b967_ee59,
+    0xf607_780a_a8e5_02d0,
     0xf656_e96a_62bb_116b,
     0xf76a_be01_1ea6_78b3,
     0xf841_ad74_ec6e_7367,
@@ -672,7 +672,26 @@ mod tests {
         }
         assert!(keep_pack_or_own(0x002e_93a6_cc2a_a355));
         assert!(keep_pack_or_own(0xb1eb_5db3_61c1_0621));
+        assert!(keep_pack_or_own(0xf22a_76fc_b967_ee59));
+        assert!(keep_pack_or_own(0xf607_780a_a8e5_02d0));
         assert!(!keep_pack_or_own(0xbe6c_e5d8_49d5_1127));
+        let replace_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        if let Ok(rd) = std::fs::read_dir(&replace_dir) {
+            let mut on_disk: Vec<u64> = rd
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if !name.ends_with(".hlsl") {
+                        return None;
+                    }
+                    let hex = name.split('.').next()?;
+                    u64::from_str_radix(hex, 16).ok()
+                })
+                .collect();
+            on_disk.sort_unstable();
+            on_disk.dedup();
+            assert_eq!(KEEP_PACK_OR_OWN, on_disk.as_slice(), "KEEP_PACK_OR_OWN diverged from shaders/replace/*.hlsl");
+        }
     }
 
     #[test]

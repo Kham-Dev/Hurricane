@@ -567,36 +567,31 @@ pub(crate) fn generate(
     ctx.next_frame = ctx.next_frame.wrapping_add(1);
     let rect = [0, 0, size[0] as i32, size[1] as i32];
 
-    // FidelityFX FG uses legacy `ResourceBarrier`s internally; transition from COMMON via legacy
-    // barriers and back to COMMON so D3D12 enhanced<->legacy tracking stays 100% clean.
-    let legacy = |tex: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
-        D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: unsafe { std::mem::transmute_copy(tex) },
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: before,
-                    StateAfter: after,
-                }),
-            },
-        }
-    };
+    // Use Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`) matching `screen::show` and
+    // `dlss::fsr` — all Native DX12 textures are created via `CreateCommittedResource3` and must
+    // not mix legacy `ResourceBarrier` on the same command list.
+    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+    let srv = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+    let uav = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
     let pre = [
-        legacy(&depth_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        legacy(&motion_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        legacy(hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        legacy(&ctx.interp_out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        tex_barrier(&depth_tex, home, srv),
+        tex_barrier(&motion_tex, home, srv),
+        tex_barrier(hudless, home, srv),
+        tex_barrier(&ctx.interp_out, home, uav),
     ];
     let post = [
-        legacy(&depth_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-        legacy(&motion_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-        legacy(hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-        legacy(&ctx.interp_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        tex_barrier(&depth_tex, srv, home),
+        tex_barrier(&motion_tex, srv, home),
+        tex_barrier(hudless, srv, home),
+        tex_barrier(&ctx.interp_out, uav, home),
     ];
+    let pre_group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: pre.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: pre.as_ptr() },
+    }];
     // SAFETY: open command list, resources in COMMON before and restored to COMMON after.
-    unsafe { list.ResourceBarrier(&pre) };
+    unsafe { list.Barrier(&pre_group) };
 
     let motion_scale = scene.motion_scale.map(|v| if v == 0.0 { 1.0 } else { v });
     let car_field = if ctx.ours.car() {
@@ -693,20 +688,37 @@ pub(crate) fn generate(
         frame: frame_id,
     };
 
+    if rt::device_removed(&rt_state.device) {
+        let post_group = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: post.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: post.as_ptr() },
+        }];
+        unsafe { list.Barrier(&post_group) };
+        ACTIVE_RATIO_X100.store(0, Relaxed);
+        return Ok(None);
+    }
+
     // SAFETY: strict FSR 4 call order (Configure -> PrepareV2 -> Generate) under `GEN` mutex.
     let res = unsafe {
         let mut r = (api.configure)(&mut ctx.handle, &configure.header);
-        if r == rt::OK {
+        if r == rt::OK && !rt::device_removed(&rt_state.device) {
             r = (api.dispatch)(&mut ctx.handle, &prepare.header);
         }
-        if r == rt::OK {
+        if r == rt::OK && !rt::device_removed(&rt_state.device) {
             r = (api.dispatch)(&mut ctx.handle, &generate_desc.header);
         }
-        list.ResourceBarrier(&post);
+        let mut all_post = Vec::with_capacity(5);
+        all_post.extend_from_slice(&post);
         if let Some(ref field) = car_field {
-            let field_post = [legacy(field, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)];
-            list.ResourceBarrier(&field_post);
+            all_post.push(tex_barrier(field, srv, home));
         }
+        let post_group = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: all_post.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: all_post.as_ptr() },
+        }];
+        list.Barrier(&post_group);
         r
     };
     if res != rt::OK {
