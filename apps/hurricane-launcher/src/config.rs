@@ -6528,6 +6528,15 @@ fn tk_user_settings(text: &str) -> Vec<(String, String, String)> {
 
 fn merge_tk_ini(new_text: &str, old_text: &str) -> String {
     let user = tk_user_settings(old_text);
+    let old_ver = tk_ini_version(old_text);
+    let new_ver = tk_ini_version(new_text);
+    // v4 disables stock `pressure_key = LAlt` (which hijacked Alt+Tab with the trigger-pressure UI).
+    // Clear the old stock LAlt default + banner note on upgrade while keeping any custom key bind.
+    let drop_stock_lalt_pressure = old_ver < 4
+        && new_ver >= 4
+        && user
+            .iter()
+            .any(|(s, k, v)| s == "options" && k == "pressure_key" && v.eq_ignore_ascii_case("lalt"));
     let mut sec = String::new();
     let mut out = String::with_capacity(new_text.len());
     for raw in new_text.lines() {
@@ -6537,6 +6546,11 @@ fn merge_tk_ini(new_text: &str, old_text: &str) -> String {
         } else if (sec == "options" || sec == "mouse") && !line.starts_with('#') {
             if let Some((k, _)) = line.split_once('=') {
                 let k = k.trim();
+                if drop_stock_lalt_pressure && sec == "options" && matches!(k, "pressure_key" | "pressure_note") {
+                    out.push_str(raw);
+                    out.push_str("\r\n");
+                    continue;
+                }
                 if let Some((_, _, v)) = user.iter().find(|(s, uk, _)| *s == sec && uk == k) {
                     out.push_str(&format!("{k} = {v}\r\n"));
                     continue;
@@ -6572,6 +6586,21 @@ fn upgrade_truekeys_ini_text(new_text: &str, dst_ini: &Path) -> bool {
 #[cfg(test)]
 mod truekeys_ini_upgrade_tests {
     use super::*;
+
+    #[test]
+    fn v4_upgrade_disables_stock_lalt_pressure_key_but_preserves_custom_bind() {
+        let new_ini = "# hurricane-truekeys-config: 4\r\n[options]\r\npressure_key =\r\npressure_note = off\r\n[mouse]\r\nsensitivity = 1.0\r\n";
+        let old_stock = "# hurricane-truekeys-config: 3\r\n[options]\r\npressure_key = LAlt\r\npressure_note = on\r\n[mouse]\r\nsensitivity = 1.75\r\n";
+        let merged_stock = merge_tk_ini(new_ini, old_stock);
+        assert!(merged_stock.contains("pressure_key =\r\n"), "{merged_stock}");
+        assert!(merged_stock.contains("pressure_note = off\r\n"), "{merged_stock}");
+        assert!(merged_stock.contains("sensitivity = 1.75\r\n"), "{merged_stock}");
+
+        let old_custom = "# hurricane-truekeys-config: 3\r\n[options]\r\npressure_key = RAlt\r\npressure_note = on\r\n[mouse]\r\nsensitivity = 1.25\r\n";
+        let merged_custom = merge_tk_ini(new_ini, old_custom);
+        assert!(merged_custom.contains("pressure_key = RAlt\r\n"), "{merged_custom}");
+        assert!(merged_custom.contains("pressure_note = on\r\n"), "{merged_custom}");
+    }
 
     #[test]
     fn old_ini_is_upgraded_keeping_user_settings_and_new_is_left_alone() {
