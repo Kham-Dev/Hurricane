@@ -288,6 +288,7 @@ dependencies = [
 name = "hurricane-sound"
 version = "0.1.0"
 dependencies = [
+ "larp-core",
  "larp-formats",
  "larp-loader",
  "larp-opus",
@@ -295,6 +296,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-core",
+ "windows-sys",
 ]
 
 [[package]]
@@ -350,6 +352,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -406,6 +409,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "hurricane-sound",
  "larp-core",
  "larp-deflate",
  "larp-formats",

@@ -319,6 +319,7 @@ pub enum RowId {
     RayReconstruction,
     AudioBuffer,
     AudioForceStereo,
+    AudioStereoDownmix,
     DiscordRpc,
     FgDrivingPause,
     SkipIntro,
@@ -1585,23 +1586,23 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
         }
         RowId::UpscalerSharpening => {
             let vals = [
-                ("off", "Off", "No post-upscale sharpening (cleanest default)"),
-                ("0.1", "0.1 (Subtle)", "Very light CAS / NIS sharpening"),
-                ("0.2", "0.2 (Balanced)", "Recommended subtle crispness"),
+                ("off", "Off", "No post-upscale sharpening"),
+                ("0.1", "0.1 (Subtle)", "Very light RCAS / CAS / NIS sharpening"),
+                ("0.2", "0.2 (Default)", "Balanced crispness (default for FSR RCAS & Classic)"),
                 ("0.3", "0.3", "Light-medium sharpening"),
                 ("0.5", "0.5 (Medium)", "Noticeable edge sharpening"),
                 ("0.7", "0.7 (Strong)", "Strong sharpening"),
                 ("1", "1.0 (Max)", "Maximum sharpening pass"),
             ];
-            let cur = vals.iter().position(|(k, _, _)| k.eq_ignore_ascii_case(&cfg.upscaler_sharpening)).unwrap_or(0);
+            let cur = vals.iter().position(|(k, _, _)| k.eq_ignore_ascii_case(&cfg.upscaler_sharpening)).unwrap_or(2);
             let options = vals
                 .iter()
                 .enumerate()
-                .map(|(i, (_, lbl, sub))| opt((*lbl).into(), Some((*sub).into()), (i == 0).then(|| "DEFAULT".into()), true, i == cur))
+                .map(|(i, (_, lbl, sub))| opt((*lbl).into(), Some((*sub).into()), (i == 2).then(|| "DEFAULT".into()), true, i == cur))
                 .collect();
             Some(PickerMeta {
                 title: "UPSCALER SHARPENING".into(),
-                subtitle: "FSR CAS / NVIDIA NIS post-upscale sharpening (live in F10)".into(),
+                subtitle: "FSR RCAS / CAS / NIS post-upscale sharpening (live in F10)".into(),
                 confirm_label: None,
                 options,
                 current: cur,
@@ -1981,6 +1982,7 @@ pub fn apply_toggle_setting(
         RowId::FirstPerson => cfg.first_person = !cfg.first_person,
         RowId::SkipIntro => cfg.skip_intro = !cfg.skip_intro,
         RowId::AudioForceStereo => cfg.audio_force_stereo = !cfg.audio_force_stereo,
+        RowId::AudioStereoDownmix => cfg.audio_stereo_downmix = !cfg.audio_stereo_downmix,
         RowId::FeedDirect => cfg.feed_direct = !cfg.feed_direct,
         RowId::KeepGraphicsPipelines => cfg.keep_graphics_pipelines = !cfg.keep_graphics_pipelines,
         RowId::FgDrivingPause => cfg.fg_driving_pause = !cfg.fg_driving_pause,
@@ -2235,6 +2237,7 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
             cfg.audio_buffer = cycle_str(&cfg.audio_buffer, &["default", "low", "normal", "high", "safe"], dir);
         }
         RowId::AudioForceStereo => cfg.audio_force_stereo = !cfg.audio_force_stereo,
+        RowId::AudioStereoDownmix => cfg.audio_stereo_downmix = !cfg.audio_stereo_downmix,
         RowId::DiscordRpc => cfg.discord_rpc = !cfg.discord_rpc,
         RowId::FgDrivingPause => cfg.fg_driving_pause = !cfg.fg_driving_pause,
         RowId::DiagnosticsMode => {
@@ -2274,7 +2277,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
     match id {
         RowId::Upscaler => cfg.upscaler = def_upsc.to_owned(),
         RowId::UpscalerMode => cfg.upscaler_mode = "quality".to_owned(),
-        RowId::UpscalerSharpening => cfg.upscaler_sharpening = "off".to_owned(),
+        RowId::UpscalerSharpening => cfg.upscaler_sharpening = "0.2".to_owned(),
         RowId::TextureDetail => cfg.texture_detail = "full".to_owned(),
         RowId::FrameGeneration => cfg.frame_generation = "2x".to_owned(),
         RowId::FrameGenerator => cfg.frame_generator = if is_nv { "dlss" } else { "fsr" }.to_owned(),
@@ -2333,6 +2336,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         RowId::FirstPerson => cfg.first_person = false,
         RowId::Language => cfg.language = "en".to_owned(),
         RowId::AudioForceStereo => cfg.audio_force_stereo = false,
+        RowId::AudioStereoDownmix => cfg.audio_stereo_downmix = false,
         RowId::SkipIntro => cfg.skip_intro = true,
         RowId::PerfOverlay => cfg.perf_overlay = "0".to_owned(),
         RowId::CaptureMode => cfg.capture_mode = false,

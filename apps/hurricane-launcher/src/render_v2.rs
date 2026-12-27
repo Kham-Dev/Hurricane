@@ -459,18 +459,18 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 id: RowId::UpscalerSharpening,
                 title: "Sharpness".into(),
                 badge: None,
-                modified: cfg.upscaler_sharpening != "off",
+                modified: cfg.upscaler_sharpening != "0.2",
                 widget: ControlWidget::Stepper {
                     value: sh_val,
                     index: opt_index(&cfg.upscaler_sharpening, sh_keys),
                     count: sh_keys.len(),
                     has_picker: true,
                 },
-                insp_desc: "Optional FSR CAS / NVIDIA NIS sharpening pass after upscaling (Off to 1.0) without triggering double-sharpening.".into(),
+                insp_desc: "Post-upscale sharpening strength (Off to 1.0, default 0.2). Drives built-in FSR RCAS in Native DX12 and CAS / RCAS / NIS in Classic Core.".into(),
                 sync_badge: "Live in F10",
                 storage: "settings.ini [picture]",
                 applies: "Instant (Live in F10)",
-                default_label: "Off".into(),
+                default_label: "0.2".into(),
             }));
 
             items.push(SettingItem::Row(SettingRowSpec {
@@ -1065,6 +1065,19 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     storage: "hurricane.ini",
                     applies: "Next Launch",
                     default_label: "On".into(),
+                }),
+                SettingItem::Group("AUDIO"),
+                SettingItem::Row(SettingRowSpec {
+                    id: RowId::AudioStereoDownmix,
+                    title: "7.1.4 -> Stereo audio downmix".into(),
+                    badge: None,
+                    modified: cfg.audio_stereo_downmix,
+                    widget: ControlWidget::Toggle(cfg.audio_stereo_downmix),
+                    insp_desc: "Folds 7.1.4 spatial audio bed channels (center, LFE, surrounds, tops) into stereo Front L/R. Enable only if dialogue or footsteps go missing on virtual 7.1 headsets or speakers.".into(),
+                    sync_badge: "Optional Fix",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "Off".into(),
                 }),
                 SettingItem::Group("GAME INSTALLATION PATH"),
                 SettingItem::Row(SettingRowSpec {

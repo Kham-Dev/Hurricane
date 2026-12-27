@@ -321,6 +321,11 @@ unsafe extern "system" fn hook_spatial_init(
         );
     }
     let started = Instant::now();
+    // SAFETY: `device`, if non-null, is the title's live `IMMDevice*`.
+    #[cfg(windows)]
+    unsafe {
+        let _ = hurricane_sound::spatial_downmix::install(device);
+    }
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
@@ -647,6 +652,7 @@ mod win_probe {
             }
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
+            let _ = unsafe { hurricane_sound::spatial_downmix::install(raw) };
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
             if ret & 0xFF != 0 {
                 tracing::info!(

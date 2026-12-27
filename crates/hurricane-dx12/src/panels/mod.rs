@@ -337,6 +337,7 @@ fn item(o: &settings::Shown) -> Item {
         }
     };
     let when = match (o.def.key, o.def.when) {
+        ("frame_generation", _) if larp_core::optiscaler::holds_fg() => Some(larp_core::optiscaler::F10_HOLD_STATUS),
         ("upscaler" | "frame_generator", _) => Some("It counts from the next start on."),
         (_, When::Now) => None,
         (_, When::Reset) => Some("The engine makes its pictures anew for it, which takes a moment."),

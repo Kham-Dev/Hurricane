@@ -195,6 +195,11 @@ pub(crate) fn explicitly_requested() -> bool {
 /// Starts the AMD FidelityFX Frame Generation runtime when Streamline DLSS-G is not taking
 /// over the swap chain (all AMD/Intel GPUs, or any GPU with `frame_generator = fsr`).
 pub(crate) fn start(device: &ID3D12Device, program_dir: &Path) {
+    if larp_core::optiscaler::holds_fg() {
+        WANTED.store(0, Relaxed);
+        tracing::info!("FSR FG: held off because OptiScaler generates frames itself (LARP_FG_WITH_OPTISCALER=1 to override)");
+        return;
+    }
     let want_between = crate::settings::wanted(Target::FrameGeneration)
         .map_or(0, |v| v.round().clamp(0.0, 5.0) as u32);
     WANTED.store(want_between, Relaxed);
@@ -224,15 +229,16 @@ pub(crate) fn start(device: &ID3D12Device, program_dir: &Path) {
 
 /// Updates desired frame-generation state live from F10 without restarting.
 pub(crate) fn set_frame_generation(between: u32) {
-    WANTED.store(between, Relaxed);
-    if between == 0 {
+    let effective = if larp_core::optiscaler::holds_fg() { 0 } else { between };
+    WANTED.store(effective, Relaxed);
+    if effective == 0 {
         ACTIVE_RATIO_X100.store(0, Relaxed);
     }
 }
 
 /// True when FSR FG is the active frame-generation backend and the user wants FG on (`>= 2x`).
 pub(crate) fn active_now() -> bool {
-    SELECTED.load(Relaxed) && WANTED.load(Relaxed) > 0 && RUNTIME.get().is_some()
+    !larp_core::optiscaler::holds_fg() && SELECTED.load(Relaxed) && WANTED.load(Relaxed) > 0 && RUNTIME.get().is_some()
 }
 
 /// Live multiplier for the Hurricane F9 performance HUD.

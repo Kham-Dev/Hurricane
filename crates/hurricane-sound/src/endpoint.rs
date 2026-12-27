@@ -65,7 +65,10 @@ pub unsafe extern "system" fn begin(this: *mut c_void, output: *mut c_void, worn
 /// The engine's function and arguments.
 unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, worn: u32, changed: u32, settings: *const c_void) -> u32 {
     // SAFETY: by contract; only the output and how it is worn may be others.
-    let begin = move |output, worn| unsafe { engines(this, output, worn, changed, settings) };
+    let begin = move |output, worn| unsafe {
+        let _ = crate::spatial_downmix::install(output);
+        engines(this, output, worn, changed, settings)
+    };
     // SAFETY: the output is the engine's as long as it is in here.
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
     guard((), || rich_again(named));

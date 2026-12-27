@@ -812,23 +812,31 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
-/// 6 physical cores with 8 recording threads alongside 6 deferred-list
-/// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5`.
+/// Scales from host CPU topology (`>= 8` physical P-cores on Intel hybrids with or
+/// without HT -> `8`; `<= 6` P-core hybrids -> `6` to avoid E-core barrier stragglers
+/// while preserving `> 5` async-compute; uniform CPUs `>= 8` physical cores or `>= 16`
+/// LPs -> `8`).
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT {
-        return None;
-    }
-    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    larp_core::topology::recommended_recording_workers(most, logical_frame_threads, None)
 }
 
-/// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
-fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
+fn default_workers_for_topology(
+    most: usize,
+    logical_frame_threads: usize,
+    topology: Option<&larp_core::topology::CpuTopology>,
+) -> Option<usize> {
+    larp_core::topology::recommended_recording_workers(most, logical_frame_threads, topology)
+}
+
+/// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers_for_topology`].
+fn resolve_workers_for_topology(
+    asked: Option<&str>,
+    most: usize,
+    logical_frame_threads: usize,
+    topology: Option<&larp_core::topology::CpuTopology>,
+) -> Option<usize> {
     let Some(text) = asked else {
-        return default_workers(most, logical_frame_threads);
+        return default_workers_for_topology(most, logical_frame_threads, topology);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {
@@ -843,7 +851,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
         }
         Ok(n) => Some(n),
         Err(_) => {
-            let fallback = default_workers(most, logical_frame_threads);
+            let fallback = default_workers_for_topology(most, logical_frame_threads, topology);
             let shown = fallback.unwrap_or(BUILT);
             tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
             fallback
@@ -851,12 +859,34 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
     }
 }
 
+#[cfg(test)]
+fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
+    resolve_workers_for_topology(asked, most, logical_frame_threads, None)
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
-/// effective title/frame processor pool.
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers_for_topology`] for the
+/// detected host CPU topology.
 fn asked(most: usize) -> Option<usize> {
     let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
+    let topo = larp_core::topology::host_topology();
+    let workers = resolve_workers_for_topology(
+        std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(),
+        most,
+        logical,
+        topo,
+    );
+    if let Some(t) = topo {
+        tracing::info!(
+            hybrid = t.is_hybrid,
+            p_cores = t.p_phys_cores,
+            p_lps = t.p_lps,
+            total_lps = t.total_lps,
+            workers = workers.unwrap_or(BUILT),
+            "recording threads: topology-sized worker count"
+        );
+    }
+    workers
 }
 
 /// Gives the title in the image at `base` the recording threads

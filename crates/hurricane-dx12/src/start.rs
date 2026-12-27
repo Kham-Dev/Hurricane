@@ -179,6 +179,7 @@ fn set_up() -> Result<Option<usize>, String> {
     let base = image.base();
     streamline::set_camera_source(title::BUILD, base);
     settings::load(at.data.join("settings.ini"));
+    let _ = larp_core::storage::log_once(&at.game);
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);

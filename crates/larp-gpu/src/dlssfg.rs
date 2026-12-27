@@ -334,8 +334,25 @@ pub fn ask_generator(which: Option<u32>) {
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// Set once at startup when OptiScaler owns frame generation (`OptiScaler.ini`)
+/// and `LARP_FG_WITH_OPTISCALER=1` is not set.
+static OPTISCALER_HELD: AtomicBool = AtomicBool::new(false);
+
+const OPTISCALER_HOLD_STATUS: &str =
+    "Off: OptiScaler generates frames itself (OptiScaler.ini). Disable [FrameGen] there or set LARP_FG_WITH_OPTISCALER=1.";
+
+/// Records whether OptiScaler holds Hurricane's own frame generation off for this session.
+pub fn set_optiscaler_held(held: bool) {
+    OPTISCALER_HELD.store(held, Relaxed);
+}
+
+#[inline]
+fn optiscaler_holds_fg() -> bool {
+    OPTISCALER_HELD.load(Relaxed)
+}
+
 pub(crate) fn asked_xess_multiplier() -> u32 {
-    if ASKED_GENERATOR.load(Relaxed) != 3 {
+    if optiscaler_holds_fg() || ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
@@ -376,6 +393,9 @@ pub fn status() -> String {
             }
             None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
         };
+    }
+    if optiscaler_holds_fg() {
+        return OPTISCALER_HOLD_STATUS.to_owned();
     }
     let asked = asked();
     if asked == 0 {
@@ -436,7 +456,7 @@ pub(crate) fn asked() -> u32 {
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
 /// own generators never stand in for it.
 fn wanted() -> (Generator, u32) {
-    if ASKED_GENERATOR.load(Relaxed) == 3 {
+    if optiscaler_holds_fg() || ASKED_GENERATOR.load(Relaxed) == 3 {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
@@ -3021,21 +3041,34 @@ fn streamline_frame(
                 }
             }
             if let (Some((ui_tex, ui_viewed)), Some(ui_dst)) = (ui_src, &ui_target) {
-                let (read, unread) = crate::barriers::bracket(ui_tex, crate::barriers::ACCESS_SHADER_RESOURCE);
-                crate::barriers::record_textures(list, &read);
-                list.ResourceBarrier(&[transition(ui_dst, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                ui_recorded = crate::planes::record(
-                    host,
-                    list,
-                    ui_dst,
-                    window,
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
-                    &ui_tex.texture,
-                    ui_viewed,
-                    crate::planes::Layer::Scene,
-                );
-                list.ResourceBarrier(&[transition(ui_dst, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
-                crate::barriers::record_textures(list, &unread);
+                let ui_desc = ui_tex.texture.GetDesc();
+                if [ui_desc.Width as u32, ui_desc.Height] == window
+                    && ui_viewed == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                {
+                    let (read, unread) = crate::barriers::bracket(ui_tex, crate::barriers::ACCESS_COPY_SOURCE);
+                    crate::barriers::record_textures(list, &read);
+                    list.ResourceBarrier(&[transition(ui_dst, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ui_dst, &ui_tex.texture);
+                    list.ResourceBarrier(&[transition(ui_dst, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                    crate::barriers::record_textures(list, &unread);
+                    ui_recorded = true;
+                } else {
+                    let (read, unread) = crate::barriers::bracket(ui_tex, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    crate::barriers::record_textures(list, &read);
+                    list.ResourceBarrier(&[transition(ui_dst, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    ui_recorded = crate::planes::record(
+                        host,
+                        list,
+                        ui_dst,
+                        window,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                        &ui_tex.texture,
+                        ui_viewed,
+                        crate::planes::Layer::Scene,
+                    );
+                    list.ResourceBarrier(&[transition(ui_dst, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    crate::barriers::record_textures(list, &unread);
+                }
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };

@@ -280,6 +280,7 @@ pub(crate) struct FsrPicture<'a> {
     pub reset: bool,
     pub planes: [f32; 2],
     pub fov: f32,
+    pub sharpness: f32,
 }
 
 /// Transitions `texture` between `COMMON` and compute SRV/UAV via legacy `ResourceBarrier`.
@@ -354,6 +355,7 @@ impl FsrFeature {
         let opt_srv = |t: Option<&ID3D12Resource>| {
             t.map_or(Resource::NONE, |r| rt::resource(r, rt::STATE_COMPUTE_READ))
         };
+        let sharpness = if p.sharpness.is_finite() { p.sharpness.clamp(0.0, 1.0) } else { 0.0 };
         let desc = DispatchUpscale {
             header: Header::new(rt::DISPATCH_UPSCALE),
             command_list: list.as_raw(),
@@ -370,8 +372,8 @@ impl FsrFeature {
             vectors_scale: p.motion_scale,
             render: p.render,
             upscale: p.upscale,
-            sharpen: 0,
-            sharpness: 0.0,
+            sharpen: u8::from(sharpness > 0.0),
+            sharpness,
             frame_ms: p.frame_ms,
             pre_exposure: p.pre_exposure,
             reset: u8::from(p.reset),
@@ -540,6 +542,7 @@ mod tests {
                 reset: true,
                 planes: [7000.0, 0.15],
                 fov: 1.0,
+                sharpness: 0.2,
             };
             feat.evaluate(list, &pic).expect("FsrFeature::evaluate");
 

@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.3.14",
+    _ => "Hurricane-v2.3.15",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -598,6 +598,7 @@ pub struct LauncherConfig {
     pub stream_budget: String,      // "default" | "2000" | "3000" | "4000" | "5000"
     pub audio_buffer: String,       // "default" | "low" | "normal" | "high" | "safe"
     pub audio_force_stereo: bool,
+    pub audio_stereo_downmix: bool, // Opt-in 7.1.4 -> stereo downmix (LARP_AUDIO_STEREO_DOWNMIX=1) for virtual surround missing dialogue
     pub discord_rpc: bool,
     pub diagnostics_mode: bool,
     pub dred_mode: bool,
@@ -661,6 +662,9 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_FFX_EXPOSURE",
     "LARP_MIP_BIAS_FILTER",
     "LARP_FG_PAUSE_SPEED",
+    "LARP_FG_WITH_OPTISCALER",
+    "LARP_MIPS_FRAME_BUDGET_US",
+    "LARP_AUDIO_STEREO_DOWNMIX",
     "LARP_FSR_FG_DEBUG",
     "LARP_FSR_FG_DEPTH_COMP",
     "LARP_FSR_FG_SHADOW_FIX",
@@ -1119,7 +1123,7 @@ impl LauncherConfig {
         let upscaler_sharpening = pick_one(
             ini_get(&set_text, "upscaler_sharpening"),
             &["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"],
-            "off",
+            "0.2",
         );
         let texture_detail = pick_one(
             ini_get(&set_text, "texture_detail"),
@@ -1307,6 +1311,7 @@ impl LauncherConfig {
         );
         let ultrawide_virtual_hud = false;
         let audio_force_stereo = ini_bool(&kham_text, "audio_force_stereo", false);
+        let audio_stereo_downmix = ini_bool(&kham_text, "audio_stereo_downmix", false);
         let discord_rpc = ini_bool(&kham_text, "discord_rpc", true);
         let fg_driving_pause = ini_bool(&kham_text, "fg_driving_pause", false);
         let weather_mode = pick_one(
@@ -1395,6 +1400,7 @@ impl LauncherConfig {
             stream_budget,
             audio_buffer,
             audio_force_stereo,
+            audio_stereo_downmix,
             discord_rpc,
             diagnostics_mode,
             dred_mode,
@@ -2356,7 +2362,7 @@ impl LauncherConfig {
         };
         if self.upscaler != def_upsc { n += 1; }
         if self.upscaler_mode != "quality" { n += 1; }
-        if self.upscaler_sharpening != "off" { n += 1; }
+        if self.upscaler_sharpening != "0.2" { n += 1; }
         if self.texture_detail != "full" { n += 1; }
         if self.frame_generation != "2x" { n += 1; }
         if hw.vendor == GpuVendor::Nvidia && self.ray_reconstruction { n += 1; }
@@ -3334,6 +3340,7 @@ impl LauncherConfig {
              kept_mips_mb = {}\r\n\
              ultrawide_virtual_hud = {}\r\n\
              audio_force_stereo = {}\r\n\
+             audio_stereo_downmix = {}\r\n\
              discord_rpc = {}\r\n\
              fg_driving_pause = {}\r\n\
              weather_mode = {}\r\n\
@@ -3370,6 +3377,7 @@ impl LauncherConfig {
             self.kept_mips_override,
             b01(self.ultrawide_virtual_hud),
             b01(self.audio_force_stereo),
+            b01(self.audio_stereo_downmix),
             b01(self.discord_rpc),
             b01(self.fg_driving_pause),
             self.weather_mode,
@@ -3744,6 +3752,9 @@ impl LauncherConfig {
                     "HURRICANE_STARTS_AGAIN",
                     if allow_amd_cache_relaunch { "1" } else { "0" },
                 );
+            if self.audio_stereo_downmix && std::env::var_os("LARP_AUDIO_STEREO_DOWNMIX").is_none() {
+                cmd.env("LARP_AUDIO_STEREO_DOWNMIX", "1");
+            }
             let xess_dir = bin_dir.join("xess");
             if xess_dir.join("libxess.dll").is_file() {
                 cmd.env("LARP_XESS_PATH", &xess_dir);
@@ -3824,6 +3835,9 @@ impl LauncherConfig {
             && (!self.independent_flip || self.capture_mode)
         {
             cmd.env("LARP_INDEPENDENT_FLIP", "0");
+        }
+        if self.audio_stereo_downmix && std::env::var_os("LARP_AUDIO_STEREO_DOWNMIX").is_none() {
+            cmd.env("LARP_AUDIO_STEREO_DOWNMIX", "1");
         }
         if std::env::var_os("LARP_SCOPE_PRECISION").is_none() && self.scope_precision {
             cmd.env("LARP_SCOPE_PRECISION", "1");
@@ -5352,6 +5366,8 @@ mod tests {
         let hw = test_hw(GpuVendor::Amd, 16_191, 1920, 1080);
         let mut cfg = LauncherConfig::load(base.clone(), &hw);
         assert!(!cfg.audio_force_stereo);
+        assert!(!cfg.audio_stereo_downmix);
+        assert_eq!(cfg.upscaler_sharpening, "0.2");
         assert!(!cfg.advanced_info);
         assert_eq!(cfg.preload_threads, "medium");
         assert_eq!(cfg.effective_preload_threads(&hw), 8);
@@ -5361,11 +5377,13 @@ mod tests {
         assert_eq!(cfg.effective_preload_threads(&hw), 4);
         cfg.advanced_info = true;
         cfg.audio_force_stereo = true;
+        cfg.audio_stereo_downmix = true;
         cfg.resolution = "2560x1440".into();
         cfg.save_all().expect("save_all");
 
         let reloaded = LauncherConfig::load(base.clone(), &hw);
         assert!(reloaded.audio_force_stereo);
+        assert!(reloaded.audio_stereo_downmix);
         assert!(reloaded.advanced_info);
         assert_eq!(reloaded.preload_threads, "low");
         assert_eq!(reloaded.resolution, "2560x1440");

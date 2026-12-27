@@ -30,6 +30,7 @@ mod opus;
 mod program;
 mod record;
 mod reverb;
+pub mod spatial_downmix;
 mod xma;
 
 pub use imports::imports;

@@ -73,6 +73,8 @@ static SCALE: AtomicU64 = AtomicU64::new(0);
 static TAKEN_SCALE: AtomicU64 = AtomicU64::new(0);
 /// `0` = Auto (Transformer K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance).
 static PRESET: AtomicU32 = AtomicU32::new(0);
+/// Upscaler sharpening strength (`0.0` = off, `0.0..=1.0`, default `0.2` matching `larp-game`).
+static SHARPNESS: AtomicU32 = AtomicU32::new(0.2f32.to_bits());
 
 fn asked_scale_now() -> f64 {
     let bits = SCALE.load(Relaxed);
@@ -122,6 +124,16 @@ pub(crate) fn latch_scale() {
 /// Applies a changed `dlss_preset` choice without restarting (`0` = Auto Transformer K/M/L).
 pub(crate) fn set_preset(preset: u32) {
     PRESET.store(if preset == 0 { 0 } else { preset.clamp(1, 15) }, Relaxed);
+}
+
+/// Applies a changed `upscaler_sharpening` choice without restarting (`0.0` = off, `0.0..=1.0`).
+pub(crate) fn set_sharpening(strength: f32) {
+    let clamped = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+    SHARPNESS.store(clamped.to_bits(), Relaxed);
+}
+
+fn sharpening_now() -> f32 {
+    f32::from_bits(SHARPNESS.load(Relaxed)).clamp(0.0, 1.0)
 }
 
 /// Most recent `(render, output)` resolution pair passed through DLSS, for the F9 HUD.
@@ -509,6 +521,11 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                         let Some(ActiveFeature::Fsr(f)) = feature.as_mut() else {
                             return Err("FSR feature missing".into());
                         };
+                        let sharpness = sharpening_now();
+                        static FSR_SHARP_LOG: AtomicBool = AtomicBool::new(false);
+                        if !FSR_SHARP_LOG.swap(true, Relaxed) {
+                            tracing::info!(rcas = sharpness > 0.0, sharpness, "FSR: RCAS sharpening wired");
+                        }
                         let pic = FsrPicture {
                             colour: &colour.resource,
                             depth: &depth.resource,
@@ -526,6 +543,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                             reset,
                             planes: of.planes,
                             fov: of.angle,
+                            sharpness,
                         };
                         f.evaluate(list, &pic)?;
                     }

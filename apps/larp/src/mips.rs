@@ -609,12 +609,97 @@ fn set_levels(handle: u64, first: u32) {
     }
 }
 
+/// Default per-frame render-thread budget for `residency_update` (microseconds).
+/// Override with `LARP_MIPS_FRAME_BUDGET_US` (`0` = unlimited / disabled).
+const DEFAULT_FRAME_BUDGET_US: u64 = 3_000;
+
+fn parse_frame_budget_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_FRAME_BUDGET_US)
+}
+
+fn frame_budget_us() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let us = parse_frame_budget_us(std::env::var("LARP_MIPS_FRAME_BUDGET_US").ok().as_deref());
+        tracing::info!(budget_us = us, "mips: per-frame residency budget initialized (LARP_MIPS_FRAME_BUDGET_US)");
+        us
+    })
+}
+
+/// Lock-free per-frame `residency_update` time budget tracker packing `(render_frame, spent_us)`.
+struct FrameBudget {
+    state: AtomicU64,
+    jobs: AtomicU64,
+    deferred: AtomicU64,
+}
+
+impl FrameBudget {
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(0), jobs: AtomicU64::new(0), deferred: AtomicU64::new(0) }
+    }
+
+    fn record_and_should_defer(&self, budget_us: u64, present_count: u64, render_frame: u32, elapsed_us: u64) -> bool {
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        if budget_us == 0 || present_count == 0 || render_frame == 0 {
+            return false;
+        }
+        let add = elapsed_us.min(u64::from(u32::MAX)) as u32;
+        let prev = self.state.load(Ordering::Relaxed);
+        let prev_frame = (prev >> 32) as u32;
+        let spent = if prev_frame == render_frame { (prev as u32).saturating_add(add) } else { add };
+        self.state.store((u64::from(render_frame) << 32) | u64::from(spent), Ordering::Relaxed);
+        u64::from(spent) >= budget_us
+    }
+
+    fn note_deferred(&self) {
+        if self.deferred.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                budget_us = frame_budget_us(),
+                "mips: per-frame residency budget active (first pending job deferred to next frame)"
+            );
+        }
+    }
+}
+
+static FRAME_BUDGET: FrameBudget = FrameBudget::new();
+
+fn defer_pending_next(next_ready: &mut u32, render_frame: u32) -> bool {
+    if *next_ready > render_frame {
+        return false;
+    }
+    let Some(target) = render_frame.checked_add(1) else {
+        return false;
+    };
+    *next_ready = target;
+    true
+}
+
+fn maybe_defer_next_pending_job(t: &At, elapsed_us: u64) {
+    let budget_us = frame_budget_us();
+    // SAFETY: `render_frame` is the title's global `u32` frame counter; `0x4fd22d0`
+    // holds `g_tex_mip_lock` across `residency_update`, guarding `jobs_pending`.
+    let render_frame = unsafe { get::<u32>(t.g(t.m.globals.render_frame)) };
+    if !FRAME_BUDGET.record_and_should_defer(budget_us, larp_gpu::frame::current(), render_frame, elapsed_us) {
+        return;
+    }
+    let next = unsafe { get::<usize>(t.g(t.m.globals.jobs_pending)) };
+    if next == 0 {
+        return;
+    }
+    let mut ready = unsafe { get::<u32>(next + 0x88) };
+    if defer_pending_next(&mut ready, render_frame) {
+        unsafe { put::<u32>(next + 0x88, ready) };
+        FRAME_BUDGET.note_deferred();
+    }
+}
+
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let began = std::time::Instant::now();
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -733,6 +818,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
         put::<u64>(job + 0x58, seq);
+        maybe_defer_next_pending_job(t, began.elapsed().as_micros() as u64);
         seq
     }
 }

@@ -402,6 +402,39 @@ struct Cards {
 }
 
 /// A texture that was given up: in which frame, and whether it was to go before that has passed, but somebody had it.
+/// Background reaper for retired `Gone` textures and in-place readback buffers so
+/// D3D12 COM `Release()` spikes never stall the frame-end render thread.
+fn reap_gone_async(done: Vec<Gone>) {
+    if done.is_empty() {
+        return;
+    }
+    static REAPER: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<Gone>>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Gone>>(64);
+        match std::thread::Builder::new().name("dx12-tex-reaper".into()).spawn(move || {
+            tracing::info!("PC renderer: async texture/readback reaper thread started");
+            while let Ok(batch) = rx.recv() {
+                drop(batch);
+            }
+        }) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::warn!("PC renderer: async texture reaper unavailable ({e}); dropping inline");
+                None
+            }
+        }
+    });
+    if let Some(tx) = tx {
+        if let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) =
+            tx.try_send(done)
+        {
+            drop(batch);
+        }
+    } else {
+        drop(done);
+    }
+}
+
 struct Gone {
     frame: u64,
     held: bool,
@@ -854,8 +887,8 @@ impl Textures {
         }
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
         self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
-        // (Freed outside the lock.)
-        drop(done);
+        // Offload D3D12 COM / readback buffer destruction off the render thread.
+        reap_gone_async(done);
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take

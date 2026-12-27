@@ -49,7 +49,11 @@ struct Wish {
 impl Wish {
     /// What the player chose in the settings (or the environment over them).
     fn now() -> Wish {
-        let between = crate::settings::wanted(Target::FrameGeneration).map_or(0, |v| v.round().clamp(0.0, 5.0) as u32);
+        let between = if larp_core::optiscaler::holds_fg() {
+            0
+        } else {
+            crate::settings::wanted(Target::FrameGeneration).map_or(0, |v| v.round().clamp(0.0, 5.0) as u32)
+        };
         let reflex = reflex_chosen();
         // (There is no frame generation without it.)
         let reflex = if between > 0 && reflex == 0 { 1 } else { reflex };
@@ -119,7 +123,8 @@ fn effective_reflex() -> u32 {
 
 /// Applies a changed `frame_generation` choice without restarting.
 pub(crate) fn set_frame_generation(between: u32) {
-    BETWEEN.store(between.min(5), Relaxed);
+    let effective = if larp_core::optiscaler::holds_fg() { 0 } else { between.min(5) };
+    BETWEEN.store(effective, Relaxed);
     apply_reflex();
 }
 
@@ -162,7 +167,7 @@ fn proxy_fg_mode() -> bool {
 }
 
 fn generates() -> bool {
-    !crate::fsrfg::explicitly_requested() && there() && between_now() > 0
+    !larp_core::optiscaler::holds_fg() && !crate::fsrfg::explicitly_requested() && there() && between_now() > 0
 }
 
 /// Whether DLSS Frame Generation is currently enabled and active for this run.
