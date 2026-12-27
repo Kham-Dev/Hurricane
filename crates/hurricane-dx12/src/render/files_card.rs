@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleO
 use windows::core::Interface;
 
 use super::decode::{self, family, members, pc_format, typeless};
+use super::fast::Map;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::slow::{self, On};
 use super::space::buffer_desc;
@@ -50,6 +51,8 @@ const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
 /// Buffers for rows that nobody has used for a while go, but for these.
 const CHUNKS_KEPT: usize = 2;
+/// More than those stay for so long after they were last wanted. (While one plays something is always loaded: a pause would never come.)
+const CHUNK_RESTS: Duration = Duration::from_secs(30);
 /// Bytes of rows the card gets in one go.
 const AT_ONCE: u64 = 64 << 20;
 /// Where the card wants a level's rows to begin.
@@ -64,6 +67,51 @@ const TIDY: Duration = Duration::from_millis(250);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Reuse only the device's answer to the allocation query. Each texture still
+// gets a fresh placement and resource. Compare the entire descriptor on hits,
+// even the fields that are constant in Tex::new. No driver call under a lock.
+const SIZE_LIMIT: usize = 2048;
+type SizeKey = (i32, u64, u32, u16, u16, i32, bool);
+
+#[derive(Default)]
+struct Sizes {
+    entries: RwLock<Map<SizeKey, (D3D12_RESOURCE_DESC1, usize, u64)>>,
+    hits: AtomicU64,
+}
+
+impl Sizes {
+    fn query(
+        &self,
+        d: D3D12_RESOURCE_DESC1,
+        try_small: bool,
+        ask: impl Fn(&D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION_INFO,
+    ) -> (usize, u64, D3D12_RESOURCE_DESC1) {
+        let key = (d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, try_small);
+        if let Ok(entries) = self.entries.try_read()
+            && let Some(&(original, kind, bytes)) = entries.get(&key)
+            && original == d
+        {
+            self.hits.fetch_add(1, Relaxed);
+            return (kind, bytes, D3D12_RESOURCE_DESC1 { Alignment: if kind == 0 { STEP[0] } else { 0 }, ..d });
+        }
+
+        let small = D3D12_RESOURCE_DESC1 { Alignment: STEP[0], ..d };
+        let regular = D3D12_RESOURCE_DESC1 { Alignment: 0, ..d };
+        let (kind, bytes, desc) = match try_small.then(|| ask(&small)) {
+            Some(info) if info.Alignment == STEP[0] && info.SizeInBytes < HEAP[0] => (0, info.SizeInBytes, small),
+            _ => (1, ask(&regular).SizeInBytes, regular),
+        };
+        if bytes != u64::MAX
+            && bytes != 0
+            && let Ok(mut entries) = self.entries.try_write()
+            && entries.len() < SIZE_LIMIT
+        {
+            entries.insert(key, (d, kind, bytes));
+        }
+        (kind, bytes, desc)
+    }
 }
 
 /// What nobody has of a heap, in stretches that do not touch.
@@ -334,18 +382,14 @@ impl Tex {
             return Ok(Made { card: self.card.clone(), resource, place, like });
         }
         let device = &self.card.device;
-        let ask = |alignment: u64| {
-            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
-            // SAFETY: a plain query.
-            (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
-        };
-        let small = like.small.then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
-        let kind = usize::from(small.is_none());
-        let (info, desc) = small.unwrap_or_else(|| ask(0));
-        if info.SizeInBytes == u64::MAX {
+        let (kind, bytes, desc) = self.card.sizes.query(self.desc, like.small, |desc| {
+            // SAFETY: one live description for the duration of the query.
+            unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) }
+        });
+        if bytes == u64::MAX {
             return Err((Stand::Never, format!("{:?}: no texture of a card's", self.desc)));
         }
-        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me).map_err(|why| (Stand::New, why))?;
+        let (heap, place) = self.card.take(kind, bytes, &self.me).map_err(|why| (Stand::New, why))?;
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
@@ -418,6 +462,8 @@ struct Chunk {
     resource: ID3D12Resource,
     cpu: usize,
     bytes: u64,
+    /// When rows were begun in it last.
+    taken: Mutex<Instant>,
 }
 
 #[derive(Default)]
@@ -493,6 +539,7 @@ pub(super) struct Card {
     sent: Mutex<u64>,
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
+    sizes: Sizes,
     /// (Whoever wants both takes this before the heaps.)
     spares: Mutex<Spares>,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
@@ -542,6 +589,7 @@ impl Card {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
+                sizes: Sizes::default(),
                 spares: Mutex::new(Spares { all: HashMap::new(), came: BTreeMap::new(), next: 0, bytes: 0, most: SPARE }),
                 heaps: Mutex::default(),
                 graves: Mutex::default(),
@@ -768,7 +816,7 @@ impl Card {
             self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).map_err(err("room for rows"))?;
             let resource = made.ok_or("no room for rows")?;
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
-            Ok(Arc::new(Chunk { resource, cpu: cpu as usize, bytes }))
+            Ok(Arc::new(Chunk { resource, cpu: cpu as usize, bytes, taken: Mutex::new(Instant::now()) }))
         }
     }
 
@@ -803,6 +851,7 @@ impl Card {
                     None => None,
                 };
                 if let Some(c) = next {
+                    *lock(&c.taken) = Instant::now();
                     room.now = Some((c.clone(), bytes));
                     return Ok((c, 0));
                 }
@@ -1389,16 +1438,20 @@ impl Worker {
         over.into_iter().for_each(|one| card.free(one));
         let chunks = {
             let mut room = lock(&card.room);
-            if room.used.is_some_and(|u| u.elapsed() >= KEPT) && room.all.len() > CHUNKS_KEPT {
+            if room.used.is_some_and(|u| u.elapsed() >= KEPT) {
                 room.now = None;
-                let (free, held): (Vec<_>, Vec<_>) = room.all.drain(..).partition(|c| Arc::strong_count(c) == 1);
-                let mut free = free.into_iter();
-                room.all = held;
-                room.all.extend(free.by_ref().take(CHUNKS_KEPT));
-                free.collect()
-            } else {
-                Vec::new()
             }
+            // (Rows go into the first that is free, so it is the last ones that rest.)
+            let mut spare = room.all.len().saturating_sub(CHUNKS_KEPT);
+            let mut gone = Vec::new();
+            for n in (0..room.all.len()).rev() {
+                let c = &room.all[n];
+                if spare > 0 && Arc::strong_count(c) == 1 && lock(&c.taken).elapsed() >= CHUNK_RESTS {
+                    gone.push(room.all.remove(n));
+                    spare -= 1;
+                }
+            }
+            gone
         };
         // (Outside the locks: it takes a while.)
         drop((gone, chunks));

@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.3.15",
+    _ => "Hurricane-v2.4.0",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -560,6 +560,7 @@ pub struct LauncherConfig {
     pub fg_backend: String,       // "streamline" | "ngx"
     pub mfg_unlocker: bool,
     pub ray_reconstruction: bool, // Experimental NVIDIA DLSS Ray Reconstruction (settings.ini)
+    pub frame_warp: bool,         // NVIDIA Reflex 2 Frame Warp (settings.ini, Classic Core)
     pub reflex: String,           // NVIDIA Reflex in settings.ini: "default" | "off" | "on" | "boost"
     pub has_dlssd: bool,          // bin\dlss\nvngx_dlssd.dll detected on disk
     pub depth_of_field: bool,     // On (console default) | Off (crisper ADS / less FG character wobble)
@@ -776,6 +777,11 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_COMPILER_GUARD",
     "LARP_AMD_GFX_WAIT_MS",
     "LARP_BOUNDED_LOOPS",
+    "LARP_MIP_BIAS",
+    "LARP_ANISO_ALL",
+    "LARP_RT_FAR_OBJECTS",
+    "LARP_PC_RENDER_REUSE",
+    "LARP_PC_RENDER_WRITTEN_PARTS",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {
@@ -1175,6 +1181,14 @@ impl LauncherConfig {
             }
             false
         };
+        let frame_warp = if vendor == GpuVendor::Nvidia {
+            ini_on_off(&set_text, "frame_warp", false)
+        } else {
+            if ini_on_off(&set_text, "frame_warp", false) {
+                vendor_sanitized = true;
+            }
+            false
+        };
         let stale_legacy_keys_in_ini = [
             "desired_fps",
             "hud_placement",
@@ -1365,6 +1379,7 @@ impl LauncherConfig {
             fg_backend: default_fg_backend.to_owned(),
             mfg_unlocker,
             ray_reconstruction,
+            frame_warp,
             reflex,
             has_dlssd,
             depth_of_field,
@@ -1474,6 +1489,7 @@ impl LauncherConfig {
         "frame_generation",
         "frame_generator",
         "ray_reconstruction",
+        "frame_warp",
         "depth_of_field",
         "motion_blur",
         "rain_fix",
@@ -1858,6 +1874,7 @@ impl LauncherConfig {
         self.fg_backend = if vendor == GpuVendor::Nvidia { "streamline" } else { "ngx" }.to_owned();
         self.mfg_unlocker = false;
         self.ray_reconstruction = false;
+        self.frame_warp = false;
         self.depth_of_field = true;
         self.hdr = false;
         self.amd_anti_lag2 = true;
@@ -2366,6 +2383,7 @@ impl LauncherConfig {
         if self.texture_detail != "full" { n += 1; }
         if self.frame_generation != "2x" { n += 1; }
         if hw.vendor == GpuVendor::Nvidia && self.ray_reconstruction { n += 1; }
+        if hw.vendor == GpuVendor::Nvidia && self.frame_warp { n += 1; }
         if hw.vendor == GpuVendor::Nvidia && self.reflex != "boost" { n += 1; }
         if hw.vendor == GpuVendor::Amd && !self.amd_anti_lag2 { n += 1; }
         if !self.depth_of_field { n += 1; }
@@ -3228,6 +3246,9 @@ impl LauncherConfig {
             if ini_on_off(&set_text, "ray_reconstruction", false) {
                 set_text = ini_upsert(&set_text, Some("picture"), "ray_reconstruction", "off");
             }
+            if ini_on_off(&set_text, "frame_warp", false) {
+                set_text = ini_upsert(&set_text, Some("picture"), "frame_warp", "off");
+            }
         } else {
             set_text = ini_upsert(&set_text, Some("picture"), "reflex", &self.reflex);
             set_text = ini_upsert(
@@ -3235,6 +3256,12 @@ impl LauncherConfig {
                 Some("picture"),
                 "ray_reconstruction",
                 if self.ray_reconstruction { "on" } else { "off" },
+            );
+            set_text = ini_upsert(
+                &set_text,
+                Some("picture"),
+                "frame_warp",
+                if self.frame_warp { "on" } else { "off" },
             );
         }
         // Strip legacy/ignored keys from older v88–v99.6 configs so settings.ini stays spotless.

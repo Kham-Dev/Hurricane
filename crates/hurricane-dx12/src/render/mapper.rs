@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::core::Interface;
 
 use crate::d3d::err;
@@ -55,6 +56,10 @@ pub(crate) struct Mapper {
     telling: Mutex<()>,
     /// The last value the queue was asked for.
     told: AtomicU64,
+    /// Published before map returns, including rows detached by the worker
+    /// but not yet signalled. Never infer readiness from an empty rows list.
+    requested: AtomicU64,
+    reused: AtomicU64,
     calls: AtomicU64,
     asked: AtomicU64,
     waits: AtomicU64,
@@ -139,6 +144,8 @@ impl Mapper {
             some: Condvar::new(),
             telling: Mutex::new(()),
             told: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
@@ -160,6 +167,7 @@ impl Mapper {
         }
         let mut p = self.pending();
         p.rows.extend(rows.iter().map(|&row| Asked { buffer: buffer.clone(), heap: heap.cloned(), row }));
+        self.requested.store(p.value, Release);
         let asleep = std::mem::take(&mut p.asleep);
         drop(p);
         self.asked.fetch_add(rows.len() as u64, Relaxed);
@@ -185,15 +193,23 @@ impl Mapper {
             p.value += 1;
             (std::mem::take(&mut p.rows), p.value - 1)
         };
-        let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
-        let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
-        for (n, rows) in calls(&rows) {
-            self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
+        // The common case is a contiguous region, sometimes thousands of
+        // tiles long. No conflict resolution, tile expansion or sorting needed.
+        if let [a] = asked.as_slice() {
+            if a.row.tiles != 0 {
+                self.call(&a.buffer, a.heap.as_ref(), std::slice::from_ref(&a.row));
+            }
+        } else {
+            let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
+            let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
+            for (n, rows) in calls(&rows) {
+                self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
+            }
         }
         // SAFETY: our queue and fence.
-        let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
+        unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"))?;
         self.told.store(value, Release);
-        done
+        Ok(())
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
@@ -222,6 +238,8 @@ impl Mapper {
     /// Goes to the queue with what is asked for, a moment after the first, until the process ends. (Where nobody is in here that happens when lists are
     /// submitted.)
     pub(crate) fn work(&self) {
+        // SAFETY: this thread's own; frames wait on mapping fences so avoid starvation behind spinning engine workers.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         loop {
             let mut p = self.pending();
             while p.rows.is_empty() {
@@ -257,19 +275,44 @@ impl Mapper {
 
     /// Lists sent to `queue` from now on find all memory that was asked for before.
     pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        self.tell()?;
-        let n = self.told.load(Acquire);
-        if self.done() >= n {
+        self.before_known(queue, &mut 0)
+    }
+
+    /// The caller serializes submissions to a single physical queue. A value
+    /// may be reused only on that queue, after a successful Wait or completion.
+    pub(crate) fn before_known(&self, queue: &ID3D12CommandQueue, known: &mut u64) -> Result<(), String> {
+        let target = self.requested.load(Acquire);
+        if *known >= target {
+            self.reused.fetch_add(1, Relaxed);
             return Ok(());
         }
-        self.waits.fetch_add(1, Relaxed);
-        // SAFETY: a queue of the same device; the signal for the value is on ours already.
-        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+        if self.told.load(Acquire) < target {
+            self.tell()?;
+            if self.told.load(Acquire) < target {
+                return Err("unpublished mapping fence".into());
+            }
+        }
+        // Later requests may belong to unrelated lists. Only depend on the
+        // epoch covering every mapping published at the start of this call.
+        if self.done() < target {
+            // SAFETY: same device. tell() serialized with any in-flight worker.
+            unsafe { queue.Wait(&self.fence, target) }.map_err(err("a wait for mappings"))?;
+            self.waits.fetch_add(1, Relaxed);
+        }
+        *known = target;
+        Ok(())
     }
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
-        format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
+        format!(
+            "mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times, {} dependencies reused",
+            n(&self.asked),
+            n(&self.calls),
+            n(&self.told),
+            n(&self.waits),
+            n(&self.reused)
+        )
     }
 }
 

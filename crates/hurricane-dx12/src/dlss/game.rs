@@ -51,6 +51,11 @@ pub(crate) fn ready() -> bool {
     BACKEND.get().is_some()
 }
 
+/// Active render-to-output width ratio while DLSS/FSR/XeSS is running (`None` when using native TAA).
+pub(crate) fn active_scale() -> Option<f32> {
+    ready().then(|| scale_now() as f32)
+}
+
 #[cfg(test)]
 fn asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("dlss"))

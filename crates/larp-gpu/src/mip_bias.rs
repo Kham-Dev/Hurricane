@@ -74,10 +74,13 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
-/// The mode configured by `LARP_MIP_BIAS` at startup.
+/// The mode configured by `LARP_MIP_BIAS` at startup (defaults to NVIDIA's `auto` curve when unset).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| match std::env::var(SWITCH) {
+        Ok(v) if !v.trim().is_empty() => parse(&v),
+        _ => Mode::Auto,
+    })
 }
 
 /// Whether `LARP_MIP_BIAS` is a number that moves every sampler. `auto` and
@@ -111,7 +114,7 @@ fn describe(mode: Mode) -> String {
 /// The offset to add for `mode`, given the scene's width over the display's
 /// (`None`: upscaler off). Always finite.
 pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
-    let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
+    let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0 && *r < 0.99).map(f32::log2);
     let v = match mode {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
@@ -418,11 +421,15 @@ mod tests {
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
     }
 
-    /// Off (the default) hands the description back as it came.
+    /// Default `Auto` leaves descriptors alone when no upscaler is active (ratio `None` or Native AA `1.0`).
     #[test]
     fn unset_leaves_the_descriptor_alone() {
-        if mode() != Mode::Off {
-            return; // the environment sets it
+        set_scale(None);
+        assert_eq!(offset(Mode::Auto, None), 0.0);
+        assert_eq!(offset(Mode::Auto, Some(1.0)), 0.0);
+        assert_eq!(offset(Mode::AutoSoft, Some(1.0)), 0.0);
+        if mode() != Mode::Auto && mode() != Mode::Off {
+            return; // the environment sets an explicit numeric override
         }
         for d in [
             desc(|w| w[11] = (-0.75f32).to_bits()),
@@ -431,7 +438,6 @@ mod tests {
         ] {
             assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
         }
-        assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
     }
 
     #[test]

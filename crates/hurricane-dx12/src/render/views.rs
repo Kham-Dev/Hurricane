@@ -70,6 +70,38 @@ const SHIFT_STRUCTURE: u32 = 0x80;
 fn cbv_stride(amd: bool, valid_cbv: bool) -> u32 {
     if amd && valid_cbv { larp_shader::emit::SLOT_STRIDE_CBV } else { 0 }
 }
+
+// Keep the two-bit dword shift and a small exact stride in the existing CPU byte.
+// The card still gets both full u32 words. Larger/flagged strides (including AMD `SLOT_STRIDE_CBV`)
+// and special GPU-only shifts (such as `SHIFT_STRUCTURE = 0x80`) always write through, and the first
+// write (`FRESH`) initializes both words even when they are zero.
+const FRESH: u8 = 63 << 2;
+const LONG_STRIDE: u8 = 62 << 2;
+
+#[inline]
+fn list_update(previous: u8, shift: u32, stride: u32) -> (u8, bool, bool) {
+    // Special GPU-only shifts like `SHIFT_STRUCTURE` (0x80) cannot be packed into 2 bits:
+    // always write both GPU words now and leave `FRESH` (with low 2 bits = 0) so the next
+    // write always overwrites GPU `shifts` cleanly.
+    if shift >= 16 {
+        return (FRESH, true, true);
+    }
+    debug_assert!(shift % 4 == 0);
+    let dwords = (shift / 4) as u8;
+    let tag = (stride.min(u32::from(LONG_STRIDE >> 2)) as u8) << 2;
+    (tag | dwords, previous == FRESH || previous & 3 != dwords, tag == LONG_STRIDE || previous & !3 != tag)
+}
+
+/// Use the writer's words only for its own slot. A place being vacated can
+/// still borrow another slot, whose current metadata must win in both tables.
+#[inline]
+fn table_words(place: u32, of: u32, own: Option<(u32, u32)>, read: impl FnOnce(u32) -> (u32, u32)) -> (u32, u32) {
+    let (short, shift) = match own {
+        Some(words) if place == of => words,
+        _ => read(of),
+    };
+    if short != 0 { (short, short) } else { (of, of | shift << 28) }
+}
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
@@ -178,6 +210,61 @@ impl Heap {
     fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot) * self.step as u64 }
     }
+}
+
+/// The visible destination is contiguous. Gather adjacent plain descriptors
+/// into ranges, then issue one copy for up to this many ranges at once.
+const COPY_RANGES: usize = 64;
+const SMALL_COPY_RANGES: usize = 16;
+
+#[inline]
+fn copy_batches(
+    from: &[u32],
+    mut handle: impl FnMut(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    mut emit: impl FnMut(u32, &[D3D12_CPU_DESCRIPTOR_HANDLE], &[u32]),
+) -> (u32, u32) {
+    // Single-range short bindings need one handle and no gather scratch.
+    if let Some((&first, rest)) = from.split_first()
+        && rest.len() < 6
+        && rest.iter().enumerate().all(|(i, &v)| first.checked_add(i as u32 + 1) == Some(v))
+    {
+        let count = from.len() as u32;
+        emit(count, &[handle(first)], &[count]);
+        return (1, 1);
+    }
+    // Keep the small-run scratch small. One source range per slot is
+    // sufficient even when all adjacent descriptors are unrelated.
+    if from.len() <= SMALL_COPY_RANGES {
+        copy_ranges::<SMALL_COPY_RANGES>(from, handle, emit)
+    } else {
+        copy_ranges::<COPY_RANGES>(from, handle, emit)
+    }
+}
+
+#[inline]
+fn copy_ranges<const N: usize>(
+    from: &[u32],
+    mut handle: impl FnMut(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    mut emit: impl FnMut(u32, &[D3D12_CPU_DESCRIPTOR_HANDLE], &[u32]),
+) -> (u32, u32) {
+    let mut starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); N];
+    let mut sizes = [0; N];
+    let (mut spans, mut calls) = (0, 0);
+    let mut remaining = from;
+    while !remaining.is_empty() {
+        let (mut n, mut count) = (0, 0);
+        for span in remaining.chunk_by(|a, b| *b == *a + 1).take(N) {
+            starts[n] = handle(span[0]);
+            sizes[n] = span.len() as u32;
+            count += sizes[n];
+            n += 1;
+        }
+        emit(count, &starts[..n], &sizes[..n]);
+        remaining = &remaining[count as usize..];
+        calls += 1;
+        spans += n as u32;
+    }
+    (calls, spans)
 }
 
 // SAFETY: descriptor heaps are free-threaded; writes to one slot at a time are the caller's to order.
@@ -389,7 +476,7 @@ pub(crate) struct Views {
     strides: Mapped,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
-    /// The shift of each slot in dwords, for the processor.
+    /// The shift of each slot in dwords, for the processor, in the low two bits. The others say what the list of strides has ([`list_update`]).
     shift_of: Box<[AtomicU8]>,
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
@@ -400,15 +487,17 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
+    /// The record of each sampler the card was told of, and what mip-bias key was active.
+    sampled: Mutex<(u32, HashMap<u32, samplers::Record>)>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Mutex<HashMap<u32, Shown>>]>,
+    shows: Box<[Mutex<Map<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
-    keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    keeps: Box<[Mutex<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -457,18 +546,20 @@ impl Views {
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
             tables,
-            shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
+            shift_of: (0..SLOTS).map(|_| AtomicU8::new(FRESH)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
-            told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
+            // (Slot 0 is named by a nought: nothing was told so far is something else.)
+            told: (0..TITLE).map(|_| AtomicU64::new(u64::MAX)).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
-            shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
+            shows: (0..SHARDS).map(|_| Mutex::default()).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
-            keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            keeps: (0..SHARDS).map(|_| Mutex::default()).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -499,7 +590,7 @@ impl Views {
             v.null(slot, 4);
         }
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]);
+            v.sampler_desc(s, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]));
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
@@ -587,27 +678,46 @@ impl Views {
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
-        self.shifts.put(slot, shift);
-        self.strides.put(slot, stride);
         let at = slot as usize;
+        // A persistent writer owns the place, and ring slots belong to one recorder.
+        // Compare in CPU memory only. Reading the GPU upload heap here would stall.
+        let (tag, write_shift, write_stride) = list_update(self.shift_of[at].load(Relaxed), shift, stride);
+        if write_shift {
+            self.shifts.put(slot, shift);
+        }
+        if write_stride {
+            self.strides.put(slot, stride);
+        }
         self.va_of[at].store(va, Relaxed);
         self.short_of[at].store(short, Relaxed);
-        // `SHIFT_STRUCTURE` (0x80) is a GPU `t253` marker only, never a 2-bit packed raw-buffer shift.
-        self.shift_of[at].store(if shift < 16 { (shift / 4) as u8 } else { 0 }, Release);
+        self.shift_of[at].store(tag, Release);
         if slot < TITLE {
-            self.tell(slot);
+            self.tell(slot, Some((short, u32::from(tag & 3))));
         }
     }
 
     /// Writes the words with which tables name the view of persistent place `place`. (Whoever does so has [`Places::making`] of it.)
-    fn tell(&self, place: u32) {
-        let of = self.of(place);
-        let (plain, packed) = (self.word(of, false), self.word(of, true));
+    #[inline]
+    fn tell(&self, place: u32, own: Option<(u32, u32)>) {
+        let (plain, packed) = table_words(place, self.of(place), own, |of| {
+            let short = self.short_of[of as usize].load(Relaxed);
+            (short, if short == 0 { self.shift(of) } else { 0 })
+        });
         let both = u64::from(plain) | u64::from(packed) << 32;
-        if self.told[place as usize].swap(both, Release) != both {
+        // Only this place's writer updates these words. A shift-only change
+        // leaves the plain table intact, and unchanged views need no RMW.
+        let told = &self.told[place as usize];
+        let previous = told.load(Relaxed);
+        if previous == both {
+            return;
+        }
+        if previous as u32 != plain {
             self.tables.put(place, plain);
+        }
+        if (previous >> 32) as u32 != packed {
             self.tables.put(place + TITLE, packed);
         }
+        told.store(both, Release);
     }
 
     /// Cached table word for persistent `place` in a single atomic load (avoids reading `of`, `va_of`, `short_of`, `shift_of`).
@@ -627,20 +737,20 @@ impl Views {
     fn tell_borrowers(&self, slot: u32) {
         for place in self.places.borrowers(slot) {
             let _making = self.places.making(place);
-            self.tell(place);
+            self.tell(place, None);
         }
     }
 
     /// How many dwords behind a multiple of 16 bytes the bytes of a slot's raw view begin.
     #[inline]
     pub(crate) fn shift(&self, slot: u32) -> u32 {
-        u32::from(self.shift_of[slot as usize].load(Acquire))
+        u32::from(self.shift_of[slot as usize].load(Acquire) & 3)
     }
 
     /// The word that names the slot itself; `packed`: the program takes a raw view's shift from it.
     #[inline]
     pub(crate) fn slot_word(&self, slot: u32, packed: bool) -> u32 {
-        if packed { slot | u32::from(self.shift_of[slot as usize].load(Acquire)) << 28 } else { slot }
+        if packed { slot | self.shift(slot) << 28 } else { slot }
     }
     /// The word a table has for the slot: a short address where its constants have one.
     #[inline]
@@ -935,26 +1045,27 @@ impl Views {
     }
 
     fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
-            unsafe {
-                if unordered {
-                    let d = words.map(as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>);
-                    self.device.CreateUnorderedAccessView(resource, None, d.as_ref().map(std::ptr::from_ref), h.at(slot));
-                } else {
-                    let d = words.map(as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>);
-                    self.device.CreateShaderResourceView(resource, d.as_ref().map(std::ptr::from_ref), h.at(slot));
-                }
+        // Build once in the CPU heap, then publish the same descriptor to the card.
+        let handle = self.plain.at(slot);
+        // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
+        unsafe {
+            if unordered {
+                let d = words.map(as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>);
+                self.device.CreateUnorderedAccessView(resource, None, d.as_ref().map(std::ptr::from_ref), handle);
+            } else {
+                let d = words.map(as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>);
+                self.device.CreateShaderResourceView(resource, d.as_ref().map(std::ptr::from_ref), handle);
             }
         }
+        self.copy(slot, slot, 1);
         self.says(slot, 0, 0, 0, 0);
     }
 
     /// Writes the title's sampler into its slot.
-    fn sampler(&self, slot: u32, words: &[u32; 13]) {
+    fn sampler_desc(&self, slot: u32, desc: &D3D12_SAMPLER_DESC) {
         if slot < SAMPLER_SLOTS {
             // SAFETY: a sampler in our own heap.
-            unsafe { self.device.CreateSampler(&as_desc::<D3D12_SAMPLER_DESC, 13>(words), self.samplers.at(slot)) };
+            unsafe { self.device.CreateSampler(desc, self.samplers.at(slot)) };
         }
     }
 
@@ -1021,7 +1132,7 @@ impl Views {
             if let Some(anew) = self.places.borrow(place, lender, sum) {
                 self.counts.same.fetch_add(1, Relaxed);
                 if anew {
-                    self.tell(place);
+                    self.tell(place, None);
                     drop(making);
                     // (Its own slot shows nothing any more: neither to those that borrowed that.)
                     // SAFETY: the caller's.
@@ -1236,17 +1347,25 @@ impl Views {
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
         let mut n = 0;
         for shard in &self.shows {
-            let slots: Vec<(u32, Says)> = {
+            let slots: Vec<(u32, u32, Says)> = {
                 let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
                 // (Slots that show something else by now are forgotten on the way.)
                 shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
+                shard
+                    .iter()
+                    .filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address))
+                    .map(|(&slot, s)| (slot, s.turn, s.says.clone()))
+                    .collect()
             };
-            n += slots.len();
-            for (slot, r) in &slots {
+            for (slot, turn, r) in &slots {
                 {
                     let _making = self.places.making(*slot);
+                    // (The engine may have written another view into it since: that one stays.)
+                    if !self.there(*slot, *turn) {
+                        continue;
+                    }
                     self.describe(*slot, r);
+                    n += 1;
                 }
                 self.tell_borrowers(*slot);
             }
@@ -1646,10 +1765,39 @@ impl Views {
     pub(crate) unsafe fn sampler_record(&self, slot: u32, record: u64) {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
-        match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+        let r = unsafe { get::<samplers::Record>(record as usize) };
+        match self.described.read(&r) {
+            Some(desc) if slot < SAMPLERS => {
+                self.sampled.lock().unwrap_or_else(|e| e.into_inner()).1.insert(slot, r);
+                self.sampler_desc(slot, &desc);
+            }
             _ => self.why("a sampler record that is none"),
         }
+    }
+
+    /// Copy an ordered run, including repeated slots and nulls, into fresh ring space.
+    /// Return the driver calls and the number of source ranges they covered.
+    pub(crate) fn copy_run(&self, mut to: u32, from: &[u32]) -> (u32, u32) {
+        debug_assert!(from.len() <= BLOCK as usize);
+        copy_batches(
+            from,
+            |slot| self.plain.at(slot),
+            |count, starts, sizes| {
+                let dest = self.seen.at(to);
+                // SAFETY: sources are in the plain heap and the single destination
+                // range is in the visible heap. Both sides contain count descriptors.
+                // D3D12 consumes these CPU arrays before returning.
+                unsafe {
+                    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                    if starts.len() == 1 {
+                        self.device.CopyDescriptorsSimple(count, dest, starts[0], kind);
+                    } else {
+                        self.device.CopyDescriptors(1, &dest, Some(&count), starts.len() as u32, starts.as_ptr(), Some(sizes.as_ptr()), kind);
+                    }
+                }
+                to += count;
+            },
+        )
     }
 
     /// Copies views into a row of the ring that programs see.
@@ -1657,48 +1805,6 @@ impl Views {
     pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
         // SAFETY: slots of our own heaps, the source the plain one.
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-    }
-
-    /// Copies the views at `from` into a run of the ring beginning at `to`, batching fragmented source ranges
-    /// into one contiguous destination range per D3D12 call.
-    pub(crate) fn copy_run(&self, to: u32, from: &[u32]) {
-        if from.is_empty() {
-            return;
-        }
-        if from.len() == 1 || from.windows(2).all(|w| w[1] == w[0] + 1) {
-            self.copy(to, from[0], from.len() as u32);
-            return;
-        }
-        const BATCH: usize = 64;
-        let mut at = 0;
-        while at < from.len() {
-            let batch_start = at;
-            let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; BATCH];
-            let mut sizes = [0u32; BATCH];
-            let mut n = 0;
-            let mut total = 0u32;
-            while at < from.len() && n < BATCH {
-                let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                src[n] = self.plain.at(from[at]);
-                sizes[n] = same as u32;
-                total += same as u32;
-                n += 1;
-                at += same;
-            }
-            let dst = self.seen.at(to + batch_start as u32);
-            // SAFETY: slots of our own heaps, the source the plain one; the arrays live for the call.
-            unsafe {
-                self.device.CopyDescriptors(
-                    1,
-                    &raw const dst,
-                    Some(&raw const total),
-                    n as u32,
-                    src.as_ptr(),
-                    Some(sizes.as_ptr()),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-            }
-        }
     }
 
     pub(crate) fn frame(&self) {
@@ -1721,26 +1827,50 @@ impl Views {
         }
         // (Released outside the lock: the last holder of a texture frees it.)
         drop(done);
+        // Refresh live samplers if the active upscaler mip-bias changed (e.g. live F10 quality switch).
+        let now_bias = samplers::goes_by();
+        let refresh: Vec<(u32, samplers::Record)> = {
+            let mut s = self.sampled.lock().unwrap_or_else(|e| e.into_inner());
+            if s.0 != now_bias {
+                s.0 = now_bias;
+                s.1.iter().map(|(&slot, &r)| (slot, r)).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for (slot, r) in refresh {
+            if let Some(desc) = self.described.read(&r) {
+                self.sampler_desc(slot, &desc);
+            }
+        }
         self.files.frame();
     }
 
     /// Counts why something shows nothing, and says the first few whole.
     fn why_of(&self, why: &'static str, what: impl FnOnce() -> String) {
-        let first = self.nulls.lock().unwrap_or_else(|e| e.into_inner()).get(why).is_none_or(|n| *n < 4);
-        if first {
+        // Count and check the log limit under one lock. Format only after unlocking.
+        if Self::count_reason(&self.nulls, why) < 4 {
             tracing::info!(what = what(), why, "PC renderer: a view that shows nothing (counted from here on)");
         }
-        self.why(why);
     }
 
     /// Counts why something shows nothing.
     pub(crate) fn why(&self, why: &str) {
-        let mut n = self.nulls.lock().unwrap_or_else(|e| e.into_inner());
+        Self::count_reason(&self.nulls, why);
+    }
+
+    /// Returns the previous count. Untracked reasons remain eligible for logging.
+    fn count_reason(nulls: &Mutex<HashMap<String, u64>>, why: &str) -> u64 {
+        let mut n = nulls.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = n.get_mut(why) {
+            let previous = *c;
             *c += 1;
-        } else if n.len() < 200 {
+            return previous;
+        }
+        if n.len() < 200 {
             n.insert(why.to_owned(), 1);
         }
+        0
     }
 
     pub(crate) fn line(&self) -> String {
@@ -2020,7 +2150,7 @@ mod tests {
             assert_eq!(words, (3..9).map(|n| v.word(n, packed)).collect::<Vec<_>>());
         }
         v.copy(Views::ring_slot(2, 7), 3, 5);
-        v.sampler(127, &[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]);
+        v.sampler_desc(127, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]));
         gpu.run(|l| {
             // SAFETY: heaps of ours on a list of ours.
             unsafe { l.SetDescriptorHeaps(&v.heaps()) };

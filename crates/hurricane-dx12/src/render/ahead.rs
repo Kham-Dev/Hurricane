@@ -10,7 +10,9 @@ use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
@@ -47,8 +49,11 @@ fn sum(words: &[u8]) -> u64 {
 
 /// What was ever drawn with, in a file.
 pub(crate) struct Drawn {
-    /// The file, written at its end, and the names of what stands in it. (By what the descriptions say: their bytes differ from run to run.)
-    known: Mutex<(File, HashSet<Name>)>,
+    /// Only enqueue the first use of each description. Its bytes may differ from run to run.
+    known: Mutex<HashSet<Name>>,
+    /// The recorder never waits for disk. One small message per distinct pipeline, plus a list every two minutes.
+    pending: Option<SyncSender<(Vec<u8>, u32)>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 /// What a file says: its pipelines as they were met, with the engine's words for each; how many of them stand before each list of names, and which
@@ -138,31 +143,57 @@ impl Drawn {
             file.write_all(TAG).map_err(of)?;
         }
         let known = said.names.keys().copied().collect();
-        Ok((Drawn { known: Mutex::new((file, known)) }, order.iter().map(|&i| said.met[i].0.clone()).collect()))
+        let (pending, records) = sync_channel::<(Vec<u8>, u32)>(2048);
+        let write = move || {
+            for (words, kind) in records {
+                if let Err(why) = file.write_all(&record(&words, kind)) {
+                    // A partial record must remain the last one: the next open trims it.
+                    tracing::warn!("PC renderer: cannot append to drawn.bin: {why}");
+                    break;
+                }
+            }
+        };
+        let writer = std::thread::Builder::new().name("pipelines drawn".into()).spawn(write).map_err(of)?;
+        let drawn = Drawn { known: Mutex::new(known), pending: Some(pending), writer: Some(writer) };
+        Ok((drawn, order.iter().map(|&i| said.met[i].0.clone()).collect()))
     }
 
     /// Something is drawn with a pipeline. `words`: how the engine described it.
     pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
         let name = name_of(of, quad);
-        let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let (file, known) = &mut *k;
-        if !known.insert(name) {
-            return;
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if known.insert(name) && !self.enqueue(words.to_vec(), u32::from(quad)) {
+            // The history is optional. Retry this description on the next use,
+            // without blocking the draw thread on a full disk queue.
+            known.remove(&name);
         }
-        // (Not written: the next run meets it anew.)
-        let _ = file.write_all(&record(words, u32::from(quad)));
     }
 
     /// These were drawn with in the last minutes, the latest first: the next start makes them before others.
     pub(crate) fn lately(&self, names: &[Name]) {
         if !names.is_empty() {
             let words: Vec<u8> = NAMES.into_iter().chain(names.iter().flat_map(|n| n.to_le_bytes())).collect();
-            let _ = self.known.lock().unwrap_or_else(PoisonError::into_inner).0.write_all(&record(&words, USED));
+            // Preserve ordering with note: a list must follow the records to which it refers.
+            let _known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            self.enqueue(words, USED);
         }
     }
 
+    fn enqueue(&self, words: Vec<u8>, kind: u32) -> bool {
+        self.pending.as_ref().is_some_and(|q| q.try_send((words, kind)).is_ok())
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner).1.len()
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+}
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        drop(self.pending.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
     }
 }
 

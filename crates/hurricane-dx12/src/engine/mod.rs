@@ -15,6 +15,7 @@ pub mod budget;
 mod buffer_deadline;
 pub mod crowds;
 pub mod effects;
+mod far_objects;
 pub(crate) mod fast_simulation;
 pub mod first_person;
 mod glass;
@@ -143,6 +144,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("its list of what to draw", scene_queue::install(base)),
             ("buffer deadlines", buffer_deadline::install(base, hooks)),
             ("phone exposure", phone_exposure::install(base)),
+            ("RT reflection distance", far_objects::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "the engine: {what} is left as it is");

@@ -3,6 +3,7 @@
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's
 //! does not fit. So what is written there is a number: which one of those made so far it is.
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -16,16 +17,91 @@ const ROOM: usize = 4096;
 pub(super) type Record = [u32; 4];
 /// `D3D12_SAMPLER_DESC` as words.
 pub(super) type Desc = [u32; 13];
+/// `D3D12_SAMPLER_DESC` words plus the engine's secondary upscaler bias word (`described[12]`).
+type Said = [u32; 14];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MipBiasMode {
+    Off,
+    Auto,
+    AutoSoft,
+    Offset(f32),
+}
+
+fn parse_mip_bias(raw: &str) -> MipBiasMode {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        return MipBiasMode::Auto;
+    }
+    if t.eq_ignore_ascii_case("auto-soft") {
+        return MipBiasMode::AutoSoft;
+    }
+    if matches!(t.to_ascii_lowercase().as_str(), "off" | "none" | "false") {
+        return MipBiasMode::Off;
+    }
+    match t.parse::<f32>() {
+        Ok(v) if v.is_finite() => {
+            if v == 0.0 { MipBiasMode::Off } else { MipBiasMode::Offset(v.clamp(-16.0, 16.0)) }
+        }
+        _ => MipBiasMode::Auto,
+    }
+}
+
+fn mip_bias_mode() -> MipBiasMode {
+    static MODE: OnceLock<MipBiasMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_MIP_BIAS") {
+        Ok(v) => parse_mip_bias(&v),
+        Err(_) => MipBiasMode::Auto,
+    })
+}
+
+/// Computes the extra MipLODBias offset for a sampler given `mode`, upscaler `scale`, and the
+/// engine's secondary upscaler-bias word (`second`, negative when the title already biased this sampler).
+fn mip_bias_offset(mode: MipBiasMode, scale: Option<f32>, second: f32) -> f32 {
+    let title_biased = second.is_finite() && second < 0.0;
+    let upscaled = scale.filter(|s| s.is_finite() && *s > 0.0 && *s < 0.99);
+    match mode {
+        MipBiasMode::Off => 0.0,
+        MipBiasMode::Auto if title_biased => 0.0,
+        MipBiasMode::Auto => upscaled.map_or(0.0, |s| s.log2() - 1.0),
+        MipBiasMode::AutoSoft if title_biased => 0.0,
+        MipBiasMode::AutoSoft => upscaled.map_or(0.0, f32::log2),
+        MipBiasMode::Offset(v) => v,
+    }
+}
+
+/// Active sampler-bias key: whenever this changes (e.g. live F10 upscaler scale switch),
+/// `Views::frame()` refreshes live slots in the sampler heap.
+pub(super) fn goes_by() -> u32 {
+    mip_bias_offset(mip_bias_mode(), crate::dlss::active_scale(), 0.0).to_bits()
+}
+
+fn active_bias(second: f32) -> f32 {
+    let mode = mip_bias_mode();
+    let scale = crate::dlss::active_scale();
+    let base = mip_bias_offset(mode, scale, 0.0);
+    static LOGGED: AtomicU32 = AtomicU32::new(u32::MAX);
+    if LOGGED.swap(base.to_bits(), Relaxed) != base.to_bits() {
+        tracing::info!(
+            mode = ?mode,
+            scale = ?scale,
+            offset = format_args!("{base:+.3}"),
+            "PC renderer: texture mip-bias active"
+        );
+    }
+    mip_bias_offset(mode, scale, second)
+}
 
 pub(super) struct Samplers {
-    numbers: Numbers<Desc>,
+    numbers: Numbers<Said>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
+    bias: fn(f32) -> f32,
 }
 
 impl Samplers {
     pub(super) fn new() -> Samplers {
-        Samplers { numbers: Numbers::new(ROOM), finer: finer() }
+        Samplers { numbers: Numbers::new(ROOM), finer: finer(), bias: active_bias }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
@@ -33,22 +109,28 @@ impl Samplers {
         let d = sharpened(plain(described), self.finer);
         // SAFETY: 52 bytes of numbers.
         let words = unsafe { (&raw const d).cast::<Desc>().read() };
-        Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
+        let mut said = [described[12]; 14];
+        said[..13].copy_from_slice(&words);
+        Some([TAG, self.numbers.number(&said)?.into(), 0, 0])
     }
 
-    /// What a record says.
-    pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
-        (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
+    /// What a record says, with the active upscaler mip-bias applied to surface samplers.
+    pub(super) fn read(&self, r: &Record) -> Option<D3D12_SAMPLER_DESC> {
+        let said = (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()?;
+        // SAFETY: 52 bytes of `D3D12_SAMPLER_DESC` stored by `record`.
+        let d = unsafe { (&raw const *said).cast::<D3D12_SAMPLER_DESC>().read() };
+        Some(biased(d, (self.bias)(f32::from_bits(said[13]))))
     }
 }
 
-/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LARP_ANISO_ALL=1`: the others, too.
+/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one).
+/// `LARP_ANISO_ALL=0`: only upgrade samplers already requesting anisotropy (default ON for crisp grazing roads/walls).
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
         let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
-        (texels, var("LARP_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
+        (texels, var("LARP_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
     })
 }
 
@@ -100,13 +182,27 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
 }
 
+/// Whether a sampler reads surface textures to be looked at (not comparison, min/max reduction, or flat single-LOD).
+fn looks(d: &D3D12_SAMPLER_DESC) -> bool {
+    d.Filter.0 >> 7 == 0 && d.MinLOD < d.MaxLOD
+}
+
+/// Adds `offset` to `MipLODBias` for filtered surface samplers (skipping point, comparison, reduction, and flat-LOD samplers).
+fn biased(mut d: D3D12_SAMPLER_DESC, offset: f32) -> D3D12_SAMPLER_DESC {
+    let filter = d.Filter.0;
+    let point = (filter & 0x54) == 0; // neither min nor mag linear nor anisotropic
+    if offset != 0.0 && offset.is_finite() && looks(&d) && !point {
+        d.MipLODBias = (d.MipLODBias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+    d
+}
+
 /// The picture setting of every game on the PC: surfaces seen at a slant are read with up to `texels` samples. (Not where a sampler compares, or takes
 /// the least or greatest, or reads one level alone: those are for calculations.)
 fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAMPLER_DESC {
     let filter = d.Filter.0;
-    let looks = filter >> 7 == 0 && d.ComparisonFunc.0 <= 1 && d.MinLOD < d.MaxLOD;
     let (several, two_levels) = (filter & 0x40 != 0, filter & 0x15 == 0x15);
-    if texels >= 2 && looks && (several || two_levels && all) {
+    if texels >= 2 && looks(&d) && (several || two_levels && all) {
         d.Filter = D3D12_FILTER_ANISOTROPIC;
         d.MaxAnisotropy = d.MaxAnisotropy.max(texels).min(16);
     }
@@ -116,7 +212,6 @@ fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::textures::as_desc;
 
     fn described(filters: [u32; 3], makes: u32, compares: u32) -> [u32; 27] {
         let mut w = [0; 27];
@@ -162,15 +257,41 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false) };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: |_| 0.0 };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
         assert_eq!(all.record(&a), Some(first));
-        let d: D3D12_SAMPLER_DESC = as_desc(all.read(&second).unwrap());
+        let d = all.read(&second).unwrap();
         assert_eq!((d.Filter, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_POINT, 8.0));
         assert!(all.record(&described([3, 3, 2], 0, 0)).is_none(), "there is no room");
         assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn mip_bias_auto_follows_nvidia_curve_and_skips_title_biased_or_non_surface_samplers() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(close(mip_bias_offset(MipBiasMode::Auto, Some(2.0 / 3.0), 0.0), -1.585));
+        assert!(close(mip_bias_offset(MipBiasMode::Auto, Some(0.5), 0.0), -2.0));
+        assert_eq!(mip_bias_offset(MipBiasMode::Auto, Some(1.0), 0.0), 0.0);
+        assert_eq!(mip_bias_offset(MipBiasMode::Auto, None, 0.0), 0.0);
+        // Samplers carrying the engine's own upscaler bias (second < 0) are never double-biased.
+        assert_eq!(mip_bias_offset(MipBiasMode::Auto, Some(0.5), -1.0), 0.0);
+        assert_eq!(mip_bias_offset(MipBiasMode::Off, Some(0.5), 0.0), 0.0);
+        assert_eq!(parse_mip_bias("off"), MipBiasMode::Off);
+        assert_eq!(parse_mip_bias("auto"), MipBiasMode::Auto);
+        assert_eq!(parse_mip_bias("auto-soft"), MipBiasMode::AutoSoft);
+        // Surface sampler shifts; point/comparison/reduction/flat-LOD stay untouched.
+        let surface = plain(&described([1, 1, 2], 0, 0));
+        assert!(close(biased(surface, -1.5).MipLODBias, -2.0));
+        for kept in [
+            plain(&described([0, 0, 1], 0, 0)),
+            plain(&described([1, 1, 2], 0, 4)),
+            plain(&described([1, 1, 2], 1, 0)),
+            plain(&described([1, 1, 0], 0, 0)),
+        ] {
+            assert_eq!(biased(kept, -1.5).MipLODBias, kept.MipLODBias);
+        }
     }
 
     #[test]

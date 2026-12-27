@@ -43,13 +43,15 @@ impl Uploads {
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
-        let now = self.frame.load(Relaxed);
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        // A dedicated upload doesn't touch the pool. Let other recorders suballocate while the driver
+        // creates and maps it, and date it when it joins the retirement queue.
         if bytes > CHUNK {
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
-            c.used.push_back((now, m.clone()));
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
+        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, used)) = &mut c.open {
             let at = used.next_multiple_of(align);
             if at + bytes <= CHUNK {
@@ -62,7 +64,7 @@ impl Uploads {
             None => Arc::new(Mapped::new(&self.device, CHUNK)?),
         };
         if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((now, full));
+            c.used.push_back((self.frame.load(Relaxed), full));
         }
         Ok((next, 0))
     }
@@ -78,6 +80,25 @@ impl Uploads {
         drop(c);
         // (Freed outside the lock.)
         drop(gone);
+    }
+}
+
+/// Copy contiguous rows in one pass when the source already has the required pitch.
+///
+/// # Safety
+/// The source covers `row * count` packed bytes. The destination covers `pitch * count`
+/// disjoint bytes, with `pitch >= row`. Neither size may overflow.
+#[inline]
+unsafe fn upload_rows(source: *const u8, destination: *mut u8, row: usize, pitch: usize, count: usize) {
+    // SAFETY: the caller supplies both regions. Skip any padding at the end of each pitched row.
+    unsafe {
+        if row == pitch {
+            std::ptr::copy_nonoverlapping(source, destination, row * count);
+        } else {
+            for i in 0..count {
+                std::ptr::copy_nonoverlapping(source.add(i * row), destination.add(i * pitch), row);
+            }
+        }
     }
 }
 
@@ -540,11 +561,11 @@ impl Recorder {
             }
             let pitch = row.next_multiple_of(256);
             let r = self.shared();
-            let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
-            let source = get::<usize>(from + end::OBJECT);
-            for i in 0..u64::from(rows) * u64::from(layers) {
-                std::ptr::copy_nonoverlapping((source + (i * row) as usize) as *const u8, (m.cpu + (at + i * pitch) as usize) as *mut u8, row as usize);
-            }
+            let count = u64::from(rows) * u64::from(layers);
+            let bytes = pitch.checked_mul(count).ok_or("texture upload too large")?;
+            let (m, at) = r.uploads.take(bytes, 512)?;
+            let source = get::<*const u8>(from + end::OBJECT);
+            upload_rows(source, (m.cpu + at as usize) as *mut u8, row as usize, pitch as usize, count as usize);
             let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: at,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {

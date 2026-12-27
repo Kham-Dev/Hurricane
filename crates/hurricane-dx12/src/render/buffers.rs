@@ -6,7 +6,7 @@
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -16,6 +16,12 @@ use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use crate::system::pieces;
 use crate::title::get;
+
+/// Of the frames' data only the bytes a lock says were written go to the card (`LARP_PC_RENDER_WRITTEN_PARTS=0`: the whole buffer, as before).
+fn parts_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_WRITTEN_PARTS").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// A buffer object of the engine's as it is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +58,12 @@ impl Seen {
 
     fn texture(&self) -> bool {
         self.flags & 0x1f80 == 0x980
+    }
+
+    /// The bytes a lock says were written, counted from the first of the whole buffer: where they begin, and how many. Not of rows of texels or
+    /// of a buffer inside another object's bytes, whose places are counted otherwise.
+    fn written_part(&self, [begin, end]: [u64; 2]) -> Option<(u64, u64)> {
+        (self.flags & INSIDE == 0 && !self.texture() && begin < end && end <= self.len).then(|| (begin, end - begin))
     }
 
     /// The processor and the card see each other's writes in this memory.
@@ -288,7 +300,12 @@ impl Buffers {
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
         if self.space.in_arena(s.address) {
-            self.space.in_place(s.address, s.len);
+            // The lock says what was written only of a buffer that was handed out from its first byte; of anything else all is sent.
+            let whole = !s.texture() && self.space.pointer(s.address) == Some(from as *mut u8);
+            // SAFETY: the caller's.
+            let part = whole.then(|| s.written_part(unsafe { get::<[u64; 2]>(lock + 0x20) })).flatten().filter(|_| parts_only());
+            let (at, len) = part.unwrap_or((0, s.len));
+            self.space.in_place(s.address + at, len);
             return;
         }
         if s.texture() {
@@ -305,12 +322,11 @@ impl Buffers {
             return;
         }
         // SAFETY: the caller's: what was written, if the engine says it (from the first byte of the whole).
-        let [begin, end] = unsafe { get::<[u64; 2]>(lock + 0x20) };
+        let part = s.written_part(unsafe { get::<[u64; 2]>(lock + 0x20) });
         let inside = s.flags & INSIDE != 0;
-        let part = !inside && begin < end && end <= s.len;
-        let (at, len) = if part { (begin, end - begin) } else { (0, s.len) };
+        let (at, len) = part.unwrap_or((0, s.len));
         self.counts.unlocks.fetch_add(1, Relaxed);
-        self.counts.parts.fetch_add(u64::from(part), Relaxed);
+        self.counts.parts.fetch_add(u64::from(part.is_some()), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
         // SAFETY: the memory of the lock, or the part of it that was written.

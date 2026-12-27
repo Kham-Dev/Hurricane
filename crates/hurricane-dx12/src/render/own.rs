@@ -139,6 +139,7 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const AMD_BAD0_BINDINGS: &[u8] = include_bytes!("../../shaders/amd_bad0.vsh5");
     const AMD_3E28_CODE: &[u8] = include_bytes!("../../shaders/amd_3e28.dxil");
     const AMD_3E28_BINDINGS: &[u8] = include_bytes!("../../shaders/amd_3e28.vsh5");
+    const DECAL_CLASSIFY: &[u8] = include_bytes!("../../shaders/decal_0e90.dxil");
     const MATERIAL_MASKS: &[&[u8]] = &[include_bytes!("../../shaders/material_f0c9.dxil")];
     static SUN_TILE_DEPTH_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SUN_TILE_CLASSIFY_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
@@ -273,6 +274,13 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             };
             (1 << 21, "ShadowTiledCascadesAlphaCB", kind, match_psv(&[code])?, None)
         }
+        0x0e90_505e_ff27_4aa4 if !super::card::supports_wave64() => (
+            1 << 22,
+            "ProjDecalClassify",
+            "Wave32 8x8 tile shared-memory projected-decal fix",
+            match_psv(&[DECAL_CLASSIFY])?,
+            None,
+        ),
         _ => return None,
     };
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -431,11 +439,12 @@ mod tests {
             assert!(override_program(hash, Stage::Pixel, &[]).is_none());
         }
         // PSV0-checked overrides refuse empty/mismatched pack code and match their own PSV0 forms.
-        let psv_cases: [(u64, &[&[u8]]); 4] = [
+        let psv_cases: [(u64, &[&[u8]]); 5] = [
             (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/shadow_07c9.dxil")]),
             (0x559d_9f01_84e1_5fe3, &[include_bytes!("../../shaders/shadow_559d.dxil")]),
             (0xb0f7_1128_0e29_8008, &[include_bytes!("../../shaders/shadow_b0f7.dxil")]),
             (0xf0c9_1b4d_2578_f5bf, &[include_bytes!("../../shaders/material_f0c9.dxil")]),
+            (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/decal_0e90.dxil")]),
         ];
         for (hash, forms) in psv_cases {
             assert!(override_program(hash, Stage::Compute, &[]).is_none(), "{hash:016x} must reject empty pack code");
@@ -531,6 +540,7 @@ mod tests {
                 0xfa0b_d10a_35bf_ef3c,
                 0xbe6c_e5d8_49d5_1127,
                 0x922e_1d0e_e1e1_9a85,
+                0x0e90_505e_ff27_4aa4,
             ] {
                 let prog = pack.program(hash, Stage::Compute).expect("pack + override program");
                 assert!(prog.code.is_own(), "{hash:016x} must come from override_program");
