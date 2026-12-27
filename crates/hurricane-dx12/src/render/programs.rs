@@ -18,11 +18,12 @@ use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
-/// Maximum total time spent waiting on cold graphics PSO compiles during a single frame on AMD
-/// (prevents hundreds of sequential 100–2,500 ms `amdxc64` compiles from freezing live gameplay).
-const AMD_GFX_FRAME_BUDGET_US: u64 = 250_000;
-/// Maximum wait for any single cold graphics PSO on AMD during live gameplay before letting workers finish in parallel.
-const AMD_GFX_ONE_WAIT: Duration = Duration::from_millis(50);
+/// Maximum total time spent waiting on cold graphics PSO compiles during a single live-gameplay
+/// frame on AMD across all recording threads combined (prevents 50-450 ms traversal hitches).
+const AMD_GFX_FRAME_BUDGET_US: u64 = 6_000;
+/// Maximum wait for any single cold graphics PSO on AMD during live gameplay before letting
+/// background workers finish it on the `NOW` queue in parallel.
+const AMD_GFX_ONE_WAIT: Duration = Duration::from_millis(3);
 /// During initial cold AMD world entry (`!world_drawn()`), wait cleanly for one-shot compute lighting/GI
 /// passes and frame-1 atlas draws instead of skipping them at 5 s / 50 ms (while displaying the live
 /// "Preparing graphics programs" progress window with a "Play now" bypass).
@@ -315,31 +316,34 @@ impl Programs {
             }
             return there.then_some(made);
         }
-        // On AMD during live gameplay (`world_drawn()`), bound per-frame graphics compile waits so
-        // Present() stays responsive while background workers finish new graphics PSOs in parallel.
+        // On AMD during live gameplay (`world_drawn()`), strictly cap total graphics compile wait
+        // across all concurrent recording threads by reserving budget upfront before sleeping (and
+        // refunding unused time when a PSO finishes early). This prevents 8 threads from piling up
+        // simultaneous 50+ ms stalls into 200-665 ms traversal hitches while keeping background
+        // `NOW` compiles running at full speed.
         let budgeted_gfx = (self.force_gfx_budget || super::card::is_amd()) && p.of.compute.is_none();
-        let wait_limit = if budgeted_gfx {
+        let (wait_limit, reserved_us) = if budgeted_gfx {
             let frame = super::frames::now();
             if self.gfx_wait_frame.swap(frame, Relaxed) != frame {
                 self.gfx_wait_us.store(0, Relaxed);
             }
-            let spent = self.gfx_wait_us.load(Relaxed);
-            if spent >= self.gfx_budget_us {
+            let one_us = self.wait.min(AMD_GFX_ONE_WAIT).as_micros().min(u64::MAX as u128) as u64;
+            let reserved = self.reserve_gfx_wait(one_us);
+            if reserved == 0 {
                 self.counts.late.fetch_add(1, Relaxed);
                 return None;
             }
-            let rem = Duration::from_micros(self.gfx_budget_us - spent);
-            self.wait.min(AMD_GFX_ONE_WAIT).min(rem)
+            (Duration::from_micros(reserved), reserved)
         } else {
-            self.wait
+            (self.wait, 0)
         };
         let began = Instant::now();
         let there = !wait_limit.is_zero() && made.wait(wait_limit).is_some();
         let elapsed = began.elapsed();
         let elapsed_us = elapsed.as_micros() as u64;
         self.counts.waited_us.fetch_add(elapsed_us, Relaxed);
-        if budgeted_gfx {
-            self.gfx_wait_us.fetch_add(elapsed_us, Relaxed);
+        if budgeted_gfx && reserved_us > elapsed_us {
+            self.refund_gfx_wait(reserved_us - elapsed_us);
         }
         slow::spent(On::Programs, elapsed);
         if !there {
@@ -353,6 +357,36 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
+    }
+
+    /// Atomically reserves up to `want_us` from the current frame's graphics compile wait budget.
+    fn reserve_gfx_wait(&self, want_us: u64) -> u64 {
+        let mut cur = self.gfx_wait_us.load(Relaxed);
+        loop {
+            if cur >= self.gfx_budget_us {
+                return 0;
+            }
+            let take = want_us.min(self.gfx_budget_us - cur);
+            if take == 0 {
+                return 0;
+            }
+            match self.gfx_wait_us.compare_exchange_weak(cur, cur + take, Relaxed, Relaxed) {
+                Ok(_) => return take,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Returns unused reserved microseconds back to the current frame's wait budget.
+    fn refund_gfx_wait(&self, unused_us: u64) {
+        let mut cur = self.gfx_wait_us.load(Relaxed);
+        loop {
+            let next = cur.saturating_sub(unused_us);
+            match self.gfx_wait_us.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn tick_cold_load_ui(&self, waited_slice: Duration) -> crate::panels::waiting::Wish {
@@ -497,7 +531,7 @@ mod tests {
         let wl = words_list.clone();
         let mut programs = Programs::new(pipelines, Box::new(move |obj| wl.get(obj - 1).cloned()), Duration::from_secs(5));
         programs.force_gfx_budget = true;
-        programs.gfx_budget_us = 120_000; // 120 ms frame cap
+        programs.gfx_budget_us = 6_000; // 6 ms total frame budget across all threads
 
         let progs: Vec<_> = (1..=20).map(|i| programs.of(i).expect("gfx program")).collect();
         let t0 = Instant::now();
@@ -505,8 +539,13 @@ mod tests {
             assert!(programs.ready(p, false).is_none());
         }
         let elapsed = t0.elapsed();
-        // 20 cold graphics PSOs with 5 s timeout would block 100 s unbudgeted; budgeted cap stays < 400 ms!
-        assert!(elapsed < Duration::from_millis(400), "20 cold gfx draws froze frame for {elapsed:?}");
+        // 20 cold graphics PSOs with 5 s timeout would block 100 s unbudgeted; upfront-reserved 6 ms cap stays < 60 ms.
+        assert!(elapsed < Duration::from_millis(60), "20 cold gfx draws froze frame for {elapsed:?}");
         assert_eq!(programs.counts.late.load(Relaxed), 20);
+        // Upfront reservation never oversubscribes the budget across concurrent calls.
+        assert!(programs.reserve_gfx_wait(3_000) == 0);
+        programs.refund_gfx_wait(2_000);
+        assert_eq!(programs.reserve_gfx_wait(3_000), 2_000);
+        assert_eq!(programs.reserve_gfx_wait(1_000), 0);
     }
 }

@@ -5,7 +5,7 @@
 //! are to see each other's writes at any time is shown to the card where it is, and nothing is ever copied. But only what was opened for that when it
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -85,6 +85,7 @@ pub(crate) struct Buffers {
     books: Mutex<Books>,
     /// Those shown where they lie, by object: address and bytes.
     in_place: Mutex<HashMap<usize, (u64, u64)>>,
+    in_place_len: AtomicUsize,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -115,16 +116,30 @@ struct Counts {
 
 /// Whether the processor may read all of the bytes, of which there are some.
 ///
-/// The game's memory comes and goes in whole pages of ours, so a byte of each is enough. (Windows has a function that says it, but it goes over all
-/// the memory round the address that is of the same kind, a page at a time: up to a millisecond, and a hundred models can arrive in one frame.)
+/// Fast path checks the lock-free committed streamed-memory bitmap and permanent title pieces
+/// before falling back to per-granule `ReadProcessMemory` probes (avoiding 1,000+ kernel
+/// syscalls per frame during streaming bursts).
 fn readable(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    if let Some((_, start, size)) = crate::system::streamed::query_committed(address as usize)
+        && (end as usize) <= start.saturating_add(size)
+    {
+        return true;
+    }
+    if let Some(piece) = pieces::around(address as usize)
+        && (end as usize) <= piece.to
+    {
+        return true;
+    }
     let next = (address + 1).next_multiple_of(GRANULE);
-    std::iter::once(address).chain((next..address + len).step_by(GRANULE as usize)).all(|at| files::copied(at, &mut [0]))
+    std::iter::once(address).chain((next..end).step_by(GRANULE as usize)).all(|at| files::copied(at, &mut [0]))
 }
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), in_place_len: AtomicUsize::new(0), constants, moved, counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -214,7 +229,9 @@ impl Buffers {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
-                    self.in_place().insert(object, (s.address, s.len));
+                    if self.in_place().insert(object, (s.address, s.len)).is_none() {
+                        self.in_place_len.fetch_add(1, Relaxed);
+                    }
                     true
                 }
                 Ok(false) => {
@@ -322,9 +339,12 @@ impl Buffers {
     }
 
     fn let_go(&self, object: usize) -> bool {
-        let both = self.in_place().remove(&object);
-        if let Some((address, len)) = both {
-            self.space.no_longer(address, len);
+        if self.in_place_len.load(Relaxed) != 0 {
+            let both = self.in_place().remove(&object);
+            if let Some((address, len)) = both {
+                self.in_place_len.fetch_sub(1, Relaxed);
+                self.space.no_longer(address, len);
+            }
         }
         let held = self.books().remove(object);
         if let Some((address, len)) = held {
@@ -340,8 +360,15 @@ impl Buffers {
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
             objects.into_iter().filter_map(|o| b.remove(o)).collect()
         };
-        let both: Vec<_> = self.in_place().extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
-        both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
+        if self.in_place_len.load(Relaxed) != 0 {
+            let both: Vec<_> = {
+                let mut ip = self.in_place();
+                let extracted: Vec<_> = ip.extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
+                self.in_place_len.store(ip.len(), Relaxed);
+                extracted
+            };
+            both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
+        }
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
         for (address, len) in gone {
             self.space.let_go(address, len);

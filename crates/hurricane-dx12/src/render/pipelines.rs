@@ -843,18 +843,18 @@ impl Shared {
     }
 
     /// Effective speculative `ahead` worker cap on AMD:
-    /// - During menus/loading (`!world_drawn()`): cap `ahead` to half the pool (`min(4)`) so
-    ///   active `NOW` world-load shaders always have dedicated compiler threads immediately.
-    /// - During live 3D gameplay (`world_drawn()`): cap `ahead` to 1 background thread so
-    ///   speculative compiles stop contending with the 8 recording threads and `NOW` draws.
+    /// - During menus/loading (`!world_drawn()`): allow up to `min(8)` threads so initial world
+    ///   load drains pipelines ~2x faster while reserving dedicated threads for `NOW` draws.
+    /// - During live 3D gameplay (`world_drawn()`): allow up to `min(3)` below-normal threads so
+    ///   cold caches finish ~3x faster without preempting the higher-priority recording threads.
     fn most_ahead_now(&self) -> usize {
         if !super::card::is_amd() {
             return self.most_ahead;
         }
         if super::frames::world_drawn() {
-            self.most_ahead.min(1)
+            self.most_ahead.min(3)
         } else {
-            self.most_ahead.min(4)
+            self.most_ahead.min(8)
         }
     }
 

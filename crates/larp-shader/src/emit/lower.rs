@@ -18638,6 +18638,9 @@ impl<'a> Lower<'a> {
         let limit = self.s.m.i32(limit);
         let checked = if has_body { phi } else { next };
         let over = self.s.m.cmp(c, p, checked, limit);
+        if !self.report_loop {
+            self.s.m.note_loop_limit_guard(over);
+        }
         if self.report_loop {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge

@@ -44,14 +44,17 @@ fn amd_own_override(default_on: bool) -> bool {
     }
 }
 
-pub(super) fn has_amd_override_for(hash: u64, stage: Stage, is_amd: bool, is_rdna2: bool, supports_wave64: bool) -> bool {
+pub(super) fn has_amd_override_for(hash: u64, stage: Stage, is_amd: bool, is_rdna2: bool, _supports_wave64: bool) -> bool {
     if stage != Stage::Compute {
         return false;
     }
+    // Keep `be6c` and `922e` on `amd_shaders` (runtime `larp-shader` with `with_wide_tiles_disabled`)
+    // so AMD gets native Wave64 0-barrier AND strict 8-bit tile decoding (`& 255` / `Ubfe(8, 8)`).
+    // The static `shadow_{be6c,922e}_amd.dxil` blobs were built with 9-bit WIDE_TILES (`& 511` / `Ubfe(8, 9)`),
+    // which leaves 16x16 bright unshadowed squares on odd tile rows when paired with `render.pack`'s 8-bit writer.
     match hash {
         0xbad0_1f53_f532_48e5 => amd_own_override(is_amd),
         0x3e28_ebd6_128b_d351 => amd_own_override(is_rdna2),
-        0xbe6c_e5d8_49d5_1127 | 0x922e_1d0e_e1e1_9a85 => supports_wave64,
         _ => false,
     }
 }
@@ -549,11 +552,11 @@ mod tests {
 
     #[test]
     fn amd_own_overrides_are_not_shadowed_and_respect_gpu_family() {
-        // RDNA 3 / 4: bad0 + Wave64 checkerboard shadows active; 3e28 stays on larp-shader.
+        // RDNA 3 / 4: bad0 active; 3e28 and Wave64 checkerboard shadows stay on larp-shader (8-bit tile ABI).
         assert!(has_amd_override_for(0xbad0_1f53_f532_48e5, Stage::Compute, true, false, true));
         assert!(!has_amd_override_for(0x3e28_ebd6_128b_d351, Stage::Compute, true, false, true));
-        assert!(has_amd_override_for(0xbe6c_e5d8_49d5_1127, Stage::Compute, true, false, true));
-        assert!(has_amd_override_for(0x922e_1d0e_e1e1_9a85, Stage::Compute, true, false, true));
+        assert!(!has_amd_override_for(0xbe6c_e5d8_49d5_1127, Stage::Compute, true, false, true));
+        assert!(!has_amd_override_for(0x922e_1d0e_e1e1_9a85, Stage::Compute, true, false, true));
         // RDNA 2: 3e28 also routes to own.rs.
         assert!(has_amd_override_for(0x3e28_ebd6_128b_d351, Stage::Compute, true, true, true));
         // Non-compute stage or unrelated compute shader must stay on larp-shader on AMD.

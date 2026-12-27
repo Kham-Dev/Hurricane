@@ -360,6 +360,11 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for
+    /// [`Module::strip_bounded_loop_guards`].
+    loop_limit_guards: Vec<u32>,
+    /// Whether `bounded_loops` may prove byte-bounded (`0..=255`) iteration counts.
+    allow_byte_loop: bool,
 }
 
 impl Module {
@@ -627,6 +632,13 @@ impl Module {
 
     pub fn set_compute_stage(&mut self) {
         self.compute_stage = true;
+    }
+
+    /// Marks a synthetic `LOOP_LIMIT` compare instruction eligible for bounded-loop guard stripping.
+    pub fn note_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
     }
 
     #[cfg(test)]

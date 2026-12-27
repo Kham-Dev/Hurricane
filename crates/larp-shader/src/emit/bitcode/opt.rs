@@ -63,6 +63,7 @@ use crate::emit::shader::{
 };
 
 mod amd_branches;
+mod bounded_loops;
 mod guarded;
 mod lds_init;
 mod meet_barriers;
@@ -594,6 +595,10 @@ struct Tree {
 }
 
 impl Tree {
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        Module::dominates(&self.idom, a, b)
+    }
+
     fn common(&self, mut a: usize, mut b: usize) -> usize {
         while a != b {
             if self.depth[a] >= self.depth[b] {
@@ -2297,6 +2302,20 @@ impl Module {
                 self.drop_dead();
             }
             self.narrow_raw_loads();
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
+            static BOUNDED_LOOPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BOUNDED_LOOPS.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_BOUNDED_LOOPS").ok().as_deref().map(str::trim),
+                    Some("0" | "off" | "false")
+                )
+            }) && self.strip_bounded_loop_guards()
+            {
+                self.prune();
+                self.drop_dead();
+                self.merge_linear_blocks();
+            }
         }
         if crate::emit::host_is_amd() && self.compute_stage && !self.blocks.is_empty() {
             self.pass_lds_init();
@@ -7554,6 +7573,14 @@ impl Module {
                 map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
             }
         }
+        self.loop_limit_guards.retain(|&id| repl.get(id as usize).is_none_or(Option::is_none));
+    }
+
+    fn replace_uses(&mut self, from: V, to: V) {
+        let V::Inst(id) = from else { return };
+        let mut repl = vec![None; self.insts.len()];
+        repl[id as usize] = Some(to);
+        self.rewrite_values(&repl);
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
