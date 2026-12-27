@@ -36,6 +36,15 @@
     // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // The four remaining PPPC tiled shadow passes: stripped form left 35-81 conditional
+    // group barriers (including per-wave early returns before bit-14 flag writes).
+    // ce79/fa0b have zero DPP/permlane/readlane ops; 20b7/f133 only use the same two
+    // WaveActiveMin/Max reductions as 922e/be6c. With #5604 restored in bitcode/pairs.rs,
+    // all four translate cleanly to 1-barrier LanePairs.
+    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
+    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
+    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
+    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:

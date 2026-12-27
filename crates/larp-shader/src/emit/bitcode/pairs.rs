@@ -724,10 +724,17 @@ impl Pairing<'_> {
             let cx = copy[&x];
             for i in self.m.blocks[cx].phis.iter().chain(&self.m.blocks[cx].body).copied().collect::<Vec<_>>() {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = second(self, *v));
-                if let Op::Phi(inc) = &mut op {
-                    for e in inc.iter_mut() {
-                        e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                if let Op::Extract(V::Inst(agg), k) = op
+                    && let Some(&halves) = self.ballots.get(&agg)
+                    && let Some(&half) = halves.get(k as usize)
+                {
+                    op = Op::Extract(half, 0);
+                } else {
+                    map_operands(&mut op, |v| *v = second(self, *v));
+                    if let Op::Phi(inc) = &mut op {
+                        for e in inc.iter_mut() {
+                            e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                        }
                     }
                 }
                 self.m.insts[i as usize].op = op;
@@ -744,7 +751,14 @@ impl Pairing<'_> {
             let body: Vec<u32> = self.m.blocks[x].body.iter().copied().filter(|&i| !own(self.m, i)).collect();
             for &i in self.m.blocks[x].phis.iter().chain(&body) {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = self.at(*v, 0));
+                if let Op::Extract(V::Inst(agg), k) = op
+                    && let Some(&halves) = self.ballots.get(&agg)
+                    && let Some(&half) = halves.get(k as usize)
+                {
+                    op = Op::Extract(half, 0);
+                } else {
+                    map_operands(&mut op, |v| *v = self.at(*v, 0));
+                }
                 self.m.insts[i as usize].op = op;
             }
             self.m.blocks[x].body = body;
@@ -866,12 +880,14 @@ impl Pairing<'_> {
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
+                let (k0, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
                 let mut read = |p: &mut Self, lane: V| {
                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
+                    // RDNA2 v_readlane_b32 masks src1 to 6 bits, so bit 5 selects the half.
+                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
+                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, k0));
                     p.m.make(out, ty, Op::Select(low, a, b))
                 };
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
@@ -1191,5 +1207,80 @@ mod tests {
             m.global("more", arr, GROUP_SPACE);
         });
         assert_eq!(other_only, Err(MEMORY), "other group memory");
+    }
+
+    /// Extracting word 1 of a 64-lane ballot inside a per-lane branch must read
+    /// word 0 of the upper half's Wave32 ballot, never word 1 of the lower half
+    /// (which is always zero on 32-lane hardware).
+    #[test]
+    fn ballot_word1_extract_inside_per_lane_region_reads_high_half() {
+        let mut m = Module::default();
+        let (i1t, i32t) = (m.int(1), m.int(32));
+        let v4 = m.array(4, i32t);
+        let f_lane = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+        let f_ballot = m.dx_func("waveActiveBallot", Attr::NoUnwind, v4, &[i1t]);
+        let arr = m.array(128, i32t);
+        let lds = m.global("lds", arr, GROUP_SPACE);
+        let (entry, then_b, join_b) = (m.new_block(), m.new_block(), m.new_block());
+        let k_lane = m.i32(WAVE_LANE_INDEX as u32);
+        let lane = m.call(entry, V::Func(f_lane), vec![k_lane]);
+        let k16 = m.i32(16);
+        let cond = m.cmp(entry, pred::IULT, lane, k16);
+        let k_ballot = m.i32(WAVE_BALLOT as u32);
+        let ballot = m.call(entry, V::Func(f_ballot), vec![k_ballot, cond]);
+        m.terminate(entry, Term::CondBr(cond, then_b, join_b));
+        let hi = m.extract(then_b, ballot, 1);
+        let dst = m.element(then_b, lds, lane);
+        m.store(then_b, dst, hi);
+        m.terminate(then_b, Term::Br(join_b));
+        m.terminate(join_b, Term::Ret);
+
+        m.pair_lanes(None).expect("ballot extract inside region pairs");
+        let extracts: Vec<(V, u32)> = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Extract(agg, k) => Some((agg, k)),
+                _ => None,
+            })
+            .collect();
+        assert!(!extracts.is_empty(), "paired module keeps ballot extracts");
+        assert!(
+            extracts.iter().all(|&(_, k)| k == 0),
+            "upper-half ballot extract must read word 0 of second ballot, got {extracts:?}"
+        );
+    }
+
+    /// `WaveReadLaneAt` selects the half with bit 5 (`lane & 32 == 0`), matching
+    /// RDNA2 `v_readlane_b32` 6-bit lane masking even for indices >= 64.
+    #[test]
+    fn wave_read_lane_at_selects_half_with_bit_five() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f_lane = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+        let f_read = m.dx_func("waveReadLaneAt.i32", Attr::NoUnwind, i32t, &[i32t, i32t]);
+        let entry = m.new_block();
+        let k_lane = m.i32(WAVE_LANE_INDEX as u32);
+        let lane = m.call(entry, V::Func(f_lane), vec![k_lane]);
+        let k65 = m.i32(65);
+        let k_read = m.i32(WAVE_READ_AT as u32);
+        let _ = m.call(entry, V::Func(f_read), vec![k_read, lane, k65]);
+        m.terminate(entry, Term::Ret);
+
+        m.pair_lanes(None).expect("waveReadLaneAt pairs");
+        let mut saw_bit5 = false;
+        let mut saw_ult32 = false;
+        for b in &m.blocks {
+            for &i in &b.body {
+                match m.insts[i as usize].op {
+                    Op::Bin(Bin::And, _, rhs) if m.int_value(rhs) == Some(32) => saw_bit5 = true,
+                    Op::Cmp(pred::IULT, _, rhs) if m.int_value(rhs) == Some(32) => saw_ult32 = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_bit5, "expected lane & 32 half selector");
+        assert!(!saw_ult32, "must not compare lane < 32");
     }
 }
