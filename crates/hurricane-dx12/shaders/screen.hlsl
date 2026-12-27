@@ -2,6 +2,7 @@
 //
 //   dxc -T vs_6_6 -E corner -Fo screen_corner.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -Fo screen_texel.dxil screen.hlsl
+//   dxc -T ps_6_6 -E ui -Fo screen_ui.dxil screen.hlsl
 //   dxc -T ps_6_6 -E pane -Fo screen_pane.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
@@ -47,6 +48,12 @@ float4 texel(float4 at : SV_Position) : SV_Target {
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
     }
     return float4(c.rgb, 1.0);
+}
+
+// Premultiplied interface plane scaled to the swap chain's size for Streamline UI_COLOR_AND_ALPHA.
+float4 ui(float4 at : SV_Position) : SV_Target {
+    Texture2D<float4> laid = ResourceDescriptorHeap[under];
+    return laid.SampleLevel(stretch, at.xy / size, 0.0);
 }
 
 // A panel of ours over it, texel for texel: from where it begins on, row by row, blue in the lowest byte.

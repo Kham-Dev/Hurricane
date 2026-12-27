@@ -511,6 +511,8 @@ pub fn run(
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::buffer_deadline::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::phone_exposure::install(&hash, image.base());
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());

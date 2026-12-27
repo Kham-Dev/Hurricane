@@ -1249,30 +1249,20 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 crate::config::EngineMode::NativeDx12 => 1,
                 crate::config::EngineMode::Classic => 2,
             };
-            let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
             let (_, fallback_reason) = cfg.resolved_engine(hw);
             let sub = fallback_reason.unwrap_or_else(|| {
-                "Auto uses Native DX12 on supported NVIDIA GPUs and Classic Core on AMD/Intel until community testing completes".into()
+                "Auto enables Native DX12 on every GPU passing the DX12 12.1 + DXR 1.1 + Mesh + ReBAR check, and locks unsupported GPUs to Classic Core".into()
             });
-            let auto_desc = if is_nvidia {
-                "Native DX12 on supported NVIDIA GPUs · Classic fallback for Ultrawide or older rigs"
-            } else {
-                "Classic Core on AMD/Intel (recommended) · Native DX12 stays optional until tested"
-            };
-            let native_desc = if is_nvidia {
-                "Direct PC D3D12 shader renderer — highest FPS & smoothest frame pacing"
-            } else {
-                "Experimental on AMD/Intel GPUs (FSR 3.1/4, FSR FG & XeSS) — switch back to Auto or Classic anytime if you hit issues"
-            };
-            let native_badge = if is_nvidia { "NEW" } else { "EXPERIMENTAL" };
+            let auto_desc = "Native DX12 on supported NVIDIA & AMD GPUs · Classic fallback for unsupported GPUs";
+            let native_desc = "Direct PC D3D12 shader renderer — highest FPS & smoothest frame pacing (requires DX12 12.1, DXR 1.1, Mesh Shaders & ReBAR)";
             Some(PickerMeta {
                 title: "HURRICANE ENGINE CORE".into(),
                 subtitle: sub,
                 confirm_label: None,
                 options: vec![
                     opt("Auto (Recommended)".into(), Some(auto_desc.into()), Some("RECOMMENDED".into()), true, cur == 0),
-                    opt("Native DX12 Core".into(), Some(native_desc.into()), Some(native_badge.into()), false, cur == 1),
-                    opt("Classic Core".into(), Some("Battle-tested Classic renderer — full AMD, Intel, Ultrawide & non-ReBAR GPU compatibility".into()), None, false, cur == 2),
+                    opt("Native DX12 Core".into(), Some(native_desc.into()), Some("DX12".into()), false, cur == 1),
+                    opt("Classic Core".into(), Some("Legacy Classic renderer — fallback for older or non-ReBAR GPUs".into()), None, false, cur == 2),
                 ],
                 current: cur,
             })
@@ -4675,7 +4665,11 @@ impl Canvas {
         let heading_w = self.width(heading_txt, title_font);
 
         // Version transition pill (e.g. HURRICANE-V76 → HURRICANE-V77)
-        let ver_txt = format!("{} → {}", BUILD_TAG.to_ascii_uppercase(), rel.tag.to_ascii_uppercase());
+        let ver_txt = format!(
+            "{} → {}",
+            BUILD_TAG.to_ascii_uppercase(),
+            crate::updater::display_tag(&rel.tag).to_ascii_uppercase()
+        );
         let ver_font = (HEAD_FACE, px(12.5), 700);
         let ver_x0 = title_x + s(16.0) + heading_w + s(12.0);
         let ver_max_w = (close_x0 - ver_x0 - s(12.0)).max(s(80.0));

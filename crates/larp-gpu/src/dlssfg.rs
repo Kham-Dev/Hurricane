@@ -1537,6 +1537,7 @@ struct Presenting {
     warp_field: Option<crate::framewarp::field::Field>,
     field_refused: bool,
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
+    ui_plane: Option<(ID3D12Resource, [u32; 2])>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// Queued pictures waiting for the pacer (1 kept frame for 2x FSR/MVFG,
@@ -1580,6 +1581,7 @@ impl Presenting {
             warp_field: None,
             field_refused: false,
             stretched: None,
+            ui_plane: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             cadence: Cadence::default(),
@@ -2714,6 +2716,41 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// Window-sized premultiplied `R8G8B8A8_UNORM` UI plane target for Streamline
+/// `BUFFER_UI_COLOR_AND_ALPHA` (handles non-4K/ultrawide scaling cleanly in SDR).
+fn sl_ui_target(side: &mut Presenting, window: [u32; 2]) -> Option<ID3D12Resource> {
+    let made = &mut side.ui_plane;
+    if let Some((t, w)) = made.as_ref()
+        && *w == window
+    {
+        return Some(t.clone());
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(window[0]),
+        Height: window[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let t = texture(&desc, PICTURE_REST)?;
+    if let Some((old, _)) = made.replace((t.clone(), window)) {
+        side.retire(Box::new(old));
+    }
+    Some(t)
+}
+
+fn sl_ui_alpha_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_FG_UI_ALPHA")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 // A field describes this frame's warp only. An unsuccessful warp can still
 // have recorded GPU work, but its output must never reach either picture.
 fn use_warped_picture(path: Option<crate::framewarp::WarpPath>, warped: bool, recorded: bool) -> bool {
@@ -2886,6 +2923,19 @@ fn streamline_frame(
     };
     let stretch = size != window;
     let has_ui_plane = !over.is_empty();
+    let ui_src = if !crate::hdr::hdr_active() && over.len() == 1 && sl_ui_alpha_enabled() {
+        let (tex, viewed) = over[0];
+        matches!(
+            viewed,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
+        )
+        .then_some((tex, viewed))
+    } else {
+        None
+    };
+    let ui_target = ui_src.and_then(|_| sl_ui_target(p, window));
+    let mut ui_recorded = false;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
@@ -2970,6 +3020,23 @@ fn streamline_frame(
                     }
                 }
             }
+            if let (Some((ui_tex, ui_viewed)), Some(ui_dst)) = (ui_src, &ui_target) {
+                let (read, unread) = crate::barriers::bracket(ui_tex, crate::barriers::ACCESS_SHADER_RESOURCE);
+                crate::barriers::record_textures(list, &read);
+                list.ResourceBarrier(&[transition(ui_dst, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                ui_recorded = crate::planes::record(
+                    host,
+                    list,
+                    ui_dst,
+                    window,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                    &ui_tex.texture,
+                    ui_viewed,
+                    crate::planes::Layer::Scene,
+                );
+                list.ResourceBarrier(&[transition(ui_dst, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                crate::barriers::record_textures(list, &unread);
+            }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
@@ -2990,6 +3057,11 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            ui_target.as_ref().filter(|_| ui_recorded).map(|ui_dst| crate::streamline::Tag {
+                texture: ui_dst,
+                state: PICTURE_REST.0 as u32,
+                extent: extent(window[0], window[1]),
+            }),
             field.as_ref().filter(|_| field_recorded).map(|f| crate::streamline::Tag {
                 texture: &f.texture,
                 state: crate::framewarp::field::REST.0 as u32,
@@ -2999,7 +3071,7 @@ fn streamline_frame(
     });
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
-    p.retire(Box::new((hudless, inputs.copies.clone())));
+    p.retire(Box::new((hudless, ui_target, inputs.copies.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {

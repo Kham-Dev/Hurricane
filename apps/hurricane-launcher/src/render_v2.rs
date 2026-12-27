@@ -642,8 +642,6 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
             };
 
             let (resolved_eng, engine_note) = cfg.resolved_engine(hw);
-            let is_nvidia = hw.vendor == crate::hw::GpuVendor::Nvidia;
-            let experimental_native = cfg.is_native_dx12_experimental(hw);
             let eng_idx = match cfg.engine_mode {
                 crate::config::EngineMode::Auto => 0,
                 crate::config::EngineMode::NativeDx12 => 1,
@@ -652,21 +650,12 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
             let eng_label = match (cfg.engine_mode, resolved_eng) {
                 (crate::config::EngineMode::Auto, crate::config::ResolvedEngine::NativeDx12) => "Auto (Native DX12)",
                 (crate::config::EngineMode::Auto, crate::config::ResolvedEngine::Classic) => "Auto (Classic)",
-                (crate::config::EngineMode::NativeDx12, crate::config::ResolvedEngine::NativeDx12) if experimental_native => "Native DX12 (Experimental)",
                 (crate::config::EngineMode::NativeDx12, crate::config::ResolvedEngine::NativeDx12) => "Native DX12",
-                (crate::config::EngineMode::NativeDx12, crate::config::ResolvedEngine::Classic) => "Native DX12 (Fallback)",
+                (crate::config::EngineMode::NativeDx12, crate::config::ResolvedEngine::Classic) => "Native DX12 (Unsupported)",
                 (crate::config::EngineMode::Classic, _) => "Classic Core",
             };
             let eng_badge = match resolved_eng {
-                crate::config::ResolvedEngine::NativeDx12 if experimental_native => {
-                    Some(("Experimental".into(), H_WARN_BG, H_WARN_TXT))
-                }
                 crate::config::ResolvedEngine::NativeDx12 => Some(("Native DX12".into(), MINT_BG, MINT)),
-                crate::config::ResolvedEngine::Classic
-                    if cfg.engine_mode == crate::config::EngineMode::Auto && !is_nvidia =>
-                {
-                    Some(("Classic Core".into(), H_BADGE_BG, LILAC))
-                }
                 crate::config::ResolvedEngine::Classic if engine_note.is_some() => {
                     Some(("Classic Fallback".into(), H_WARN_BG, H_WARN_TXT))
                 }
@@ -681,7 +670,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 ),
                 _ => "Native DX12 Core runs native PC D3D12 shaders directly (built automatically on your PC on PLAY) for significantly higher FPS and smoother frame pacing. Classic Core remains available anytime in 1 click.".into(),
             };
-            let eng_default_label = if is_nvidia { "Auto (Native DX12)" } else { "Auto (Classic Core)" };
+            let eng_default_label = if hw.native_dx12.supported { "Auto (Native DX12)" } else { "Auto (Classic Core)" };
 
             vec![
                 SettingItem::Group("ENGINE & MONITOR"),

@@ -1,5 +1,5 @@
-//! Recovery from two null objects of the title: one in a script, one in the entity search (Series 1.0.2.1).
-//! On by default, as the alternative is a certain crash. `LARP_SCRIPT_GUARD=0` turns both off.
+//! Recovery from three known title faults (Series 1.0.2.1):
+//! On by default, as the alternative is a certain crash. `LARP_SCRIPT_GUARD=0` turns all off.
 //!
 //! 1. Handle release (title+0x3de5030). A clean-up function of script 0x6c653e50 does, for each of two
 //!    handles, `d = this.data; if (!Equals(d.handle, 0)) { d.handle = 0; release(ref d.handle) }`. When it runs
@@ -8,6 +8,13 @@
 //!    missing too: whether the mission can be finished is not confirmed.
 //! 2. Entity search (title+0x4aad563). The model lookup gave nothing and the search reads through it. It
 //!    leaves by its own "no match" exit, as its other filters do.
+//! 3. Deferred duplicate entity delete (title+0x3bf4 `int3` via +0x21b9c31 <- +0x51f218d). When a pooled entity
+//!    has already been destroyed earlier (leaving its base vtable +0x66c7160 and unlinked handle `0xFFFF`), a
+//!    second pass in the end-of-frame deferred deletion loop dispatches into the base deleting destructor and
+//!    passes the pool pointer to `sysMemAllocator::Free` (+0x3ab0). `Free` releases its allocator-list lock at
+//!    +0x3bef and immediately executes `int3` at +0x3bf4 right before its clean epilogue at +0x3bf5. Stepping
+//!    1 byte past `int3` only when the full stack chain and destroyed base object match skips the duplicate
+//!    free without masking any other heap bug.
 //!
 //! Each fault is checked against the title's live code, the registers its instructions leave and the script
 //! thread. Anything else, and a place that repeats without the title getting on, goes to the crash report.
@@ -22,7 +29,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+use windows_sys::Win32::Foundation::{
+    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, GetLastError, SetLastError,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -67,13 +76,39 @@ const NO_MATCH: [u8; 21] = [
     0x41, 0x5f, 0xc3,
 ];
 
+/// `sysMemAllocator::Free` (+0x3ab0): releases allocator lock at +0x3bef, traps with `int3` at +0x3bf4,
+/// and has its clean epilogue (`add rsp, 0x30; pop rbx; pop rdi; pop rsi; ret`) starting at +0x3bf5.
+const FREE_TRAP_START: usize = 0x3bef;
+const FREE_TRAP_RVA: usize = 0x3bf4;
+const FREE_RESUME_RVA: usize = 0x3bf5;
+const FREE_TRAP_CODE: [u8; 14] = [
+    0xe8, 0x2c, 0x65, 0x05, 0x00, 0xcc, 0x48, 0x83, 0xc4, 0x30, 0x5b, 0x5f, 0x5e, 0xc3,
+];
+/// Base deleting destructor (+0x21b9c10): calls `operator delete(this, 0x10)` and returns at +0x21b9c31.
+const BASE_DTOR_CODE_START: usize = 0x21b_9c24;
+const BASE_DTOR_RET_RVA: usize = 0x21b_9c31;
+const BASE_DTOR_CODE: [u8; 23] = [
+    0xba, 0x10, 0x00, 0x00, 0x00, 0x48, 0x89, 0xf1, 0xe8, 0xff, 0x24, 0xbe, 0x02, 0x48, 0x89, 0xf0,
+    0x48, 0x83, 0xc4, 0x28, 0x5f, 0x5e, 0xc3,
+];
+/// Deferred entity deletion loop (+0x51f20f0): indirect `call rax` at +0x51f218b returning to +0x51f218d.
+const DEFERRED_DELETE_CALL_RVA: usize = 0x51f_218b;
+const DEFERRED_DELETE_RET_RVA: usize = 0x51f_218d;
+const DEFERRED_DELETE_CODE: [u8; 4] = [0xff, 0xd0, 0xeb, 0xe5];
+/// Base subobject vtable left in a pooled entity after destruction (+0x51f2570).
+const BASE_VTABLE_RVA: usize = 0x66c_7160;
+/// Frame offsets from `rsp` at +0x3bf4 to the return addresses of `Free` (+0x3ab0) and base dtor (+0x21b9c10).
+const FREE_FRAME_RET_OFF: usize = 0x48;
+const BASE_DTOR_FRAME_RET_OFF: usize = 0x88;
+
 /// The mapped image, or 0 if it is not the known one or the guard is off.
 static GUARDED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// What was answered so far: the first handle, the second, entity searches. Then the repeats given up on.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// What was answered so far: first handle, second handle, entity searches, duplicate deferred deletes, then given up.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const SEARCHES: usize = 2;
-const GIVEN_UP: usize = 3;
+const DEFERRED_DOUBLE_DELETE: usize = 3;
+const GIVEN_UP: usize = 4;
 
 /// Arms the recovery for the known image. Call before running title code, with the original title hash and
 /// mapped base.
@@ -91,13 +126,19 @@ fn search_code(base: usize) -> bool {
     has(base, SEARCH_RVA, SEARCH) && has(base, NO_MATCH_RVA, NO_MATCH)
 }
 
+fn deferred_delete_code(base: usize) -> bool {
+    has(base, FREE_TRAP_START, FREE_TRAP_CODE)
+        && has(base, BASE_DTOR_CODE_START, BASE_DTOR_CODE)
+        && has(base, DEFERRED_DELETE_CALL_RVA, DEFERRED_DELETE_CODE)
+}
+
 /// Whether the image has `code` at `rva` now.
 fn has<const N: usize>(base: usize, rva: usize, code: [u8; N]) -> bool {
     base.checked_add(rva).and_then(read) == Some(code)
 }
 
 /// What the guard has done so far.
-pub(crate) struct Counts([u64; 4]);
+pub(crate) struct Counts([u64; 5]);
 
 /// The counts for a crash report, if the guard is on. No lock and no allocation.
 pub(crate) fn counts() -> Option<Counts> {
@@ -110,11 +151,12 @@ fn now() -> Counts {
 
 impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [first, second, searches, given_up] = self.0;
+        let [first, second, searches, deferred, given_up] = self.0;
         write!(
             f,
             "script guard: handles of a missing object skipped {first} and {second} times, entity searches without \
-             a model answered {searches} times, repeats given up {given_up}"
+             a model answered {searches} times, duplicate entity deletes skipped {deferred} times, repeats given up \
+             {given_up}"
         )
     }
 }
@@ -122,7 +164,7 @@ impl fmt::Display for Counts {
 /// What a normal thread should log, if there is something new: each of the first eight of a kind, then each
 /// doubling. For one thread that asks now and then.
 pub fn script_guard_notice() -> Option<String> {
-    static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     let counts = now();
     let new = |(said, &n): (&AtomicU64, &u64)| {
         let said = said.load(Ordering::Relaxed);
@@ -137,7 +179,7 @@ pub fn script_guard_notice() -> Option<String> {
     Some(counts.to_string())
 }
 
-/// For the exception handler: `true` if `ctx` now goes on past the fault. `false` leaves everything as it was.
+/// For the exception handler (`EXCEPTION_ACCESS_VIOLATION`): `true` if `ctx` now goes on past the fault.
 pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     let base = GUARDED_BASE.load(Ordering::Relaxed);
     if base == 0 {
@@ -146,6 +188,59 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     let Some(kind) = recover_for(base, fault, ctx, Instant::now) else { return false };
     COUNTS[kind].fetch_add(1, Ordering::Relaxed);
     kind != GIVEN_UP
+}
+
+/// For the exception handler (`EXCEPTION_BREAKPOINT`): skips a verified duplicate deferred delete
+/// of an already-destroyed pooled entity at `title+0x3bf4` without touching any other `int3` trap.
+pub(crate) fn recover_breakpoint(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    let base = GUARDED_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: save and restore only this thread's Win32 last-error code around ReadProcessMemory.
+    let last = unsafe { GetLastError() };
+    let outcome = recover_breakpoint_for(base, fault, ctx, Instant::now);
+    unsafe { SetLastError(last) };
+    let Some(kind) = outcome else { return false };
+    COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+    kind != GIVEN_UP
+}
+
+fn recover_breakpoint_for(
+    base: usize,
+    fault: &EXCEPTION_RECORD,
+    ctx: &mut CONTEXT,
+    now: impl FnOnce() -> Instant,
+) -> Option<usize> {
+    // Windows and Wine can report the `int3` byte itself or the byte immediately following it.
+    let at_break = |pc: usize| {
+        matches!(pc.checked_sub(base), Some(rva) if rva == FREE_TRAP_RVA || rva == FREE_RESUME_RVA)
+    };
+    if fault.ExceptionCode != EXCEPTION_BREAKPOINT
+        || fault.ExceptionFlags != 0
+        || !at_break(fault.ExceptionAddress as usize)
+        || !at_break(ctx.Rip as usize)
+    {
+        return None;
+    }
+    let obj = ctx.Rsi as usize;
+    let rsp = ctx.Rsp as usize;
+    if obj < 0x1_0000 || !obj.is_multiple_of(8) || rsp < 0x1_0000 || !rsp.is_multiple_of(8) {
+        return None;
+    }
+    let sound = deferred_delete_code(base)
+        && word(rsp.checked_add(FREE_FRAME_RET_OFF)?)? == base.checked_add(BASE_DTOR_RET_RVA)?
+        && word(rsp.checked_add(BASE_DTOR_FRAME_RET_OFF)?)? == base.checked_add(DEFERRED_DELETE_RET_RVA)?
+        && word(obj)? == base.checked_add(BASE_VTABLE_RVA)?
+        && read::<2>(obj.checked_add(8)?)? == [0xff, 0xff];
+    if !sound {
+        return None;
+    }
+    if !gets_on(obj, now()) {
+        return Some(GIVEN_UP);
+    }
+    ctx.Rip = base.checked_add(FREE_RESUME_RVA)? as u64;
+    Some(DEFERRED_DOUBLE_DELETE)
 }
 
 /// Which of [`COUNTS`] the fault counts as. `ctx` is changed only for an answer.
@@ -563,5 +658,93 @@ mod tests {
         assert!(script_guard_notice().is_some());
         assert!(!enable_script_guard("other image", base));
         assert!(!recover(&record, &mut { ctx }));
+    }
+
+    #[test]
+    fn deferred_double_delete_steps_past_int3_only_when_all_invariants_match() {
+        let mut image = vec![0u8; DEFERRED_DELETE_CALL_RVA + 64];
+        image[FREE_TRAP_START..][..FREE_TRAP_CODE.len()].copy_from_slice(&FREE_TRAP_CODE);
+        image[BASE_DTOR_CODE_START..][..BASE_DTOR_CODE.len()].copy_from_slice(&BASE_DTOR_CODE);
+        image[DEFERRED_DELETE_CALL_RVA..][..DEFERRED_DELETE_CODE.len()].copy_from_slice(&DEFERRED_DELETE_CODE);
+        let base = image.as_ptr() as usize;
+
+        // Destroyed pooled entity: base vtable +0x66c7160 and unlinked handle 0xFFFF.
+        let mut entity = [0u64; 2];
+        entity[0] = (base + BASE_VTABLE_RVA) as u64;
+        entity[1] = 0xffff;
+
+        let mut stack = [0usize; 24];
+        stack[FREE_FRAME_RET_OFF / 8] = base + BASE_DTOR_RET_RVA;
+        stack[BASE_DTOR_FRAME_RET_OFF / 8] = base + DEFERRED_DELETE_RET_RVA;
+
+        let make_fault = |entity_ptr: usize, stack_ptr: usize| -> (EXCEPTION_RECORD, CONTEXT) {
+            // SAFETY: Windows POD structs.
+            let (mut fault, mut ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
+            fault.ExceptionCode = EXCEPTION_BREAKPOINT;
+            fault.ExceptionAddress = (base + FREE_TRAP_RVA) as *mut _;
+            ctx.Rip = (base + FREE_TRAP_RVA) as u64;
+            ctx.Rsp = stack_ptr as u64;
+            ctx.Rsi = entity_ptr as u64;
+            (fault, ctx)
+        };
+
+        // 1. Exact match steps 1 byte past int3 into the clean Free() epilogue.
+        let (record, mut ctx) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        assert_eq!(
+            recover_breakpoint_for(base, &record, &mut ctx, Instant::now),
+            Some(DEFERRED_DOUBLE_DELETE)
+        );
+        assert_eq!(ctx.Rip as usize, base + FREE_RESUME_RVA);
+
+        // 2. Spoiling any invariant refuses recovery and leaves RIP untouched.
+        let refuses = |record: &EXCEPTION_RECORD, mut ctx: CONTEXT, what: &str| {
+            let before = ctx.Rip;
+            assert_eq!(recover_breakpoint_for(base, record, &mut ctx, Instant::now), None, "{what}");
+            assert_eq!(ctx.Rip, before, "{what}");
+        };
+
+        let (mut r, c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        refuses(&r, c, "wrong exception code");
+
+        let (mut r, mut c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        r.ExceptionAddress = (base + FREE_TRAP_RVA + 2) as *mut _;
+        c.Rip = (base + FREE_TRAP_RVA + 2) as u64;
+        refuses(&r, c, "wrong trap address");
+
+        stack[FREE_FRAME_RET_OFF / 8] = base + BASE_DTOR_RET_RVA + 1;
+        let (r, c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        refuses(&r, c, "wrong Free caller");
+        stack[FREE_FRAME_RET_OFF / 8] = base + BASE_DTOR_RET_RVA;
+
+        stack[BASE_DTOR_FRAME_RET_OFF / 8] = base + DEFERRED_DELETE_RET_RVA + 1;
+        let (r, c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        refuses(&r, c, "wrong deferred-delete caller");
+        stack[BASE_DTOR_FRAME_RET_OFF / 8] = base + DEFERRED_DELETE_RET_RVA;
+
+        entity[0] = (base + BASE_VTABLE_RVA + 8) as u64;
+        let (r, c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        refuses(&r, c, "non-base vtable");
+        entity[0] = (base + BASE_VTABLE_RVA) as u64;
+
+        entity[1] = 0x1234;
+        let (r, c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        refuses(&r, c, "entity still linked (handle != 0xFFFF)");
+        entity[1] = 0xffff;
+
+        image[FREE_TRAP_RVA] ^= 1;
+        let (r, c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        refuses(&r, c, "modified live code");
+        image[FREE_TRAP_RVA] ^= 1;
+
+        // 3. Tight-loop guard gives up after MOST hits on the same pointer within TIGHT.
+        let t0 = Instant::now() + Duration::from_secs(30);
+        for _ in 0..MOST {
+            let (r, mut c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+            assert_eq!(recover_breakpoint_for(base, &r, &mut c, || t0), Some(DEFERRED_DOUBLE_DELETE));
+        }
+        let (r, mut c) = make_fault(entity.as_ptr() as usize, stack.as_ptr() as usize);
+        assert_eq!(recover_breakpoint_for(base, &r, &mut c, || t0), Some(GIVEN_UP));
+        assert_eq!(c.Rip as usize, base + FREE_TRAP_RVA);
     }
 }

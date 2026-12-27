@@ -696,7 +696,7 @@ impl App {
         if let Some((outcome, manual)) = upd_check {
             match outcome {
                 CheckOutcome::UpdateAvailable(rel) => {
-                    let tag = rel.tag.clone();
+                    let tag = crate::updater::display_tag(&rel.tag);
                     self.ui.update_state = UpdateState::Available(rel);
                     self.ui.update_popup_open = true;
                     self.ui.update_popup_scroll = 0;
@@ -705,7 +705,7 @@ impl App {
                 }
                 CheckOutcome::RepairNeeded(rel, reason) => {
                     if self.ui.running_pid.is_none() {
-                        let tag = rel.tag.clone();
+                        let tag = crate::updater::display_tag(&rel.tag);
                         self.ui.update_popup_open = false;
                         self.ui.update_state = UpdateState::Downloading(format!("Auto-repairing ({tag})..."));
                         self.ui.status_text = format!("{reason} — auto-repairing install to {tag}...");
@@ -723,9 +723,10 @@ impl App {
                     self.ui.status_is_error = true;
                 }
                 CheckOutcome::UpToDate(tag) => {
-                    self.ui.update_state = UpdateState::UpToDate(tag.clone());
+                    let shown = crate::updater::display_tag(&tag);
+                    self.ui.update_state = UpdateState::UpToDate(shown.clone());
                     if manual {
-                        self.ui.status_text = format!("Up to date — running {BUILD_TAG} (latest on GitHub: {tag})");
+                        self.ui.status_text = format!("Up to date — running {BUILD_TAG} (latest on GitHub: {shown})");
                         self.ui.status_is_error = false;
                     }
                 }
@@ -1613,8 +1614,9 @@ impl App {
                 self.ui.picker = None;
                 self.ui.tab = Tab::System;
                 self.ui.selected = 0;
-                self.ui.update_state = UpdateState::Downloading(format!("Downloading {}...", rel.tag));
-                self.ui.status_text = format!("Downloading {} from GitHub Releases...", rel.tag);
+                let shown = crate::updater::display_tag(&rel.tag);
+                self.ui.update_state = UpdateState::Downloading(format!("Downloading {shown}..."));
+                self.ui.status_text = format!("Downloading {shown} from GitHub Releases...");
                 self.ui.status_is_error = false;
                 self.repaint();
                 spawn_update_install(self.hwnd, self.cfg.root_dir.clone(), rel, Arc::clone(&self.updates));

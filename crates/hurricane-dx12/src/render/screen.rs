@@ -33,6 +33,7 @@ use crate::title::get;
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
+const UI: &[u8] = include_bytes!("../../shaders/screen_ui.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -148,6 +149,9 @@ struct State {
     air: Air,
     chain: Option<Chain>,
     hudless: Option<Hudless>,
+    /// Reusable swapchain-sized premultiplied RGBA8 UI plane tagged as
+    /// `BUFFER_UI_COLOR_AND_ALPHA` for crisp DLSS-G HUD exclusion at any resolution.
+    ui_plane: Option<Hudless>,
     /// The window is gone, and the run ends.
     lost: bool,
     shown: u64,
@@ -178,6 +182,7 @@ impl Screen {
             air: Air::new(device)?,
             chain: None,
             hudless: None,
+            ui_plane: None,
             lost: false,
             shown: 0,
             covered: 0,
@@ -288,6 +293,7 @@ impl State {
             crate::fsrfg::reset_resources();
             self.air.settle(&self.queue)?;
             self.hudless = None;
+            self.ui_plane = None;
             chain.change(&self.device, size, shows)?;
         }
         let n = self.air.open(&self.device)?;
@@ -298,7 +304,8 @@ impl State {
         let (buffer, view) = &chain.targets[turn];
         let panes = (self.over)(size);
         let want_fsr_fg = crate::fsrfg::active_now();
-        let want_hudless = crate::streamline::generates_now() || want_fsr_fg;
+        let want_dlss_fg = crate::streamline::generates_now();
+        let want_hudless = want_dlss_fg || want_fsr_fg;
         let hudless_pair = if want_hudless {
             match Hudless::ensure(&mut self.hudless, &self.device, size, shows) {
                 Ok(h) => Some((h.texture.clone(), h.view)),
@@ -312,9 +319,34 @@ impl State {
         };
         let under_part = Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT };
         let over_part = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
+        let want_ui_tag = want_dlss_fg
+            && !want_fsr_fg
+            && chain.white == 0.0
+            && ui_alpha_enabled()
+            && over_part
+                .as_ref()
+                .is_some_and(|p| matches!(p.format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM));
+        let ui_pair = if want_ui_tag {
+            match Hudless::ensure(&mut self.ui_plane, &self.device, size, DXGI_FORMAT_R8G8B8A8_UNORM) {
+                Ok(u) => Some((u.texture.clone(), u.view)),
+                Err(why) => {
+                    note(&mut self.whys, format!("ui plane: {why}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
-        // First render scene-only HUDless target when either DLSS-G or FSR FG needs it.
+        // First render scene-only HUDless target (and scaled SDR UI plane when DLSS-G is active).
         let fsr_interp = unsafe {
+            if let Some((ref ui_tex, ui_view)) = ui_pair
+                && let Some(ref ov) = over_part
+            {
+                barrier(&list, ui_tex, Use::Common, Use::Target);
+                self.pass.draw_ui(&self.device, &list, n as u32, ui_view, size, DXGI_FORMAT_R8G8B8A8_UNORM, ov)?;
+                barrier(&list, ui_tex, Use::Target, Use::Common);
+            }
             if let Some((ref hud_tex, hud_view)) = hudless_pair {
                 barrier(&list, hud_tex, Use::Common, Use::Target);
                 let scene_only = Laid {
@@ -448,6 +480,7 @@ impl State {
             let sl_present = crate::streamline::begin_present(
                 &list,
                 hudless_pair.as_ref().map(|(tex, _)| tex),
+                ui_pair.as_ref().map(|(tex, _)| tex),
                 chain.size,
             );
             (read, sl_present)
@@ -882,6 +915,16 @@ fn on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
+/// Whether SDR `BUFFER_UI_COLOR_AND_ALPHA` tagging is enabled for DLSS Frame Generation
+/// (default ON; opt-out via `LARP_FG_UI_ALPHA=0|off|false|no`).
+fn ui_alpha_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_FG_UI_ALPHA")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Every present waits for the screen's refresh (`LARP_VSYNC=1`).
 fn wants_refresh() -> bool {
     static WANTS: OnceLock<bool> = OnceLock::new();
@@ -913,12 +956,19 @@ struct Laid<'a> {
     white: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Picture,
+    Ui,
+    Pane,
+}
+
 struct Pass {
     signature: ID3D12RootSignature,
-    /// Two views for each list.
+    /// Four SRV slots for each in-flight list: `[0]` HUDless, `[1]` UI plane, `[2]` backbuffer under, `[3]` backbuffer over.
     views: ID3D12DescriptorHeap,
-    /// The pipelines for each format of a window: for the pictures, for a panel (true).
-    made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
+    /// Cached pipelines keyed by `(rtv_format, stage)`.
+    made: Vec<((DXGI_FORMAT, Stage), ID3D12PipelineState)>,
 }
 
 impl Pass {
@@ -965,8 +1015,9 @@ impl Pass {
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                // 3 slots per in-flight list: [0] = HUDless scene-only SRV, [1] = backbuffer under SRV, [2] = backbuffer over SRV.
-                NumDescriptors: 3 * IN_THE_AIR as u32,
+                // 4 slots per in-flight list: [0] = HUDless scene-only SRV, [1] = UI plane SRV,
+                // [2] = backbuffer under SRV, [3] = backbuffer over SRV.
+                NumDescriptors: 4 * IN_THE_AIR as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -978,15 +1029,20 @@ impl Pass {
         }
     }
 
-    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, pane: bool) -> Result<ID3D12PipelineState, String> {
-        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
+    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, stage: Stage) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, stage)) {
             return Ok(p.clone());
         }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
+        let ps = match stage {
+            Stage::Picture => TEXEL,
+            Stage::Ui => UI,
+            Stage::Pane => PANE,
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(self.signature.clone())),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(ps),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -997,7 +1053,7 @@ impl Pass {
         desc.RTVFormats[0] = format;
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        if pane {
+        if stage == Stage::Pane {
             // (Its colours are multiplied by how much it covers.)
             blend.BlendEnable = true.into();
             (blend.SrcBlend, blend.DestBlend, blend.BlendOp) = (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
@@ -1008,7 +1064,7 @@ impl Pass {
         // SAFETY: the reference it took above, once.
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
         let made = made.map_err(err("the present's pipeline"))?;
-        self.made.push(((format, pane), made.clone()));
+        self.made.push(((format, stage), made.clone()));
         Ok(made)
     }
 
@@ -1025,9 +1081,9 @@ impl Pass {
         sheet: u64,
         white: f32,
     ) -> Result<(), String> {
-        let pipeline = self.pipeline(device, format, true)?;
+        let pipeline = self.pipeline(device, format, Stage::Pane)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
-        let constants = [x, y, width, height, white.to_bits(), 0, 0, 0];
+        let constants = [x, y, width, height, white.to_bits(), 0];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
@@ -1036,6 +1092,50 @@ impl Pass {
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, sheet);
             list.RSSetScissorRects(&[room]);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Scales and copies the engine's premultiplied interface plane (`over`) into `target`
+    /// at the swap chain's exact `size` while preserving RGBA alpha for Streamline `UI_COLOR_AND_ALPHA`.
+    ///
+    /// # Safety
+    /// An open list; `over.texture` is in `COMMON` layout and lives until `list` has run.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_ui(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        n: u32,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        over: &Part,
+    ) -> Result<(), String> {
+        let pipeline = self.pipeline(device, format, Stage::Ui)?;
+        let slot = 4 * (n % IN_THE_AIR as u32) + 1;
+        // SAFETY: the caller's; slot `+ 1` is reserved exclusively for this list's UI plane pass.
+        unsafe {
+            let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: over.format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * slot as usize };
+            device.CreateShaderResourceView(over.texture, Some(&desc), at);
+            let constants = [slot, 0, 0, 0, (size[0] as f32).to_bits(), (size[1] as f32).to_bits()];
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(&self.signature);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: size[0] as f32, Height: size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { right: size[0] as i32, bottom: size[1] as i32, ..Default::default() }]);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
             list.DrawInstanced(3, 1, 0, 0);
         }
         Ok(())
@@ -1060,8 +1160,8 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
-        let pipeline = self.pipeline(device, format, false)?;
-        let slot = 3 * (n % IN_THE_AIR as u32) + u32::from(!hudless);
+        let pipeline = self.pipeline(device, format, Stage::Picture)?;
+        let slot = 4 * (n % IN_THE_AIR as u32) + if hudless { 0 } else { 2 };
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;

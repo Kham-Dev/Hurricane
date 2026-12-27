@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.3.2",
+    _ => "Hurricane-v2.3.3",
 };
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
@@ -603,6 +603,9 @@ pub struct LauncherConfig {
     /// One-time v1.1.3 migration flag clearing v1.1.2's auto-seeded `high` overrides from
     /// Balanced (`series-x`) installs back to authentic Xbox Series X console defaults.
     pub balanced_clean_v113: bool,
+    /// One-time v2.3.3 auto-heal flag resetting stale `profile = low-vram` and
+    /// `stream_budget = 2000/3000` caps on 12+ GB GPUs back to `auto` / `default`.
+    pub vram_budget_healed_v233: bool,
     // Mods, Saves, Builds & Cache
     pub mods: Vec<ModEntry>,
     pub has_vice_hook: bool,
@@ -886,14 +889,6 @@ impl LauncherConfig {
                             Some("GPU does not meet Native DX12 requirements — using Classic Core".to_owned())
                         }),
                     )
-                } else if hw.vendor != GpuVendor::Nvidia {
-                    (
-                        ResolvedEngine::NativeDx12,
-                        Some(format!(
-                            "Experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues",
-                            hw.vendor.label()
-                        )),
-                    )
                 } else {
                     (ResolvedEngine::NativeDx12, None)
                 }
@@ -901,14 +896,6 @@ impl LauncherConfig {
             EngineMode::Auto => {
                 if let Some(reason) = self.native_dx12_ultrawide_fallback_reason(hw) {
                     (ResolvedEngine::Classic, Some(reason))
-                } else if hw.vendor != GpuVendor::Nvidia {
-                    (
-                        ResolvedEngine::Classic,
-                        Some(format!(
-                            "Native DX12 is experimental on {} GPUs — select Native DX12 to opt in and test",
-                            hw.vendor.label()
-                        )),
-                    )
                 } else if !self.native_dx12_assets_ok() {
                     (
                         ResolvedEngine::Classic,
@@ -928,9 +915,10 @@ impl LauncherConfig {
         }
     }
 
-    /// True when Native DX12 Core is explicitly opted into on a non-NVIDIA (AMD/Intel) GPU.
-    pub fn is_native_dx12_experimental(&self, hw: &HardwareInfo) -> bool {
-        self.resolved_engine(hw).0 == ResolvedEngine::NativeDx12 && hw.vendor != GpuVendor::Nvidia
+    /// Always `false`: every GPU passing the hardware DX12 12.1 + DXR 1.1 + Mesh + ReBAR
+    /// probe runs Native DX12 automatically; unsupported GPUs are locked to Classic Core.
+    pub fn is_native_dx12_experimental(&self, _hw: &HardwareInfo) -> bool {
+        false
     }
 
     pub fn pgo_gen_exe(&self) -> PathBuf {
@@ -1035,7 +1023,7 @@ impl LauncherConfig {
             frame_rate = "default".to_owned();
         }
         let fps_cap_migrated_v996 = true;
-        let stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
+        let mut stream_budget = pick_one(ini_get(&opts_text, "stream_budget"), &["default", "2000", "3000", "4000", "5000"], "default");
 
         let console = pick_one(ini_get(&menu_text, "console"), &["series-x", "series-s"], "series-x");
         let display_mode = pick_one(
@@ -1222,7 +1210,21 @@ impl LauncherConfig {
             ini_get(&set_text, "traffic_density").or_else(|| ini_get(&set_text, "vehicle_density")),
         );
 
-        let profile = ini_get(&kham_text, "profile").map(ProfileChoice::from_ini).unwrap_or(ProfileChoice::Auto);
+        let mut profile = ini_get(&kham_text, "profile").map(ProfileChoice::from_ini).unwrap_or(ProfileChoice::Auto);
+        let vram_budget_healed_v233_was = ini_bool(&kham_text, "vram_budget_healed_v233", false);
+        let high_vram_gpu = hw.recommended_profile() != crate::hw::RigTier::LowVram;
+        let mut healed_vram_budget_v233 = false;
+        if high_vram_gpu && !vram_budget_healed_v233_was {
+            if profile == ProfileChoice::LowVram {
+                profile = ProfileChoice::Auto;
+                healed_vram_budget_v233 = true;
+            }
+            if matches!(stream_budget.as_str(), "2000" | "3000") {
+                stream_budget = "default".to_owned();
+                healed_vram_budget_v233 = true;
+            }
+        }
+        let vram_budget_healed_v233 = true;
         let graphics_preset = ini_get(&kham_text, "graphics_preset")
             .and_then(|s| GraphicsPreset::from_ini(&s))
             .unwrap_or_else(|| if console == "series-s" { GraphicsPreset::Low } else { GraphicsPreset::Medium });
@@ -1253,7 +1255,8 @@ impl LauncherConfig {
             && (!fps_cap_migrated_v996_was
                 || !perf_overlay_migrated_v94_was
                 || !truekeys_migrated_v997_was
-                || !balanced_clean_v113_was);
+                || !balanced_clean_v113_was
+                || !vram_budget_healed_v233_was);
         let skip_intro = ini_bool(&kham_text, "skip_intro", true);
         let advanced_info = ini_bool(&kham_text, "advanced_info", false);
         let capture_mode = ini_bool(&kham_text, "capture_mode", false);
@@ -1376,6 +1379,7 @@ impl LauncherConfig {
             graphics_reset_migrated_v97: true,
             truekeys_migrated_v997,
             balanced_clean_v113,
+            vram_budget_healed_v233,
             mods: Vec::new(),
             has_vice_hook: false,
             has_script_hook_vi: false,
@@ -1410,6 +1414,7 @@ impl LauncherConfig {
             || migrated_perf_v94
             || migrated_classic_menu
             || migrated_truekeys_v997
+            || healed_vram_budget_v233
             || migrated_flag_missing
             || vendor_sanitized
             || stale_legacy_keys_in_ini
@@ -3315,7 +3320,8 @@ impl LauncherConfig {
              perf_overlay_migrated_v94 = {}\r\n\
              graphics_reset_migrated_v97 = {}\r\n\
              truekeys_migrated_v997 = {}\r\n\
-             balanced_clean_v113 = {}\r\n",
+             balanced_clean_v113 = {}\r\n\
+             vram_budget_healed_v233 = {}\r\n",
             self.engine_mode.as_ini(),
             self.profile.as_ini(),
             self.graphics_mode.as_ini(),
@@ -3351,6 +3357,7 @@ impl LauncherConfig {
             b01(self.graphics_reset_migrated_v97),
             b01(self.truekeys_migrated_v997),
             b01(self.balanced_clean_v113),
+            b01(self.vram_budget_healed_v233),
         );
         fs::write(self.root_dir.join("hurricane.ini"), kham_text)
             .map_err(|e| format!("Failed saving hurricane.ini: {e}"))?;
@@ -6668,18 +6675,67 @@ mod truekeys_ini_upgrade_tests {
         cfg.resolution = "default".to_owned();
 
         let (amd_auto, amd_note) = cfg.resolved_engine(&amd);
-        assert_eq!(amd_auto, ResolvedEngine::Classic);
-        assert!(amd_note.as_deref().is_some_and(|s| s.contains("experimental on AMD")));
+        assert_eq!(amd_auto, ResolvedEngine::NativeDx12);
+        assert_eq!(amd_note, None);
         assert!(!cfg.is_native_dx12_experimental(&amd));
 
-        cfg.engine_mode = EngineMode::NativeDx12;
-        let (amd_opt, amd_exp_note) = cfg.resolved_engine(&amd);
-        assert_eq!(amd_opt, ResolvedEngine::NativeDx12);
-        assert!(amd_exp_note.as_deref().is_some_and(|s| s.contains("Experimental on AMD")));
-        assert!(cfg.is_native_dx12_experimental(&amd));
+        // Unsupported AMD or older NVIDIA GPUs lacking DX12 12.1 / DXR 1.1 / Mesh / ReBAR
+        // are locked out of Native DX12 (even when NativeDx12 is selected) onto Classic Core.
+        let mut old_amd = tests::test_hw(GpuVendor::Amd, 8_192, 1920, 1080);
+        old_amd.native_dx12.supported = false;
+        old_amd.native_dx12.reason = Some("Missing Resizable BAR / SAM (enable in BIOS)".to_owned());
+        let mut old_nv = tests::test_hw(GpuVendor::Nvidia, 8_192, 1920, 1080);
+        old_nv.native_dx12.supported = false;
+        old_nv.native_dx12.reason = Some("Missing DXR 1.1, Mesh Shaders".to_owned());
+        for mode in [EngineMode::Auto, EngineMode::NativeDx12] {
+            cfg.engine_mode = mode;
+            assert_eq!(cfg.resolved_engine(&old_amd).0, ResolvedEngine::Classic);
+            assert_eq!(cfg.resolved_engine(&old_nv).0, ResolvedEngine::Classic);
+        }
 
         cfg.engine_mode = EngineMode::Classic;
         assert_eq!(cfg.resolved_engine(&nv), (ResolvedEngine::Classic, None));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v233_auto_heals_stale_low_vram_profile_and_3000mb_stream_budget_on_16gb_gpu() {
+        let dir = std::env::temp_dir().join(format!("hurricane-vram-heal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hurricane.ini"),
+            "profile = low-vram\r\nfps_cap_migrated_v996 = 1\r\nperf_overlay_migrated_v94 = 1\r\ngraphics_reset_migrated_v97 = 1\r\ntruekeys_migrated_v997 = 1\r\nbalanced_clean_v113 = 1\r\n",
+        )
+        .unwrap();
+        fs::write(dir.join("options.ini"), "frame_rate = default\r\nstream_budget = 3000\r\n").unwrap();
+
+        let mut rx9060 = tests::test_hw(GpuVendor::Amd, 16_191, 2560, 1440);
+        rx9060.native_dx12.supported = true;
+        let cfg = LauncherConfig::load(dir.clone(), &rx9060);
+        assert_eq!(cfg.profile, ProfileChoice::Auto);
+        assert_eq!(cfg.stream_budget, "default");
+        assert!(cfg.vram_budget_healed_v233);
+        // Persisted immediately to disk so subsequent runs stay healed.
+        let opts = fs::read_to_string(dir.join("options.ini")).unwrap();
+        assert!(opts.contains("stream_budget = default"), "{opts}");
+
+        // 8 GB GPUs keep their Low-VRAM profile and 3000 MB cap untouched.
+        let dir8 = std::env::temp_dir().join(format!("hurricane-vram-heal8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir8);
+        fs::create_dir_all(&dir8).unwrap();
+        fs::write(
+            dir8.join("hurricane.ini"),
+            "profile = low-vram\r\nfps_cap_migrated_v996 = 1\r\nperf_overlay_migrated_v94 = 1\r\ngraphics_reset_migrated_v97 = 1\r\ntruekeys_migrated_v997 = 1\r\nbalanced_clean_v113 = 1\r\n",
+        )
+        .unwrap();
+        fs::write(dir8.join("options.ini"), "frame_rate = default\r\nstream_budget = 3000\r\n").unwrap();
+        let gpu8 = tests::test_hw(GpuVendor::Nvidia, 8_192, 1920, 1080);
+        let cfg8 = LauncherConfig::load(dir8.clone(), &gpu8);
+        assert_eq!(cfg8.profile, ProfileChoice::LowVram);
+        assert_eq!(cfg8.stream_budget, "3000");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir8);
     }
 }

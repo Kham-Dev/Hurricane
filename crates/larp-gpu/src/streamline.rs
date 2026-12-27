@@ -76,6 +76,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeUIColorAndAlpha.
+const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
 
@@ -1112,10 +1114,19 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
-/// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
+/// Tags frame `frame`'s depth, motion vectors, HUD-less picture, optional
+/// SDR premultiplied UI plane (`BUFFER_UI_COLOR_AND_ALPHA`), and optional
+/// distortion field on `list`, which runs before its present: Streamline
 /// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    ui: Option<Tag>,
+    distortion: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1140,34 +1151,68 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             reserved: 0,
         }
     };
+    static UI_TAG_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let want_ui_slot = !UI_TAG_REFUSED.load(Relaxed);
+    let mut ui_res = ui.as_ref().filter(|_| want_ui_slot).map(resource);
     let mut inputs = [
         Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
         distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
         lifecycle: ONLY_VALID_NOW,
         extent: Extent::default(),
     });
-    let mut count = 0usize;
+    let mut base_count = 0usize;
     for (r, kind, extent) in inputs.iter_mut().flatten() {
-        tags[count] = ResourceTag {
+        tags[base_count] = ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
             resource: r,
             kind: *kind,
             lifecycle: ONLY_VALID_NOW,
             extent: *extent,
         };
+        base_count += 1;
+    }
+    let mut count = base_count;
+    if want_ui_slot {
+        let ui_extent = ui.as_ref().map_or_else(Extent::default, |u| u.extent);
+        tags[count] = ResourceTag {
+            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+            resource: ui_res.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+            kind: BUFFER_UI_COLOR_AND_ALPHA,
+            lifecycle: ONLY_VALID_NOW,
+            extent: ui_extent,
+        };
         count += 1;
     }
     let viewport = viewport();
     // SAFETY: tags of the SDK's layout over stack resources alive for the call;
     // an open list of ours.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
+    let mut result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
+    if result != 0 && want_ui_slot {
+        UI_TAG_REFUSED.store(true, Relaxed);
+        tracing::warn!(
+            result,
+            "Streamline: UI_COLOR_AND_ALPHA tag refused; continuing with HUDless-only tagging"
+        );
+        // SAFETY: retry with the base tags only so DLSS-G keeps depth, motion vectors, and HUDless.
+        result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), base_count as u32, list.as_raw()) };
+    } else if result == 0 && let Some(ref r) = ui_res {
+        static UI_LOG: std::sync::Once = std::sync::Once::new();
+        UI_LOG.call_once(|| {
+            tracing::info!(
+                width = r.width,
+                height = r.height,
+                format = r.native_format,
+                "Streamline: tagging UI_COLOR_AND_ALPHA plane for crisp DLSS-G HUD exclusion"
+            );
+        });
+    }
     said("slSetTagForFrame", result);
     result == 0
 }

@@ -2,9 +2,11 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod buffer_deadline;
 pub mod hooks;
 pub mod manifest;
 pub mod mips;
+pub mod phone_exposure;
 pub mod prompts;
 pub mod settings;
 pub mod sgd5;

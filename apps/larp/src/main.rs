@@ -5,6 +5,7 @@
 
 mod agility;
 mod batch_contexts;
+mod buffer_deadline;
 mod census;
 mod copyback;
 mod evidence;
@@ -18,6 +19,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phone_exposure;
 mod pieces;
 mod poolfull;
 mod rain;

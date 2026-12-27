@@ -296,6 +296,57 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// Premultiplied UI planes of another size (e.g., 4K HUD over 1440p/1080p) scale down to swapchain
+/// dimensions via `Pass::draw_ui` while preserving RGBA color + alpha for Streamline `UI_COLOR_AND_ALPHA`.
+#[test]
+fn ui_plane_scales_premultiplied_color_and_alpha_for_non_4k_targets() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SRC_SIZE: [u32; 2] = [32, 16];
+    const DST_SIZE: [u32; 2] = [16, 8];
+    let textures = Textures::new(&gpu.device).unwrap();
+    // Left half: semi-transparent premultiplied (R=0x20, G=0x40, B=0x60, A=0x80).
+    // Right half: opaque (R=0xc0, G=0x60, B=0x30, A=0xff). Bottom row: transparent (0).
+    let ui_src = texture(&gpu, &textures, 0x500, SRC_SIZE, 28, |x, y| {
+        if y >= 8 {
+            0x0000_0000
+        } else if x < 16 {
+            0x8060_4020
+        } else {
+            0xff30_60c0
+        }
+    });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    let mut ui_rt: Option<Hudless> = None;
+    let target = Hudless::ensure(&mut ui_rt, &gpu.device, DST_SIZE, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    let mut read = None;
+    // SAFETY: valid test textures and render target; command list completes inside `gpu.run`.
+    unsafe {
+        gpu.run(|l| {
+            let over = Part { texture: &ui_src.resource, format: DXGI_FORMAT_R8G8B8A8_UNORM, bright: false };
+            barrier(l, &target.texture, Use::Common, Use::Target);
+            pass.draw_ui(&gpu.device, l, 0, target.view, DST_SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, &over).unwrap();
+            barrier(l, &target.texture, Use::Target, Use::CopiedFrom);
+            read = Some(read_back(&gpu.device, l, &target.texture).unwrap());
+        });
+    }
+    let (bytes, rows) = read.unwrap();
+    let shot = Shot {
+        size: DST_SIZE,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        pitch: rows.RowPitch as usize,
+        rows: mapped(&bytes).unwrap(),
+        white: 0.0,
+    };
+    // Interior of left top quadrant preserves exact premultiplied color AND alpha = 0x80.
+    assert_eq!(at(&shot, 2, 1), 0x8060_4020);
+    // Interior of right top quadrant preserves opaque color AND alpha = 0xff.
+    assert_eq!(at(&shot, 12, 1), 0xff30_60c0);
+    // Bottom half preserves transparent alpha = 0x00.
+    assert_eq!(at(&shot, 4, 6), 0x0000_0000);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// With `HURRICANE_STREAMLINE=<a folder with NVIDIA's libraries in `streamline`>`: a window of ours shows two pictures for each of the engine's. (Alone in its
 /// process: the library wants to be there before the device.)
 #[test]

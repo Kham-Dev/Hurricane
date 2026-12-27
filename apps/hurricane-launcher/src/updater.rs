@@ -496,6 +496,17 @@ pub fn is_newer_tag(current_tag: &str, remote_tag: &str) -> bool {
     }
 }
 
+/// Formats a release tag cleanly for UI display, normalizing `v100+` legacy-updater
+/// bridge tags (e.g. `Hurricane-v101.3.3`) back to their human version (`Hurricane-v2.3.3`).
+pub fn display_tag(tag: &str) -> String {
+    if let Some((maj, min, pat)) = parse_version_tuple(tag)
+        && maj >= 100
+    {
+        return format!("Hurricane-v{}.{}.{}", maj - 99, min, pat);
+    }
+    tag.to_owned()
+}
+
 pub(crate) fn find_json_string_after(src: &str, key: &str, from: usize) -> Option<(String, usize)> {
     let needle = format!("\"{key}\"");
     let mut pos = from;
@@ -1487,19 +1498,19 @@ pub fn download_and_apply_update<F: FnMut(String)>(
     let zip_path = std::env::temp_dir().join(format!("hurricane-update-{safe_tag}-{}.zip", std::process::id()));
     let _ = fs::remove_file(&zip_path);
 
-    on_status(format!("Downloading {}...", rel.tag));
+    let shown_tag = display_tag(&rel.tag);
+    on_status(format!("Downloading {shown_tag}..."));
     let dl_res = http_download_file(&rel.download_url, &zip_path, rel.size_bytes, |got, tot| {
         if tot > 0 {
             let pct = ((got as f64 / tot as f64) * 100.0).min(100.0);
             on_status(format!(
-                "Downloading {} ({:.1} / {:.1} MB · {:.0}%)",
-                rel.tag,
+                "Downloading {shown_tag} ({:.1} / {:.1} MB · {:.0}%)",
                 got as f64 / 1_048_576.0,
                 tot as f64 / 1_048_576.0,
                 pct
             ));
         } else {
-            on_status(format!("Downloading {} ({:.1} MB)...", rel.tag, got as f64 / 1_048_576.0));
+            on_status(format!("Downloading {shown_tag} ({:.1} MB)...", got as f64 / 1_048_576.0));
         }
     });
     if let Err(e) = dl_res {
@@ -1511,7 +1522,7 @@ pub fn download_and_apply_update<F: FnMut(String)>(
         return Err("Downloaded file is not a valid .zip archive".to_owned());
     }
 
-    on_status(format!("Extracting {}...", rel.tag));
+    on_status(format!("Extracting {shown_tag}..."));
     let res = apply_update_zip(root_dir, &zip_path, &rel.tag);
     let _ = fs::remove_file(&zip_path);
     res
@@ -2128,6 +2139,14 @@ mod tests {
         assert!(!is_newer_tag("Hurricane-v100.0", "Hurricane-v1.0.0"));
         assert!(!is_newer_tag("Hurricane-v1.0.0", "Hurricane-v99.9"));
         assert!(is_newer_tag("Hurricane-v1.0.0", "Hurricane-v1.0.1"));
+        // v101.3.3 bridge tag rescues v92..v99.x AND updates v2.3.2 without looping on v2.3.3.
+        assert!(is_newer_tag("Hurricane-v99.5", "Hurricane-v101.3.3"));
+        assert!(is_newer_tag("Hurricane-v2.3.2", "Hurricane-v101.3.3"));
+        assert!(!is_newer_tag("Hurricane-v2.3.3", "Hurricane-v101.3.3"));
+        assert!(!is_newer_tag("Hurricane-v101.3.3", "Hurricane-v2.3.3"));
+        assert!(is_newer_tag("Hurricane-v101.3.3", "Hurricane-v2.3.4"));
+        assert_eq!(display_tag("Hurricane-v101.3.3"), "Hurricane-v2.3.3");
+        assert_eq!(display_tag("Hurricane-v2.3.3"), "Hurricane-v2.3.3");
         assert!(is_newer_tag("Hurricane-v100.0", "Hurricane-v1.0.1"));
         assert!(is_newer_tag("Hurricane-v1.0.1", "Hurricane-v1.0.2"));
         assert!(is_newer_tag("Hurricane-v100.0", "Hurricane-v1.0.2"));

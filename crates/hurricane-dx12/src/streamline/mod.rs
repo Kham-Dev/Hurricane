@@ -962,10 +962,12 @@ pub(crate) fn active_fg_ratio() -> Option<(f32, &'static str)> {
 }
 
 /// Pops the presenting frame number while the present command list is still open and tags
-/// `BUFFER_HUDLESS_COLOR` so DLSS-G isolates 3D scene motion from the game HUD and overlays.
+/// `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA` so DLSS-G isolates 3D scene motion
+/// from the game HUD and overlays cleanly at all output resolutions.
 pub(crate) fn begin_present(
     list: &ID3D12GraphicsCommandList7,
     hudless: Option<&ID3D12Resource>,
+    ui: Option<&ID3D12Resource>,
     size: [u32; 2],
 ) -> (u64, bool, bool) {
     if proxy_fg_mode() {
@@ -983,10 +985,38 @@ pub(crate) fn begin_present(
         && let Some(tex) = hudless
         && let Some(token) = token(n)
     {
-        let mut res = abi::Resource::from_d3d12_texture(tex, D3D12_RESOURCE_STATE_COMMON.0 as u32);
-        let tag = abi::ResourceTag::new(&mut res, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size));
-        // SAFETY: open present command list; `tex` lives until the list executes.
-        let code = unsafe { (library.tag)(token, &VIEW, &tag, 1, list.as_raw()) };
+        static UI_TAG_REFUSED: AtomicBool = AtomicBool::new(false);
+        let mut hud_res = abi::Resource::from_d3d12_texture(tex, D3D12_RESOURCE_STATE_COMMON.0 as u32);
+        let mut ui_res = ui
+            .filter(|_| !UI_TAG_REFUSED.load(Relaxed))
+            .map(|u| abi::Resource::from_d3d12_texture(u, D3D12_RESOURCE_STATE_COMMON.0 as u32));
+        let hud_tag = abi::ResourceTag::new(&mut hud_res, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size));
+        let (code, tagged_ui_this_frame) = if !UI_TAG_REFUSED.load(Relaxed) {
+            let ui_extent = if ui_res.is_some() { abi::Extent::sized(size) } else { abi::Extent::sized([0, 0]) };
+            let ui_ptr = ui_res.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            let tags = [
+                hud_tag,
+                abi::ResourceTag::new(ui_ptr, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::ONLY_VALID_NOW, ui_extent),
+            ];
+            // SAFETY: open present command list; `tex` and `ui` live until the list executes.
+            let combined = unsafe { (library.tag)(token, &VIEW, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+            if combined == 0 {
+                (0, ui_res.is_some())
+            } else {
+                // Fall back to HUDless-only so older/incompatible Streamline plugins never lose HUDless exclusion.
+                UI_TAG_REFUSED.store(true, Relaxed);
+                tracing::warn!(
+                    code = combined,
+                    result = abi::result_name(combined),
+                    "Streamline: UI_COLOR_AND_ALPHA tag refused; continuing with HUDless-only tagging"
+                );
+                // SAFETY: open present command list; `tex` lives until the list executes.
+                (unsafe { (library.tag)(token, &VIEW, &hud_tag, 1, list.as_raw()) }, false)
+            }
+        } else {
+            // SAFETY: open present command list; `tex` lives until the list executes.
+            (unsafe { (library.tag)(token, &VIEW, &hud_tag, 1, list.as_raw()) }, false)
+        };
         if code == 0 {
             hudless_tagged = true;
             static HUDLESS_LOG: std::sync::Once = std::sync::Once::new();
@@ -994,10 +1024,22 @@ pub(crate) fn begin_present(
                 tracing::info!(
                     width = size[0],
                     height = size[1],
-                    format = res.native_format,
+                    format = hud_res.native_format,
                     "Streamline: tagging HUDless scene buffer for clean DLSS-G interpolation"
                 );
             });
+            if tagged_ui_this_frame {
+                static UI_LOG: std::sync::Once = std::sync::Once::new();
+                let ui_fmt = ui_res.map_or(0, |r| r.native_format);
+                UI_LOG.call_once(|| {
+                    tracing::info!(
+                        width = size[0],
+                        height = size[1],
+                        format = ui_fmt,
+                        "Streamline: tagging UI_COLOR_AND_ALPHA plane for crisp DLSS-G HUD exclusion"
+                    );
+                });
+            }
         } else {
             static HUDLESS_ERR: std::sync::Once = std::sync::Once::new();
             HUDLESS_ERR.call_once(|| {

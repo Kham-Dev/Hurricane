@@ -14,6 +14,64 @@ use std::sync::OnceLock;
 
 static TK_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static TK_PATCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TK_FN_NOTIFY_PAD: AtomicUsize = AtomicUsize::new(0);
+static TK_FN_CLEAR_COOLDOWN: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(windows, not(test)))]
+fn find_pe_export(base: usize, size: usize, target: &[u8]) -> Option<usize> {
+    if base == 0 || size < 0x100 {
+        return None;
+    }
+    // SAFETY: bounds-checked reads inside the mapped PE image `base..base + size`.
+    unsafe {
+        if (base as *const u16).read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let pe = ((base + 0x3C) as *const u32).read_unaligned() as usize;
+        if pe.checked_add(0x90)? > size || ((base + pe) as *const u32).read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let magic = ((base + pe + 0x18) as *const u16).read_unaligned();
+        let data_dir_off = if magic == 0x20B { 0x88 } else { 0x78 };
+        let exp_rva = ((base + pe + data_dir_off) as *const u32).read_unaligned() as usize;
+        let exp_size = ((base + pe + data_dir_off + 4) as *const u32).read_unaligned() as usize;
+        if exp_rva == 0 || exp_size < 40 || exp_rva.checked_add(40)? > size {
+            return None;
+        }
+        let exp = base + exp_rva;
+        let num_names = ((exp + 24) as *const u32).read_unaligned() as usize;
+        let funcs_rva = ((exp + 28) as *const u32).read_unaligned() as usize;
+        let names_rva = ((exp + 32) as *const u32).read_unaligned() as usize;
+        let ords_rva = ((exp + 36) as *const u32).read_unaligned() as usize;
+        if names_rva.checked_add(num_names.checked_mul(4)?)? > size
+            || ords_rva.checked_add(num_names.checked_mul(2)?)? > size
+        {
+            return None;
+        }
+        for i in 0..num_names {
+            let name_rva = ((base + names_rva + i * 4) as *const u32).read_unaligned() as usize;
+            if name_rva == 0 || name_rva >= size {
+                continue;
+            }
+            let max_len = (size - name_rva).min(256);
+            let raw = std::slice::from_raw_parts((base + name_rva) as *const u8, max_len);
+            let len = raw.iter().position(|&b| b == 0)?;
+            if &raw[..len] == target {
+                let ord = ((base + ords_rva + i * 2) as *const u16).read_unaligned() as usize;
+                let fn_off = funcs_rva.checked_add(ord.checked_mul(4)?)?;
+                if fn_off.checked_add(4)? > size {
+                    return None;
+                }
+                let fn_rva = ((base + fn_off) as *const u32).read_unaligned() as usize;
+                if fn_rva == 0 || fn_rva >= size || (fn_rva >= exp_rva && fn_rva < exp_rva + exp_size) {
+                    return None;
+                }
+                return Some(base + fn_rva);
+            }
+        }
+        None
+    }
+}
 
 // Verified RIP-relative RVAs and exact instruction signatures for `truekeys.dll` v0.6.2
 // (`SizeOfImage = 0x2be000`, `ImageBase = 0x180000000`). Any mismatch cleanly skips patching.
@@ -110,12 +168,32 @@ unsafe fn write_code_patch(ptr: *mut u8, bytes: &[u8]) -> bool {
 }
 
 /// Registers a mapped `bin\truekeys\truekeys.dll` image before `DllMain` runs.
-/// When all 5 `v0.6.2` signatures match, stores the base for `notify_pad_input` and applies
-/// the 40-count mouse jitter filter patch in KB+M mode (opt-out via `LARP_TRUEKEYS_PAD_PATCH=0`).
+/// Prefers the clean Hurricane C-ABI exports on bundled `v0.6.3+` builds (which already include
+/// the 40-count mouse jitter filter in KB+M mode), and falls back to the `v0.6.2` byte-signature
+/// patch for external stock DLLs (opt-out via `LARP_TRUEKEYS_PAD_PATCH=0`).
 pub fn register_runtime_image(base: usize, size: usize) {
     #[cfg(all(windows, not(test)))]
     {
-        if base == 0 || size < TK_V062_MIN_IMAGE_SIZE {
+        if base == 0 || size < 0x1000 {
+            return;
+        }
+        if let (Some(notify_fn), Some(clear_fn)) = (
+            find_pe_export(base, size, b"hurricane_truekeys_notify_pad_input"),
+            find_pe_export(base, size, b"hurricane_truekeys_clear_kbm_cooldown"),
+        ) {
+            TK_FN_NOTIFY_PAD.store(notify_fn, Ordering::Release);
+            TK_FN_CLEAR_COOLDOWN.store(clear_fn, Ordering::Release);
+            TK_PATCH_ACTIVE.store(true, Ordering::Release);
+            static ABI_HB: AtomicBool = AtomicBool::new(false);
+            if !ABI_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    base = format_args!("{base:#x}"),
+                    "truekeys: bound C-ABI seamless controller-switch exports (built-in 40-count mouse filter + live pad bridge)"
+                );
+            }
+            return;
+        }
+        if size < TK_V062_MIN_IMAGE_SIZE {
             return;
         }
         // SAFETY: `base..base + size` is the freshly mapped `truekeys.dll` image owned by the host.
@@ -171,6 +249,13 @@ pub(crate) fn clear_kbm_cooldown_for_stuck_key() {
         if !crate::native_controls() {
             return;
         }
+        let clear_fn = TK_FN_CLEAR_COOLDOWN.load(Ordering::Acquire);
+        if clear_fn != 0 {
+            // SAFETY: validated PE export `extern "C" fn()` inside mapped `truekeys.dll`.
+            let f: unsafe extern "C" fn() = unsafe { std::mem::transmute(clear_fn) };
+            unsafe { f() };
+            return;
+        }
         let base = TK_IMAGE_BASE.load(Ordering::Acquire);
         if base == 0 {
             return;
@@ -185,13 +270,28 @@ pub(crate) fn clear_kbm_cooldown_for_stuck_key() {
     }
 }
 
-/// Nudges TrueKeys `v0.6.2`'s `PAD_ACTIVE` flag on live physical gamepad input (including
-/// light stick/trigger deflection `>= 0.25`) so controller prompts and input ownership switch
-/// reliably, and logs throttled diagnostic snapshots if `CUR_IS_CTRL` stays `0`.
+/// Nudges TrueKeys's pad-active flag on live physical gamepad input (including light
+/// stick/trigger deflection `>= 0.25`) so controller prompts and input ownership switch
+/// reliably without waiting for TrueKeys's 0.50 axis threshold.
 pub(crate) fn notify_pad_input(buttons: u32, max_axis: f32) {
     #[cfg(all(windows, not(test)))]
     {
         if !crate::native_controls() {
+            return;
+        }
+        let notify_fn = TK_FN_NOTIFY_PAD.load(Ordering::Acquire);
+        if notify_fn != 0 {
+            // SAFETY: validated PE export `extern "C" fn()` inside mapped `truekeys.dll`.
+            let f: unsafe extern "C" fn() = unsafe { std::mem::transmute(notify_fn) };
+            unsafe { f() };
+            static ABI_NUDGE_HB: AtomicBool = AtomicBool::new(false);
+            if !ABI_NUDGE_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    buttons = format_args!("{buttons:#x}"),
+                    max_axis,
+                    "truekeys: signaled C-ABI pad-active export on live controller input (first)"
+                );
+            }
             return;
         }
         let base = TK_IMAGE_BASE.load(Ordering::Acquire);
@@ -304,6 +404,8 @@ pub(crate) fn notify_pad_input(buttons: u32, max_axis: f32) {
         max_axis,
         &TK_IMAGE_BASE,
         &TK_PATCH_ACTIVE,
+        &TK_FN_NOTIFY_PAD,
+        &TK_FN_CLEAR_COOLDOWN,
         TK_V062_HOST_PAD_RVA,
         TK_V062_LAST_KBM_MS_RVA,
         TK_V062_MOUSE_WIN_MS_RVA,

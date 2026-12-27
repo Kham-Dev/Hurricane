@@ -305,12 +305,81 @@ fn pe_size_of_image(base: usize) -> Option<u32> {
     }
 }
 
-/// Relaxes `truekeys_dll_main`'s exact `OptionalHeader.SizeOfImage == 0x0B06D000` check in memory
-/// to match `hurricane-native.exe`'s live `SizeOfImage` (which appends `.pcdata` and `.pctext`),
-/// without modifying `bin\truekeys\truekeys.dll` on disk.
+/// Resolves a named export from a mapped PE image in memory (`base..base + size`) without
+/// requiring the image to be registered in Windows's loader module list.
+fn find_pe_export(base: usize, size: usize, target: &[u8]) -> Option<usize> {
+    if base == 0 || size < 0x100 {
+        return None;
+    }
+    // SAFETY: bounds-checked reads inside the mapped PE image `base..base + size`.
+    unsafe {
+        if (base as *const u16).read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let pe = ((base + 0x3C) as *const u32).read_unaligned() as usize;
+        if pe.checked_add(0x90)? > size || ((base + pe) as *const u32).read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let magic = ((base + pe + 0x18) as *const u16).read_unaligned();
+        let data_dir_off = if magic == 0x20B { 0x88 } else { 0x78 };
+        let exp_rva = ((base + pe + data_dir_off) as *const u32).read_unaligned() as usize;
+        let exp_size = ((base + pe + data_dir_off + 4) as *const u32).read_unaligned() as usize;
+        if exp_rva == 0 || exp_size < 40 || exp_rva.checked_add(40)? > size {
+            return None;
+        }
+        let exp = base + exp_rva;
+        let num_names = ((exp + 24) as *const u32).read_unaligned() as usize;
+        let funcs_rva = ((exp + 28) as *const u32).read_unaligned() as usize;
+        let names_rva = ((exp + 32) as *const u32).read_unaligned() as usize;
+        let ords_rva = ((exp + 36) as *const u32).read_unaligned() as usize;
+        if names_rva.checked_add(num_names.checked_mul(4)?)? > size
+            || ords_rva.checked_add(num_names.checked_mul(2)?)? > size
+        {
+            return None;
+        }
+        for i in 0..num_names {
+            let name_rva = ((base + names_rva + i * 4) as *const u32).read_unaligned() as usize;
+            if name_rva == 0 || name_rva >= size {
+                continue;
+            }
+            let max_len = (size - name_rva).min(256);
+            let raw = std::slice::from_raw_parts((base + name_rva) as *const u8, max_len);
+            let len = raw.iter().position(|&b| b == 0)?;
+            if &raw[..len] == target {
+                let ord = ((base + ords_rva + i * 2) as *const u16).read_unaligned() as usize;
+                let fn_off = funcs_rva.checked_add(ord.checked_mul(4)?)?;
+                if fn_off.checked_add(4)? > size {
+                    return None;
+                }
+                let fn_rva = ((base + fn_off) as *const u32).read_unaligned() as usize;
+                if fn_rva == 0 || fn_rva >= size || (fn_rva >= exp_rva && fn_rva < exp_rva + exp_size) {
+                    return None;
+                }
+                return Some(base + fn_rva);
+            }
+        }
+        None
+    }
+}
+
+/// Aligns `truekeys_dll_main`'s expected `OptionalHeader.SizeOfImage` with
+/// `hurricane-native.exe`'s live `SizeOfImage` (which appends `.pcdata` and `.pctext`),
+/// preferring the C-ABI export on Hurricane-built `truekeys.dll` and falling back to
+/// the in-memory immediate patch for stock upstream DLLs.
 fn patch_truekeys_image_size_gate(tk_base: usize, tk_size: usize, live_size_of_image: u32) -> bool {
     const ORIG_SIZE: u32 = 0x0B06_D000;
     if live_size_of_image == ORIG_SIZE || tk_base == 0 || tk_size < 0x1000 {
+        return true;
+    }
+    if let Some(setter_addr) = find_pe_export(tk_base, tk_size, b"hurricane_truekeys_set_expected_image_size") {
+        // SAFETY: exported `extern "C" fn(u32)` inside mapped `truekeys.dll` before DllMain runs.
+        let setter: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(setter_addr) };
+        unsafe { setter(live_size_of_image) };
+        tracing::info!(
+            from = format_args!("{ORIG_SIZE:#x}"),
+            to = format_args!("{live_size_of_image:#x}"),
+            "truekeys: aligned SizeOfImage gate via C-ABI export for Hurricane Native DX12 executable"
+        );
         return true;
     }
     // Exact instruction in `truekeys_dll_main`: `cmpl $0x0b06d000, 0x50(%rax,%rcx)`

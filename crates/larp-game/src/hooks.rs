@@ -1393,6 +1393,10 @@ pub struct Hooks {
     pub population: Option<Population>,
     pub pool_full: Option<PoolFull>,
     pub veh_free_list: Option<VehFreeList>,
+    /// High-FPS save/buffer request deadline replacement (`buffer_deadline.rs`):
+    /// converts frame-counted expiration deadlines into unpaused-millisecond deadlines
+    /// so high frame rates do not expire save buffer requests prematurely.
+    pub buffer_request: Option<BufferRequest>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2388,7 +2392,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         records: 0x908_EFF0,
         record_count: 0x908_F040,
     }),
+    buffer_request: Some(BufferRequest {
+        request: Function { rva: 0x142_0E90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        expired: Function { rva: 0x259_67D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+/// Title buffer allocation request and expiration check replaced to count
+/// deadlines in milliseconds at 30 FPS console pacing instead of raw frame counts.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRequest {
+    pub request: Function,
+    pub expired: Function,
+}
 
 /// A title pool whose take traps (`int3`) when its free list is empty or
 /// its storage was never made (`apps/larp` `poolfull.rs`). The take's other

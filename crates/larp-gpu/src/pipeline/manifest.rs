@@ -73,6 +73,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    "LARP_PHONE_EXPOSURE",
+    "LARP_FG_UI_ALPHA",
     "LARP_PAUSE_FPS_CAP",
     "LARP_LOADED_DETILE",
     "LARP_SDL",

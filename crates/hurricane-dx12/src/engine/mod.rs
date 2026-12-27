@@ -12,6 +12,7 @@ mod batches;
 mod beside;
 pub(crate) mod bones;
 pub mod budget;
+mod buffer_deadline;
 pub mod crowds;
 pub mod effects;
 pub(crate) mod fast_simulation;
@@ -25,6 +26,7 @@ mod mapped;
 mod near_far;
 pub(crate) mod order;
 mod phase_room;
+mod phone_exposure;
 mod queue_put;
 pub mod rain;
 mod rain_range;
@@ -139,6 +141,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("a queue's put", queue_put::install(base)),
             ("the room for recording jobs", phase_room::install(base)),
             ("its list of what to draw", scene_queue::install(base)),
+            ("buffer deadlines", buffer_deadline::install(base, hooks)),
+            ("phone exposure", phone_exposure::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "the engine: {what} is left as it is");
