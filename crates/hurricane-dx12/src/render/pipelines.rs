@@ -763,6 +763,11 @@ impl Shared {
         if disable_cr {
             name = compiled::name(name, b"no-cr-rdna3");
         }
+        // Invalidate any poisoned joined mesh+pixel PSOs cached before AMD-native link enforcement
+        // while keeping all ~4,000 non-joined AMD PSOs cached on disk.
+        if self.pack.is_amd() && of.mesh.is_some_and(|mh| joined::forms(mh).next().is_some()) {
+            name = compiled::name(name, b"amd-linked-v2");
+        }
         if programs.first.code.is_own() {
             name = compiled::name(name, &programs.first.code);
         }
@@ -1019,12 +1024,17 @@ impl Programs {
         let Some(why) = values::misfit(&values::handed_on(&first.code)?, &values::taken(&pixel)?, mesh) else {
             return Ok((first.code.clone(), Some(pixel)));
         };
-        // Oversized mesh+pixel pair on AMD: link both stages natively from console bytecode first.
-        if mesh
-            && let Pixel::Of(p) = &self.pixel
-            && let Some((ms_code, px_code)) = pack.amd_link_mesh_pixel(first.hash, &first.code, p.hash, p.stage)
-        {
-            return Ok((ms_code, Some(Taken::Of(px_code))));
+        // Oversized mesh+pixel pair on AMD: link both stages natively from console bytecode and
+        // NEVER fall back to NVIDIA Wave32 `pack.joined()` DXIL (which triggers instant 0x887A0006
+        // GPU hangs on RDNA and poisons `cache/pipelines/pc` under the AMD cache key).
+        if pack.is_amd() {
+            if mesh
+                && let Pixel::Of(p) = &self.pixel
+                && let Some((ms_code, px_code)) = pack.amd_link_mesh_pixel(first.hash, &first.code, p.hash, p.stage)
+            {
+                return Ok((ms_code, Some(Taken::Of(px_code))));
+            }
+            return Err(format!("AMD-native mesh/pixel link unavailable (awaiting console bytecode): {why}"));
         }
         // A mesh program that hands on too much for its usual form: the one joined with this pixel program.
         let mut forms = joined::forms(first.hash).filter(|_| mesh).peekable();

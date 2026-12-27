@@ -1067,4 +1067,30 @@ mod tests {
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
+
+    #[test]
+    fn compute_uav_drain_is_valid_on_direct_and_compute_lists() {
+        use windows::core::Interface;
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        gpu.run(|l| unsafe { compute_uav_drain(l) });
+        unsafe {
+            let ca: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+            let cl: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).unwrap();
+            compute_uav_drain(&cl);
+            cl.Close().unwrap();
+            let cq: ID3D12CommandQueue = gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+            cq.ExecuteCommandLists(&[Some(cl.cast().unwrap())]);
+            let fence: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            cq.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+        let said: Vec<String> = gpu
+            .complaints()
+            .into_iter()
+            .filter(|m| !m.contains("recorded only Barrier commands"))
+            .collect();
+        assert!(said.is_empty(), "compute_uav_drain debug complaints: {}", said.join(" | "));
+    }
 }

@@ -315,6 +315,22 @@ impl AmdShaders {
         self.shader_cache_path(hash, stage).is_file()
     }
 
+    /// Returns true if an oversized mesh+pixel pair (`joined::forms(mesh_hash)`) can be linked
+    /// natively on AMD right now (already in memory, `.amdl1` cached on disk, or both raw shaders
+    /// already received from the engine). Prevents `prepare::before_play()` and startup `ahead`
+    /// from ever falling back to NVIDIA `pack.joined()` DXIL.
+    pub(super) fn is_link_ready(&self, mesh_hash: u64, pixel_hash: u64, pixel_stage: Stage) -> bool {
+        let key = (mesh_hash, pixel_hash, pixel_stage);
+        if self.linked.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return true;
+        }
+        if self.linked_cache_path(mesh_hash, pixel_hash, pixel_stage).is_file() {
+            return true;
+        }
+        let raw = self.raw.read().unwrap_or_else(|e| e.into_inner());
+        raw.contains_key(&(Stage::Mesh, mesh_hash)) && raw.contains_key(&(Stage::Pixel, pixel_hash))
+    }
+
     /// Looks up or translates `(hash, stage)` into AMD-native DXIL + validated [`Bindings`].
     pub(super) fn lookup(&self, hash: u64, stage: Stage) -> AmdLookup {
         if keep_pack_or_own(hash) {

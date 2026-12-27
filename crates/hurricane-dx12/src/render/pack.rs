@@ -215,8 +215,14 @@ impl Pack {
         }
     }
 
+    /// True when AMD-native runtime shader translation is active on this pack.
+    pub(super) fn is_amd(&self) -> bool {
+        self.amd.is_some()
+    }
+
     /// True if every shader in `of` can be resolved right now (always true on NVIDIA; on AMD,
-    /// false when a non-replacement shader is neither cached on disk nor yet received from the engine).
+    /// false when a non-replacement shader is neither cached on disk nor yet received from the engine,
+    /// or when an oversized joined mesh+pixel pair has neither `.amdl1` nor both raw shaders yet).
     pub(super) fn ready_for(&self, of: &Pipeline, quad: bool) -> bool {
         let Some(amd) = &self.amd else { return true };
         let stages = [
@@ -225,9 +231,19 @@ impl Pack {
             of.vertex.map(|h| (h, Stage::Vertex)),
             of.pixel.map(|h| (h, if quad { Stage::Quad } else { Stage::Pixel })),
         ];
-        stages.into_iter().flatten().all(|(h, s)| {
+        let single_ok = stages.into_iter().flatten().all(|(h, s)| {
             (self.entry((h, s, USUAL)).is_none() && super::own::program(h, s).is_some()) || amd.is_ready(h, s)
-        })
+        });
+        if !single_ok {
+            return false;
+        }
+        if let (Some(mh), Some(ph)) = (of.mesh, of.pixel)
+            && super::joined::forms(mh).next().is_some()
+            && !amd.is_link_ready(mh, ph, if quad { Stage::Quad } else { Stage::Pixel })
+        {
+            return false;
+        }
+        true
     }
 
     /// Links an oversized AMD-native mesh+pixel pair directly from console bytecode when active.

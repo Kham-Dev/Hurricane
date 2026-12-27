@@ -472,8 +472,8 @@ fn create_context(
         let (code, ours) = crate::render::between_passes::making(device, flags & DEPTH_INVERTED != 0, wanted, || unsafe {
             (api.create)(&mut handle, &mut desc.header, std::ptr::null())
         });
-        if code != rt::OK && !handle.is_null() {
-            // SAFETY: clean up partial handle returned alongside error.
+        if code != rt::OK && !handle.is_null() && !rt::device_removed(device) {
+            // SAFETY: clean up partial handle returned alongside error while device is still live.
             unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
             handle = std::ptr::null_mut();
         }
