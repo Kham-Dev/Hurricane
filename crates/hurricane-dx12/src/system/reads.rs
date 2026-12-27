@@ -279,6 +279,7 @@ impl Reads {
 
     /// What each thread does.
     fn work(&self) {
+        crate::engine::placement::behind(true);
         let mut room = Room::default();
         loop {
             let next = {

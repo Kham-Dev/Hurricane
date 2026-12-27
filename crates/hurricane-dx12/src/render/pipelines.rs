@@ -41,7 +41,7 @@ use super::finished::Finished;
 use super::formats::{Formats, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
-use super::{joined, rectangles, rootsig, sampler_places, slow, values};
+use super::{joined, meshtrim, rectangles, rootsig, sampler_places, slow, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
@@ -829,6 +829,7 @@ impl Shared {
         while let Some((made, ahead)) = self.next() {
             if behind != ahead {
                 behind = ahead;
+                crate::engine::placement::behind(ahead);
                 // The game's own threads go before work nobody waits for.
                 // SAFETY: this thread's own priority.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
@@ -1147,9 +1148,15 @@ impl Recipe {
     fn name_with(&self, first: &[u8], pixel: Option<&[u8]>) -> Name {
         let name = compiled::name(self.name, mark(first));
         let name = pixel.map_or(name, |p| compiled::name(name, mark(p)));
+        let name = if self.trims(first, pixel) { compiled::name(name, meshtrim::version()) } else { name };
         // (The stage between them is ours, and may change from one version of this program to the next.)
         let between = if self.rectangles == Rectangles::GeometryStage { rectangles::stage(first).ok() } else { None };
         between.map_or(name, |stage| compiled::name(name, mark(stage)))
+    }
+
+    /// Whether the mesh program hands on unread outputs whose removal increases GPU occupancy ([`meshtrim`]).
+    fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
+        self.programs.first.stage == Stage::Mesh && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
     }
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
@@ -1163,6 +1170,8 @@ impl Recipe {
     where
         F: FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>,
     {
+        let trimmed = pixel.filter(|_| self.trims(first, pixel)).and_then(|pixel| meshtrim::trim(first, pixel));
+        let (first, pixel) = trimmed.as_ref().map_or((first, pixel), |[first, pixel]| (first, Some(pixel)));
         let mut stream = Stream::default();
         stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw());
         if let Some(b) = before {

@@ -11,9 +11,9 @@ use larp_game::settings::Target;
 
 use super::ffx::{self, Create, Dispatch};
 use super::fsr::{Fsr, FsrFeature, FsrPicture};
-use super::ngx::{Feature as NgxFeature, Ngx, PRESET_K, PRESET_L, PRESET_M, Picture};
+use super::ngx::{Feature as NgxFeature, Ngx, PRESET_K, PRESET_L, PRESET_M, Picture, RR_PRESET_E};
 use super::xess::{Xess, XessFeature, XessPicture};
-use crate::render::{self, Recorder};
+use crate::render::{self, Recorder, rr};
 use crate::streamline::{self, Scene};
 
 const ERROR: u32 = 1;
@@ -151,6 +151,29 @@ fn preset_letter(preset: u32) -> char {
     char::from(b'A' + (preset.clamp(1, 15) as u8 - 1))
 }
 
+fn parse_rr_preset(text: &str) -> Option<u32> {
+    let s = text.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if s.len() == 1 {
+        let b = s.as_bytes()[0].to_ascii_uppercase();
+        if (b'A'..=b'F').contains(&b) {
+            return Some(u32::from(b - b'A' + 1));
+        }
+    }
+    s.parse::<u32>().ok().filter(|n| (1..=6).contains(n))
+}
+
+fn rr_preset_now() -> u32 {
+    static ENV_PRESET: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(p) = *ENV_PRESET.get_or_init(|| std::env::var("LARP_RR_PRESET").ok().and_then(|v| parse_rr_preset(&v))) {
+        return p;
+    }
+    let m = rr::model();
+    if m != 0 { m.clamp(1, 6) } else { RR_PRESET_E }
+}
+
 /// Starts the chosen PC upscaler (`upscaler = dlss | fsr | xess | default` in `settings.ini` or
 /// `LARP_UPSCALER`). `default` auto-selects DLSS on NVIDIA, else AMD FSR 3.1/4, else Intel XeSS.
 /// Falls back cleanly to the game's built-in TAA if unavailable.
@@ -280,10 +303,17 @@ enum ActiveFeature {
     Xess(XessFeature),
 }
 
+#[derive(Default)]
+struct Features {
+    sr: Option<ActiveFeature>,
+    rr: Option<NgxFeature>,
+    last_rr: bool,
+}
+
 /// What the engine has as its FidelityFX context.
 struct Context {
     of: Create,
-    feature: Mutex<Option<ActiveFeature>>,
+    features: Mutex<Features>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -336,7 +366,7 @@ extern "system" fn create(to: *mut *mut c_void, desc: *const u8, _memory: *const
     match unsafe { Create::read(desc) } {
         Ok(of) => {
             tracing::info!("DLSS: the game makes its upscaler: {of:?}");
-            let context = Box::new(Context { of, feature: Mutex::default() });
+            let context = Box::new(Context { of, features: Mutex::default() });
             // SAFETY: as above.
             unsafe { to.write(Box::into_raw(context).cast()) };
             ffx::OK
@@ -357,7 +387,12 @@ extern "system" fn destroy(at: *mut *mut c_void, _memory: *const c_void) -> u32 
     }
     // SAFETY: as above; the engine is done with it.
     let context = unsafe { Box::from_raw(context.cast::<Context>()) };
-    leave(context.feature.into_inner().unwrap_or_else(PoisonError::into_inner));
+    let features = context.features.into_inner().unwrap_or_else(PoisonError::into_inner);
+    leave(features.sr);
+    if let Some(rr_feat) = features.rr {
+        rr::forget_guides();
+        leave(Some(ActiveFeature::Dlss(rr_feat)));
+    }
     ffx::OK
 }
 
@@ -366,8 +401,8 @@ extern "system" fn query(at: *mut *mut c_void, desc: *mut u8) -> u32 {
     if !at.is_null() {
         // SAFETY: the engine's context slot populated by `create` and alive until `destroy`.
         if let Some(ctx) = unsafe { at.as_ref().and_then(|c| c.cast::<Context>().as_ref()) } {
-            let mut feat = lock(&ctx.feature);
-            if let Some(ActiveFeature::Fsr(fsr)) = feat.as_mut()
+            let mut features = lock(&ctx.features);
+            if let Some(ActiveFeature::Fsr(fsr)) = features.sr.as_mut()
                 && let Some(code) = unsafe { fsr.query(desc) }
             {
                 return code;
@@ -443,12 +478,27 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
     let motion = texture(of.motion, false, "motion")?;
     let exposure = (of.exposure != 0).then(|| texture(of.exposure, false, "exposure")).transpose()?;
     let use_fsr_masks = matches!(backend, Upscaler::Fsr(_)) && fsr_masks_enabled();
-    let reactive = (use_fsr_masks && of.reactive != 0).then(|| renderer.texture(of.reactive, false)).flatten();
-    let transparency = (use_fsr_masks && of.transparency != 0)
-        .then(|| renderer.texture(of.transparency, false))
-        .flatten();
+    let rr_active = matches!(backend, Upscaler::Dlss(_)) && rr::on();
+    let rr_wants = rr::Masks::now().wants();
+    let reactive = if (use_fsr_masks || (rr_active && rr_wants[0])) && of.reactive != 0 {
+        renderer.texture(of.reactive, false)
+    } else {
+        None
+    };
+    let mut transparency = if (use_fsr_masks || (rr_active && rr_wants[1])) && of.transparency != 0 {
+        renderer.texture(of.transparency, false)
+    } else {
+        None
+    };
+    if rr_active
+        && transparency.as_ref().is_some_and(|b| {
+            reactive.as_ref().is_some_and(|a| a.id == b.id) || rr::mask_format(b, of.render).is_none()
+        })
+    {
+        transparency = None;
+    }
     let to = texture(of.output, true, "output")?;
-    let mut feature = lock(&context.feature);
+    let mut features = lock(&context.features);
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
         let formats = [&colour, &depth, &motion, &to].map(|t| t.format);
@@ -459,7 +509,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
         );
     }
     let preset = preset_now();
-    let fits = match feature.as_ref() {
+    let fits = match features.sr.as_ref() {
         Some(ActiveFeature::Dlss(f)) => f.render == of.render && f.output == output && f.preset == preset,
         Some(ActiveFeature::Fsr(f)) => {
             of.render[0] <= f.max_render[0] && of.render[1] <= f.max_render[1] && f.output == output
@@ -468,8 +518,38 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
         None => false,
     };
     if !fits {
-        leave(feature.take());
+        leave(features.sr.take());
     }
+    let rr_preset = rr_preset_now();
+    let rr_auto_exposure = context.of.auto_exposure || exposure.is_none();
+    let rr_fits = rr_active
+        && features.rr.as_ref().is_some_and(|f| {
+            f.render == of.render && f.output == output && f.preset == rr_preset && (f.auto_exposure || !rr_auto_exposure)
+        });
+    if !rr_fits {
+        if let Some(old_rr) = features.rr.take() {
+            if !rr_active {
+                rr::forget_guides();
+            }
+            leave(Some(ActiveFeature::Dlss(old_rr)));
+        }
+    }
+    let rr_found = if rr_active {
+        rr::find(
+            &renderer,
+            &rr::Wanted {
+                render: of.render,
+                jitter: of.jitter,
+                depth: &depth,
+                vectors: &motion,
+                hdr: context.of.hdr,
+                vectors_at_output: context.of.full_size_motion,
+            },
+        )
+        .ok()
+    } else {
+        None
+    };
     let textures: Vec<_> = [
         Some(&colour),
         Some(&depth),
@@ -481,49 +561,106 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
     ]
     .into_iter()
     .flatten()
+    .chain(rr_found.iter().flat_map(|f| f.textures()))
     .cloned()
     .collect();
     let mut done = Ok(());
     let reset = of.reset || !fits;
+    // Frame generation must only reset on an engine cut or when no active upscaler (SR or RR) fits the current size.
+    let fg_reset = of.reset || !(fits || rr_fits);
     // SAFETY: as above.
     let recorded = unsafe {
         r.aside(&textures, |list| {
             done = (|| {
                 match backend {
                     Upscaler::Dlss(ngx) => {
-                        if feature.is_none() {
-                            *feature = Some(ActiveFeature::Dlss(ngx.feature(list, &context.of, of.render, output, preset)?));
-                            tracing::info!("DLSS: made for {:?} to {output:?} (preset {})", of.render, preset_letter(preset));
+                        let was_rr = features.last_rr;
+                        let mut rr_done = false;
+                        if let Some(found) = rr_found.as_ref() {
+                            let rr_try = (|| -> Result<(), String> {
+                                let beside = rr::Beside {
+                                    color: &colour,
+                                    masks: [reactive.as_ref(), transparency.as_ref()],
+                                    planes: of.planes,
+                                    inverted: context.of.depth_inverted,
+                                };
+                                let guides = rr::guides(&renderer.device, list, found, of.render, &beside)?;
+                                if features.rr.is_none() {
+                                    features.rr = Some(ngx.rr_feature(
+                                        list,
+                                        &context.of,
+                                        of.render,
+                                        output,
+                                        rr_preset,
+                                        rr_auto_exposure,
+                                    )?);
+                                    tracing::info!(
+                                        "Ray Reconstruction: made for {:?} to {output:?} (preset {})",
+                                        of.render,
+                                        preset_letter(rr_preset)
+                                    );
+                                }
+                                let f = features.rr.as_ref().ok_or("Ray Reconstruction feature missing")?;
+                                let pic = Picture {
+                                    colour: &colour.resource,
+                                    depth: &depth.resource,
+                                    motion: &motion.resource,
+                                    exposure: exposure.as_ref().map(|t| &t.resource),
+                                    output: &to.resource,
+                                    jitter: of.jitter,
+                                    motion_scale: of.motion_scale,
+                                    render: of.render,
+                                    pre_exposure: of.pre_exposure,
+                                    frame_ms: of.frame_ms,
+                                    reset: of.reset || !rr_fits || !was_rr,
+                                };
+                                f.evaluate_rr(list, &pic, found, &guides)
+                            })();
+                            match rr_try {
+                                Ok(()) => {
+                                    rr::made();
+                                    features.last_rr = true;
+                                    rr_done = true;
+                                }
+                                Err(why) => rr::refused(&why),
+                            }
                         }
-                        let Some(ActiveFeature::Dlss(f)) = feature.as_ref() else {
-                            return Err("DLSS feature missing".into());
-                        };
-                        let pic = Picture {
-                            colour: &colour.resource,
-                            depth: &depth.resource,
-                            motion: &motion.resource,
-                            exposure: exposure.as_ref().map(|t| &t.resource),
-                            output: &to.resource,
-                            jitter: of.jitter,
-                            motion_scale: of.motion_scale,
-                            render: of.render,
-                            pre_exposure: of.pre_exposure,
-                            frame_ms: of.frame_ms,
-                            reset,
-                        };
-                        f.evaluate(list, &pic)?;
+                        if !rr_done {
+                            features.last_rr = false;
+                            if features.sr.is_none() {
+                                features.sr = Some(ActiveFeature::Dlss(ngx.feature(list, &context.of, of.render, output, preset)?));
+                                tracing::info!("DLSS: made for {:?} to {output:?} (preset {})", of.render, preset_letter(preset));
+                            }
+                            let Some(ActiveFeature::Dlss(f)) = features.sr.as_ref() else {
+                                return Err("DLSS feature missing".into());
+                            };
+                            let pic = Picture {
+                                colour: &colour.resource,
+                                depth: &depth.resource,
+                                motion: &motion.resource,
+                                exposure: exposure.as_ref().map(|t| &t.resource),
+                                output: &to.resource,
+                                jitter: of.jitter,
+                                motion_scale: of.motion_scale,
+                                render: of.render,
+                                pre_exposure: of.pre_exposure,
+                                frame_ms: of.frame_ms,
+                                reset: reset || was_rr,
+                            };
+                            f.evaluate(list, &pic)?;
+                        }
                     }
                     Upscaler::Fsr(fsr) => {
-                        if feature.is_none() {
+                        if features.sr.is_none() {
                             let max_r = [
                                 context.of.most_render[0].max(of.render[0]),
                                 context.of.most_render[1].max(of.render[1]),
                             ];
                             let f = fsr.feature(&context.of, max_r, output)?;
                             tracing::info!("FSR {}: made for {:?} to {output:?}", f.provider, of.render);
-                            *feature = Some(ActiveFeature::Fsr(f));
+                            features.sr = Some(ActiveFeature::Fsr(f));
                         }
-                        let Some(ActiveFeature::Fsr(f)) = feature.as_mut() else {
+                        let Some(ActiveFeature::Fsr(f)) = features.sr.as_mut() else {
                             return Err("FSR feature missing".into());
                         };
                         let sharpness = sharpening_now();
@@ -553,12 +690,12 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                         f.evaluate(list, &pic)?;
                     }
                     Upscaler::Xess(xess) => {
-                        if feature.is_none() {
+                        if features.sr.is_none() {
                             let f = xess.feature(&context.of, of.render, output, exposure.is_some())?;
                             tracing::info!("XeSS: made for {:?} to {output:?}", of.render);
-                            *feature = Some(ActiveFeature::Xess(f));
+                            features.sr = Some(ActiveFeature::Xess(f));
                         }
-                        let Some(ActiveFeature::Xess(f)) = feature.as_mut() else {
+                        let Some(ActiveFeature::Xess(f)) = features.sr.as_mut() else {
                             return Err("XeSS feature missing".into());
                         };
                         let pic = XessPicture {
@@ -585,7 +722,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                     angle: of.angle,
                     depth_inverted: context.of.depth_inverted,
                     motion_jittered: context.of.jittered_motion,
-                    reset,
+                    reset: fg_reset,
                     camera,
                 };
                 streamline::describe(list, &depth.resource, &motion.resource, &scene);
@@ -603,7 +740,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                         depth_inverted: context.of.depth_inverted,
                         motion_jittered: context.of.jittered_motion,
                         full_size_motion: context.of.full_size_motion,
-                        reset,
+                        reset: fg_reset,
                         camera,
                     },
                 );

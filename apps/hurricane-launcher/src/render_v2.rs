@@ -365,7 +365,7 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                     badge: Some(("Beta".into(), H_BADGE_BG, PEACH)),
                     modified: cfg.ray_reconstruction,
                     widget: ControlWidget::Toggle(cfg.ray_reconstruction),
-                    insp_desc: "NVIDIA DLSS Ray Reconstruction denoiser (Preset E default) for reflections and RT lighting. Active on Classic Core; requires RTX GPU + nvngx_dlssd.dll.".into(),
+                    insp_desc: "NVIDIA DLSS Ray Reconstruction denoiser (Preset E default) for reflections and RT lighting. Active on Native DX12 & Classic Core; requires RTX GPU + nvngx_dlssd.dll.".into(),
                     sync_badge: "Beta",
                     storage: "settings.ini [picture]",
                     applies: "Instant (Live in F10)",

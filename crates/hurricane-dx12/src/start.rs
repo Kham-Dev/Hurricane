@@ -209,6 +209,7 @@ fn set_up() -> Result<Option<usize>, String> {
         engine::install(base)?;
         settings::install(base)?;
         render::install(base, &places)?;
+        render::rr::filters_off(base);
         panels::install();
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
@@ -220,6 +221,7 @@ fn set_up() -> Result<Option<usize>, String> {
         let _ = mods::patch_vise_image_size_gate(live_size_of_image);
         // Install last: verifies whole-function hashes so any earlier engine hooks are respected.
         engine::fast_simulation::install(base)?;
+        engine::finish(base);
     }
     // Now that Windows loader, D3D12 Agility SDK, and all internal PE scanners have completed,
     // restore in-memory `OptionalHeader.SizeOfImage` to the stock title's value (`0x0B06D000`)

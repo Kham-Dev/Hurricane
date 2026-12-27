@@ -169,7 +169,10 @@ pub(super) fn is_short_now(was_short: bool, used: u64, room: u64) -> bool {
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     let was = IS_SHORT.load(Relaxed);
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| is_short_now(was, used, room)), Relaxed);
+    let memory = memory_used();
+    let short = memory.is_some_and(|[used, room]| is_short_now(was, used, room));
+    IS_SHORT.store(short, Relaxed);
+    super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.

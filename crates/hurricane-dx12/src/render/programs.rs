@@ -112,6 +112,12 @@ impl Program {
         self.of.mesh
     }
 
+    /// Its compute, vertex, and pixel program hashes.
+    #[inline]
+    pub(crate) fn hashes(&self) -> [Option<u64>; 3] {
+        [self.of.compute, self.of.vertex, self.of.pixel]
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;
@@ -449,7 +455,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -466,7 +472,8 @@ impl Programs {
             n(&c.waited_us) / 1000,
             s.signatures,
             self.pipelines.kept(),
-            self.drawn.as_ref().map_or(0, Drawn::len)
+            self.drawn.as_ref().map_or(0, Drawn::len),
+            super::meshtrim::line()
         )
     }
 }

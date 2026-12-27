@@ -118,14 +118,21 @@ pub(super) fn begins(_: Duration) -> u64 {
 /// All draws since the start.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+/// Total draws recorded since start (used by `cardawake`).
+pub(super) fn total_draws() -> u64 {
+    DRAWN.load(Relaxed)
+}
+
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
-    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD && !IN_THE_WORLD.swap(true, Relaxed) {
+    let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
+    if of_it >= WORLD && !IN_THE_WORLD.swap(true, Relaxed) {
         WORLD_SINCE.store(SHOWN.all.load(Relaxed).saturating_add(2), Relaxed);
         if crate::panels::waiting::is_open() {
             crate::panels::waiting::over();
         }
     }
+    super::cardawake::frame(of_it);
 }
 
 /// How many the window has shown.

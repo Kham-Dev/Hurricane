@@ -18,8 +18,10 @@ pub mod effects;
 mod far_objects;
 pub(crate) mod fast_simulation;
 pub mod first_person;
+mod futex;
 mod glass;
 pub(crate) mod jobs;
+mod joinwake;
 mod loading_frame;
 mod low_latency;
 #[cfg(test)]
@@ -28,6 +30,7 @@ mod near_far;
 pub(crate) mod order;
 mod phase_room;
 mod phone_exposure;
+pub(crate) mod placement;
 mod queue_put;
 pub mod rain;
 mod rain_range;
@@ -37,6 +40,8 @@ pub(crate) mod reflections;
 mod reflection_tiles;
 pub mod scene_queue;
 mod small;
+mod spins;
+mod split;
 mod tables;
 mod textures;
 pub mod threads;
@@ -103,6 +108,16 @@ pub(crate) fn second_context() -> usize {
     }
 }
 
+/// What has to come last of all, because others compare the places it changes: right before the program runs.
+///
+/// # Safety
+/// As [`install`], and nothing else is put in after it.
+pub unsafe fn finish(base: usize) {
+    spins::install(base);
+    // (The thread this runs on is the one the program begins on.)
+    placement::first();
+}
+
 /// Puts all of them in place.
 ///
 /// # Safety
@@ -116,6 +131,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         low_latency::install(base, hooks)?;
+        // (It compares the places `jobs` / `futex` change.)
+        joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
         bones::install(base)?;
         if let Err(why) = records::install(base) {
@@ -123,7 +140,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         }
         loading_frame::install(base, hooks)?;
         batches::install(base)?;
-        order::install(base, hooks)?;
+        // (The lighting split comes with an order of its own.)
+        if !split::active() {
+            order::install(base, hooks)?;
+        }
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;

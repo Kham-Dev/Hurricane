@@ -21,9 +21,12 @@ pub(crate) const PRESET_K: u32 = 11;
 /// DLSS Transformer presets "L" (Ultra Performance) and "M" (Performance).
 pub(crate) const PRESET_L: u32 = 12;
 pub(crate) const PRESET_M: u32 = 13;
+/// DLSS Ray Reconstruction default Transformer preset "E" (`NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E`).
+pub(crate) const RR_PRESET_E: u32 = 5;
 
 const VERSION: u32 = 0x15;
 const SUPER_SAMPLING: i32 = 1;
+const RAY_RECONSTRUCTION: i32 = 13;
 
 const IS_HDR: i32 = 1 << 0;
 const MOTION_LOW_RES: i32 = 1 << 1;
@@ -90,6 +93,7 @@ struct Info {
 /// Where the functions for each kind of value are in a map's table.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
+    set_pointer: usize,
     set_u32: usize,
     set_i32: usize,
     set_f32: usize,
@@ -100,8 +104,8 @@ struct Layout {
 }
 
 const LAYOUTS: [Layout; 2] = [
-    Layout { set_u32: 4, set_i32: 3, set_f32: 6, set_resource: 1, get_u32: 12, get_i32: 11, get_f32: 14 },
-    Layout { set_u32: 3, set_i32: 4, set_f32: 1, set_resource: 6, get_u32: 11, get_i32: 12, get_f32: 9 },
+    Layout { set_pointer: 0, set_u32: 4, set_i32: 3, set_f32: 6, set_resource: 1, get_u32: 12, get_i32: 11, get_f32: 14 },
+    Layout { set_pointer: 7, set_u32: 3, set_i32: 4, set_f32: 1, set_resource: 6, get_u32: 11, get_i32: 12, get_f32: 9 },
 ];
 
 /// A map of the core's, destroyed at the end.
@@ -149,6 +153,13 @@ impl Map {
         // SAFETY: as above; the map does not hold on to the resource.
         unsafe {
             std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, *mut c_void)>(self.at(self.layout.set_resource))(self.params, name.as_ptr(), v)
+        };
+    }
+
+    fn set_pointer(&self, name: &CStr, v: *const c_void) {
+        // SAFETY: as above; the core reads the pointed data during the next Evaluate call.
+        unsafe {
+            std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, *const c_void)>(self.at(self.layout.set_pointer))(self.params, name.as_ptr(), v)
         };
     }
 
@@ -289,6 +300,14 @@ impl Ngx {
             let why = number(c"SuperSampling.FeatureInitResult").map_or("no reason given".into(), said);
             return Err(format!("this card has no DLSS ({why})"));
         }
+        let rr_needs_drv = number(c"SuperSamplingDenoising.NeedsUpdatedDriver").is_some_and(|v| v != 0);
+        let rr_avail = number(c"SuperSamplingDenoising.Available") == Some(1);
+        let rr_why = if rr_needs_drv {
+            "wants a newer driver".into()
+        } else {
+            number(c"SuperSamplingDenoising.FeatureInitResult").map_or("no reason given".into(), said)
+        };
+        crate::render::rr::offered(rr_avail && !rr_needs_drv, &rr_why);
         drop(map);
         Ok(Ngx { allocate, destroy, make, evaluate, release, layout, calls: Mutex::new(()) })
     }
@@ -347,6 +366,59 @@ impl Ngx {
         }
         Ok(Feature { ngx: self.clone(), handle, map, render, output, preset, auto_exposure })
     }
+
+    /// Makes DLSS Ray Reconstruction for pictures of `render` that become `output`, with model `preset`.
+    pub(crate) fn rr_feature(
+        self: &Arc<Ngx>,
+        list: &ID3D12GraphicsCommandList7,
+        of: &Create,
+        render: [u32; 2],
+        output: [u32; 2],
+        preset: u32,
+        auto_exposure: bool,
+    ) -> Result<Feature, String> {
+        let _one = self.one_at_a_time();
+        // SAFETY: the core's functions.
+        let map = unsafe { Map::new(self.allocate, self.destroy, self.layout)? };
+        let flags = [
+            (of.hdr, IS_HDR),
+            (!of.full_size_motion, MOTION_LOW_RES),
+            (of.jittered_motion, MOTION_JITTERED),
+            (of.depth_inverted, INVERTED_DEPTH),
+            (auto_exposure, EXPOSES_ITSELF),
+        ];
+        map.set_u32(c"CreationNodeMask", 1);
+        map.set_u32(c"VisibilityNodeMask", 1);
+        map.set_u32(c"Width", render[0]);
+        map.set_u32(c"Height", render[1]);
+        map.set_u32(c"OutWidth", output[0]);
+        map.set_u32(c"OutHeight", output[1]);
+        map.set_i32(c"PerfQualityValue", quality(render, output));
+        map.set_i32(c"DLSS.Feature.Create.Flags", flags.iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum());
+        map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
+        map.set_i32(c"FreeMemOnReleaseFeature", 1);
+        // One model for all of it, roughness packed into normals alpha, hardware depth buffer.
+        map.set_i32(c"DLSS.Denoise.Mode", 1);
+        map.set_u32(c"DLSS.Roughness.Mode", 1);
+        map.set_u32(c"DLSS.Use.HW.Depth", 1);
+        for name in [
+            c"RayReconstruction.Hint.Render.Preset.Performance",
+            c"RayReconstruction.Hint.Render.Preset.Balanced",
+            c"RayReconstruction.Hint.Render.Preset.Quality",
+            c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+            c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+            c"RayReconstruction.Hint.Render.Preset.DLAA",
+        ] {
+            map.set_u32(name, preset);
+        }
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: an open list, a live map and a place for the answer.
+        let result = unsafe { (self.make)(list.as_raw(), RAY_RECONSTRUCTION, map.params, &mut handle) };
+        if !succeeded(result) || handle.is_null() {
+            return Err(format!("Ray Reconstruction is not made for {render:?} to {output:?} ({})", said(result)));
+        }
+        Ok(Feature { ngx: self.clone(), handle, map, render, output, preset, auto_exposure })
+    }
 }
 
 /// `NVSDK_NGX_PerfQuality_Value` for two sizes. The one without scaling is only right if nothing is scaled: it leaves an edge black otherwise.
@@ -386,7 +458,7 @@ pub(crate) struct Feature {
     pub(crate) render: [u32; 2],
     pub(crate) output: [u32; 2],
     pub(crate) preset: u32,
-    auto_exposure: bool,
+    pub(crate) auto_exposure: bool,
 }
 
 // SAFETY: every call goes to the core one at a time, whichever thread makes it.
@@ -433,6 +505,72 @@ impl Feature {
         let result = unsafe { (self.ngx.evaluate)(list.as_raw(), self.handle, map.params, std::ptr::null()) };
         turn(false);
         if succeeded(result) { Ok(()) } else { Err(format!("DLSS makes no picture ({})", said(result))) }
+    }
+
+    /// Records DLSS Ray Reconstruction for one picture with decoded G-buffer guides and camera matrices.
+    /// All textures are in `COMMON` before and after.
+    pub(crate) fn evaluate_rr(
+        &self,
+        list: &ID3D12GraphicsCommandList7,
+        of: &Picture,
+        found: &crate::render::rr::Found,
+        guides: &crate::render::rr::Guides,
+    ) -> Result<(), String> {
+        let _one = self.ngx.one_at_a_time();
+        let map = &self.map;
+        let exposure = of.exposure.filter(|_| !self.auto_exposure);
+        map.set_resource(c"Color", Some(of.colour));
+        map.set_resource(c"Output", Some(of.output));
+        map.set_resource(c"Depth", Some(of.depth));
+        map.set_resource(c"MotionVectors", Some(of.motion));
+        map.set_resource(c"ExposureTexture", exposure);
+        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", guides.mask.as_ref());
+        map.set_resource(c"DLSS.Input.DiffuseAlbedo", Some(&guides.surfaces[0]));
+        map.set_resource(c"DLSS.Input.SpecularAlbedo", Some(&guides.surfaces[1]));
+        map.set_resource(c"GBuffer.Normals", Some(&guides.surfaces[2]));
+        map.set_resource(c"DLSSD.SpecularHitDistance", Some(&guides.surfaces[3]));
+        map.set_resource(c"GBuffer.Roughness", None);
+        let camera = found.view.as_ref().map(|v| (v.of_world(), v.projection));
+        map.set_pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
+        map.set_pointer(c"ViewToClipMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.1.as_ptr().cast()));
+        map.set_f32(c"Jitter.Offset.X", of.jitter[0]);
+        map.set_f32(c"Jitter.Offset.Y", of.jitter[1]);
+        map.set_f32(c"MV.Scale.X", of.motion_scale[0]);
+        map.set_f32(c"MV.Scale.Y", of.motion_scale[1]);
+        map.set_i32(c"Reset", i32::from(of.reset));
+        map.set_f32(c"Sharpness", 0.0);
+        map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", of.render[0]);
+        map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", of.render[1]);
+        map.set_f32(c"DLSS.Pre.Exposure", of.pre_exposure);
+        map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+        map.set_f32(c"FrameTimeDeltaInMsec", of.frame_ms);
+        let read = [
+            Some(of.colour),
+            Some(of.depth),
+            Some(of.motion),
+            exposure,
+            Some(&guides.surfaces[0]),
+            Some(&guides.surfaces[1]),
+            Some(&guides.surfaces[2]),
+            Some(&guides.surfaces[3]),
+            guides.mask.as_ref(),
+        ];
+        let turn = |there: bool| {
+            let mut all: Vec<_> = read.iter().flatten().map(|r| barrier(r, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, there)).collect();
+            all.push(barrier(of.output, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, there));
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: all.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: all.as_ptr() },
+            };
+            // SAFETY: an open list, and barriers that live for the call.
+            unsafe { list.Barrier(&[group]) };
+        };
+        turn(true);
+        // SAFETY: an open list, a feature and a map that live, camera matrices alive on stack, textures in layout.
+        let result = unsafe { (self.ngx.evaluate)(list.as_raw(), self.handle, map.params, std::ptr::null()) };
+        turn(false);
+        if succeeded(result) { Ok(()) } else { Err(format!("Ray Reconstruction makes no picture ({})", said(result))) }
     }
 }
 
@@ -666,6 +804,58 @@ mod tests {
             let seen = [red(400, 200), red(400, 900), red(1500, 200), red(1500, 900)];
             println!("{label}: left {:?}, right {:?}", &seen[..2], &seen[2..]);
             assert!(seen[..2].iter().all(|v| (v - 0.015625).abs() < 0.02) && seen[2..].iter().all(|v| (v - 4.0).abs() < 0.3), "{label}: {seen:?}");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// With `HURRICANE_DLSS=<folder with nvngx_dlss.dll + nvngx_dlssd.dll>`: Ray Reconstruction creates and evaluates cleanly on the GPU.
+    #[test]
+    fn rr_evaluates_on_gpu() {
+        let Some(models) = std::env::var_os("HURRICANE_DLSS") else { return };
+        let Some(gpu) = Gpu::get() else { return };
+        let ngx = Arc::new(Ngx::start(&gpu.device, models.as_ref(), &std::env::temp_dir()).expect("DLSS"));
+        let (small, large) = ([1280u32, 720u32], [1920u32, 1080u32]);
+        let colour = texture(&gpu, small, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let depth = texture(&gpu, small, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let motion = texture(&gpu, small, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let output = texture(&gpu, large, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let diffuse = texture(&gpu, small, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let specular = texture(&gpu, small, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let normals = texture(&gpu, small, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let hits = texture(&gpu, small, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let mask = texture(&gpu, small, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let of = Create {
+            raw_flags: (1 << 0) | (1 << 3) | (1 << 5),
+            hdr: true,
+            full_size_motion: false,
+            jittered_motion: false,
+            depth_inverted: true,
+            auto_exposure: true,
+            most_render: small,
+            most_output: large,
+        };
+        let mut feature = None;
+        gpu.run(|list| feature = Some(ngx.rr_feature(list, &of, small, large, RR_PRESET_E, true).expect("RR feature")));
+        let feature = feature.expect("RR feature");
+        let all_tex = crate::render::textures::Textures::new(&gpu.device).expect("textures");
+        let dummy = all_tex.of(0x9990, &[3, 0, 0, 0, small[0], 0, small[1], 1 | 1 << 16, 20, 1, 0, 0, 2, 0]).expect("dummy depth");
+        let found = crate::render::rr::Found::for_test(dummy);
+        let guides = crate::render::rr::Guides { surfaces: [diffuse, specular, normals, hits], mask: Some(mask) };
+        for i in 0..3 {
+            let pic = Picture {
+                colour: &colour,
+                depth: &depth,
+                motion: &motion,
+                exposure: None,
+                output: &output,
+                jitter: [0.0; 2],
+                motion_scale: [1.0; 2],
+                render: small,
+                pre_exposure: 1.0,
+                frame_ms: 16.0,
+                reset: i == 0,
+            };
+            gpu.run(|list| feature.evaluate_rr(list, &pic, &found, &guides).expect("RR evaluate"));
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

@@ -293,6 +293,7 @@ fn tell(o: &Opt) {
             if n == 0 { 0 } else { n.clamp(1, 15) }
         })),
         Target::Sharpening => crate::dlss::set_sharpening(value.unwrap_or(0.2) as f32),
+        Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
         Target::FrameGeneration => {
             let between = value.map_or(0, |v| v.round().clamp(0.0, 5.0) as u32);
             crate::streamline::set_frame_generation(between);
@@ -454,7 +455,6 @@ fn idle(of: &Setting) -> bool {
         FrameWarp
             | FrameWarpReach
             | Sharpener
-            | RayReconstruction
             | CableAa
             | AdaptiveVrs
             | ColorFilter

@@ -2,8 +2,10 @@
 //!
 //! The engine lays its threads out for the console: each on one of fourteen processors, some of them far above the rest. Windows knows better
 //! where they run on a PC, so its wishes for places are not passed on. What its arithmetic counts on is kept: numbers next to nothing are nothing.
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Media::timeBeginPeriod;
@@ -14,6 +16,8 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use super::imports::Ours;
+use super::tasks::lock;
+use crate::engine::placement;
 
 pub(super) fn imports() -> Vec<Ours> {
     const THREADS: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
@@ -79,41 +83,69 @@ unsafe extern "system" fn create(
     flags: u32,
     number: *mut u32,
 ) -> HANDLE {
+    // SAFETY: the program's base, and what its thread is given, which does not run yet.
+    let what = unsafe { placement::what(super::base(), routine.map_or(0, |r| r as usize), own) };
     let at = Box::into_raw(Box::new(Begins { routine, own }));
-    // SAFETY: as the engine asked, with ours in front.
+    // SAFETY: as the engine asked, with ours in front. It waits until it is known and has its place.
     unsafe {
-        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
+        let mut which = 0;
+        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags | CREATE_SUSPENDED, &mut which);
         if thread.is_null() {
             drop(Box::from_raw(at));
+            return thread;
+        }
+        if !number.is_null() {
+            number.write_unaligned(which);
+        }
+        {
+            let mut kinds = lock(&KINDS);
+            let kinds = kinds.get_or_insert_default();
+            match what.filter(|&w| placement::has_a_rank(w)) {
+                Some(what) => kinds.insert(which, what),
+                None => kinds.remove(&which),
+            };
+        }
+        placement::begins(thread, what);
+        if flags & CREATE_SUSPENDED == 0 {
+            ResumeThread(thread);
         }
         thread
     }
 }
 
-/// How high a thread may stand where there are few processors: the engine's many threads far above the rest would leave the driver's none.
-fn at_most(wish: i32, processors: usize) -> i32 {
-    const FEW: usize = 12;
-    if processors <= FEW && (THREAD_PRIORITY_ABOVE_NORMAL + 1..THREAD_PRIORITY_TIME_CRITICAL).contains(&wish) {
-        THREAD_PRIORITY_ABOVE_NORMAL
-    } else {
-        wish
+/// The engine's threads that draw and record go before its workers, which spin while they wait ([`placement::rank`]).
+static HOLDS: AtomicBool = AtomicBool::new(true);
+/// What those of its threads are for whose rank changes, by their numbers.
+static KINDS: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
+
+extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
+    // SAFETY: the engine's thread.
+    unsafe {
+        let what = lock(&KINDS).as_ref().and_then(|kinds| kinds.get(&GetThreadId(thread)).copied());
+        placement::widen(thread, what, wish);
+        SetThreadPriority(thread, placement::at_most(if HOLDS.load(Relaxed) { placement::rank(what, wish) } else { wish }))
     }
 }
 
-extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
-    static PROCESSORS: OnceLock<usize> = OnceLock::new();
-    let processors = *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    // SAFETY: the engine's thread.
-    unsafe { SetThreadPriority(thread, at_most(wish, processors)) }
+/// (Windows lifts a thread that was just woken a little. The console's games do without. `LARP_PRIORITY_BOOST=0` or `allow`: as the engine wishes.)
+extern "system" fn boost(process: HANDLE, off: i32) -> i32 {
+    static WISHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allowed = |v: String| v.trim() == "0" || v.trim().eq_ignore_ascii_case("allow");
+    if !*WISHED.get_or_init(|| std::env::var("LARP_PRIORITY_BOOST").is_ok_and(allowed)) {
+        return 1;
+    }
+    // SAFETY: the engine's own process.
+    unsafe { SetProcessPriorityBoost(process, off) }
 }
 
-/// (Windows lifts a thread that was just woken a little. The console's games do without.)
-extern "system" fn boost(_process: HANDLE, _off: i32) -> i32 {
-    1
-}
-
-/// The thread stays where Windows puts it.
-extern "system" fn place(thread: HANDLE, _wish: *const GROUP_AFFINITY, before: *mut GROUP_AFFINITY) -> i32 {
+/// The thread stays where Windows puts it, unless the player wants the console's places ([`placement::of_the_console`]).
+extern "system" fn place(thread: HANDLE, wish: *const GROUP_AFFINITY, before: *mut GROUP_AFFINITY) -> i32 {
+    // SAFETY: what the engine wishes for.
+    let wish = (!wish.is_null()).then(|| unsafe { wish.read_unaligned() });
+    if let Some(mask) = wish.and_then(|w| placement::of_the_console(w.Mask)) {
+        // SAFETY: the engine's thread, its room for the answer, and processors there are.
+        return unsafe { SetThreadGroupAffinity(thread, &GROUP_AFFINITY { Mask: mask, Group: 0, Reserved: [0; 3] }, before) };
+    }
     // SAFETY: the engine's thread, and its room for the answer.
     if before.is_null() { 1 } else { unsafe { GetThreadGroupAffinity(thread, before) } }
 }
@@ -146,13 +178,6 @@ mod tests {
             assert!(GetExitCodeThread(thread, &mut code) != 0 && code == 41);
         }
         assert_eq!((seen, control()), (0x8040, 0));
-    }
-
-    #[test]
-    fn few_processors_hold_priorities_down() {
-        let all = [-15, -1, 0, 1, 2, 15];
-        assert_eq!(all.map(|wish| at_most(wish, 8)), [-15, -1, 0, 1, 1, 15]);
-        assert_eq!(all.map(|wish| at_most(wish, 16)), all);
     }
 
     #[test]

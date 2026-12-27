@@ -40,10 +40,12 @@ use super::programs::{Program, Programs};
 use super::rays::Rays;
 use super::records::Says;
 use super::resources::{self, Name, What};
+use super::rr;
 use super::slow;
 use super::space::{Space, Wants};
 use super::targets::Targets;
 use super::textures::{Shape, Tex, Textures};
+use super::waits::{self, Wait};
 use super::decode::BufferView;
 use super::views::{BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
@@ -85,10 +87,12 @@ pub(super) fn commands(open: &Option<Open>) -> &ID3D12GraphicsCommandList7 {
 pub(crate) enum Said {
     /// It wants a texture in a state for the first time in its segment (`written`: shaders write it).
     First { object: usize, range: [u16; 3], written: bool },
-    /// A barrier: the layouts before and after, the texture, the part.
-    Texture { layouts: [u32; 2], object: usize, sub: [u32; 6] },
-    /// Buffers, or all memory: what was written must be seen.
-    Memory,
+    /// A barrier: what waits for what, the layouts before and after, the texture, the part.
+    Texture { sync: [u32; 2], access: [u32; 2], layouts: [u32; 2], object: usize, sub: [u32; 6] },
+    /// The same for a buffer.
+    Memory { sync: [u32; 2], access: [u32; 2] },
+    /// What nobody knows: all memory.
+    Everything,
 }
 
 /// What the engine says outside a draw or dispatch of ours, from inside functions of its own that a recorder calls or that call one: it is
@@ -133,13 +137,21 @@ pub(crate) unsafe fn waiting_into(b: usize, said: &mut Vec<Said>) {
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
-            if kind != 1 {
-                said.push(Said::Memory);
-                continue;
-            }
+            let len = match kind {
+                1 if records != 0 => 64,
+                2 if records != 0 => 40,
+                _ => {
+                    said.push(Said::Everything);
+                    continue;
+                }
+            };
             said.extend((0..count as usize).map(|i| {
-                let record = records + 64 * i;
-                Said::Texture { layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
+                let record = records + len * i;
+                let (sync, access) = (get(record), get(record + 8));
+                if kind == 2 {
+                    return Said::Memory { sync, access };
+                }
+                Said::Texture { sync, access, layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
             }));
         }
         ((b + block::GROUP_COUNT) as *mut [u64; 2]).write([0; 2]);
@@ -1195,6 +1207,15 @@ impl Recorder {
         true
     }
 
+    /// Records something of our own in a list by itself, with textures read and written at home for it.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn aside_at(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside(&[reads, writes].concat(), f) }
+    }
+
     /// The engine's segment ended: what it said of textures is said anew.
     pub(crate) fn segment(&mut self) {
         self.end();
@@ -1265,21 +1286,40 @@ impl Recorder {
         for s in &said {
             match *s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
-                Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.memory(),
+                Said::Texture { sync, access, layouts, object, sub } => {
+                    const WRITTEN: u32 = 3;
+                    if matches!(layouts[0], WRITTEN | 8 | 10)
+                        || layouts[1] == 8
+                        || access[1] & D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32 != 0
+                    {
+                        self.wait(Wait::of(sync, access).unwrap_or(Wait::FULL));
+                    }
+                    self.texture_barrier(layouts, object, sub);
+                }
+                Said::Memory { sync, access } => {
+                    if let Some(w) = Wait::of(sync, access) {
+                        self.wait(w);
+                    }
+                }
+                Said::Everything => self.tracker.memory(),
             }
         }
         self.said = said;
     }
 
+    /// What comes waits for what was before it.
+    fn wait(&mut self, w: Wait) {
+        if self.compute_queue || !waits::exact() {
+            self.tracker.memory();
+        } else {
+            self.tracker.wait(w);
+        }
+    }
+
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         const WRITTEN: u32 = 3;
-        let [before, after] = layouts;
-        // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
-            self.tracker.memory();
-        }
+        let after = layouts[1];
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
@@ -1339,7 +1379,7 @@ impl Recorder {
                 return;
             }
             if waits_for_windows(self.program.as_ref().and_then(|(_, p)| p.pixel()), work) {
-                self.tracker.memory();
+                self.wait(Wait::WINDOWS);
             }
             let list = commands(&self.open);
             self.tracker.emit(list);
@@ -1378,7 +1418,43 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
+            if rr::on() {
+                self.tell_of_rays(Pipe::Graphics);
+            }
         }
+    }
+
+    /// What an entry of a table of the last draw or dispatch says, by the table's place among the root's parameters.
+    ///
+    /// # Safety
+    /// See [`Self::begin`]; nothing of the engine's ran since that draw.
+    pub(super) unsafe fn says(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<Says> {
+        // SAFETY: the caller's.
+        unsafe { self.record_at(pipe, slot, entry).and_then(|record| self.r.views.read(record)) }
+    }
+
+    unsafe fn record_at(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<u64> {
+        // SAFETY: the caller's.
+        unsafe {
+            let i = pipe.roots(self.ctx)?.table_at(slot)?;
+            let record = self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record;
+            (record != 0).then_some(record)
+        }
+    }
+
+    /// The programs of the last draw or dispatch: compute, vertex, pixel.
+    pub(super) fn hashes(&self) -> [Option<u64>; 3] {
+        self.program.as_ref().map_or([None; 3], |(_, p)| p.hashes())
+    }
+
+    /// The depth texture that is bound.
+    pub(super) fn bound_depth(&self) -> Option<Arc<Tex>> {
+        self.bound.iter().map(|b| &b.tex).find(|t| t.depth()).cloned()
+    }
+
+    /// The engine's context.
+    pub(super) fn ctx(&self) -> usize {
+        self.ctx
     }
 
     /// Cuts the numbers of groups the card reads at a title address into `parts` ([`super::parts`]): where the first of them is. `None`: they are nowhere. (The list
@@ -1477,7 +1553,7 @@ impl Recorder {
                         "PC renderer: exposure histogram memory barrier active (LARP_EXPOSURE_UAV_BARRIER=0 disables)"
                     );
                 }
-                self.tracker.memory();
+                self.wait(Wait::SUMS);
             }
             self.tracker.emit(commands(&self.open));
             let began = slow::begins();
@@ -1515,6 +1591,9 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
+            if rr::on() {
+                self.tell_of_rays(pipe);
+            }
         }
     }
 
@@ -1799,10 +1878,12 @@ impl Recorder {
             self.targets.room();
             self.bound.clear();
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+            let mut formats = [0u32; 8];
             for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
                 // SAFETY: a target view the engine has bound.
                 let (tex, t) = unsafe { self.targets.get(&r.textures, views[i], false) }?;
                 *h = t.at;
+                formats[i] = t.format();
                 self.bound.extend(t.with(&tex));
             }
             let depth = match views[8] {
@@ -1819,6 +1900,9 @@ impl Recorder {
                 commands(&self.open).OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
+            if rr::on() {
+                rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+            }
         }
         self.tracker.bind(&self.bound);
         Ok(())

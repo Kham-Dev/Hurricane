@@ -366,6 +366,7 @@ impl Submission {
 
     /// Follows the queues until the process ends.
     pub(crate) fn work(&self) {
+        crate::engine::placement::in_front();
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
@@ -447,6 +448,7 @@ impl Submission {
 
     /// Begins lists anew as soon as the card is through with them, until the process ends.
     pub(crate) fn make_ready(&self) {
+        crate::engine::placement::in_front();
         // SAFETY: this thread's own.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         while self.all_ready() {

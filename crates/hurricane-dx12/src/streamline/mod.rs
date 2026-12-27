@@ -11,7 +11,7 @@
 //!
 //! After proxy work in Hurricane Classic (`larp-gpu`'s `slfg.rs`, `reflex.rs` and `dlssfg.rs`, GPL-3.0-or-later; Hurricane Classic and those it credits).
 //! Other than there, the library takes its copies of depth and motion in the list DLSS is in, and none are made of ours.
-mod abi;
+pub(crate) mod abi;
 pub(crate) mod mfg;
 mod numbers;
 mod proxy_fg;
@@ -96,8 +96,17 @@ struct Parts {
     options: abi::SlDlssgSetOptions,
     state: abi::SlDlssgGetState,
     reflex: abi::SlReflexSetOptions,
+    reflex_state: Option<abi::SlReflexGetState>,
     sleep: abi::SlReflexSleep,
     mark: abi::SlPclSetMarker,
+}
+
+static CPU_BOUND_BYPASS: AtomicBool = AtomicBool::new(false);
+static CPU_WATCH: Mutex<crate::render::cpubound::Watch> = Mutex::new(crate::render::cpubound::Watch::new());
+
+fn reflex_cpu_bound_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_REFLEX_CPU_BOUND").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
 }
 
 static WISH: OnceLock<Wish> = OnceLock::new();
@@ -389,6 +398,9 @@ pub(crate) fn device(device: &ID3D12Device) {
                 options: std::mem::transmute::<*mut c_void, abi::SlDlssgSetOptions>(find(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions")?),
                 state: std::mem::transmute::<*mut c_void, abi::SlDlssgGetState>(find(abi::FEATURE_DLSS_G, c"slDLSSGGetState")?),
                 reflex: std::mem::transmute::<*mut c_void, abi::SlReflexSetOptions>(find(abi::FEATURE_REFLEX, c"slReflexSetOptions")?),
+                reflex_state: find(abi::FEATURE_REFLEX, c"slReflexGetState")
+                    .ok()
+                    .map(|p| std::mem::transmute::<*mut c_void, abi::SlReflexGetState>(p)),
                 sleep: std::mem::transmute::<*mut c_void, abi::SlReflexSleep>(find(abi::FEATURE_REFLEX, c"slReflexSleep")?),
                 mark: std::mem::transmute::<*mut c_void, abi::SlPclSetMarker>(find(abi::FEATURE_PCL, c"slPCLSetMarker")?),
             };
@@ -513,6 +525,9 @@ fn mark(n: u64, place: u32) {
 fn sleep(n: u64) {
     if proxy_fg_mode() {
         proxy_fg::reflex_sleep(n);
+        return;
+    }
+    if !generates() && CPU_BOUND_BYPASS.load(Relaxed) {
         return;
     }
     if let (Some(parts), Some(token)) = (PARTS.get(), token(n)) {
@@ -1123,8 +1138,35 @@ pub(crate) fn after_present(n: u64) {
     }
     mark(n, abi::PRESENT_END);
     if generates() {
+        CPU_BOUND_BYPASS.store(false, Relaxed);
         let mut now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
         now.get_or_insert_default().count(parts);
+    } else if effective_reflex() > 0 && reflex_cpu_bound_enabled()
+        && let Some(get_state) = parts.reflex_state
+    {
+        let mut watch = CPU_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = watch.frame(
+            crate::render::cpubound::Load::default(),
+            [u64::from(effective_reflex()), 0],
+            [n, n],
+            |results| {
+                let mut st = abi::ReflexState::default();
+                // SAFETY: Streamline slReflexGetState with initialized version-2 struct.
+                let code = unsafe { get_state(&mut st) };
+                if code == 0 {
+                    results.fill_from_sl(&st.frame_report);
+                }
+                code
+            },
+        );
+        if let Some(cpu_bound) = changed {
+            CPU_BOUND_BYPASS.store(cpu_bound, Relaxed);
+            tracing::info!(
+                cpu_bound,
+                "Streamline: Reflex sleep {} (CPU-bound detection; LARP_REFLEX_CPU_BOUND=0 disables)",
+                if cpu_bound { "bypassed while CPU-bound" } else { "restored (GPU-bound)" }
+            );
+        }
     }
 }
 

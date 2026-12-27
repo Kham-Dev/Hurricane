@@ -1397,6 +1397,8 @@ pub struct Hooks {
     /// converts frame-counted expiration deadlines into unpaused-millisecond deadlines
     /// so high frame rates do not expire save buffer requests prematurely.
     pub buffer_request: Option<BufferRequest>,
+    /// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes.
+    pub spin_fixes: Option<SpinFixes>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2396,7 +2398,55 @@ const HOOKS: &[Hooks] = &[Hooks {
         request: Function { rva: 0x142_0E90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
         expired: Function { rva: 0x259_67D0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    spin_fixes: Some(SpinFixes {
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h.
+        critical_lock: Function {
+            rva: 0x4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        critical_slow_wait: 0xA7_C330,
+        get_current_tid: 0x10D_65A0,
+        tls_tid_at: 0x1454,
+        // mov eax, [rcx+4]; mov r8d, eax; mov edx, eax.
+        mpmc_pop: Function {
+            rva: 0x4D9_DA60,
+            entry: &[0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 38h.
+        frameheap_alloc: Function {
+            rva: 0x3_1E30,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+            ],
+            rip_relative: &[],
+        },
+        frameheap_align_table: 0x620_85C0,
+        frameheap_bias: 0x77A_E2A0,
+        frameheap_base: 0x77A_E310,
+        frameheap_buffers: 0x77A_E1D0,
+        frameheap_buffer_stride: 0x18,
+        frameheap_state: 0x77A_E340,
+    }),
 }];
+
+/// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes.
+#[derive(Debug, Clone, Copy)]
+pub struct SpinFixes {
+    pub critical_lock: Function,
+    pub critical_slow_wait: usize,
+    pub get_current_tid: usize,
+    pub tls_tid_at: usize,
+    pub mpmc_pop: Function,
+    pub frameheap_alloc: Function,
+    pub frameheap_align_table: usize,
+    pub frameheap_bias: usize,
+    pub frameheap_base: usize,
+    pub frameheap_buffers: usize,
+    pub frameheap_buffer_stride: usize,
+    pub frameheap_state: usize,
+}
 
 /// Title buffer allocation request and expiration check replaced to count
 /// deadlines in milliseconds at 30 FPS console pacing instead of raw frame counts.

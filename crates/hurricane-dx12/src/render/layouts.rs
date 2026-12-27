@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::decode::Part;
 use super::fast::Map;
 use super::textures::Tex;
+use super::waits::{Wait, Waits};
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -299,24 +300,26 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
     unsafe { list.Barrier(&group) };
 }
 
-/// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    if !memory && textures.is_empty() {
+/// One call's barriers: these waits, and these layouts change.
+fn put(list: &ID3D12GraphicsCommandList7, waits: &Waits, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+    let mut globals = [D3D12_GLOBAL_BARRIER::default(); 6];
+    let mut n_globals = 0usize;
+    for g in waits.api() {
+        if n_globals < globals.len() {
+            globals[n_globals] = g;
+            n_globals += 1;
+        }
+    }
+    if n_globals == 0 && textures.is_empty() {
         return false;
     }
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
     let group = |kind, n, anonymous| D3D12_BARRIER_GROUP { Type: kind, NumBarriers: n, Anonymous: anonymous };
-    let global = group(D3D12_BARRIER_TYPE_GLOBAL, 1, D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all });
+    let global = group(D3D12_BARRIER_TYPE_GLOBAL, n_globals as u32, D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr() });
     let texture = group(D3D12_BARRIER_TYPE_TEXTURE, textures.len() as u32, D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() });
     let groups = [global, texture];
     // SAFETY: the arrays live for the call, the textures in the tracker's states.
     unsafe {
-        match (memory, !textures.is_empty()) {
+        match (n_globals != 0, !textures.is_empty()) {
             (true, true) => list.Barrier(&groups),
             (true, false) => list.Barrier(&groups[..1]),
             (false, true) => list.Barrier(&groups[1..]),
@@ -448,8 +451,8 @@ pub(crate) struct Tracker {
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
-    /// What was written before must be seen by what comes.
-    memory: bool,
+    /// What was written before must be seen by what comes: these waits.
+    waits: Waits,
     /// Scratch lists of barriers, kept between emits.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -460,7 +463,7 @@ impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
     /// A single turn visits each subresource at most once.
     /// Read the engine requests separately from the current layouts being changed.
-    fn turn(pending: &mut Disjoint<'_>, memory: &mut bool, state: &mut State, range: Range, fixed: Option<Layout>) {
+    fn turn(pending: &mut Disjoint<'_>, waits: &mut Waits, state: &mut State, range: Range, fixed: Option<Layout>) {
         let [mips, slices, _] = shape(&state.tex);
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
@@ -481,7 +484,9 @@ impl Tracker {
         let of = [mips, slices];
         if alike {
             let whole = range == Range::whole(&state.tex);
-            *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+            if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                waits.all();
+            }
             if whole {
                 now.fill(target);
             } else {
@@ -495,7 +500,9 @@ impl Tracker {
                 state.wrote = true;
             }
             if from != to {
-                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    waits.all();
+                }
                 now[i] = to;
             }
         }
@@ -530,16 +537,21 @@ impl Tracker {
             range.each(mips, slices).for_each(|i| want[i] = to);
         }
         if now {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, Some(to));
+            Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, range, Some(to));
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
     }
 
-    /// What was written before is seen by what comes.
+    /// What was written before is seen by what comes (full barrier).
     pub(crate) fn memory(&mut self) {
-        self.memory = true;
+        self.waits.all();
+    }
+
+    /// What was written before is seen by what comes (exact stage/access barrier).
+    pub(crate) fn wait(&mut self, w: Wait) {
+        self.waits.add(w);
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -556,14 +568,14 @@ impl Tracker {
             self.bound.extend_from_slice(targets);
             for b in self.prev_bound.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
                 if let Some(state) = self.states.get_mut(&b.tex.id) {
-                    Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, None);
+                    Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, b.range, None);
                 }
             }
             self.prev_bound.clear();
         }
         for b in targets {
             let state = Self::state_of(&mut self.states, &b.tex);
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, Some(b.layout));
+            Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, b.range, Some(b.layout));
         }
         self.settled = true;
     }
@@ -579,21 +591,21 @@ impl Tracker {
 
     fn back(&mut self, b: &Bound) {
         if let Some(state) = self.states.get_mut(&b.tex.id) {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, None);
+            Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, b.range, None);
         }
     }
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, Some(Layout::Home));
+            Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, range, Some(Layout::Home));
         }
     }
 
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, None);
+            Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, range, None);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
@@ -615,7 +627,7 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        self.memory = true;
+        self.waits.all();
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
@@ -624,7 +636,7 @@ impl Tracker {
             if state.layouts.rows().1.iter().any(|w| *w != Layout::Home) {
                 self.counts.entered += 1;
                 let whole = Range::whole(&state.tex);
-                Self::turn(&mut pending, &mut self.memory, state, whole, None);
+                Self::turn(&mut pending, &mut self.waits, state, whole, None);
             }
         }
     }
@@ -634,11 +646,11 @@ impl Tracker {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.memory = true;
+        self.waits.all();
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
-            Self::turn(&mut pending, &mut self.memory, state, whole, Some(Layout::Home));
+            Self::turn(&mut pending, &mut self.waits, state, whole, Some(Layout::Home));
         }
         written
     }
@@ -648,7 +660,7 @@ impl Tracker {
         self.pending.changes.clear();
         self.pending.before.clear();
         self.pending.batch = 0;
-        self.memory = false;
+        self.waits.clear();
     }
 
     /// The textures that left home in this segment.
@@ -671,19 +683,22 @@ impl Tracker {
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if self.pending.changes.is_empty() {
-            if self.memory {
-                self.counts.emitted += u64::from(put(list, true, &[]));
-                self.memory = false;
+            if !self.waits.is_empty() {
+                self.counts.emitted += u64::from(put(list, &self.waits, &[]));
+                self.waits.clear();
                 self.pending.before.clear();
                 self.pending.batch = 0;
             }
             return;
         }
         let changes_len = self.pending.changes.len();
-        let emit_batch = |raw: &mut [Change], memory: bool, before: &mut Vec<D3D12_TEXTURE_BARRIER>, after: &mut Vec<D3D12_TEXTURE_BARRIER>, counts: &mut Counts| {
+        let empty_waits = Waits::default();
+        let mut full_waits = Waits::default();
+        full_waits.all();
+        let emit_batch = |raw: &mut [Change], waits: &Waits, before: &mut Vec<D3D12_TEXTURE_BARRIER>, after: &mut Vec<D3D12_TEXTURE_BARRIER>, counts: &mut Counts| {
             let of = Change::compact(raw);
             counts.textures += of.len() as u64;
-            if let Some(sent) = direct_batch(of, |batch| put(list, memory, batch)) {
+            if let Some(sent) = direct_batch(of, |batch| put(list, waits, batch)) {
                 counts.emitted += u64::from(sent);
                 return;
             }
@@ -712,26 +727,26 @@ impl Tracker {
                     }
                 }
             }
-            counts.emitted += u64::from(put(list, memory || hands != 0, before));
+            counts.emitted += u64::from(put(list, if hands != 0 { &full_waits } else { waits }, before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 counts.handed += hands;
-                counts.emitted += u64::from(put(list, true, after));
+                counts.emitted += u64::from(put(list, &full_waits, after));
             }
         };
         if self.pending.before.is_empty() {
-            emit_batch(&mut self.pending.changes, self.memory, &mut self.before, &mut self.after, &mut self.counts);
+            emit_batch(&mut self.pending.changes, &self.waits, &mut self.before, &mut self.after, &mut self.counts);
         } else {
             self.pending.before.push(self.pending.batch);
             let starts = &self.pending.before;
             for (n, &from) in starts.iter().enumerate() {
                 let to = starts.get(n + 1).copied().unwrap_or(changes_len);
-                emit_batch(&mut self.pending.changes[from..to], self.memory && n == 0, &mut self.before, &mut self.after, &mut self.counts);
+                emit_batch(&mut self.pending.changes[from..to], if n == 0 { &self.waits } else { &empty_waits }, &mut self.before, &mut self.after, &mut self.counts);
             }
             self.pending.before.clear();
         }
         self.pending.changes.clear();
-        self.memory = false;
+        self.waits.clear();
         self.pending.batch = 0;
     }
 }
@@ -880,7 +895,7 @@ mod tests {
         assert_eq!(t.counts.entered, 1);
         t.segment();
         t.enter();
-        assert!(t.pending.changes.is_empty() && t.memory);
+        assert!(t.pending.changes.is_empty() && !t.waits.is_empty());
         // Without a list only the wish is noted.
         t.state(&colour, level(3), true, false);
         assert!(t.pending.changes.is_empty());

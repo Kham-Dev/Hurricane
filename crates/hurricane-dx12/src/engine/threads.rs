@@ -627,7 +627,13 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    if !super::split::active() {
+        return original(list, b, c, d);
+    }
+    super::split::begin(list);
+    let result = original(list, b, c, d);
+    super::split::end();
+    result
 }
 
 /// The function of `reset` as it was.
@@ -934,9 +940,14 @@ pub fn recording_threads(base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok((replayed, beside)) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; dispatches beside the drawing: {beside}"
-        ),
+        Ok((replayed, beside)) => {
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; dispatches beside the drawing: {beside}"
+            );
+            if super::split::wanted() {
+                super::split::install(crate::title::BUILD, s, base, threads);
+            }
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
@@ -1045,10 +1056,16 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
-    let beside = match super::beside::asked(&kinds, s.beside.all_kinds) {
-        None => Err("not wanted".to_string()),
-        Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },
+    let beside = if super::split::wanted() {
+        // `split` replaces `order`, which owns `beside`'s lent async-compute context pool.
+        // Without `order` lending contexts, leaving `beside` active leaves worker `async_ctx == NULL`.
+        Err("lighting split owns the worker queue".to_string())
+    } else {
+        let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
+        match super::beside::asked(&kinds, s.beside.all_kinds) {
+            None => Err("not wanted".to_string()),
+            Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },
+        }
     };
     let beside = match beside {
         Ok(contexts) => format!("{contexts} contexts to lend"),
