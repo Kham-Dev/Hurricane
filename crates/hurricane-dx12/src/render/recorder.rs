@@ -2311,6 +2311,8 @@ impl Recorder {
                     }
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
+                    Source::Other(0x10d) => 1.0f32.to_bits(),
+                    Source::Other(0x10e) => 0,
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0

@@ -102,7 +102,18 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let folder = folder(places);
     prepare::before_play(&device, places);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    let mut pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    if super::amd_shaders::enabled() {
+        let amd_root = places.pipelines.parent().unwrap_or(&places.pipelines).join("shaders-amd");
+        let amd = super::amd_shaders::AmdShaders::new(
+            &amd_root,
+            card::is_rdna2(),
+            larp_shader::emit::host_rx_9000(),
+            card::supports_wave64(),
+        );
+        pack = pack.with_amd(amd);
+    }
+    let pack = Arc::new(pack);
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Arc::new(Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).leaving(prepare::fallen(&device, places)));
     let space = Arc::new(Space::new(&device)?);

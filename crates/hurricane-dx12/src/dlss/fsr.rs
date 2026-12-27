@@ -282,31 +282,31 @@ pub(crate) struct FsrPicture<'a> {
     pub fov: f32,
 }
 
-/// Transitions `texture` between `COMMON` and compute SRV/UAV via legacy `ResourceBarrier`
-/// (FidelityFX DLLs issue legacy `ResourceBarrier`s internally, so resources must enter legacy
-/// tracking from `COMMON` and return to `COMMON` before enhanced barriers resume).
-fn legacy_barrier(
+/// Transitions `texture` between `COMMON` and compute SRV/UAV via Enhanced Barriers
+/// (`ID3D12GraphicsCommandList7::Barrier`), matching `dlss::ngx` and Classic `larp-gpu::fsr`.
+/// All Native DX12 textures are created via `CreateCommittedResource3` and managed inside
+/// `Recorder::aside` using Enhanced Barriers; mixing legacy `ResourceBarrier` on the same
+/// command list/resources is invalid D3D12 usage.
+fn texture_barrier(
     texture: &ID3D12Resource,
-    state: D3D12_RESOURCE_STATES,
+    layout: D3D12_BARRIER_LAYOUT,
+    access: D3D12_BARRIER_ACCESS,
     to_away: bool,
-) -> D3D12_RESOURCE_BARRIER {
-    let (before, after) = if to_away {
-        (D3D12_RESOURCE_STATE_COMMON, state)
-    } else {
-        (state, D3D12_RESOURCE_STATE_COMMON)
-    };
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: borrowed pointer alive for the command list recording.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
+) -> D3D12_TEXTURE_BARRIER {
+    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+    let away = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, access, layout);
+    let (before, after) = if to_away { (home, away) } else { (away, home) };
+    D3D12_TEXTURE_BARRIER {
+        SyncBefore: before.0,
+        SyncAfter: after.0,
+        AccessBefore: before.1,
+        AccessAfter: after.1,
+        LayoutBefore: before.2,
+        LayoutAfter: after.2,
+        // SAFETY: borrowed pointer alive for the command list recording.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
     }
 }
 
@@ -316,11 +316,26 @@ fn emit_barriers(list: &ID3D12GraphicsCommandList7, p: &FsrPicture<'_>, to_away:
         .into_iter()
         .flatten()
     {
-        b.push(legacy_barrier(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, to_away));
+        b.push(texture_barrier(
+            tex,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            to_away,
+        ));
     }
-    b.push(legacy_barrier(p.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, to_away));
-    // SAFETY: valid open command list and non-empty barrier slice.
-    unsafe { list.ResourceBarrier(&b) };
+    b.push(texture_barrier(
+        p.output,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        to_away,
+    ));
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: b.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() },
+    };
+    // SAFETY: valid open command list and non-empty enhanced barrier group.
+    unsafe { list.Barrier(&[group]) };
 }
 
 impl FsrFeature {
@@ -439,9 +454,9 @@ mod tests {
             .expect("texture");
             r.unwrap()
         };
-        let colour = tex(640, 360, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
-        let depth = tex(640, 360, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
-        let motion = tex(640, 360, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let colour = tex(640, 360, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let depth = tex(640, 360, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let motion = tex(640, 360, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         let output = tex(960, 540, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let create = Create {
             raw_flags: (1 << 0) | (1 << 3) | (1 << 5), // HDR | DEPTH_INVERTED | AUTO_EXPOSURE
@@ -455,6 +470,73 @@ mod tests {
         };
         let mut feat = fsr.feature(&create, [640, 360], [960, 540]).expect("Fsr::feature");
         gpu.run(|list| {
+            let mk = |res: &ID3D12Resource, sb, sa, ab, aa, lb, la| D3D12_TEXTURE_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                LayoutBefore: lb,
+                LayoutAfter: la,
+                pResource: unsafe { std::mem::transmute_copy(res) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            // Simulate Recorder::aside(): resources transition RENDER_TARGET / DEPTH_STENCIL_WRITE -> COMMON
+            // via Enhanced Barriers right before FSR runs, then COMMON -> SHADER_RESOURCE after.
+            let setup = [
+                mk(
+                    &colour,
+                    D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                ),
+                mk(
+                    &depth,
+                    D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                ),
+            ];
+            let setup_group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: setup.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: setup.as_ptr() },
+            }];
+            unsafe { list.Barrier(&setup_group) };
+
+            let pre = [
+                mk(
+                    &colour,
+                    D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                ),
+                mk(
+                    &depth,
+                    D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                ),
+            ];
+            let pre_group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: pre.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: pre.as_ptr() },
+            }];
+            unsafe { list.Barrier(&pre_group) };
+
             let pic = FsrPicture {
                 colour: &colour,
                 depth: &depth,
@@ -474,6 +556,22 @@ mod tests {
                 fov: 1.0,
             };
             feat.evaluate(list, &pic).expect("FsrFeature::evaluate");
+
+            let post = [mk(
+                &output,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            )];
+            let post_group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: post.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: post.as_ptr() },
+            }];
+            unsafe { list.Barrier(&post_group) };
         });
         drop(feat);
         let complaints = gpu.complaints();

@@ -51,6 +51,7 @@ impl Met {
 
     /// One with this program.
     pub(super) fn program(&self, stage: u8, hash: u64, code: &[u8]) {
+        self.pack.record_raw(stage, hash, code);
         if created::stage(stage).is_some_and(|s| self.pack.has(hash, s)) {
             return;
         }

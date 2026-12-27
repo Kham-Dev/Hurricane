@@ -242,6 +242,7 @@ dependencies = [
  "larp-loader",
  "larp-overlay",
  "larp-pe",
+ "larp-shader",
  "larp-ultrawide",
  "memchr",
  "tracing",

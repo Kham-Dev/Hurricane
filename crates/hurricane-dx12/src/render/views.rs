@@ -62,6 +62,14 @@ const LISTED: u32 = 1 << 21;
 /// Marker written to `shifts` (`t253`) for heap slots holding a host ray-tracing acceleration
 /// structure SRV (`larp_shader::emit::SHIFT_STRUCTURE`, checked by `shows_structure()` in `trace_shadow_rays.hlsli`).
 const SHIFT_STRUCTURE: u32 = 0x80;
+
+/// Value written to `strides` (`t255`) for a constant buffer view slot.
+/// On AMD, real CBVs carry [`larp_shader::emit::SLOT_STRIDE_CBV`] (`(1 << 30) - 1`) so shaders
+/// guard `cbufferLoad` strictly against non-CBV / null / texture descriptors (preventing Radeon page faults).
+#[inline]
+fn cbv_stride(amd: bool, valid_cbv: bool) -> u32 {
+    if amd && valid_cbv { larp_shader::emit::SLOT_STRIDE_CBV } else { 0 }
+}
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
@@ -759,7 +767,7 @@ impl Views {
             // SAFETY: a view inside a live window (or of nothing), in our own heap.
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
         }
-        self.says(slot, va, short, 0, 0);
+        self.says(slot, va, short, 0, cbv_stride(super::card::is_amd(), desc.BufferLocation != 0));
     }
 
     /// Copies constants out of the title's own memory, for as long as `slot` shows them: where the copy lies.
@@ -2570,5 +2578,14 @@ mod tests {
 
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn amd_cbv_stride_distinguishes_valid_cbv_from_null_and_nvidia() {
+        assert_eq!(cbv_stride(true, true), larp_shader::emit::SLOT_STRIDE_CBV);
+        assert_eq!(cbv_stride(true, true), (1 << 30) - 1);
+        assert_eq!(cbv_stride(true, false), 0);
+        assert_eq!(cbv_stride(false, true), 0);
+        assert_eq!(cbv_stride(false, false), 0);
     }
 }

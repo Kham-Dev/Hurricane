@@ -107,13 +107,17 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        before
+            .iter()
+            .filter(|(of, quad)| self.pipelines.pack_ready(of, *quad))
+            .take(self.pipelines.most() * 3 / 4)
+            .for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
     pub(crate) fn keep(&self, list: &Path) -> usize {
         let all = created::pipelines(list).unwrap_or_default();
-        all.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count()
+        all.iter().filter(|of| self.pipelines.pack_ready(of, false) && self.pipelines.keep(of, false) == Ok(true)).count()
     }
 
     /// A turn of the pipelines is over ([`Pipelines::turn`]). Now and then it is written down what was drawn with lately.
@@ -192,11 +196,24 @@ impl Programs {
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
+        // If an earlier frame already hit the full compile timeout for this pipeline, poll non-blocking
+        // until the background thread finishes so a single stalled PSO never freezes the game at 0.2 FPS.
+        if made.is_timed_out() {
+            self.counts.late.fetch_add(1, Relaxed);
+            return None;
+        }
         let began = Instant::now();
         let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
         if !there {
+            if !self.wait.is_zero() && made.mark_timed_out() {
+                tracing::warn!(
+                    pipeline = %made.programs_label(),
+                    waited_ms = self.wait.as_millis() as u64,
+                    "PC renderer: pipeline still compiling past timeout; skipping draw non-blocking until ready"
+                );
+            }
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
@@ -239,5 +256,43 @@ impl Programs {
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::bindings::tests::{COMPUTE, Data};
+    use crate::render::pack::tests::pack;
+
+    #[test]
+    fn stalled_pipeline_blocks_only_once_then_skips_non_blocking() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        const HASH: u64 = 0x1111_2222_3333_4444;
+        let pk = Arc::new(pack("stall_once", &[(HASH, 3, 0, Data::of(COMPUTE).written(), b"not-a-dxil".to_vec())]));
+        // Zero worker threads -> the pipeline stays queued forever, simulating a stalled driver compile.
+        let pipelines = Arc::new(Pipelines::new(&gpu.device, pk, 0).expect("pipelines"));
+        let mut words = vec![1u8, 5];
+        words.extend(HASH.to_le_bytes());
+        words.push(0);
+        let words: Arc<[u8]> = words.into();
+        let w = words.clone();
+        let programs = Programs::new(pipelines, Box::new(move |_| Some(w.clone())), Duration::from_millis(80));
+        let prog = programs.of(0x1000).expect("program");
+
+        // Frame 1: blocks once for ~80 ms, then marks timed out.
+        let t0 = Instant::now();
+        assert!(programs.ready(&prog, false).is_none());
+        let first = t0.elapsed();
+        assert!(first >= Duration::from_millis(60), "expected initial wait, got {first:?}");
+
+        // Frames 2..10: must skip immediately (< 20 ms total), never re-blocking 80 ms per frame!
+        let t1 = Instant::now();
+        for _ in 0..10 {
+            assert!(programs.ready(&prog, false).is_none());
+        }
+        let repeat = t1.elapsed();
+        assert!(repeat < Duration::from_millis(20), "subsequent frames re-blocked for {repeat:?}");
+        assert_eq!(programs.counts.late.load(Relaxed), 11);
     }
 }

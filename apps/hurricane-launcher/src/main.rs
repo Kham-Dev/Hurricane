@@ -1205,7 +1205,7 @@ impl App {
                 }
                 let (resolved_eng, _) = self.cfg.resolved_engine(&self.hw);
                 if resolved_eng == crate::config::ResolvedEngine::NativeDx12
-                    && !hurricane_builder::is_up_to_date(&self.cfg.bin_native_exe(), BUILD_TAG)
+                    && !hurricane_builder::is_up_to_date(&self.cfg.bin_native_exe(), crate::config::NATIVE_BUILDER_ABI_TAG)
                 {
                     self.ui.status_text = "Building Native DX12 executable locally (first launch)...".to_owned();
                     self.ui.status_is_error = false;

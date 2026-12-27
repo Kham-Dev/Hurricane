@@ -101,6 +101,10 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// True once a draw has already waited the full timeout for this compile without finishing;
+    /// subsequent frames poll non-blocking until the background worker completes so one slow PSO
+    /// never freezes rendering at 0.2 FPS.
+    timed_out: AtomicBool,
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -198,6 +202,21 @@ impl Made {
         self.failed.get().map(String::as_str)
     }
 
+    /// Short human-readable label of the shaders in this pipeline (for slow-compile diagnostics).
+    pub(crate) fn programs_label(&self) -> String {
+        self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_else(|| format!("pipeline {:032x}", self.name))
+    }
+
+    /// True if an earlier frame already hit the wait timeout while this pipeline is still compiling.
+    pub(crate) fn is_timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
+    /// Marks this pipeline as having timed out on a frame wait. Returns `true` on the first transition.
+    pub(crate) fn mark_timed_out(&self) -> bool {
+        !self.timed_out.swap(true, Ordering::AcqRel)
+    }
+
     /// [`Self::state`], after waiting for it up to `most`. None when it failed or takes longer.
     pub fn wait(&self, most: Duration) -> Option<&ID3D12PipelineState> {
         let done = lock(&self.done);
@@ -208,6 +227,8 @@ impl Made {
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
         let mut done = lock(&self.done);
+        let was_timed_out = self.timed_out.swap(false, Ordering::AcqRel);
+        let ok = result.is_ok();
         match result {
             Ok(state) => {
                 let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
@@ -217,6 +238,14 @@ impl Made {
         }
         *done = true;
         self.told.notify_all();
+        drop(done);
+        if was_timed_out {
+            tracing::info!(
+                pipeline = %self.programs_label(),
+                ok,
+                "PC renderer: previously timed-out pipeline finished compiling"
+            );
+        }
     }
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
@@ -248,6 +277,7 @@ impl Made {
         }
         meanwhile(1);
         *done = false;
+        self.timed_out.store(false, Ordering::Release);
         self.asked.store(NOT_ASKED, Ordering::Release);
         // SAFETY: a box of [`Self::finish`]'s, and nobody else took it.
         Some(unsafe { Box::from_raw(state) })
@@ -273,6 +303,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            timed_out: AtomicBool::new(false),
         }
     }
 }
@@ -387,7 +418,14 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
-            most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            // On AMD, `amdxc64` PSO compiles can take multiple seconds each; keep speculative
+            // `ahead` workers <= 2 so live `NOW` draws always have dedicated free threads.
+            most_ahead: if threads > 2 {
+                let limit = threads - 2;
+                if super::card::is_amd() { limit.min(2) } else { limit }
+            } else {
+                usize::MAX
+            },
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -451,6 +489,12 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    /// True if all shaders in `of` are immediately available (used to avoid poisoning the pipeline
+    /// table during startup `ahead` pre-warm before AMD-native shaders are cached or seen).
+    pub(crate) fn pack_ready(&self, of: &Pipeline, quad: bool) -> bool {
+        self.shared.pack.ready_for(of, quad)
     }
 
     pub fn stats(&self) -> Stats {
@@ -905,6 +949,13 @@ impl Programs {
         let Some(why) = values::misfit(&values::handed_on(&first.code)?, &values::taken(&pixel)?, mesh) else {
             return Ok((first.code.clone(), Some(pixel)));
         };
+        // Oversized mesh+pixel pair on AMD: link both stages natively from console bytecode first.
+        if mesh
+            && let Pixel::Of(p) = &self.pixel
+            && let Some((ms_code, px_code)) = pack.amd_link_mesh_pixel(first.hash, &first.code, p.hash, p.stage)
+        {
+            return Ok((ms_code, Some(Taken::Of(px_code))));
+        }
         // A mesh program that hands on too much for its usual form: the one joined with this pixel program.
         let mut forms = joined::forms(first.hash).filter(|_| mesh).peekable();
         if forms.peek().is_none() {

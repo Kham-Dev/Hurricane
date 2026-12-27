@@ -14,8 +14,28 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.3.6",
+    _ => "Hurricane-v2.3.7",
 };
+
+/// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
+/// Bump ONLY when the patched executable layout changes — never tie to `BUILD_TAG`, because
+/// rewriting `hurricane-native.exe` on every update invalidates Windows `D3DSCache` and AMD `DxcCache`.
+pub const NATIVE_BUILDER_ABI_TAG: &str = "Hurricane-Native-v2";
+
+/// Preserves the previous non-empty `logs\play.log` as `logs\play.prev.log` before truncating
+/// for a new launch so crash logs survive an immediate relaunch.
+pub fn rotate_play_log(logs_dir: &Path) {
+    let current = logs_dir.join("play.log");
+    let prev = logs_dir.join("play.prev.log");
+    if let Ok(meta) = fs::metadata(&current)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        if fs::rename(&current, &prev).is_err() {
+            let _ = fs::copy(&current, &prev);
+        }
+    }
+}
 
 /// User engine selection in `hurricane.ini` (`engine = auto|native|classic`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3669,6 +3689,7 @@ impl LauncherConfig {
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&logs_dir);
 
+        rotate_play_log(&logs_dir);
         let log_path = logs_dir.join("play.log");
         let mut stdout_file = File::create(&log_path).map_err(|e| format!("Cannot create play.log: {e}"))?;
 
@@ -3696,7 +3717,7 @@ impl LauncherConfig {
 
         if use_native_dx12 {
             let native_exe = self.bin_native_exe();
-            hurricane_builder::build_to_file(&self.title_exe(), &native_exe, BUILD_TAG)
+            hurricane_builder::build_to_file(&self.title_exe(), &native_exe, NATIVE_BUILDER_ABI_TAG)
                 .map_err(|e| format!("Hurricane Builder failed: {e}"))?;
 
             let mut cmd = Command::new(&native_exe);
@@ -6751,5 +6772,24 @@ mod truekeys_ini_upgrade_tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir8);
+    }
+
+    #[test]
+    fn rotate_play_log_preserves_prior_log_and_abi_tag_is_stable() {
+        assert_ne!(NATIVE_BUILDER_ABI_TAG, BUILD_TAG);
+        assert!(NATIVE_BUILDER_ABI_TAG.starts_with("Hurricane-Native-v"));
+        let dir = std::env::temp_dir().join(format!("hurricane-log-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("play.log");
+        let prev = dir.join("play.prev.log");
+        fs::write(&cur, "crash run 1\n").unwrap();
+        rotate_play_log(&dir);
+        assert_eq!(fs::read_to_string(&prev).unwrap(), "crash run 1\n");
+        // Empty play.log must not overwrite a preserved previous crash log.
+        fs::write(&cur, "").unwrap();
+        rotate_play_log(&dir);
+        assert_eq!(fs::read_to_string(&prev).unwrap(), "crash run 1\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

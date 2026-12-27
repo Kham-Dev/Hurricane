@@ -126,12 +126,13 @@ pub(super) fn is_rdna2() -> bool {
     get().is_some_and(|c| c.vendor_id == AMD && is_rdna2_device(c.device_id))
 }
 
-/// AMD RDNA 2 (Navi 21 / 22 / 23 / 24) PCI device IDs.
+/// AMD RDNA 2 (Navi 21 / 22 / 23 / 24) PCI device IDs (excludes `0x73f0` = RX 7600M XT, RDNA 3).
 pub(super) fn is_rdna2_device(device: u32) -> bool {
-    matches!(
-        device,
-        0x73a0..=0x73bf | 0x73c0..=0x73df | 0x73e0..=0x73ff | 0x7420..=0x743f
-    )
+    device != 0x73f0
+        && matches!(
+            device,
+            0x73a0..=0x73bf | 0x73c0..=0x73df | 0x73e0..=0x73ff | 0x7420..=0x743f
+        )
 }
 
 /// AMD RDNA 3 (Navi 31 / 32 / 33 + RX 7600M XT) and RDNA 3 / 3.5 APU
@@ -359,6 +360,9 @@ pub(super) fn make() -> Result<(), String> {
             _samplers: samplers,
         });
         super::created::for_card([said.VendorId, said.DeviceId]);
+        if said.VendorId == AMD {
+            super::amd_shaders::configure_host(said.VendorId, said.DeviceId, is_rdna2_device(said.DeviceId), wave64);
+        }
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -389,6 +393,8 @@ mod tests {
         assert!([0x150e, 0x1586, 0x1114, 0x15bf, 0x1900, 0x15c8, 0x164f, 0x1901, 0x1902].iter().all(|&d| is_rdna3_device(AMD, d)));
         assert!([0x163f, 0x1681, 0x164e, 0x73bf, 0x7550].iter().all(|&d| !is_rdna3_device(AMD, d)));
         assert!(!is_rdna3_device(0x10de, 0x744c));
+        assert!(is_rdna2_device(0x73bf));
+        assert!(!is_rdna2_device(0x73f0));
     }
 
     #[test]

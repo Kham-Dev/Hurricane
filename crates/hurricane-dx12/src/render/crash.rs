@@ -33,9 +33,18 @@ pub(crate) fn watched() -> bool {
     kept()[0]
 }
 
+fn parse_dred_mode(val: Option<&str>) -> [bool; 2] {
+    match val.map(str::trim) {
+        None | Some("") => [true, false],
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => [false, false],
+        Some(v) if v.eq_ignore_ascii_case("faults") => [true, false],
+        Some(_) => [true, true],
+    }
+}
+
 fn kept() -> [bool; 2] {
     static KEPT: OnceLock<[bool; 2]> = OnceLock::new();
-    *KEPT.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").map_or([false; 2], |what| [true, what != "faults"]))
+    *KEPT.get_or_init(|| parse_dred_mode(std::env::var("LARP_D3D12_DRED").ok().as_deref()))
 }
 
 /// What follows in the list is this.
@@ -168,5 +177,14 @@ mod tests {
         assert!(at(&history, &names, 10).contains("[3 HERE d]"));
         // A barrier between a marker and its command: the name is still told.
         assert!(at(&[M, B, D, D], &names, 2).contains("[0 HERE a]"));
+    }
+
+    #[test]
+    fn dred_defaults_to_zero_cost_page_faults_and_honors_overrides() {
+        assert_eq!(parse_dred_mode(None), [true, false]);
+        assert_eq!(parse_dred_mode(Some("faults")), [true, false]);
+        assert_eq!(parse_dred_mode(Some("1")), [true, true]);
+        assert_eq!(parse_dred_mode(Some("0")), [false, false]);
+        assert_eq!(parse_dred_mode(Some("off")), [false, false]);
     }
 }

@@ -26,8 +26,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use super::amd_shaders::{AmdLookup, AmdShaders};
 use super::bindings::Bindings;
-use super::desc::Stage;
+use super::desc::{Pipeline, Stage};
 
 const TAG: &[u8; 8] = b"HURRICN2";
 /// FNV-1a 64-bit hash of the legacy v2 shader pack header for backwards compatibility with
@@ -130,12 +131,18 @@ enum In {
     File { map: Arc<Map>, at: usize, len: usize },
     Override(Arc<Map>),
     Own(&'static [u8]),
+    Owned(Arc<[u8]>),
 }
 
 impl Code {
-    /// True when this program comes from a built-in or folder override rather than `render.pack`.
+    /// Constructs owned shader bytecode (e.g. AMD-native translated DXIL).
+    pub(super) fn owned(bytes: Vec<u8>) -> Self {
+        Self(In::Owned(Arc::from(bytes)))
+    }
+
+    /// True when this program comes from a built-in, AMD-translated, or folder override rather than `render.pack`.
     pub(super) fn is_own(&self) -> bool {
-        matches!(self.0, In::Own(_) | In::Override(_))
+        matches!(self.0, In::Own(_) | In::Override(_) | In::Owned(_))
     }
 }
 
@@ -147,6 +154,7 @@ impl Deref for Code {
             In::File { map, at, len } => &map.bytes()[*at..at + len],
             In::Override(map) => map.bytes(),
             In::Own(code) => code,
+            In::Owned(code) => code,
         }
     }
 }
@@ -164,6 +172,8 @@ pub struct Pack {
     programs: Vec<Entry>,
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
+    /// AMD-native runtime shader translator (active on AMD GPUs).
+    amd: Option<Arc<AmdShaders>>,
 }
 
 impl Pack {
@@ -184,13 +194,51 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None })
+        Ok(Self { map: Arc::new(map), programs, others: None, amd: None })
     }
 
     /// Programs of a folder run in the place of the pack's, for tests: the code of `<hash>.<stage>.dxil`, with the bindings of the one it
     /// stands in for.
     pub(crate) fn with_others(self, folder: Option<PathBuf>) -> Self {
         Self { others: folder, ..self }
+    }
+
+    /// Attaches the AMD-native runtime shader translator for non-replacement shaders.
+    pub(super) fn with_amd(self, amd: Arc<AmdShaders>) -> Self {
+        Self { amd: Some(amd), ..self }
+    }
+
+    /// Records raw console bytecode for AMD-native translation when active.
+    pub(super) fn record_raw(&self, stage: u8, hash: u64, code: &[u8]) {
+        if let Some(amd) = &self.amd {
+            amd.record_raw(stage, hash, code);
+        }
+    }
+
+    /// True if every shader in `of` can be resolved right now (always true on NVIDIA; on AMD,
+    /// false when a non-replacement shader is neither cached on disk nor yet received from the engine).
+    pub(super) fn ready_for(&self, of: &Pipeline, quad: bool) -> bool {
+        let Some(amd) = &self.amd else { return true };
+        let stages = [
+            of.compute.map(|h| (h, Stage::Compute)),
+            of.mesh.map(|h| (h, Stage::Mesh)),
+            of.vertex.map(|h| (h, Stage::Vertex)),
+            of.pixel.map(|h| (h, if quad { Stage::Quad } else { Stage::Pixel })),
+        ];
+        stages.into_iter().flatten().all(|(h, s)| {
+            (self.entry((h, s, USUAL)).is_none() && super::own::program(h, s).is_some()) || amd.is_ready(h, s)
+        })
+    }
+
+    /// Links an oversized AMD-native mesh+pixel pair directly from console bytecode when active.
+    pub(super) fn amd_link_mesh_pixel(
+        &self,
+        mesh_hash: u64,
+        mesh_code: &[u8],
+        pixel_hash: u64,
+        pixel_stage: Stage,
+    ) -> Option<(Code, Code)> {
+        self.amd.as_ref()?.link_mesh_pixel(mesh_hash, mesh_code, pixel_hash, pixel_stage)
     }
 
     fn other(&self, hash: u64, stage: Stage) -> Option<Code> {
@@ -225,14 +273,26 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
-        let Some(entry) = self.entry((hash, stage, USUAL)) else {
-            let (code, bindings) = super::own::program(hash, stage).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
-            return Ok(Program { code: Code(In::Own(code)), bindings: Arc::new(bindings) });
-        };
         if let Some(code) = self.other(hash, stage) {
+            let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
             let bindings = self.pack_bindings(entry, hash, stage)?;
             return Ok(Program { code, bindings });
         }
+        if self.entry((hash, stage, USUAL)).is_none()
+            && let Some((code, bindings)) = super::own::program(hash, stage)
+        {
+            return Ok(Program { code: Code(In::Own(code)), bindings: Arc::new(bindings) });
+        }
+        if let Some(amd) = &self.amd {
+            match amd.lookup(hash, stage) {
+                AmdLookup::Hit(program) => return Ok(program),
+                AmdLookup::Deferred => return Err(format!("AMD-native {} program {hash:016x} awaiting console bytecode", name(stage))),
+                AmdLookup::Skip | AmdLookup::Fallback => {}
+            }
+        }
+        let Some(entry) = self.entry((hash, stage, USUAL)) else {
+            return Err(format!("no finished {} program {hash:016x} in the pack", name(stage)));
+        };
         let pack_code = self.code(entry);
         if let Some((code, ov_bindings)) = super::own::override_program(hash, stage, &pack_code) {
             let bindings = match ov_bindings {

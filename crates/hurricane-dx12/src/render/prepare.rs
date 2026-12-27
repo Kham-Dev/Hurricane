@@ -398,6 +398,10 @@ impl Drop for Shared {
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
 /// begin behind this; what is not kept is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
+    if super::amd_shaders::enabled() {
+        tracing::info!("PC renderer: AMD-native shader translator active; skipping NVIDIA render.pack pre-compilation");
+        return;
+    }
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
     let Ok(head) = compiled::card(device) else { return };
@@ -774,6 +778,11 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
     }
+    let threads = if card::is_amd() && std::env::var(COMPILES).ok().as_deref().map(str::trim) == Some("1") {
+        threads.min(12)
+    } else {
+        threads
+    };
     work(pipelines, &known(places), drawn, threads, ByGame::handed(), folder(places).as_deref())
 }
 
