@@ -1155,7 +1155,7 @@ impl Recipe {
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
         // SAFETY: a description that is whole while this is asked.
-        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })
+        self.described(first, pixel, before, |desc| unsafe { create_stream_guarded(device, desc, &self.programs) })
     }
 
     /// Has `make` make it by its description.
@@ -1217,6 +1217,80 @@ fn mark(code: &[u8]) -> &[u8] {
 
 fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
+}
+
+/// MSVC SEH guard around `ID3D12Device2::CreatePipelineState` for `amdxc64.dll` near-null
+/// compiler crashes (`0xc0000005`). Default ON on AMD (`LARP_COMPILER_GUARD=0/1` overrides).
+fn compiler_guard_for(is_amd: bool, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd,
+    }
+}
+
+fn compiler_guard_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
+            && compiler_guard_for(
+                super::card::is_amd(),
+                std::env::var("LARP_COMPILER_GUARD").ok().as_deref(),
+            );
+        if on {
+            tracing::info!("PC renderer: AMD SEH compiler guard active for CreatePipelineState (LARP_COMPILER_GUARD=0 disables)");
+        }
+        on
+    })
+}
+
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Default)]
+struct CompilerFault {
+    instruction: usize,
+    module_base: usize,
+    read_address: usize,
+}
+
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn hurricane_guard_stream(
+        device: *mut std::ffi::c_void,
+        desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        iid: *const windows::core::GUID,
+        out: *mut *mut std::ffi::c_void,
+        fault: *mut CompilerFault,
+    ) -> windows::core::HRESULT;
+}
+
+unsafe fn create_stream_guarded(
+    device: &ID3D12Device2,
+    desc: &D3D12_PIPELINE_STATE_STREAM_DESC,
+    programs: &Programs,
+) -> windows::core::Result<ID3D12PipelineState> {
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    if compiler_guard_enabled() {
+        let mut fault = CompilerFault::default();
+        let mut out = std::ptr::null_mut();
+        let iid = &ID3D12PipelineState::IID;
+        // SAFETY: valid D3D12Device2, live stream desc, synchronous plain-C SEH wrapper.
+        let hr = unsafe { hurricane_guard_stream(device.as_raw(), desc, iid, &mut out, &mut fault) };
+        if fault.module_base != 0 {
+            tracing::error!(
+                programs = %programs,
+                at = %format_args!("amdxc64.dll+{:#x}", fault.instruction.saturating_sub(fault.module_base)),
+                read = %format_args!("{:#x}", fault.read_address),
+                "PC renderer: AMD shader compiler fault caught by SEH guard (0xc0000005); skipping pipeline"
+            );
+        }
+        hr.ok()?;
+        // SAFETY: HRESULT succeeded; COM returned a valid ID3D12PipelineState interface.
+        return unsafe { <ID3D12PipelineState as windows::core::Type<ID3D12PipelineState>>::from_abi(out) };
+    }
+    let _ = programs;
+    // SAFETY: caller's valid stream description.
+    unsafe { device.CreatePipelineState(desc) }
 }
 
 fn element(i: &Input) -> D3D12_INPUT_ELEMENT_DESC {
@@ -2524,5 +2598,40 @@ pub(crate) mod tests {
         assert!(!disable_rdna3_conservative_raster(false, Some(RDNA3_CR_HANG_MESH), Some(RDNA3_CR_HANG_PIXEL), None));
         assert!(!disable_rdna3_conservative_raster(true, Some(RDNA3_CR_HANG_MESH), Some(0x1234), None));
         assert!(!disable_rdna3_conservative_raster(true, Some(RDNA3_CR_HANG_MESH), Some(RDNA3_CR_HANG_PIXEL), Some("1")));
+
+        assert!(compiler_guard_for(true, None));
+        assert!(!compiler_guard_for(false, None));
+        assert!(!compiler_guard_for(true, Some("0")));
+        assert!(compiler_guard_for(false, Some("1")));
+    }
+
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    #[test]
+    fn seh_compiler_filter_only_accepts_near_null_reads_in_compiler_module() {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, HMODULE};
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        unsafe extern "C" {
+            fn hurricane_compiler_filter(record: *const EXCEPTION_RECORD, compiler: HMODULE, fault: *mut CompilerFault) -> i32;
+        }
+        let image = unsafe { GetModuleHandleW(std::ptr::null()) };
+        assert!(!image.is_null());
+        let accepts = |r: &EXCEPTION_RECORD, module| {
+            let mut fault = CompilerFault::default();
+            unsafe { hurricane_compiler_filter(r, module, &mut fault) == 1 }
+        };
+        let mut r: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        r.ExceptionAddress = image.cast();
+        r.NumberParameters = 2;
+        r.ExceptionInformation[1] = 8;
+        assert!(accepts(&r, image));
+        assert!(!accepts(&r, std::ptr::null_mut()));
+        r.ExceptionInformation[0] = 1; // write AV must NOT be caught
+        assert!(!accepts(&r, image));
+        r.ExceptionInformation[0] = 0;
+        r.ExceptionInformation[1] = 0x10000; // >= 64 KiB must NOT be caught
+        assert!(!accepts(&r, image));
     }
 }

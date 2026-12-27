@@ -1052,9 +1052,65 @@ struct Move {
 
 type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 
+/// Whether COPY-queue global enhanced barriers are allowed on this GPU.
+/// AMD Windows drivers can hang (`0x887A0006`) on COPY-queue `D3D12_BARRIER_TYPE_GLOBAL`,
+/// so default OFF on AMD and split dependent `job.kept` copies across separate COPY lists instead
+/// (`LARP_COPY_ENHANCED_BARRIER=1` overrides).
+fn copy_enhanced_barrier_for(is_amd: bool, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !is_amd,
+    }
+}
+
+fn copy_enhanced_barrier_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = copy_enhanced_barrier_for(
+            super::card::is_amd(),
+            std::env::var("LARP_COPY_ENHANCED_BARRIER").ok().as_deref(),
+        );
+        if !on {
+            tracing::info!(
+                "PC renderer: COPY-queue global enhanced barriers disabled on AMD (splitting dependent copy lists; LARP_COPY_ENHANCED_BARRIER=1 enables)"
+            );
+        }
+        on
+    })
+}
+
+/// Splits `jobs` into minimal ordered sub-batches so no `job.kept` reads from a texture
+/// that was filled earlier in the same COPY command list.
+fn split_dependent_copy_batches(jobs: Vec<Job>) -> Vec<Vec<Job>> {
+    let mut batches: Vec<Vec<Job>> = Vec::new();
+    let mut current: Vec<Job> = Vec::new();
+    let mut written_in_batch: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for job in jobs {
+        let depends_on_batch = job
+            .kept
+            .as_ref()
+            .and_then(|(old, _)| old.there())
+            .is_some_and(|old| written_in_batch.contains(&(Arc::as_ptr(&old) as usize)));
+        if depends_on_batch && !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+            written_in_batch.clear();
+        }
+        if let Some(into) = job.into.there() {
+            written_in_batch.insert(Arc::as_ptr(&into) as usize);
+        }
+        current.push(job);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
-fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
+fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>, allow_global_barrier: bool) {
     let c = &card.counts;
+    let mut written_in_list: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for job in jobs {
         // (What takes levels over from one that has nothing in it comes to nothing as well.)
         let hollow = job.kept.as_ref().is_some_and(|(old, _)| !old.is_filled());
@@ -1067,18 +1123,22 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
             if let Some((old, parts)) = &job.kept
                 && let Some(old) = old.there()
             {
-                // (The older one may have been filled a moment ago, in this list.)
-                let b = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                list.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-                }]);
+                // Only synchronize when `old` was filled earlier in this same COPY command list.
+                // On AMD (`!allow_global_barrier`), dependent jobs are split across separate COPY
+                // lists instead so we never emit COPY-queue `D3D12_BARRIER_TYPE_GLOBAL`.
+                if allow_global_barrier && written_in_list.contains(&(Arc::as_ptr(&old) as usize)) {
+                    let b = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    }];
+                    list.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+                    }]);
+                }
                 for &(from, to) in parts {
                     list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
                 }
@@ -1093,6 +1153,7 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                 c.uploaded.fetch_add(u.bytes, Relaxed);
             }
         }
+        written_in_list.insert(Arc::as_ptr(&into) as usize);
         held.push(into);
     }
 }
@@ -1153,13 +1214,21 @@ impl Worker {
                 break;
             }
             // (What cannot be sent is over as well: its handle must not wait for it.)
-            let mut held = Vec::new();
-            match self.record(card, |list| fill(card, list, &jobs, &mut held)) {
-                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), recorded, _held: held }),
-                Err(why) => {
-                    card.failed(&why);
-                    self.land(card, u64::MAX, done);
-                    jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+            let allow_global_barrier = copy_enhanced_barrier_enabled();
+            let batches = if allow_global_barrier {
+                vec![jobs]
+            } else {
+                split_dependent_copy_batches(jobs)
+            };
+            for batch in batches {
+                let mut held = Vec::new();
+                match self.record(card, |list| fill(card, list, &batch, &mut held, allow_global_barrier)) {
+                    Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: batch, moves: Vec::new(), recorded, _held: held }),
+                    Err(why) => {
+                        card.failed(&why);
+                        self.land(card, u64::MAX, done);
+                        batch.into_iter().for_each(|j| done(Done::Filled(j)));
+                    }
                 }
             }
         }
@@ -1707,5 +1776,13 @@ mod tests {
             assert!(view(not).is_none(), "{format} as {not}");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn amd_disables_copy_queue_global_enhanced_barriers_by_default() {
+        assert!(!copy_enhanced_barrier_for(true, None));
+        assert!(copy_enhanced_barrier_for(false, None));
+        assert!(copy_enhanced_barrier_for(true, Some("1")));
+        assert!(!copy_enhanced_barrier_for(false, Some("0")));
     }
 }

@@ -36,6 +36,38 @@ fn declared_bindings(code: &[u8]) -> Option<Vec<[u32; 4]>> {
     Some(all)
 }
 
+fn amd_own_override(default_on: bool) -> bool {
+    match std::env::var("LARP_PC_RENDER_OWN").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default_on,
+    }
+}
+
+pub(super) fn has_amd_override_for(hash: u64, stage: Stage, is_amd: bool, is_rdna2: bool, supports_wave64: bool) -> bool {
+    if stage != Stage::Compute {
+        return false;
+    }
+    match hash {
+        0xbad0_1f53_f532_48e5 => amd_own_override(is_amd),
+        0x3e28_ebd6_128b_d351 => amd_own_override(is_rdna2),
+        0xbe6c_e5d8_49d5_1127 | 0x922e_1d0e_e1e1_9a85 => supports_wave64,
+        _ => false,
+    }
+}
+
+/// Returns true when `own::override_program` owns an AMD-native DXIL override for `(hash, stage)`
+/// on this GPU (so `amd_shaders::lookup` yields to `own.rs` instead of shadowing the hang/Wave64 fix).
+pub(super) fn has_amd_override(hash: u64, stage: Stage) -> bool {
+    has_amd_override_for(
+        hash,
+        stage,
+        super::card::is_amd(),
+        super::card::is_rdna2(),
+        super::card::supports_wave64(),
+    )
+}
+
 /// Built-in DXIL (+ optional `VSH5` binding) overrides that supersede known-buggy
 /// programs inside `render.pack` (env folder overrides still win).
 ///
@@ -120,14 +152,6 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     let match_psv = |forms: &[&'static [u8]]| -> Option<&'static [u8]> {
         let pack_psv = declared_bindings(pack_code)?;
         forms.iter().copied().find(|cand| declared_bindings(cand).as_ref() == Some(&pack_psv))
-    };
-
-    let amd_own_override = |default_on: bool| -> bool {
-        match std::env::var("LARP_PC_RENDER_OWN").ok().as_deref().map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => default_on,
-        }
     };
 
     let (bit, name, kind, code, bindings): (u32, &'static str, &'static str, &'static [u8], Option<Arc<Bindings>>) = match hash {
@@ -521,5 +545,20 @@ mod tests {
         }
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
+    }
+
+    #[test]
+    fn amd_own_overrides_are_not_shadowed_and_respect_gpu_family() {
+        // RDNA 3 / 4: bad0 + Wave64 checkerboard shadows active; 3e28 stays on larp-shader.
+        assert!(has_amd_override_for(0xbad0_1f53_f532_48e5, Stage::Compute, true, false, true));
+        assert!(!has_amd_override_for(0x3e28_ebd6_128b_d351, Stage::Compute, true, false, true));
+        assert!(has_amd_override_for(0xbe6c_e5d8_49d5_1127, Stage::Compute, true, false, true));
+        assert!(has_amd_override_for(0x922e_1d0e_e1e1_9a85, Stage::Compute, true, false, true));
+        // RDNA 2: 3e28 also routes to own.rs.
+        assert!(has_amd_override_for(0x3e28_ebd6_128b_d351, Stage::Compute, true, true, true));
+        // Non-compute stage or unrelated compute shader must stay on larp-shader on AMD.
+        assert!(!has_amd_override_for(0xbad0_1f53_f532_48e5, Stage::Pixel, true, true, true));
+        assert!(!has_amd_override_for(0x9991_e29f_eaa2_6e3e, Stage::Compute, true, true, true));
+        assert!(!has_amd_override_for(0xab54_55fc_6abb_804f, Stage::Compute, true, true, true));
     }
 }

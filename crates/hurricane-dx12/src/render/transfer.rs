@@ -342,9 +342,11 @@ impl Recorder {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
             let run = r.space.run(to, len).min(r.space.run(from, len));
-            // SAFETY: runs inside live buffers.
-            unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
-            self.worked = true;
+            if run != 0 && !(a.as_raw() == b.as_raw() && a_at == b_at) {
+                // SAFETY: runs inside live buffers, skipping illegal identical self-copies.
+                unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
+                self.worked = true;
+            }
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
@@ -626,7 +628,11 @@ impl Recorder {
                 cut => cut,
             };
             let list = self.visit(&sides);
+            let same_origin = cut.map_or(x == 0 && y == 0, |c| c.left == x && c.top == y && c.front == 0);
             for (a, b) in &spots {
+                if same_origin && a.resource.as_raw() == b.resource.as_raw() && a.part == b.part && a.rows.is_none() && b.rows.is_none() {
+                    continue;
+                }
                 list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
             }
             self.wrote(&to_side);

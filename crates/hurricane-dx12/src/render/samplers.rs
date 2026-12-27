@@ -60,7 +60,9 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     const COMPARES: std::ops::RangeInclusive<u32> = 2..=7;
     let number = |i: usize| f32::from_bits(w[i]);
     let mixes = |f: u32| u32::from(f == 1 || f == 3);
-    let several = w[1] >= 2 || w[2] >= 2;
+    // Anisotropic point with 1 tap reads a single texel: keep as point instead of forcing anisotropic.
+    let one_tap = w[1] == 2 && w[2] == 2 && w[13] <= 1;
+    let several = !one_tap && (w[1] >= 2 || w[2] >= 2);
     // (There the instruction says that it compares, and the sampler only how. Here a sampler that compares is another one.)
     let makes = match w[5] {
         1 => 2,
@@ -68,18 +70,33 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         _ => u32::from(COMPARES.contains(&w[16])),
     };
     let filter = if several { 0x55 } else { mixes(w[2]) << 4 | mixes(w[1]) << 2 | u32::from(w[3] == 2) };
-    let past = |i: usize| D3D12_TEXTURE_ADDRESS_MODE(w[i] as i32);
+    // Sanitize address modes to valid D3D12_TEXTURE_ADDRESS_MODE (1..=5, fallback CLAMP=3).
+    let past = |i: usize| {
+        let mode = if (1..=5).contains(&w[i]) { w[i] } else { 3 };
+        D3D12_TEXTURE_ADDRESS_MODE(mode as i32)
+    };
+    let bias = number(11);
+    let bias = if bias.is_finite() { bias.clamp(-16.0, 15.99) } else { 0.0 };
+    let min_lod = number(9);
+    let min_lod = if min_lod.is_finite() { min_lod } else { 0.0 };
+    let raw_max_lod = number(if w[3] == 0 { 9 } else { 10 });
+    let max_lod = if raw_max_lod.is_finite() { raw_max_lod.max(min_lod) } else { f32::MAX };
+    let compare = if (1..=8).contains(&w[16]) { w[16] } else { 1 };
+    let border = [17, 18, 19, 20].map(|i| {
+        let c = number(i);
+        if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 }
+    });
     D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER((makes << 7 | filter) as i32),
         AddressU: past(6),
         AddressV: past(7),
         AddressW: past(8),
-        MipLODBias: number(11),
+        MipLODBias: bias,
         MaxAnisotropy: if several { w[13].clamp(1, 16) } else { 1 },
-        ComparisonFunc: D3D12_COMPARISON_FUNC(w[16].max(1) as i32),
-        BorderColor: [17, 18, 19, 20].map(number),
-        MinLOD: number(9),
-        MaxLOD: number(if w[3] == 0 { 9 } else { 10 }),
+        ComparisonFunc: D3D12_COMPARISON_FUNC(compare as i32),
+        BorderColor: border,
+        MinLOD: min_lod,
+        MaxLOD: max_lod,
     }
 }
 
@@ -154,5 +171,25 @@ mod tests {
         assert_eq!((d.Filter, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_POINT, 8.0));
         assert!(all.record(&described([3, 3, 2], 0, 0)).is_none(), "there is no room");
         assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn sampler_descriptor_fields_are_sanitized_for_d3d12_drivers() {
+        let mut w = described([2, 2, 1], 0, 0);
+        w[6..9].copy_from_slice(&[0, 99, 3]);
+        w[9] = f32::NAN.to_bits();
+        w[10] = (-5.0f32).to_bits();
+        w[11] = f32::INFINITY.to_bits();
+        w[13] = 1; // 1-tap anisotropic point -> point filter
+        w[16] = 99;
+        w[17..21].copy_from_slice(&[f32::NAN, -2.0, 5.0, f32::NEG_INFINITY].map(f32::to_bits));
+        let d = plain(&w);
+        assert_eq!(d.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+        assert_eq!((d.AddressU.0, d.AddressV.0, d.AddressW.0), (3, 3, 3));
+        assert_eq!(d.MipLODBias, 0.0);
+        assert_eq!(d.MinLOD, 0.0);
+        assert_eq!(d.MaxLOD, 0.0);
+        assert_eq!(d.ComparisonFunc.0, 1);
+        assert_eq!(d.BorderColor, [0.0, 0.0, 1.0, 0.0]);
     }
 }

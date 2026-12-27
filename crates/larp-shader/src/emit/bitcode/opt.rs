@@ -64,6 +64,8 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod lds_init;
+mod meet_barriers;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -2295,6 +2297,10 @@ impl Module {
                 self.drop_dead();
             }
             self.narrow_raw_loads();
+        }
+        if crate::emit::host_is_amd() && self.compute_stage && !self.blocks.is_empty() {
+            self.pass_lds_init();
+            self.meet_at_group_barriers();
         }
         self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {

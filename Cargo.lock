@@ -232,6 +232,7 @@ name = "hurricane-dx12"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cc",
  "hurricane-builder",
  "hurricane-input",
  "hurricane-sound",

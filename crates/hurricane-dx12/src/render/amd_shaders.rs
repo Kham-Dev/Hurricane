@@ -213,6 +213,14 @@ pub(super) fn keep_pack_or_own(hash: u64) -> bool {
     KEEP_PACK_OR_OWN.binary_search(&hash).is_ok()
 }
 
+/// Whether `(hash, stage)` should skip runtime `larp-shader` translation on AMD and use
+/// `own.rs` / `render.pack` (either a hand-written HLSL replacement or an active AMD-native
+/// built-in override such as `bad01f53f53248e5`, RDNA 2 `3e28ebd6128bd351`, or Wave64 `be6c`/`922e`).
+#[inline]
+pub(super) fn skip_amd_translation(hash: u64, stage: Stage) -> bool {
+    keep_pack_or_own(hash) || super::own::has_amd_override(hash, stage)
+}
+
 /// Result of querying [`AmdShaders::lookup`] for one shader.
 pub(super) enum AmdLookup {
     /// Hand-written replacement (`shaders/replace/*.hlsl`): use `own.rs` / `render.pack`.
@@ -300,9 +308,9 @@ impl AmdShaders {
     }
 
     /// Returns true if `(hash, stage)` can be served right now without stalling on unreceived raw bytecode
-    /// (i.e. it is a replacement, already in memory, already in `raw`, or already cached on disk).
+    /// (i.e. it is a replacement/AMD own override, already in memory, already in `raw`, or already cached on disk).
     pub(super) fn is_ready(&self, hash: u64, stage: Stage) -> bool {
-        if keep_pack_or_own(hash) {
+        if skip_amd_translation(hash, stage) {
             return true;
         }
         if self.translated.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(stage, hash)) {
@@ -333,7 +341,7 @@ impl AmdShaders {
 
     /// Looks up or translates `(hash, stage)` into AMD-native DXIL + validated [`Bindings`].
     pub(super) fn lookup(&self, hash: u64, stage: Stage) -> AmdLookup {
-        if keep_pack_or_own(hash) {
+        if skip_amd_translation(hash, stage) {
             return AmdLookup::Skip;
         }
         let key = (stage, hash);

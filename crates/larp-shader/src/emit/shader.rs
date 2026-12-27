@@ -1061,6 +1061,9 @@ impl Shader {
             }
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none() {
+            self.m.set_compute_stage();
+        }
         if passes != 0 {
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
