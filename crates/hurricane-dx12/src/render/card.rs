@@ -121,17 +121,22 @@ pub(super) fn supports_wave64() -> bool {
     get().is_some_and(|c| c.wave64)
 }
 
-/// Whether the active graphics adapter is AMD RDNA 2 (RX 6000 family).
+/// Whether the active graphics adapter is AMD RDNA 2 (RX 6000 family + RDNA 2 APUs).
 pub(super) fn is_rdna2() -> bool {
     get().is_some_and(|c| c.vendor_id == AMD && is_rdna2_device(c.device_id))
 }
 
-/// AMD RDNA 2 (Navi 21 / 22 / 23 / 24) PCI device IDs (excludes `0x73f0` = RX 7600M XT, RDNA 3).
+/// Whether the active graphics adapter is AMD RDNA 3 / 3.5 (RX 7000 + RDNA 3 APUs).
+pub(super) fn is_rdna3() -> bool {
+    get().is_some_and(|c| is_rdna3_device(c.vendor_id, c.device_id))
+}
+
+/// AMD RDNA 2 (Navi 21 / 22 / 23 / 24 + RDNA 2 APUs) PCI device IDs (excludes `0x73f0` = RX 7600M XT, RDNA 3).
 pub(super) fn is_rdna2_device(device: u32) -> bool {
     device != 0x73f0
         && matches!(
             device,
-            0x73a0..=0x73bf | 0x73c0..=0x73df | 0x73e0..=0x73ff | 0x7420..=0x743f
+            0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506
         )
 }
 

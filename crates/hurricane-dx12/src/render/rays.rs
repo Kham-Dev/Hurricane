@@ -315,6 +315,10 @@ pub(crate) struct Rays {
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// Active adapter is AMD (`0x1002`): full TLAS rebuilds and strict BLAS compaction-flag match.
+    amd: bool,
+    /// Active adapter is AMD RDNA 2 (RX 6000 / RDNA 2 APU): cap concurrent BLAS builds to 4.
+    rdna2: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
@@ -437,12 +441,17 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        let (vendor, dev_id) = maker_and_device(device);
+        let amd = vendor == AMD;
+        let rdna2 = amd && super::card::is_rdna2_device(dev_id);
         Ok(Rays {
             device: own,
             nothing,
             least,
             on: std::env::var("LARP_PC_RENDER_RAYS").is_ok_and(|v| v.trim() == "0").not(),
-            not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            not_again: if vendor == 0x10DE { ALLOW_COMPACTION } else { 0 },
+            amd,
+            rdna2,
             structures,
             pool,
             places,
@@ -465,6 +474,17 @@ impl Rays {
     /// The flags a structure built with `flags` is brought up to date with.
     pub(super) fn again(&self, flags: u32) -> u32 {
         flags & !self.not_again | PERFORM_UPDATE
+    }
+
+    /// Whether a previously built structure may be updated in place (`PERFORM_UPDATE`) rather than rebuilt.
+    /// On AMD GPUs, in-place TLAS updates and BLAS updates with mismatched `ALLOW_COMPACTION` hang the GPU.
+    pub(super) fn may_be_updated(&self, top: bool, was: u32, now: u32) -> bool {
+        may_update_on_card(self.amd, top, was, now)
+    }
+
+    /// Maximum concurrent acceleration-structure builds between barriers (`Some(4)` on RDNA 2, unlimited otherwise).
+    pub(super) fn at_once(&self) -> Option<usize> {
+        max_builds_at_once(self.rdna2)
     }
 
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
@@ -747,21 +767,33 @@ impl Rays {
     }
 }
 
+/// Whether an acceleration structure may be updated in place (`PERFORM_UPDATE`).
+/// On AMD GPUs, in-place TLAS updates and BLAS updates whose `ALLOW_COMPACTION` bit differs from
+/// the original build trigger driver hangs (`DXGI_ERROR_DEVICE_HUNG`).
+pub(super) fn may_update_on_card(amd: bool, top: bool, was: u32, now: u32) -> bool {
+    !amd || (!top && (was ^ now) & ALLOW_COMPACTION == 0)
+}
+
+/// Maximum concurrent acceleration-structure builds before issuing a barrier (RDNA 2 caps at 4).
+pub(super) fn max_builds_at_once(rdna2: bool) -> Option<usize> {
+    rdna2.then_some(4)
+}
+
 /// PCI vendor ID for AMD GPUs.
 pub(super) const AMD: u32 = 0x1002;
 
-/// PCI vendor ID of `device`'s adapter (`0` if unavailable).
-pub(super) fn maker(device: &ID3D12Device) -> u32 {
+/// PCI `(vendor_id, device_id)` of `device`'s adapter (`(0, 0)` if unavailable).
+pub(super) fn maker_and_device(device: &ID3D12Device) -> (u32, u32) {
     // SAFETY: plain DXGI adapter LUID lookup.
     unsafe {
         let of = |f: IDXGIFactory4| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?.GetDesc1();
-        CreateDXGIFactory1().and_then(of).map_or(0, |d| d.VendorId)
+        CreateDXGIFactory1().and_then(of).map_or((0, 0), |d| (d.VendorId, d.DeviceId))
     }
 }
 
-/// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
-fn of_nvidia(device: &ID3D12Device) -> bool {
-    maker(device) == 0x10DE
+/// PCI vendor ID of `device`'s adapter (`0` if unavailable).
+pub(super) fn maker(device: &ID3D12Device) -> u32 {
+    maker_and_device(device).0
 }
 
 /// Builds a structure without instances, and waits for it: its address.

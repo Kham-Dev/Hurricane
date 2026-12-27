@@ -236,3 +236,16 @@ fn small_corners_come_out_where_they_were() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+#[test]
+fn amd_rt_update_and_rdna2_batch_policy() {
+    assert!(may_update_on_card(false, true, ALLOW_UPDATE, ALLOW_UPDATE));
+    assert!(may_update_on_card(false, false, ALLOW_UPDATE | ALLOW_COMPACTION, ALLOW_UPDATE));
+    assert!(!may_update_on_card(true, true, ALLOW_UPDATE, ALLOW_UPDATE));
+    assert!(!may_update_on_card(true, false, ALLOW_UPDATE | ALLOW_COMPACTION, ALLOW_UPDATE));
+    assert!(!may_update_on_card(true, false, ALLOW_UPDATE, ALLOW_UPDATE | ALLOW_COMPACTION));
+    assert!(may_update_on_card(true, false, ALLOW_UPDATE, ALLOW_UPDATE));
+    assert!(may_update_on_card(true, false, ALLOW_UPDATE | ALLOW_COMPACTION, ALLOW_UPDATE | ALLOW_COMPACTION));
+    assert_eq!(max_builds_at_once(true), Some(4));
+    assert_eq!(max_builds_at_once(false), None);
+}

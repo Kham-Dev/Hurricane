@@ -170,6 +170,17 @@ unsafe extern "system" fn create(this: *mut c_void, desc: *const D3D12_COMPUTE_P
     let theirs = unsafe { std::mem::transmute::<usize, Create>(THEIRS.load(SeqCst)) };
     // SAFETY: valid D3D12 CreateComputePipelineState call; bytecode slice is bounded by BytecodeLength.
     unsafe {
+        // Guard against amdxc64.dll null-pointer crash (`0xc0000005` at `+0x141c5a`) when the GPU
+        // device is removed mid-`ffxCreateContext` while FidelityFX loops creating internal PSOs.
+        if !this.is_null() {
+            let dev = ManuallyDrop::new(ID3D12Device::from_raw(this));
+            if let Err(err) = dev.GetDeviceRemovedReason() {
+                if !out.is_null() {
+                    *out = std::ptr::null_mut();
+                }
+                return err.code();
+            }
+        }
         let making = MAKING.with(Cell::get);
         let found = making.zip(desc.as_ref()).and_then(|(m, desc)| {
             let (at, bytes) = (desc.CS.pShaderBytecode.cast::<u8>(), desc.CS.BytecodeLength);

@@ -334,52 +334,39 @@ pub(crate) struct XessPicture<'a> {
     pub reset: bool,
 }
 
-fn texture_barrier(
+fn transition_barrier(
     texture: &ID3D12Resource,
-    layout: D3D12_BARRIER_LAYOUT,
-    access: D3D12_BARRIER_ACCESS,
+    away: D3D12_RESOURCE_STATES,
     to_away: bool,
-) -> D3D12_TEXTURE_BARRIER {
-    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
-    let away = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, access, layout);
-    let (before, after) = if to_away { (home, away) } else { (away, home) };
-    D3D12_TEXTURE_BARRIER {
-        SyncBefore: before.0,
-        SyncAfter: after.0,
-        AccessBefore: before.1,
-        AccessAfter: after.1,
-        LayoutBefore: before.2,
-        LayoutAfter: after.2,
-        // SAFETY: borrowed pointer valid for the command list recording.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
-        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+) -> D3D12_RESOURCE_BARRIER {
+    let (before, after) = if to_away {
+        (D3D12_RESOURCE_STATE_COMMON, away)
+    } else {
+        (away, D3D12_RESOURCE_STATE_COMMON)
+    };
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer valid for the command list recording.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
     }
 }
 
 fn emit_barriers(list: &ID3D12GraphicsCommandList7, p: &XessPicture<'_>, to_away: bool) {
     let mut b = Vec::with_capacity(5);
     for tex in [Some(p.colour), Some(p.depth), Some(p.motion), p.exposure].into_iter().flatten() {
-        b.push(texture_barrier(
-            tex,
-            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            to_away,
-        ));
+        b.push(transition_barrier(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, to_away));
     }
-    b.push(texture_barrier(
-        p.output,
-        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        to_away,
-    ));
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_TEXTURE,
-        NumBarriers: b.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b.as_ptr() },
-    };
-    // SAFETY: valid open command list and non-empty enhanced barrier group.
-    unsafe { list.Barrier(&[group]) };
+    b.push(transition_barrier(p.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, to_away));
+    // SAFETY: valid open command list; resources cross the Enhanced<->legacy boundary in COMMON.
+    unsafe { list.ResourceBarrier(&b) };
 }
 
 impl XessFeature {

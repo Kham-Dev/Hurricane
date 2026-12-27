@@ -65,4 +65,34 @@
     // lanes outside EXEC (frontier 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // Additional high-shadow / hair-shadow / compute passes whose inactive lanes hold stale
+    // addresses (float bits or picture rows) at LDS reads; notably 0x2889 (whole-tile hair
+    // shadow mask) and 0x888a (hair-only shadow mask), active with shadow settings raised to
+    // High and confirmed to hang AMD GPUs (0x887A0006) without idle-lane LDS clamping.
+    0x070a_5e1b_3f1b_d670,
+    0x0ffd_3b91_1e35_e7d0,
+    0x105a_79da_d3c5_dfbf,
+    0x1127_6d0c_8bbe_180a,
+    0x1e39_de85_388c_6540,
+    0x24a8_3bd1_f400_880f,
+    0x2889_c213_28c6_9e58,
+    0x2da4_beb3_8650_9b77,
+    0x38a6_5783_327c_30b6,
+    0x3931_481a_3e2f_f49f,
+    0x3b4f_6eb5_edb7_9848,
+    0x3c9d_23fa_83d6_3d43,
+    0x3eed_5349_5087_63fb,
+    0x4031_c6c0_5fa7_ec48,
+    0x407d_9e8a_4dae_72e5,
+    0x5787_51e8_c166_1b17,
+    0x5c62_24a6_bc3a_4066,
+    0x6b1e_c09d_ad51_d662,
+    0x7031_554d_409c_394f,
+    0x888a_f37a_584a_cf98,
+    0x926c_46ba_b3b8_6bd6,
+    0x95ef_e597_345a_9e17,
+    0x98fe_f92f_7a6d_825e,
+    0x9b0e_0aa2_2013_6c9b,
+    0xb208_a056_b297_b48d,
+    0xc41e_e784_53b1_eed8,
 ]

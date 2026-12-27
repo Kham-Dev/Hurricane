@@ -180,11 +180,26 @@ pub(super) fn configure_host(vendor_id: u32, device_id: u32, rdna2: bool, wave64
     emit::set_host_max_wave(if wave64 { 64 } else { 32 });
     emit::set_view_heap_limit(views::SLOTS - 1);
     emit::set_view_title_limit(views::TITLE);
+    let join_edges = match std::env::var("LARP_JOIN_EDGES").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => true,
+    };
+    let kill_exclusions: &'static [u64] = if !rdna2 { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
+    emit::set_translator_facts(emit::TranslatorFacts {
+        wine: false,
+        join_edges,
+        loop_exit: std::env::var("LARP_LOOP_EXIT").ok().as_deref().map(str::trim) == Some("1"),
+        uniform_first_lane: std::env::var("LARP_UNIFORM_FIRST_LANE").ok().as_deref().map(str::trim) == Some("1"),
+        kill_exclusions,
+        promoted_cbv_shift: false,
+    });
     tracing::info!(
         device_id = format_args!("{device_id:#06x}"),
         rdna2,
         rx9000,
         wave64,
+        join_edges,
         heap_first_lane = emit::heap_first_lane_enabled(),
         coherent_views = emit::coherent_views_enabled(),
         bvh_fences = emit::bvh_fences_enabled(),
@@ -236,7 +251,7 @@ impl AmdShaders {
         let wave = if wave64 { "w64" } else { "w32" };
         let digest_short = emit::key::SOURCES_DIGEST.get(..12).unwrap_or(emit::key::SOURCES_DIGEST);
         let opt = emit::shader_opt();
-        let cache_dir = cache_root.join(format!("{family}-{wave}-o{opt:x}-{digest_short}"));
+        let cache_dir = cache_root.join(format!("{family}-{wave}-o{opt:x}-v2-{digest_short}"));
         let _ = std::fs::create_dir_all(&cache_dir);
         tracing::info!(dir = %cache_dir.display(), "PC renderer: AMD-native shader cache active");
         Arc::new(Self {
@@ -309,7 +324,7 @@ impl AmdShaders {
             return AmdLookup::Deferred;
         };
 
-        match translate_one(&raw, stage) {
+        match translate_one(&raw, stage, hash) {
             Ok((vsh5, prog)) => {
                 write_shader_cache(&path, &vsh5, &prog.code);
                 let count = self.translated_count.fetch_add(1, Relaxed) + 1;
@@ -560,15 +575,42 @@ pub(super) fn encode_vsh5(s: &HostShader) -> Vec<u8> {
     out
 }
 
-fn translate_one(raw: &[u8], stage: Stage) -> Result<(Vec<u8>, Program), String> {
-    let host = emit::with_wide_tiles_disabled(|| {
-        if stage == Stage::Quad {
-            emit::translate_quad_masked(raw)
-        } else {
-            emit::translate(raw)
-        }
+/// Shaders whose promoted CBVs can read unbounded/computed offsets across draws (sun-tile lighting)
+/// and must be translated with CBV promotion disabled.
+const NO_PROMOTE_CBVS: &[u64] = &[0x2f03_a2df_1050_3cef, 0x9991_e29f_eaa2_6e3e];
+
+fn unbounded_promoted_cbv(host: &HostShader) -> bool {
+    host.promoted_cbvs.iter().any(|&(_, slot, entry)| {
+        host.constant_reads
+            .iter()
+            .any(|&(r_slot, r_entry, end, computed)| r_slot == slot && r_entry == entry && (computed > 0 || end > 65536))
     })
-    .map_err(|e| e.to_string())?;
+}
+
+fn translate_stage(raw: &[u8], stage: Stage, promote_cbvs: bool) -> Result<HostShader, String> {
+    let run = || {
+        emit::with_wide_tiles_disabled(|| {
+            if stage == Stage::Quad {
+                emit::translate_quad_masked(raw)
+            } else {
+                emit::translate(raw)
+            }
+        })
+    };
+    if promote_cbvs {
+        run()
+    } else {
+        emit::with_promote_cbvs_disabled(run)
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn translate_one(raw: &[u8], stage: Stage, hash: u64) -> Result<(Vec<u8>, Program), String> {
+    let force_no_promote = NO_PROMOTE_CBVS.contains(&hash);
+    let mut host = translate_stage(raw, stage, !force_no_promote)?;
+    if !force_no_promote && unbounded_promoted_cbv(&host) {
+        host = translate_stage(raw, stage, false)?;
+    }
     let vsh5 = encode_vsh5(&host);
     let bindings = Bindings::read(&vsh5)?;
     let expected = if stage == Stage::Quad { Stage::Pixel } else { stage };

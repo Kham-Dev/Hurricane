@@ -794,6 +794,8 @@ impl Views {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
         unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
+        self.shifts.put(slot, 0);
+        self.strides.put(slot, cbv_stride(super::card::is_amd(), va != 0));
     }
 
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.

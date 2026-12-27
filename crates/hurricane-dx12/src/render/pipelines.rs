@@ -351,6 +351,28 @@ pub(super) fn pair(of: &Pipeline, quad: bool) -> Pair {
     (of.compute.or(of.mesh).or(of.vertex).unwrap_or(0), of.pixel.unwrap_or(0), quad)
 }
 
+/// Breakable-glass prepass pixel shader whose compilation/execution hangs `amdxc64` on RDNA 2 & RDNA 4.
+const AMD_GLASS_PREPASS_PIXEL: u64 = 0xcad3_ecfd_cdcf_2a7d;
+/// Mesh+pixel pair that triggers deterministic RDNA 3 GPU hangs (`0x887A0006`) when Conservative
+/// Rasterization is enabled on RX 7000 cards.
+const RDNA3_CR_HANG_MESH: u64 = 0x38ad_582f_523f_d7cf;
+const RDNA3_CR_HANG_PIXEL: u64 = 0xd42a_2d8a_9d2c_954a;
+
+fn skip_amd_glass_prepass_for(is_amd: bool, is_rdna3: bool, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => is_amd && !is_rdna3,
+    }
+}
+
+fn disable_rdna3_conservative_raster(is_rdna3: bool, mesh: Option<u64>, pixel: Option<u64>, env: Option<&str>) -> bool {
+    if env.map(str::trim) == Some("1") {
+        return false;
+    }
+    is_rdna3 && mesh == Some(RDNA3_CR_HANG_MESH) && pixel == Some(RDNA3_CR_HANG_PIXEL)
+}
+
 struct Shared {
     device: ID3D12Device2,
     /// Those the driver's compiler falls over on this PC ([`Pipelines::leaving`]).
@@ -713,6 +735,15 @@ impl Shared {
         if self.fallen.get().is_some_and(|fallen| fallen.contains(&pair(of, quad))) {
             return Err(format!("the driver's compiler falls over {:016x} with {:016x}", pair(of, quad).0, pair(of, quad).1));
         }
+        if of.pixel == Some(AMD_GLASS_PREPASS_PIXEL)
+            && skip_amd_glass_prepass_for(
+                super::card::is_amd(),
+                super::card::is_rdna3(),
+                std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref(),
+            )
+        {
+            return Err(format!("AMD glass prepass pixel {:016x} skipped on this card", AMD_GLASS_PREPASS_PIXEL));
+        }
         let programs = Programs::of(&self.pack, of, quad)?;
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
@@ -722,7 +753,16 @@ impl Shared {
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
         let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
+        let disable_cr = disable_rdna3_conservative_raster(
+            super::card::is_rdna3(),
+            of.mesh,
+            of.pixel,
+            std::env::var("LARP_AMD_RDNA3_CONSERVATIVE_RASTER").ok().as_deref(),
+        );
         let mut name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        if disable_cr {
+            name = compiled::name(name, b"no-cr-rdna3");
+        }
         if programs.first.code.is_own() {
             name = compiled::name(name, &programs.first.code);
         }
@@ -737,7 +777,7 @@ impl Shared {
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad, disable_cr)), name, lasting }))
     }
 
     /// The one object of a root signature, and of a plan over it.
@@ -757,14 +797,19 @@ impl Shared {
     }
 
     /// The engine's state as the card takes it.
-    fn state_of(&self, g: &Graphics, quad: bool) -> Graphics {
+    fn state_of(&self, g: &Graphics, quad: bool, disable_conservative_raster: bool) -> Graphics {
         let mut targets = g.targets;
         for f in &mut targets.RTFormats {
             *f = self.formats.target(*f);
         }
+        let mut rasterizer = g.rasterizer;
+        if disable_conservative_raster {
+            rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        }
         Graphics {
             blend: blend(&g.blend, &g.targets),
             sample_mask: if quad { u32::MAX } else { g.sample_mask },
+            rasterizer,
             inputs: g.inputs.iter().map(|i| Input { format: plain(i.format), ..i.clone() }).collect(),
             topology: if matches!(g.topology, TOPOLOGY_RECTANGLES | TOPOLOGY_QUADS) { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 } else { g.topology },
             targets,
@@ -2450,5 +2495,19 @@ pub(crate) mod tests {
             make(&device, &pack, some, &mut went);
         }
         went.print(began);
+    }
+
+    #[test]
+    fn amd_pipeline_guards_match_expected_architectures() {
+        assert!(skip_amd_glass_prepass_for(true, false, None));
+        assert!(!skip_amd_glass_prepass_for(true, true, None));
+        assert!(!skip_amd_glass_prepass_for(false, false, None));
+        assert!(!skip_amd_glass_prepass_for(true, false, Some("1")));
+        assert!(skip_amd_glass_prepass_for(true, true, Some("0")));
+
+        assert!(disable_rdna3_conservative_raster(true, Some(RDNA3_CR_HANG_MESH), Some(RDNA3_CR_HANG_PIXEL), None));
+        assert!(!disable_rdna3_conservative_raster(false, Some(RDNA3_CR_HANG_MESH), Some(RDNA3_CR_HANG_PIXEL), None));
+        assert!(!disable_rdna3_conservative_raster(true, Some(RDNA3_CR_HANG_MESH), Some(0x1234), None));
+        assert!(!disable_rdna3_conservative_raster(true, Some(RDNA3_CR_HANG_MESH), Some(RDNA3_CR_HANG_PIXEL), Some("1")));
     }
 }
