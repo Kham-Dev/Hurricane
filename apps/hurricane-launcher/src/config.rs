@@ -3670,16 +3670,29 @@ impl LauncherConfig {
         let _ = fs::create_dir_all(&logs_dir);
 
         let log_path = logs_dir.join("play.log");
-        let stdout_file = File::create(&log_path).map_err(|e| format!("Cannot create play.log: {e}"))?;
-        let stderr_file = stdout_file.try_clone().map_err(|e| format!("Cannot clone play.log handle: {e}"))?;
+        let mut stdout_file = File::create(&log_path).map_err(|e| format!("Cannot create play.log: {e}"))?;
 
         let tier = self.profile.resolved(hw);
         let plan = compute_tuning(tier, hw);
         let kept_mips = self.launch_kept_mips_mb(hw);
         let bin_dir = self.root_dir.join("bin");
 
-        let (resolved_engine, _) = self.resolved_engine(hw);
+        let (resolved_engine, engine_note) = self.resolved_engine(hw);
         let use_native_dx12 = !swapped_pgo && resolved_engine == ResolvedEngine::NativeDx12;
+        if let Some(note) = engine_note.as_deref() {
+            let _ = std::io::Write::write_fmt(
+                &mut stdout_file,
+                format_args!(
+                    "launcher       engine={} -> classic ({note}); gpu={} rebar={} dx12_supported={}\n",
+                    self.engine_mode.as_ini(),
+                    hw.gpu_name,
+                    hw.native_dx12.rebar_supported,
+                    hw.native_dx12.supported,
+                ),
+            );
+            let _ = std::io::Write::flush(&mut stdout_file);
+        }
+        let stderr_file = stdout_file.try_clone().map_err(|e| format!("Cannot clone play.log handle: {e}"))?;
 
         if use_native_dx12 {
             let native_exe = self.bin_native_exe();

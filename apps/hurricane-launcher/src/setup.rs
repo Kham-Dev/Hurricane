@@ -295,7 +295,7 @@ fn wide_z(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
 }
 
-fn reg_read_string(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<String> {
+pub(crate) fn reg_read_string(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<String> {
     use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
     use windows::core::PCWSTR;
 

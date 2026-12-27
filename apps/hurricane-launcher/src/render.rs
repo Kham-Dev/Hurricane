@@ -1719,18 +1719,6 @@ pub fn apply_picker_index(
                 2 => crate::config::EngineMode::Classic,
                 _ => crate::config::EngineMode::Auto,
             };
-            if !is_nvidia && cfg.engine_mode == crate::config::EngineMode::NativeDx12 {
-                cfg.save_all()?;
-                cfg.bindings_dirty = false;
-                cfg.scan_console_overrides();
-                return Ok((
-                    true,
-                    Some(format!(
-                        "Heads-up: Native DX12 is experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues.",
-                        hw.vendor.label()
-                    )),
-                ));
-            }
         }
         RowId::DisplayMode => {
             cfg.display_mode = if idx == 1 { "windowed" } else { "borderless" }.to_owned();
@@ -1882,12 +1870,6 @@ pub fn apply_inline_choice(
                 2 => crate::config::EngineMode::Classic,
                 _ => crate::config::EngineMode::Auto,
             };
-            if cfg.engine_mode == crate::config::EngineMode::NativeDx12 && !is_nv {
-                return Ok(Some(format!(
-                    "Native DX12 Core is experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues",
-                    hw.vendor.label()
-                )));
-            }
         }
         RowId::DisplayMode => {
             if let Some(&v) = ["borderless", "windowed"].get(opt_idx) {
@@ -2102,15 +2084,6 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
             let cur = list.iter().position(|&m| m == cfg.engine_mode).unwrap_or(0) as isize;
             let next = (cur + dir).rem_euclid(list.len() as isize) as usize;
             cfg.engine_mode = list[next];
-            if !is_nvidia && cfg.engine_mode == crate::config::EngineMode::NativeDx12 {
-                cfg.save_all()?;
-                cfg.bindings_dirty = false;
-                cfg.scan_console_overrides();
-                return Ok(Some(format!(
-                    "Heads-up: Native DX12 is experimental on {} GPUs — switch back to Auto or Classic Core anytime if you hit issues.",
-                    hw.vendor.label()
-                )));
-            }
         }
         RowId::DisplayMode => {
             cfg.display_mode = cycle_str(&cfg.display_mode, &["borderless", "windowed"], dir);

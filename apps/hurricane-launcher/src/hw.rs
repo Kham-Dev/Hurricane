@@ -421,18 +421,30 @@ fn query_memory_gb() -> (u32, u32) {
     }
 }
 
+fn windows_build_number() -> Option<u32> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    crate::setup::reg_read_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    )?
+    .trim()
+    .parse()
+    .ok()
+}
+
 fn probe_native_dx12_on_adapter(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> NativeDx12Caps {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
 
     // SAFETY: read-only D3D12 device probe on a live hardware DXGI adapter.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, &mut device).is_err() {
+        if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
             return NativeDx12Caps {
                 supported: false,
                 rebar_supported: false,
-                reason: Some("GPU does not support D3D12 Feature Level 12.1".to_owned()),
+                reason: Some("GPU does not support D3D12 Feature Level 12.0".to_owned()),
             };
         }
         let Some(device) = device else {
@@ -500,7 +512,11 @@ fn probe_native_dx12_on_adapter(adapter: &windows::Win32::Graphics::Dxgi::IDXGIA
 
         let mut missing = Vec::new();
         if !rebar_ok {
-            missing.push("Resizable BAR / SAM (enable in BIOS)");
+            if windows_build_number().is_some_and(|b| b < 22_000) {
+                missing.push("Windows 11 + Resizable BAR / SAM (Windows 10 lacks DX12 GPU Upload Heaps)");
+            } else {
+                missing.push("Resizable BAR / SAM (enable in BIOS, update GPU driver)");
+            }
         }
         if !dxr_ok {
             missing.push("DXR 1.1");

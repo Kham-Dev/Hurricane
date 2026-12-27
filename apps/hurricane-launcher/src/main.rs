@@ -173,7 +173,7 @@ fn has_standalone_rpc_mod(mods_dir: &Path) -> bool {
 
 impl App {
     fn spawn_and_watch_game(&mut self, allow_amd_cache_relaunch: bool) {
-        let (resolved_eng, _) = self.cfg.resolved_engine(&self.hw);
+        let (resolved_eng, engine_note) = self.cfg.resolved_engine(&self.hw);
         match self.cfg.spawn_game_with_relaunch(&self.hw, allow_amd_cache_relaunch) {
             Ok((mut child, swapped_pgo)) => {
                 let pid = child.id();
@@ -182,6 +182,8 @@ impl App {
                     format!("Running PGO-Gen capture (PID {pid}) — close game after 2–3 min to flush")
                 } else if resolved_eng == crate::config::ResolvedEngine::NativeDx12 {
                     format!("Running {BUILD_TAG} · Native DX12 Core (PID {pid}) — logging to logs\\play.log")
+                } else if let Some(note) = engine_note {
+                    format!("Running {BUILD_TAG} · Classic Core (PID {pid}) — {note}")
                 } else {
                     format!("Running {BUILD_TAG} · Classic Core (PID {pid}) — logging to logs\\play.log")
                 };
