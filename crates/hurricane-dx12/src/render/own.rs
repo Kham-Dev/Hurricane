@@ -57,8 +57,9 @@ fn declared_bindings(code: &[u8]) -> Option<Vec<[u32; 4]>> {
 ///    `1d44a723bdebbf27`, `ce79e9eba7ae0348`, `fa0bd10a35bfef3c`) replace the stripped
 ///    multi-barrier pack forms with validated 8-bit `LanePairs` (1-barrier) DXIL + `VSH5`
 ///    bindings, while the two Checkerboard sun-shadow passes (`be6ce5d849d51127`,
-///    `922e1d0ee1e19a85`) override `render.pack`'s `LanePairs` forms with validated 8-bit
-///    stripped Wave32 DXILs to prevent 16x16 dark tile blocks on pure-skin tiles.
+///    `922e1d0ee1e19a85`) use native `Wave64` 0-barrier DXILs on Wave64 GPUs (AMD RDNA 2/3/4,
+///    avoiding conditional `s_barrier` deadlocks) and validated 8-bit stripped `Wave32` DXILs
+///    on Wave32 GPUs (NVIDIA), preventing 16x16 dark tile blocks on pure-skin tiles on both.
 /// 7. AMD-only GPU-hang overrides (`bad01f53f53248e5` on AMD GPUs, `3e28ebd6128bd351`
 ///    on RDNA 2 / RX 6000) prevent device hangs (`0x887A0006`) without touching NVIDIA.
 ///
@@ -89,7 +90,9 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const SHADOW_MISC_ALPHA_PPPC_CODE: &[u8] = include_bytes!("../../shaders/shadow_fa0b.dxil");
     const SHADOW_MISC_ALPHA_PPPC_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_fa0b.vsh5");
     const SHADOW_CASCADES_CB: &[u8] = include_bytes!("../../shaders/shadow_be6c.dxil");
+    const SHADOW_CASCADES_CB_AMD: &[u8] = include_bytes!("../../shaders/shadow_be6c_amd.dxil");
     const SHADOW_CASCADES_ALPHA_CB: &[u8] = include_bytes!("../../shaders/shadow_922e.dxil");
+    const SHADOW_CASCADES_ALPHA_CB_AMD: &[u8] = include_bytes!("../../shaders/shadow_922e_amd.dxil");
     const RT_DISTANT_SHADOW_TILED: &[u8] = include_bytes!("../../shaders/shadow_a1b2.dxil");
     const RT_DISTANT_LOD_LIGHT: &[u8] = include_bytes!("../../shaders/shadow_b0f7.dxil");
     const SHADOW_FILTER_A: &[u8] = include_bytes!("../../shaders/shadow_b1eb.dxil");
@@ -227,20 +230,22 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
                 .clone();
             (1 << 19, "ShadowTiledMiscAlphaPPPC", "8-bit LanePairs tiled misc alpha shadow fix", SHADOW_MISC_ALPHA_PPPC_CODE, Some(b))
         }
-        0xbe6c_e5d8_49d5_1127 => (
-            1 << 20,
-            "ShadowTiledCascadesCB",
-            "8-bit stripped Wave32 checkerboard sun-shadow fix",
-            match_psv(&[SHADOW_CASCADES_CB])?,
-            None,
-        ),
-        0x922e_1d0e_e1e1_9a85 => (
-            1 << 21,
-            "ShadowTiledCascadesAlphaCB",
-            "8-bit stripped Wave32 checkerboard alpha sun-shadow fix",
-            match_psv(&[SHADOW_CASCADES_ALPHA_CB])?,
-            None,
-        ),
+        0xbe6c_e5d8_49d5_1127 => {
+            let (code, kind) = if super::card::supports_wave64() {
+                (SHADOW_CASCADES_CB_AMD, "native Wave64 0-barrier checkerboard sun-shadow fix")
+            } else {
+                (SHADOW_CASCADES_CB, "8-bit stripped Wave32 checkerboard sun-shadow fix")
+            };
+            (1 << 20, "ShadowTiledCascadesCB", kind, match_psv(&[code])?, None)
+        }
+        0x922e_1d0e_e1e1_9a85 => {
+            let (code, kind) = if super::card::supports_wave64() {
+                (SHADOW_CASCADES_ALPHA_CB_AMD, "native Wave64 0-barrier checkerboard alpha sun-shadow fix")
+            } else {
+                (SHADOW_CASCADES_ALPHA_CB, "8-bit stripped Wave32 checkerboard alpha sun-shadow fix")
+            };
+            (1 << 21, "ShadowTiledCascadesAlphaCB", kind, match_psv(&[code])?, None)
+        }
         _ => return None,
     };
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -467,6 +472,19 @@ mod tests {
         }
         let live_pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).ok();
         if let Some(ref pack) = live_pack {
+            for (name, hash, amd_dxil) in [
+                ("be6c_amd", 0xbe6c_e5d8_49d5_1127, include_bytes!("../../shaders/shadow_be6c_amd.dxil").as_slice()),
+                ("922e_amd", 0x922e_1d0e_e1e1_9a85, include_bytes!("../../shaders/shadow_922e_amd.dxil").as_slice()),
+            ] {
+                let len = u32::from_le_bytes(amd_dxil[24..28].try_into().unwrap()) as usize;
+                assert_eq!(len, amd_dxil.len(), "{name} DXBC length mismatch");
+                let prog = pack.program(hash, Stage::Compute).expect("pack program for AMD PSV check");
+                assert_eq!(
+                    declared_bindings(amd_dxil),
+                    declared_bindings(&prog.code),
+                    "{name} PSV0 bindings must match render.pack"
+                );
+            }
             for hash in [
                 0x002e_93a6_cc2a_a355,
                 0x07c9_3bfb_77fe_cebb,

@@ -84,6 +84,7 @@ pub(super) struct Card {
     pub(super) memory: u64,
     pub(super) vendor_id: u32,
     pub(super) device_id: u32,
+    pub(super) wave64: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -113,6 +114,11 @@ pub(super) const AMD: u32 = 0x1002;
 /// Whether the active graphics adapter is AMD (`VendorId == 0x1002`).
 pub(super) fn is_amd() -> bool {
     get().is_some_and(|c| c.vendor_id == AMD)
+}
+
+/// Whether the active graphics adapter natively executes 64-lane waves (`WaveLaneCountMax >= 64`).
+pub(super) fn supports_wave64() -> bool {
+    get().is_some_and(|c| c.wave64)
 }
 
 /// Whether the active graphics adapter is AMD RDNA 2 (RX 6000 family).
@@ -339,6 +345,8 @@ pub(super) fn make() -> Result<(), String> {
             };
             (graphics, card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64)
         };
+        let opts1: D3D12_FEATURE_DATA_D3D12_OPTIONS1 = unsafe { asked(&device, D3D12_FEATURE_D3D12_OPTIONS1) };
+        let wave64 = opts1.WaveOps.as_bool() && opts1.WaveLaneCountMax >= 64;
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
         let _ = CARD.set(Card {
@@ -347,6 +355,7 @@ pub(super) fn make() -> Result<(), String> {
             memory: said.DedicatedVideoMemory as u64,
             vendor_id: said.VendorId,
             device_id: said.DeviceId,
+            wave64,
             _samplers: samplers,
         });
         super::created::for_card([said.VendorId, said.DeviceId]);
