@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -32,6 +32,7 @@ use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, Seen, Shows};
 use super::places::Places;
+use super::rays::Rays;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
 use super::samplers::{self, Samplers};
@@ -58,6 +59,9 @@ pub(crate) const BLOCK: u32 = 256;
 pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
 /// Entries of the shift and stride lists.
 const LISTED: u32 = 1 << 21;
+/// Marker written to `shifts` (`t253`) for heap slots holding a host ray-tracing acceleration
+/// structure SRV (`larp_shader::emit::SHIFT_STRUCTURE`, checked by `shows_structure()` in `trace_shadow_rays.hlsli`).
+const SHIFT_STRUCTURE: u32 = 0x80;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
@@ -354,6 +358,9 @@ pub(crate) struct Counts {
     copied: AtomicU64,
     copied_bytes: AtomicU64,
     changed: AtomicU64,
+    /// Ray-tracing acceleration structure views written to the heap (`SHIFT_STRUCTURE = 0x80`) and upgraded once built.
+    structures: AtomicU64,
+    structures_upgraded: AtomicU64,
 }
 
 /// The decoded outcome of [`Views::raw_view`]: a draw's own buffer view, or one the old path describes.
@@ -407,6 +414,10 @@ pub(crate) struct Views {
     pub(crate) textures: Arc<Textures>,
     /// Who has the textures of the game's files.
     pub(crate) files: Arc<Files>,
+    /// Host ray-tracing structure allocator & build tracker (bound by `Renderer::new`).
+    rays: OnceLock<Arc<Rays>>,
+    /// Persistent slots showing `rays.nothing` until the TLAS at their target address finishes its first build: `va -> [(slot, turn)]`.
+    pending_structures: Mutex<HashMap<u64, Vec<(u32, u32)>>>,
     /// Buffer views of memory nothing stood behind when they were written: the slot, its turn, and what the record says.
     bare: Mutex<Vec<(Instant, u32, u32, Says)>>,
     any_bare: AtomicBool,
@@ -466,6 +477,8 @@ impl Views {
             space,
             textures,
             files,
+            rays: OnceLock::new(),
+            pending_structures: Mutex::new(HashMap::new()),
             bare: Mutex::new(Vec::new()),
             any_bare: AtomicBool::new(false),
             loose: Mutex::new(Vec::new()),
@@ -488,6 +501,11 @@ impl Views {
         }
         v.says(ARENA, 0, 0, 0, 1);
         Ok(v)
+    }
+
+    /// Binds the renderer's ray-tracing structure tracker so heap slots for per-light TLASes can be written with `SHIFT_STRUCTURE`.
+    pub(crate) fn set_rays(&self, rays: Arc<Rays>) {
+        let _ = self.rays.set(rays);
     }
 
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
@@ -566,7 +584,8 @@ impl Views {
         let at = slot as usize;
         self.va_of[at].store(va, Relaxed);
         self.short_of[at].store(short, Relaxed);
-        self.shift_of[at].store((shift / 4) as u8, Release);
+        // `SHIFT_STRUCTURE` (0x80) is a GPU `t253` marker only, never a 2-bit packed raw-buffer shift.
+        self.shift_of[at].store(if shift < 16 { (shift / 4) as u8 } else { 0 }, Release);
         if slot < TITLE {
             self.tell(slot);
         }
@@ -804,6 +823,101 @@ impl Views {
         }
     }
 
+    /// Writes a `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE` SRV pointing at `va`
+    /// into both descriptor heaps and marks `t253` (`shifts`) with `SHIFT_STRUCTURE` (`0x80`).
+    fn write_structure_srv(&self, slot: u32, va: u64) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: va },
+            },
+        };
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: `va` is either a built host TLAS in `Rays` or `rays.nothing` (valid empty TLAS), in our own heap.
+            unsafe { self.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), h.at(slot)) };
+        }
+        self.says(slot, va, 0, SHIFT_STRUCTURE, 0);
+    }
+
+    /// Writes a ray-tracing acceleration structure view for `location` into `slot`, falling back
+    /// to `rays.nothing` until its first TLAS build completes so shaders never trace uninitialized memory.
+    fn structure(&self, slot: u32, location: u64) {
+        let turn = self.turn(slot, None);
+        let Some(rays) = self.rays.get().filter(|r| r.on()) else {
+            self.null(slot, 4);
+            return;
+        };
+        if location == 0 || !rays.holds(location) {
+            self.null(slot, 4);
+            return;
+        }
+        self.counts.structures.fetch_add(1, Relaxed);
+        static HB: AtomicBool = AtomicBool::new(false);
+        if !HB.load(Relaxed) && !HB.swap(true, Relaxed) {
+            tracing::info!(slot, location = format_args!("{location:#x}"), "PC renderer: heap RT acceleration structure views active (SHIFT_STRUCTURE=0x80)");
+        }
+        let ready = rays.at(location).is_some_and(|(_, built)| built.is_some());
+        if ready {
+            self.write_structure_srv(slot, location);
+            return;
+        }
+        self.write_structure_srv(slot, rays.nothing);
+        if Self::of_ring(slot) {
+            return;
+        }
+        {
+            let mut pending = self.pending_structures.lock().unwrap_or_else(|e| e.into_inner());
+            pending.entry(location).or_default().push((slot, turn));
+        }
+        // Close any race with a concurrent `structure_built(location)` on another thread.
+        if rays.at(location).is_some_and(|(_, built)| built.is_some()) {
+            let still_pending = {
+                let mut pending = self.pending_structures.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(list) = pending.get_mut(&location) {
+                    let before = list.len();
+                    list.retain(|&pair| pair != (slot, turn));
+                    let removed = list.len() != before;
+                    if list.is_empty() {
+                        pending.remove(&location);
+                    }
+                    removed
+                } else {
+                    false
+                }
+            };
+            if still_pending {
+                self.counts.structures_upgraded.fetch_add(1, Relaxed);
+                self.write_structure_srv(slot, location);
+            }
+        }
+    }
+
+    /// Upgrades any persistent slots that were created for `location` before its first TLAS build.
+    pub(crate) fn structure_built(&self, location: u64) {
+        let slots = {
+            let mut pending = self.pending_structures.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&location)
+        };
+        let Some(slots) = slots else { return };
+        for (slot, turn) in slots {
+            let upgraded = {
+                let _making = self.places.making(slot);
+                if self.there(slot, turn) {
+                    self.counts.structures_upgraded.fetch_add(1, Relaxed);
+                    self.write_structure_srv(slot, location);
+                    true
+                } else {
+                    false
+                }
+            };
+            if upgraded {
+                self.tell_borrowers(slot);
+            }
+        }
+    }
+
     fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
         for h in [&self.plain, &self.seen] {
             // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
@@ -1019,6 +1133,14 @@ impl Views {
             }
             Says::Shader { resource, desc } | Says::Unordered { resource, desc } => {
                 let unordered = matches!(r, Says::Unordered { .. });
+                if !unordered
+                    && let Some(words) = desc
+                    && words[1] == records::STRUCTURE
+                {
+                    let location = u64::from(words[4]) | (u64::from(words[5]) << 32);
+                    self.structure(slot, location);
+                    return;
+                }
                 match resource.what() {
                     Some(What::Buffer { address, bytes }) => {
                         self.turn(slot, None);
@@ -1053,6 +1175,11 @@ impl Views {
             Says::Placed { unordered, resource, desc } => {
                 let address = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
                 let words: [u32; 10] = desc[..10].try_into().expect("ten");
+                if !*unordered && words[1] == records::STRUCTURE {
+                    let location = u64::from(words[4]) | (u64::from(words[5]) << 32);
+                    self.structure(slot, location);
+                    return;
+                }
                 if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 {
                     self.turn(slot, None);
                     self.described_buffer(slot, &words, *unordered, address, r, last);
@@ -1607,7 +1734,7 @@ impl Views {
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} structures ({} upgraded), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -1632,6 +1759,8 @@ impl Views {
             c.without.load(Relaxed),
             c.bringing.load(Relaxed) as f64 / 1000.0,
             c.bringing_most.load(Relaxed) as f64 / 1000.0,
+            c.structures.load(Relaxed),
+            c.structures_upgraded.load(Relaxed),
             c.samplers.load(Relaxed),
             c.transient.load(Relaxed),
             c.loose.load(Relaxed),
@@ -2387,6 +2516,58 @@ mod tests {
         }
         let c = &v.counts;
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn raytracing_structure_views_mark_shift_structure_and_upgrade_on_build() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+        let rays = Arc::new(Rays::new(&gpu.device, space.mapper()).expect("rays"));
+        if !rays.on() {
+            return;
+        }
+        v.set_rays(rays.clone());
+
+        let tlas_va = rays.take(65536).expect("tlas allocation");
+        let mut desc = [0u32; 10];
+        desc[1] = records::STRUCTURE;
+        desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc[4] = tlas_va as u32;
+        desc[5] = (tlas_va >> 32) as u32;
+        let says = Says::Shader { resource: Name { object: 0, turn: 0 }, desc: Some(desc) };
+
+        // Before first build: points safely to `rays.nothing` with `SHIFT_STRUCTURE` (0x80) in `t253`,
+        // while keeping packed `slot_word` shift bits at 0.
+        let slot = 42u32;
+        v.describe(slot, &says);
+        assert_eq!(v.va(slot), rays.nothing);
+        assert_eq!(v.shift(slot), 0);
+        assert_eq!(v.slot_word(slot, true), slot);
+        // SAFETY: `shifts` is our own persistently mapped upload buffer.
+        let gpu_shift = unsafe { (v.shifts.cpu as *const u32).add(slot as usize).read() };
+        assert_eq!(gpu_shift, SHIFT_STRUCTURE);
+        assert_eq!(v.counts.structures.load(Relaxed), 1);
+
+        // Simulate TLAS build completion and upgrade pending heap slots.
+        let _ = rays.built(tlas_va, super::super::rays::Built { flags: 0, sum: 1, small: false }, 0, true);
+        v.structure_built(tlas_va);
+        assert_eq!(v.va(slot), tlas_va);
+        assert_eq!(v.counts.structures_upgraded.load(Relaxed), 1);
+        let gpu_shift_after = unsafe { (v.shifts.cpu as *const u32).add(slot as usize).read() };
+        assert_eq!(gpu_shift_after, SHIFT_STRUCTURE);
+
+        // Fresh view of an already-built TLAS binds `tlas_va` immediately without pending upgrade.
+        let slot2 = 43u32;
+        v.describe(slot2, &says);
+        assert_eq!(v.va(slot2), tlas_va);
+        assert_eq!(v.counts.structures.load(Relaxed), 2);
+        assert_eq!(v.counts.structures_upgraded.load(Relaxed), 1);
+
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

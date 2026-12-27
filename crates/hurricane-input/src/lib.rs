@@ -70,10 +70,21 @@ pub(crate) fn native_controls() -> bool {
     NATIVE_CONTROLS.load(Ordering::Acquire)
 }
 
-/// Whether the title's in-game Start / Pause menu or full-screen Map is currently open
-/// (works identically with TrueKeys or built-in KB+M; false during boot/loading and shop menus).
-pub fn pause_menu_active() -> bool {
-    mouselook::pause_menu_active()
+/// Active UI frame-rate cap tier reported by the title's live menu / map state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCap {
+    None,
+    /// Full-screen World Map (60 FPS cap).
+    Map60,
+    /// In-game Start / Pause menu (30 FPS cap).
+    Pause30,
+}
+
+/// Returns the active UI cap tier for the Start / Pause menu (30 FPS) or World Map (60 FPS);
+/// works with both TrueKeys and built-in KB+M / controller-only, and returns `None` during
+/// boot/loading and shop overlays.
+pub fn menu_fps_cap() -> MenuCap {
+    mouselook::menu_fps_cap()
 }
 
 fn held_out() -> bool {
@@ -117,6 +128,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         } else {
             prompts::install(&image);
             mouselook::install_asked(base);
+            mouselook::install_map_observer(base);
             vehicle::install(base);
             native_actions::install(base);
         }

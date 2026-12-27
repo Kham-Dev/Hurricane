@@ -16,6 +16,7 @@ static TK_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static TK_PATCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TK_FN_NOTIFY_PAD: AtomicUsize = AtomicUsize::new(0);
 static TK_FN_CLEAR_COOLDOWN: AtomicUsize = AtomicUsize::new(0);
+static TK_FN_IS_MAP_OPEN: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(all(windows, not(test)))]
 fn find_pe_export(base: usize, size: usize, target: &[u8]) -> Option<usize> {
@@ -183,6 +184,9 @@ pub fn register_runtime_image(base: usize, size: usize) {
         ) {
             TK_FN_NOTIFY_PAD.store(notify_fn, Ordering::Release);
             TK_FN_CLEAR_COOLDOWN.store(clear_fn, Ordering::Release);
+            if let Some(map_fn) = find_pe_export(base, size, b"hurricane_truekeys_is_map_open") {
+                TK_FN_IS_MAP_OPEN.store(map_fn, Ordering::Release);
+            }
             TK_PATCH_ACTIVE.store(true, Ordering::Release);
             static ABI_HB: AtomicBool = AtomicBool::new(false);
             if !ABI_HB.swap(true, Ordering::Relaxed) {
@@ -238,6 +242,23 @@ pub fn register_runtime_image(base: usize, size: usize) {
     }
     #[cfg(not(all(windows, not(test))))]
     let _ = (base, size);
+}
+
+/// Returns `true` when bundled `truekeys.dll` reports the full-screen World Map is open.
+pub(crate) fn is_map_open() -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        if !crate::native_controls() {
+            return false;
+        }
+        let map_fn = TK_FN_IS_MAP_OPEN.load(Ordering::Acquire);
+        if map_fn != 0 {
+            // SAFETY: validated PE export `extern "C" fn() -> u32` inside mapped `truekeys.dll`.
+            let f: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(map_fn) };
+            return unsafe { f() != 0 };
+        }
+    }
+    false
 }
 
 /// Backdates TrueKeys `v0.6.2`'s `last_kbm_ms` (`0x29da20`) when a phantom/stuck keyboard key

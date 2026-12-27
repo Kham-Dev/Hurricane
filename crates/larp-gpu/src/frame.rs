@@ -33,6 +33,8 @@ const EVENT_KINDS: usize = 3;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// 60 FPS pacing floor while the full-screen World Map is open.
+const MAP_INTERVAL: Duration = SIXTIETH;
 /// 30 FPS pacing floor while the in-game Start / Pause menu is open.
 const PAUSE_MENU_INTERVAL: Duration = Duration::from_micros(33_333);
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
@@ -303,8 +305,8 @@ struct FrameClock {
     title_asked_us: u32,
     /// Active displayed frame-generation multiplier last applied to the cap (1 = off).
     fg_mult: u32,
-    /// Whether the in-game Start / Pause menu 30 FPS cap is currently latched on the clock.
-    pause_capped: bool,
+    /// Active UI pacing floor latched on the clock (Pause 30 FPS or Map 60 FPS).
+    menu_floor: Option<Duration>,
     live: Option<Live>,
     mip_sample: Option<mip_limits::Sample>,
 }
@@ -315,15 +317,24 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     configured_fps: None,
     title_asked_us: 0,
     fg_mult: 1,
-    pause_capped: false,
+    menu_floor: None,
     live: None,
     mip_sample: None,
 });
-static PAUSE_MENU: OnceLock<fn() -> bool> = OnceLock::new();
 
-/// Registers the pause-menu detector used to cap the Start / Pause menu at 30 FPS.
-pub fn on_pause_menu(check: fn() -> bool) {
-    let _ = PAUSE_MENU.set(check);
+/// UI cap tier reported by the host input layer for Start / Pause menu (30 FPS) and World Map (60 FPS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCap {
+    None,
+    Map60,
+    Pause30,
+}
+
+static MENU_CAP: OnceLock<fn() -> MenuCap> = OnceLock::new();
+
+/// Registers the UI detector used to cap the Start / Pause menu at 30 FPS and World Map at 60 FPS.
+pub fn on_menu_cap(check: fn() -> MenuCap) {
+    let _ = MENU_CAP.set(check);
 }
 
 fn pause_cap_enabled() -> bool {
@@ -334,18 +345,27 @@ fn pause_cap_enabled() -> bool {
     })
 }
 
-fn pause_menu_capped() -> bool {
+fn active_menu_floor() -> Option<Duration> {
     if !pause_cap_enabled() {
-        return false;
+        return None;
     }
-    let active = PAUSE_MENU.get().is_some_and(|check| check());
-    if active {
-        static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !HEARTBEAT.load(Ordering::Relaxed) && !HEARTBEAT.swap(true, Ordering::Relaxed) {
-            tracing::info!("frame pacing: Start/Pause menu 30 FPS cap active");
+    match MENU_CAP.get().map_or(MenuCap::None, |check| check()) {
+        MenuCap::Pause30 => {
+            static PAUSE_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !PAUSE_HB.load(Ordering::Relaxed) && !PAUSE_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!("frame pacing: Start/Pause menu 30 FPS cap active");
+            }
+            Some(PAUSE_MENU_INTERVAL)
         }
+        MenuCap::Map60 => {
+            static MAP_HB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !MAP_HB.load(Ordering::Relaxed) && !MAP_HB.swap(true, Ordering::Relaxed) {
+                tracing::info!("frame pacing: World Map 60 FPS cap active");
+            }
+            Some(MAP_INTERVAL)
+        }
+        MenuCap::None => None,
     }
-    active
 }
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
@@ -483,13 +503,13 @@ impl FrameClock {
         false
     }
 
-    /// Reconcile the base timer interval whenever the Start / Pause menu 30 FPS cap
-    /// engages or releases. Returns `true` if the clock restarted.
-    fn sync_pause_cap(&mut self, paused: bool, frame: u64) -> bool {
-        if self.pause_capped == paused {
+    /// Reconcile the base timer interval whenever the Start / Pause menu (30 FPS) or
+    /// World Map (60 FPS) cap engages, switches, or releases. Returns `true` if the clock restarted.
+    fn sync_menu_cap(&mut self, floor: Option<Duration>, frame: u64) -> bool {
+        if self.menu_floor == floor {
             return false;
         }
-        self.pause_capped = paused;
+        self.menu_floor = floor;
         let mult = self.fg_mult.max(1);
         let base = if self.title_asked_us != 0 {
             self.effective_interval_us(self.title_asked_us, frame, mult)
@@ -498,7 +518,7 @@ impl FrameClock {
         } else {
             SIXTIETH
         };
-        let interval = if paused { base.max(PAUSE_MENU_INTERVAL) } else { base };
+        let interval = if let Some(floor) = floor { base.max(floor) } else { base };
         if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
             self.restart(interval);
             return true;
@@ -536,7 +556,7 @@ impl FrameClock {
         self.title_asked_us = asked_us;
         self.fg_mult = mult;
         let base = self.effective_interval_us(asked_us, frame, mult);
-        let interval = if self.pause_capped { base.max(PAUSE_MENU_INTERVAL) } else { base };
+        let interval = if let Some(floor) = self.menu_floor { base.max(floor) } else { base };
         if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
             self.restart(interval);
         }
@@ -922,17 +942,17 @@ pub(crate) extern "system" fn wait(
     let replay_env = false;
     let index = (kind as usize).min(EVENT_KINDS - 1);
     let fg_mult = active_fg_multiplier();
-    let paused = pause_menu_capped();
+    let menu_floor = active_menu_floor();
     let (start, interval_us, generation, mut plan, now, pacer, reserve) = {
         let mut clock = clock();
         let fg_changed = clock.sync_fg_multiplier(fg_mult, current());
-        let pause_changed = clock.sync_pause_cap(paused, current());
-        if fg_changed || pause_changed {
+        let menu_changed = clock.sync_menu_cap(menu_floor, current());
+        if fg_changed || menu_changed {
             cadence::GATE_ARMED.store(false, Ordering::Relaxed);
             framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
             hold_to_vblanks(None);
         }
-        let replay = replay_env || (clock.configured_fps == Some(0) && !paused);
+        let replay = replay_env || (clock.configured_fps == Some(0) && menu_floor.is_none());
         let gate_enabled = kind == FLIP && !replay && cadence::enabled();
         let pacing = Pacing {
             replay,
@@ -2015,30 +2035,36 @@ mod tests {
     }
 
     #[test]
-    fn pause_menu_caps_to_30fps_and_restores_cleanly_on_unpause() {
-        // Unlimited FPS: entering Pause caps to 33_333 us (30 FPS); leaving restores SIXTIETH.
+    fn pause_and_map_caps_apply_and_restore_cleanly() {
+        // Unlimited FPS: Pause caps to 30 FPS (33_333 us), Map caps to 60 FPS (16_667 us).
         let mut clock = FrameClock::default();
         clock.apply(Some(0), None, 10, 1);
-        assert!(clock.sync_pause_cap(true, 20));
+        assert!(clock.sync_menu_cap(Some(PAUSE_MENU_INTERVAL), 20));
         assert_eq!(clock.timer.as_ref().unwrap().interval, PAUSE_MENU_INTERVAL);
-        assert!(!clock.sync_pause_cap(true, 21));
-        assert!(clock.sync_pause_cap(false, 22));
+        assert!(!clock.sync_menu_cap(Some(PAUSE_MENU_INTERVAL), 21));
+        assert!(clock.sync_menu_cap(Some(MAP_INTERVAL), 22));
+        assert_eq!(clock.timer.as_ref().unwrap().interval, MAP_INTERVAL);
+        assert!(!clock.sync_menu_cap(None, 23));
         assert_eq!(clock.timer.as_ref().unwrap().interval, SIXTIETH);
 
-        // Slower explicit cap (20 FPS = 50 ms) is preserved while paused.
+        // Slower explicit cap (20 FPS = 50 ms) is preserved while paused or on the map.
         let mut slow = FrameClock::default();
         slow.apply(Some(20), None, 10, 1);
-        assert!(!slow.sync_pause_cap(true, 20));
+        assert!(!slow.sync_menu_cap(Some(PAUSE_MENU_INTERVAL), 20));
         assert_eq!(slow.timer.as_ref().unwrap().interval, Duration::from_millis(50));
-        assert!(!slow.sync_pause_cap(false, 25));
+        assert!(!slow.sync_menu_cap(Some(MAP_INTERVAL), 22));
+        assert_eq!(slow.timer.as_ref().unwrap().interval, Duration::from_millis(50));
+        assert!(!slow.sync_menu_cap(None, 25));
         assert_eq!(slow.timer.as_ref().unwrap().interval, Duration::from_millis(50));
 
-        // 120 FPS cap: drops to 30 FPS while paused and returns to 8_333 us on unpause.
+        // 120 FPS cap: drops to 60 FPS on Map, 30 FPS on Pause, and returns to 8_333 us cleanly.
         let mut fast = FrameClock::default();
         fast.apply(Some(120), None, 10, 1);
-        assert!(fast.sync_pause_cap(true, 20));
+        assert!(fast.sync_menu_cap(Some(MAP_INTERVAL), 18));
+        assert_eq!(fast.timer.as_ref().unwrap().interval, MAP_INTERVAL);
+        assert!(fast.sync_menu_cap(Some(PAUSE_MENU_INTERVAL), 20));
         assert_eq!(fast.timer.as_ref().unwrap().interval, PAUSE_MENU_INTERVAL);
-        assert!(fast.sync_pause_cap(false, 25));
+        assert!(fast.sync_menu_cap(None, 25));
         assert_eq!(fast.timer.as_ref().unwrap().interval, Duration::from_micros(8_333));
     }
 }

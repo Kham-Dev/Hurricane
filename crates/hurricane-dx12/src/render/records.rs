@@ -37,7 +37,8 @@ const RAW: u32 = 1 << 8;
 
 /// View dimensions, the same number for shader and unordered views where both have it.
 const BUFFER: u32 = 1;
-const STRUCTURE: u32 = 11;
+/// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`.
+pub(crate) const STRUCTURE: u32 = 11;
 
 pub(crate) type Words = [u32; 8];
 

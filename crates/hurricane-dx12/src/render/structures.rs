@@ -489,6 +489,11 @@ impl Recorder {
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
             rays::barrier(&list);
+            for b in &batch.builds {
+                if b.of.kind == TOP {
+                    r.views.structure_built(b.to);
+                }
+            }
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
             for (at, object) in batch.builds.iter().filter_map(|b| b.size) {

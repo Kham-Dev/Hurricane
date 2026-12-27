@@ -66,25 +66,34 @@ pub(super) fn active_fg_multiplier() -> u32 {
         .map_or(1, |(ratio, _)| (ratio.round() as u32).clamp(1, 6))
 }
 
-/// Whether the Start / Pause menu 30 FPS cap should apply on this frame
+/// Optional UI pacing floor for this frame: Start / Pause menu (30 FPS) or World Map (60 FPS)
 /// (enabled by default; opt out via `LARP_PAUSE_FPS_CAP=0`).
-pub(super) fn pause_menu_cap() -> bool {
+pub(super) fn menu_cap_floor() -> Option<Duration> {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
         !std::env::var("LARP_PAUSE_FPS_CAP")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     });
     if !enabled || !world_drawn() {
-        return false;
+        return None;
     }
-    let active = hurricane_input::pause_menu_active();
-    if active {
-        static HEARTBEAT: AtomicBool = AtomicBool::new(false);
-        if !HEARTBEAT.load(Relaxed) && !HEARTBEAT.swap(true, Relaxed) {
-            tracing::info!("PC renderer: Start/Pause menu 30 FPS cap active");
+    match hurricane_input::menu_fps_cap() {
+        hurricane_input::MenuCap::Pause30 => {
+            static PAUSE_HB: AtomicBool = AtomicBool::new(false);
+            if !PAUSE_HB.load(Relaxed) && !PAUSE_HB.swap(true, Relaxed) {
+                tracing::info!("PC renderer: Start/Pause menu 30 FPS cap active");
+            }
+            Some(super::pace::PAUSE_MENU_FLOOR)
         }
+        hurricane_input::MenuCap::Map60 => {
+            static MAP_HB: AtomicBool = AtomicBool::new(false);
+            if !MAP_HB.load(Relaxed) && !MAP_HB.swap(true, Relaxed) {
+                tracing::info!("PC renderer: World Map 60 FPS cap active");
+            }
+            Some(super::pace::MAP_FLOOR)
+        }
+        hurricane_input::MenuCap::None => None,
     }
-    active
 }
 
 /// The number of the frame the engine is at.

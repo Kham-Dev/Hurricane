@@ -132,7 +132,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         met: met.clone(),
         // SAFETY: as above.
         memory: unsafe { crate::system::allocator(base) },
-        pace: Pace::new(frames::cap, frames::active_fg_multiplier, frames::pause_menu_cap, frames::begins),
+        pace: Pace::new(frames::cap, frames::active_fg_multiplier, frames::menu_cap_floor, frames::begins),
         ahead: compute_ahead().then(|| -> Box<dyn Fn(&Pipeline) + Send + Sync> {
             Box::new(move |of| {
                 drop(pipelines.prepare(of, false));

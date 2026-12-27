@@ -144,31 +144,50 @@ pub(super) fn set_image_base(base: usize) {
     IMAGE_BASE.store(base, Ordering::Release);
 }
 
-/// Whether the title's in-game Start / Pause menu or full-screen Map is open
-/// (requires a loaded local player so boot/loading screens stay uncapped, and excludes shops).
-pub(super) fn pause_menu_active() -> bool {
+/// Active UI frame-rate cap tier for the title's in-game Start / Pause menu (`Pause30`)
+/// or full-screen World Map (`Map60`). Requires a loaded local player so boot/loading
+/// screens stay uncapped, and excludes shop overlays.
+pub(super) fn menu_fps_cap() -> crate::MenuCap {
     let base = IMAGE_BASE.load(Ordering::Acquire).max(BASE.load(Ordering::Acquire));
     if base == 0 {
-        return false;
-    }
-    if map_active() {
-        return true;
+        return crate::MenuCap::None;
     }
     // SAFETY: read-only `.data` globals of the validated 1.0.2.1 title image.
     unsafe {
         if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
-            return false;
+            return crate::MenuCap::None;
         }
         let byte = |rva: usize| *((base + rva) as *const u8);
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
-                return false;
+                return crate::MenuCap::None;
             }
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {
-                return true;
+                return crate::MenuCap::Pause30;
             }
         }
-        byte(UI_FRONTEND_ACTIVE) != 0 || byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0
+        if byte(UI_FRONTEND_ACTIVE) != 0 || byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0 {
+            return crate::MenuCap::Pause30;
+        }
+    }
+    if crate::truekeys::is_map_open() || map_active() {
+        return crate::MenuCap::Map60;
+    }
+    crate::MenuCap::None
+}
+
+/// Installs a lightweight read-only World Map update observer when built-in `mouselook`
+/// did not already hook `MAP_UPDATE_ENTRY` (e.g. controller-only with `TrueKeys = off`).
+///
+/// # Safety
+/// `base` is the mapped title image, and no title thread runs.
+pub(super) unsafe fn install_map_observer(base: usize) {
+    if MAP_HOOKED.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `hook_entry` verifies `MAP_UPDATE_PROLOGUE` before patching.
+    if unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) }.is_ok() {
+        MAP_HOOKED.store(true, Ordering::Release);
     }
 }
 static AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -1178,7 +1197,7 @@ unsafe fn map_active_at(base: usize, handler: u64, cam: u64, recent: bool) -> bo
 
 /// The title's map is open and updating.
 pub fn map_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = IMAGE_BASE.load(Ordering::Acquire).max(BASE.load(Ordering::Acquire));
     if base == 0 || !MAP_HOOKED.load(Ordering::Relaxed) {
         return false;
     }
@@ -1205,7 +1224,7 @@ fn forget_map() {
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = IMAGE_BASE.load(Ordering::Acquire).max(BASE.load(Ordering::Acquire));
     // SAFETY: checked pointers.
     unsafe {
         if base == 0

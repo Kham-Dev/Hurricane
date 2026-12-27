@@ -181,7 +181,7 @@ pub(crate) struct Renderer {
     parts: Parts,
     nothing: Mapped,
     pub(crate) kept: Kept,
-    pub(crate) rays: Rays,
+    pub(crate) rays: Arc<Rays>,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -289,6 +289,8 @@ impl Renderer {
                 }
             })
         }));
+        let rays = Arc::new(Rays::new(device, space.mapper())?);
+        views.set_rays(rays.clone());
         Ok(Renderer {
             signatures: [
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?,
@@ -300,7 +302,7 @@ impl Renderer {
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
-            rays: Rays::new(device, space.mapper())?,
+            rays,
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),

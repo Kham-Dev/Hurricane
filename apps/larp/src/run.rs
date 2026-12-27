@@ -458,7 +458,15 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::vehicle::know_image(&hash, image.base());
-    larp_gpu::frame::on_pause_menu(larp_hle::vehicle::is_pause_menu_active);
+    larp_gpu::frame::on_menu_cap(|| {
+        if larp_hle::vehicle::is_pause_menu_active() {
+            larp_gpu::frame::MenuCap::Pause30
+        } else if larp_hle::modules::gameinput::truekeys::is_map_open() || larp_hle::mouselook::map_active() {
+            larp_gpu::frame::MenuCap::Map60
+        } else {
+            larp_gpu::frame::MenuCap::None
+        }
+    });
     if larp_hle::modules::gameinput::native_controls() {
         tracing::info!(
             "truekeys: native controls active — skipping built-in mouselook, vehicle, native_actions, and prompt hooks"
