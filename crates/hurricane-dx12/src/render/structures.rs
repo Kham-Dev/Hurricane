@@ -135,15 +135,28 @@ impl Recorder {
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it.
+    /// The structure an entry of a table names. On AMD GPUs (`drop_unbuilt`), returns `None` when
+    /// the address lies inside structure memory and has not had its first build yet so the draw or
+    /// dispatch is dropped cleanly instead of hanging Radeon tracing an empty TLAS.
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => at,
+            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => Some(at),
+            Some(at) if r.rays.on() && r.rays.drop_unbuilt() && r.rays.holds(at) => {
+                static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+                if !HEARTBEAT.swap(true, Relaxed) {
+                    tracing::info!(
+                        at = format_args!("{at:#x}"),
+                        "PC renderer: dropping draws/dispatches over unbuilt AMD ray-tracing structure (LARP_DROP_UNBUILT_RT=0 disables)"
+                    );
+                }
+                r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
+                None
+            }
             // (Nothing is shown there, or nobody built it.)
             other => {
                 if let Some(at) = other
@@ -151,7 +164,7 @@ impl Recorder {
                 {
                     r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
                 }
-                r.rays.nothing
+                Some(r.rays.nothing)
             }
         }
     }

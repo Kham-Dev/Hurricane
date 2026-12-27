@@ -873,7 +873,13 @@ impl Views {
             self.write_structure_srv(slot, location);
             return;
         }
-        self.write_structure_srv(slot, rays.nothing);
+        if rays.drop_unbuilt() {
+            // Keep shift != SHIFT_STRUCTURE until first TLAS build completes so shaders checking
+            // shows_structure() skip TraceRayInline rather than tracing an empty TLAS on Radeon.
+            self.null(slot, 4);
+        } else {
+            self.write_structure_srv(slot, rays.nothing);
+        }
         if Self::of_ring(slot) {
             return;
         }

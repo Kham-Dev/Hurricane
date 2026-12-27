@@ -266,27 +266,6 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
     unsafe { list.Barrier(&group) };
 }
 
-/// Global compute UAV -> UAV|SRV drain before compute passes whose preceding clear/write lacks an
-/// explicit engine barrier (e.g., exposure histogram sum `0x214c_ae4f_6e1e_f745`).
-///
-/// # Safety
-/// `list` must be an open command list supporting compute barriers.
-pub(super) unsafe fn compute_uav_drain(list: &ID3D12GraphicsCommandList7) {
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-    };
-    let group = [D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
-    }];
-    // SAFETY: caller guarantees an open command list and `all` lives for the call.
-    unsafe { list.Barrier(&group) };
-}
-
 /// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
 fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
     if !memory && textures.is_empty() {
@@ -1066,31 +1045,5 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
-    }
-
-    #[test]
-    fn compute_uav_drain_is_valid_on_direct_and_compute_lists() {
-        use windows::core::Interface;
-        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
-        gpu.run(|l| unsafe { compute_uav_drain(l) });
-        unsafe {
-            let ca: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
-            let cl: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).unwrap();
-            compute_uav_drain(&cl);
-            cl.Close().unwrap();
-            let cq: ID3D12CommandQueue = gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
-            cq.ExecuteCommandLists(&[Some(cl.cast().unwrap())]);
-            let fence: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            cq.Signal(&fence, 1).unwrap();
-            while fence.GetCompletedValue() < 1 {
-                std::thread::yield_now();
-            }
-        }
-        let said: Vec<String> = gpu
-            .complaints()
-            .into_iter()
-            .filter(|m| !m.contains("recorded only Barrier commands"))
-            .collect();
-        assert!(said.is_empty(), "compute_uav_drain debug complaints: {}", said.join(" | "));
     }
 }

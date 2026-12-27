@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.3.11",
+    _ => "Hurricane-v2.3.12",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -766,6 +766,8 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_PRESET",
     "LARP_D3D12_DRED",
+    "LARP_DROP_UNBUILT_RT",
+    "LARP_EXPOSURE_UAV_BARRIER",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {

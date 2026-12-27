@@ -1248,17 +1248,17 @@ impl Recorder {
             if indirect.is_some() && cut.is_none() {
                 parts = 1;
             }
-            self.tracker.emit(commands(&self.open));
             if waits_for_exposure_histogram(self.program.as_ref().and_then(|(_, p)| p.compute())) {
                 static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !HEARTBEAT.swap(true, Relaxed) {
                     tracing::info!(
                         hash = format_args!("{EXPOSURE_SUMS:016x}"),
-                        "PC renderer: exposure histogram compute UAV barrier active (LARP_EXPOSURE_UAV_BARRIER=0 disables)"
+                        "PC renderer: exposure histogram memory barrier active (LARP_EXPOSURE_UAV_BARRIER=0 disables)"
                     );
                 }
-                super::layouts::compute_uav_drain(commands(&self.open));
+                self.tracker.memory();
             }
+            self.tracker.emit(commands(&self.open));
             let began = slow::begins();
             for part in 0..parts {
                 if part != 0 || cut.is_some() {
@@ -1780,7 +1780,9 @@ impl Recorder {
         }
         for (stage_no, stage) in plan.stages.iter().enumerate() {
             // SAFETY: the caller's.
-            unsafe { self.stage(pipe, n, &roots, plan, stage_no as u32, stage, quad) };
+            if !unsafe { self.stage(pipe, n, &roots, plan, stage_no as u32, stage, quad) } {
+                return false;
+            }
         }
         true
     }
@@ -2241,9 +2243,9 @@ impl Recorder {
         }
     }
 
-    /// Sets what one program of a pipeline wants.
+    /// Sets what one program of a pipeline wants. `false`: drop this draw/dispatch (e.g. unbuilt AMD TLAS).
     #[expect(clippy::too_many_arguments, reason = "all of it is the draw's")]
-    unsafe fn stage(&mut self, pipe: Pipe, n: usize, roots: &Roots, plan: &Plan, stage_no: u32, stage: &StagePlan, quad: u32) {
+    unsafe fn stage(&mut self, pipe: Pipe, n: usize, roots: &Roots, plan: &Plan, stage_no: u32, stage: &StagePlan, quad: u32) -> bool {
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();
@@ -2259,7 +2261,13 @@ impl Recorder {
                 self.set(n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
             }
             for v in &stage.structures {
-                let at = roots.table_at(v.slot).map_or(0, |i| self.structure_of(n, i, v.entry));
+                let at = match roots.table_at(v.slot) {
+                    Some(i) => match self.structure_of(n, i, v.entry) {
+                        Some(at) => at,
+                        None => return false,
+                    },
+                    None => r.rays.nothing,
+                };
                 self.set(n, v.param, Kind::Shader, at);
                 if let Some(param) = v.places {
                     let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);
@@ -2317,7 +2325,7 @@ impl Recorder {
                 }
                 self.set(n, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
             }
-            let Some(w) = &stage.words else { return };
+            let Some(w) = &stage.words else { return true };
             let mut words = [0u32; 64];
             for &(i, from) in &w.from {
                 let word = match from {
@@ -2352,7 +2360,7 @@ impl Recorder {
             match w.at {
                 WordsAt::Constants { param } => {
                     if self.sets[n].has(param, words) {
-                        return;
+                        return true;
                     }
                     let list = commands(&self.open);
                     if n == 0 {
@@ -2363,13 +2371,14 @@ impl Recorder {
                 }
                 WordsAt::View { param } => {
                     if self.sets[n].has(param, words) {
-                        return;
+                        return true;
                     }
                     let (at, to) = self.room(256, 256);
                     std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
                     self.set(n, param, Kind::Constants, r.views.tables.va + at);
                 }
             }
+            true
         }
     }
 

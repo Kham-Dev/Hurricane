@@ -248,4 +248,9 @@ fn amd_rt_update_and_rdna2_batch_policy() {
     assert!(may_update_on_card(true, false, ALLOW_UPDATE | ALLOW_COMPACTION, ALLOW_UPDATE | ALLOW_COMPACTION));
     assert_eq!(max_builds_at_once(true), Some(4));
     assert_eq!(max_builds_at_once(false), None);
+    assert!(drop_unbuilt_on_card(true, None));
+    assert!(!drop_unbuilt_on_card(false, None));
+    assert!(!drop_unbuilt_on_card(true, Some("0")));
+    assert!(!drop_unbuilt_on_card(true, Some(" off ")));
+    assert!(drop_unbuilt_on_card(false, Some("1")));
 }

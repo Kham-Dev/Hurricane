@@ -319,6 +319,9 @@ pub(crate) struct Rays {
     amd: bool,
     /// Active adapter is AMD RDNA 2 (RX 6000 / RDNA 2 APU): cap concurrent BLAS builds to 4.
     rdna2: bool,
+    /// Drop draws/dispatches referencing an unbuilt TLAS in structure memory rather than binding
+    /// `rays.nothing` (defaults ON on AMD Radeon to prevent `0x887A0006` hangs on first world frames).
+    drop_unbuilt: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
@@ -444,6 +447,7 @@ impl Rays {
         let (vendor, dev_id) = maker_and_device(device);
         let amd = vendor == AMD;
         let rdna2 = amd && super::card::is_rdna2_device(dev_id);
+        let drop_unbuilt = drop_unbuilt_on_card(amd, std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref());
         Ok(Rays {
             device: own,
             nothing,
@@ -452,6 +456,7 @@ impl Rays {
             not_again: if vendor == 0x10DE { ALLOW_COMPACTION } else { 0 },
             amd,
             rdna2,
+            drop_unbuilt,
             structures,
             pool,
             places,
@@ -485,6 +490,11 @@ impl Rays {
     /// Maximum concurrent acceleration-structure builds between barriers (`Some(4)` on RDNA 2, unlimited otherwise).
     pub(super) fn at_once(&self) -> Option<usize> {
         max_builds_at_once(self.rdna2)
+    }
+
+    /// Whether draws/dispatches over an unbuilt structure in title RT memory are dropped (default ON on AMD).
+    pub(super) fn drop_unbuilt(&self) -> bool {
+        self.drop_unbuilt
     }
 
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
@@ -777,6 +787,17 @@ pub(super) fn may_update_on_card(amd: bool, top: bool, was: u32, now: u32) -> bo
 /// Maximum concurrent acceleration-structure builds before issuing a barrier (RDNA 2 caps at 4).
 pub(super) fn max_builds_at_once(rdna2: bool) -> Option<usize> {
     rdna2.then_some(4)
+}
+
+/// Whether draws/dispatches targeting an unbuilt TLAS in structure memory are dropped instead of
+/// tracing `rays.nothing`. Radeon hangs (`0x887A0006`) when first-frame RT passes trace an empty
+/// TLAS before the real TLAS builds complete (matches Classic Core `LARP_DROP_UNBUILT_RT`).
+pub(super) fn drop_unbuilt_on_card(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => amd,
+    }
 }
 
 /// PCI vendor ID for AMD GPUs.
