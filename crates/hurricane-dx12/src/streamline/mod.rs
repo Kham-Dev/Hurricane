@@ -209,8 +209,29 @@ fn warn_conflicting_overlays() {
     });
 }
 
+fn has_nvidia_adapter() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: plain read-only DXGI adapter enumeration before Streamline hooks anything.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return true;
+        };
+        let mut i = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            if let Ok(desc) = adapter.GetDesc1()
+                && desc.VendorId == 0x10DE
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
 /// Loads the library before there is a device. It is loaded even when Reflex and frame generation start off, so both can be
-/// switched on from the F10 menu later without a restart.
+/// switched on from the F10 menu later without a restart. Skipped on non-NVIDIA systems (unless ProxyFG is selected)
+/// to avoid noisy `kFeatureDLSS_G` errors and ~150 ms startup delay on AMD/Intel GPUs.
 pub(crate) fn start(program: &Path) {
     let wish = Wish::now();
     BETWEEN.store(wish.between, Relaxed);
@@ -218,6 +239,9 @@ pub(crate) fn start(program: &Path) {
     if wish.proxy_fg {
         let _ = WISH.set(wish);
         proxy_fg::start(program, effective_reflex());
+    } else if !has_nvidia_adapter() {
+        let _ = WISH.set(wish);
+        tracing::info!("Streamline: skipped on non-NVIDIA GPU");
     } else {
         begin(program, wish);
     }

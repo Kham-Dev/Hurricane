@@ -91,7 +91,7 @@ fn compact_bar(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     let ver = short_version(&view.version);
     if !ver.is_empty() {
         x += 7.0;
-        let ver_fit = fit(ver, VER_STYLE, 74.0);
+        let ver_fit = fit(ver, VER_STYLE, 124.0);
         let vw = measure(&ver_fit, VER_STYLE) + 12.0;
         let vr = Rect::new(x, mid - 9.0, vw, 18.0);
         widgets::pill(c, vr, t.surface, t.line_strong, widgets::accent_hi(t), &ver_fit, VER_STYLE);

@@ -1314,6 +1314,13 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
 }
 
+#[test]
+fn exposure_histogram_sum_requests_compute_uav_barrier() {
+    assert!(waits_for_exposure_histogram(Some(EXPOSURE_SUMS)));
+    assert!(!waits_for_exposure_histogram(Some(0xdead_beef)));
+    assert!(!waits_for_exposure_histogram(None));
+}
+
 #[path = "device_tests.rs"]
 mod device;
 

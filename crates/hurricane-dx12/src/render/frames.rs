@@ -28,6 +28,9 @@ static CAP_GEN: AtomicU64 = AtomicU64::new(0);
 static LIVE_CAP_UNTIL: AtomicU64 = AtomicU64::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+/// First presented frame included in the HUD's 1-minute `1% low` / frametime ring after
+/// entering gameplay (excludes initial world-load / shader-compile stalls from pinning `1% 0`).
+static WORLD_SINCE: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the frame-rate cap from here on (`Unlimited` or an explicit display FPS cap).
 pub fn limit(cap: FrameCap) {
@@ -117,8 +120,11 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
-    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
-        IN_THE_WORLD.store(true, Relaxed);
+    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD && !IN_THE_WORLD.swap(true, Relaxed) {
+        WORLD_SINCE.store(SHOWN.all.load(Relaxed).saturating_add(2), Relaxed);
+        if crate::panels::waiting::is_open() {
+            crate::panels::waiting::over();
+        }
     }
 }
 
@@ -218,16 +224,30 @@ impl Shown {
         (all.saturating_sub(self.took.len() as u64 - 1).max(1)..all).rev().map(|n| self.took[n as usize % self.took.len()].load(Relaxed))
     }
 
-    fn last_minute(&self) -> Vec<f32> {
+    fn last_minute_from(&self, floor: u64) -> Vec<f32> {
+        let all = self.all.load(Relaxed);
+        let start = all.saturating_sub(self.took.len() as u64 - 1).max(floor.max(1));
+        if start >= all {
+            return Vec::new();
+        }
         let mut gone = 0;
         let within = |&t: &u32| {
             let within = gone < 60_000_000u64;
             gone += u64::from(t);
             within
         };
-        let mut times: Vec<_> = self.back().take_while(within).map(ms).collect();
+        let mut times: Vec<_> = (start..all)
+            .rev()
+            .map(|n| self.took[n as usize % self.took.len()].load(Relaxed))
+            .take_while(within)
+            .map(ms)
+            .collect();
         times.reverse();
         times
+    }
+
+    fn last_minute(&self) -> Vec<f32> {
+        self.last_minute_from(WORLD_SINCE.load(Relaxed))
     }
 }
 
@@ -332,6 +352,21 @@ mod tests {
         (0..40_000).for_each(|i| one(1 + i / 39_999));
         let fast = shown.last_minute();
         assert_eq!((fast.len(), fast[0], fast[fast.len() - 1]), ((1 << 14) - 1, 1.0, 2.0));
+    }
+
+    #[test]
+    fn world_since_floor_excludes_loading_stalls_from_last_minute() {
+        let shown = Shown { all: AtomicU64::new(0), took: [const { AtomicU32::new(0) }; 1 << 14] };
+        let one = |ms| shown.one(Duration::from_millis(ms));
+        one(100);
+        one(269_684); // loading stall frame
+        one(500); // transition frame
+        let floor = shown.all.load(Relaxed);
+        assert!(shown.last_minute_from(floor).is_empty());
+        one(22);
+        one(23);
+        one(21);
+        assert_eq!(shown.last_minute_from(floor), [22.0, 23.0, 21.0]);
     }
 
     #[test]

@@ -18,6 +18,14 @@ pub const GITHUB_OWNER: &str = "Kham-Dev";
 pub const GITHUB_REPO: &str = "Hurricane";
 const API_URL: &str = "https://api.github.com/repos/Kham-Dev/Hurricane/releases/latest";
 
+/// Pinned static Native DX12 shader pack (`bin\D3D12\render.pack` + `render.pipelines`)
+/// hosted once on the `dx12-pack-v1` GitHub release so regular Hurricane update zips stay
+/// ~25 MB instead of ~680 MB. Existing installs keep their local pack across updates;
+/// fresh installs or upgrades from pre-v2.0 auto-fetch it once with SHA-256 verification.
+pub const DX12_PACK_URL: &str =
+    "https://github.com/Kham-Dev/Hurricane/releases/download/dx12-pack-v1/Hurricane-dx12-pack-v1.zip";
+pub const DX12_PACK_SHA256: &str = "dcb1751db8a3fa01f5954b4354726f972b76bcdd5919780e8e25cffd6cdba05f";
+
 /// Verified Intel XeSS SDK 3.0.2 runtime pins (matching upstream `upstream v0.7.7`).
 pub const XESS_SDK_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
 pub const XESS_ARCHIVE_SHA256: &str = "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990";
@@ -740,6 +748,8 @@ fn release_asset_score(lower_name: &str, prefer_znver5: bool) -> i32 {
         || lower_name.contains("source")
         || lower_name.contains("debug")
         || lower_name.contains("pgo")
+        || lower_name.contains("dx12-pack")
+        || lower_name.contains("shader-pack")
     {
         return -100;
     }
@@ -866,6 +876,13 @@ pub fn read_engine_cpu_arch(exe: &Path) -> Option<String> {
     read_engine_marker(exe, b"HURRICANE-CPU-ARCH:")
 }
 
+/// True when the Native DX12 shader pack (`render.pack` + `render.pipelines`) is installed.
+pub fn has_render_pack(root_dir: &Path) -> bool {
+    let bin = root_dir.join("bin");
+    (bin.join(r"D3D12\render.pack").is_file() && bin.join(r"D3D12\render.pipelines").is_file())
+        || (bin.join("render.pack").is_file() && bin.join("render.pipelines").is_file())
+}
+
 /// Checks whether the installed engine binary (`bin\larp-hurricane.exe`),
 /// `bin\shader-replace\`, and core vendor runtime DLLs match `launcher_tag`.
 pub fn check_install_integrity(
@@ -938,10 +955,7 @@ pub fn check_install_integrity(
     if !bin.join("hurricane_dx12.dll").is_file() {
         missing.push("hurricane_dx12.dll");
     }
-    let has_render_pack = (bin.join(r"D3D12\render.pack").is_file()
-        && bin.join(r"D3D12\render.pipelines").is_file())
-        || (bin.join("render.pack").is_file() && bin.join("render.pipelines").is_file());
-    if !has_render_pack {
+    if !has_render_pack(root_dir) {
         missing.push("Native DX12 shader pack");
     }
     if !bin.join("SDL3.dll").is_file() {
@@ -1484,12 +1498,32 @@ fn files_identical(a: &Path, b: &Path) -> bool {
 }
 
 /// Downloads `rel` from GitHub Releases and applies it cleanly in-place
-/// (preserving saves, shader caches, mods, loading screens, and `.ini` files).
+/// (preserving saves, shader caches, mods, loading screens, local `render.pack`, and `.ini` files).
+/// If `bin\D3D12\render.{pack,pipelines}` is missing (e.g. fresh portable download or pre-v2.0 upgrade),
+/// automatically fetches the pinned static `dx12-pack-v1` archive once with SHA-256 verification.
 pub fn download_and_apply_update<F: FnMut(String)>(
     root_dir: &Path,
     rel: &ReleaseInfo,
     mut on_status: F,
 ) -> Result<ApplyResult, String> {
+    // Fast path: if this install is already on `rel.tag` and ONLY missing the Native DX12 shader
+    // pack (fresh lightweight portable extract clicking Repair), skip re-downloading the app zip.
+    let bin = root_dir.join("bin");
+    let exe_matches = read_engine_build_tag(&bin.join("larp-hurricane.exe"))
+        .is_some_and(|etag| etag == rel.tag);
+    if !has_render_pack(root_dir)
+        && rel.tag == crate::config::BUILD_TAG
+        && exe_matches
+        && bin.join("hurricane_dx12.dll").is_file()
+        && bin.join(r"D3D12\D3D12Core.dll").is_file()
+    {
+        download_and_install_dx12_pack(root_dir, &mut on_status)?;
+        return Ok(ApplyResult {
+            message: "Installed Native DX12 shader pack (bin\\D3D12\\render.pack + render.pipelines). Ready to play!".to_owned(),
+            relaunch_exe: None,
+        });
+    }
+
     let safe_tag: String = rel
         .tag
         .chars()
@@ -1523,7 +1557,94 @@ pub fn download_and_apply_update<F: FnMut(String)>(
     }
 
     on_status(format!("Extracting {shown_tag}..."));
-    let res = apply_update_zip(root_dir, &zip_path, &rel.tag);
+    let mut res = apply_update_zip(root_dir, &zip_path, &rel.tag)?;
+    let _ = fs::remove_file(&zip_path);
+
+    if !has_render_pack(root_dir) {
+        download_and_install_dx12_pack(root_dir, &mut on_status)?;
+        res.message.push_str(" + installed Native DX12 shader pack");
+    }
+    Ok(res)
+}
+
+/// Verifies `zip_path` (when `expected_sha256` is non-empty), extracts `render.pack` and
+/// `render.pipelines` into `root_dir\bin\D3D12\`, and removes legacy top-level `bin\render.*`.
+pub fn install_dx12_pack_from_zip(
+    root_dir: &Path,
+    zip_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<usize, String> {
+    if let Some(expected) = expected_sha256.filter(|s| !s.is_empty()) {
+        let actual = sha256_file_hex(zip_path)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Native DX12 shader pack SHA-256 mismatch (got {actual}, expected {expected})"
+            ));
+        }
+    }
+    let stage = std::env::temp_dir().join(format!("hurricane-dx12-pack-stage-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("Failed creating shader pack staging dir: {e}"))?;
+
+    let result = (|| -> Result<usize, String> {
+        crate::zipio::extract_zip_to_dir(zip_path, &stage)
+            .map_err(|e| format!("Failed extracting Native DX12 shader pack: {e}"))?;
+        let pack_src = find_file_named(&stage, "render.pack", 4)
+            .ok_or_else(|| "Shader pack archive is missing render.pack".to_owned())?;
+        let pipe_src = find_file_named(&stage, "render.pipelines", 4)
+            .ok_or_else(|| "Shader pack archive is missing render.pipelines".to_owned())?;
+
+        let bin_dir = root_dir.join("bin");
+        let d3d12_dir = bin_dir.join("D3D12");
+        fs::create_dir_all(&d3d12_dir).map_err(|e| format!("Failed creating bin\\D3D12\\: {e}"))?;
+        copy_file_safe(&pack_src, &d3d12_dir.join("render.pack"))
+            .map_err(|e| format!("Failed installing bin\\D3D12\\render.pack: {e}"))?;
+        copy_file_safe(&pipe_src, &d3d12_dir.join("render.pipelines"))
+            .map_err(|e| format!("Failed installing bin\\D3D12\\render.pipelines: {e}"))?;
+
+        let _ = fs::remove_file(bin_dir.join("render.pack"));
+        let _ = fs::remove_file(bin_dir.join("render.pipelines"));
+        Ok(2)
+    })();
+
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+/// Streams the pinned static `Hurricane-dx12-pack-v1.zip` from GitHub Releases into `bin\D3D12\`.
+pub fn download_and_install_dx12_pack<F: FnMut(String)>(
+    root_dir: &Path,
+    mut on_status: F,
+) -> Result<usize, String> {
+    let zip_path = std::env::temp_dir().join(format!("hurricane-dx12-pack-{}.zip", std::process::id()));
+    let _ = fs::remove_file(&zip_path);
+    on_status("Downloading Native DX12 shader pack (one-time)...".to_owned());
+    let dl_res = http_download_file(DX12_PACK_URL, &zip_path, 0, |got, tot| {
+        if tot > 0 {
+            let pct = ((got as f64 / tot as f64) * 100.0).min(100.0);
+            on_status(format!(
+                "Downloading DX12 shader pack ({:.1} / {:.1} MB · {:.0}%)",
+                got as f64 / 1_048_576.0,
+                tot as f64 / 1_048_576.0,
+                pct
+            ));
+        } else {
+            on_status(format!(
+                "Downloading DX12 shader pack ({:.1} MB)...",
+                got as f64 / 1_048_576.0
+            ));
+        }
+    });
+    if let Err(e) = dl_res {
+        let _ = fs::remove_file(&zip_path);
+        return Err(format!("Failed downloading Native DX12 shader pack: {e}"));
+    }
+    if !is_valid_zip(&zip_path) {
+        let _ = fs::remove_file(&zip_path);
+        return Err("Downloaded Native DX12 shader pack is not a valid .zip archive".to_owned());
+    }
+    on_status("Verifying & extracting Native DX12 shader pack...".to_owned());
+    let res = install_dx12_pack_from_zip(root_dir, &zip_path, Some(DX12_PACK_SHA256));
     let _ = fs::remove_file(&zip_path);
     res
 }
@@ -1940,8 +2061,15 @@ pub fn apply_local_import<F: FnMut(String)>(root_dir: &Path, picked: &Path, mut 
     Err("Drop a release .zip, extracted build folder, Hurricane.exe, or larp*.exe".to_owned())
 }
 
-/// Pure-Rust FIPS-180-4 SHA-256 digest (zero external crates).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+/// Streaming pure-Rust FIPS-180-4 SHA-256 hasher (zero external crates, constant memory).
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -1952,23 +2080,23 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
         for (i, slot) in w[..16].iter_mut().enumerate() {
-            let b = &chunk[i * 4..i * 4 + 4];
+            let b = &block[i * 4..i * 4 + 4];
             *slot = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         }
         for i in 16..64 {
@@ -1976,11 +2104,11 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -1997,17 +2125,77 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
             *dst = dst.wrapping_add(add);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in chunks.by_ref() {
+            let block: &[u8; 64] = chunk.try_into().expect("64-byte chunk");
+            Self::compress(&mut self.h, block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.h, &block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS-180-4 SHA-256 digest (zero external crates).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-    Ok(sha256_hex(&bytes))
+    use std::io::Read;
+    let mut f = File::open(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 /// True when Intel XeSS 3.0.2 SR + FG + XeLL DLLs are all installed under `bin\xess\`.
@@ -2803,6 +2991,58 @@ mod tests {
         cleanup_old_launcher(&root);
         assert!(!dst_d3d12.join("D3D12Core.dll.old").exists());
         assert_eq!(fs::read(&dst_dll).unwrap(), b"AGILITY_621_UPDATED_BYTES");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_dx12_pack_verifies_sha256_installs_and_lightweight_update_preserves_pack() {
+        let base = std::env::temp_dir().join(format!("hurricane-dx12-pack-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("install");
+        let pack_src = base.join("pack-src");
+        fs::create_dir_all(pack_src.join("bin\\D3D12")).unwrap();
+        fs::write(pack_src.join("bin\\D3D12\\render.pack"), b"MOCK_RENDER_PACK_DATA").unwrap();
+        fs::write(pack_src.join("bin\\D3D12\\render.pipelines"), b"MOCK_RENDER_PIPELINES_DATA").unwrap();
+        let pack_zip = base.join("Hurricane-dx12-pack-v1.zip");
+        crate::zipio::create_zip_from_dir(&pack_src, &pack_zip).expect("create pack zip");
+
+        // Static pack archive name must never be picked as an app release asset.
+        assert!(release_asset_score("hurricane-dx12-pack-v1.zip", false) < 0);
+        assert!(release_asset_score("hurricane-dx12-pack-v1.zip", true) < 0);
+
+        // Mismatched SHA-256 is rejected before extracting.
+        let bad = install_dx12_pack_from_zip(&root, &pack_zip, Some("0".repeat(64).as_str()));
+        assert!(bad.is_err(), "mismatched SHA-256 must fail");
+        assert!(!has_render_pack(&root));
+
+        // Legacy top-level bin\render.* is cleaned when installing into bin\D3D12\.
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin\\render.pack"), b"OLD").unwrap();
+        fs::write(root.join("bin\\render.pipelines"), b"OLD").unwrap();
+
+        let good_sha = sha256_file_hex(&pack_zip).unwrap();
+        let count = install_dx12_pack_from_zip(&root, &pack_zip, Some(&good_sha)).expect("install dx12 pack");
+        assert_eq!(count, 2);
+        assert!(has_render_pack(&root));
+        assert!(!root.join("bin\\render.pack").exists());
+        assert_eq!(fs::read(root.join("bin\\D3D12\\render.pack")).unwrap(), b"MOCK_RENDER_PACK_DATA");
+
+        // Lightweight app update zip (omitting render.pack/render.pipelines) preserves local pack.
+        let upd_src = base.join("upd-src");
+        fs::create_dir_all(upd_src.join("bin\\D3D12")).unwrap();
+        let mut fake_exe = vec![b'M', b'Z'];
+        fake_exe.extend_from_slice(b"HURRICANE-BUILD-ID:Hurricane-v2.3.10;");
+        fake_exe.resize(256, 0);
+        fs::write(upd_src.join("bin\\larp-hurricane.exe"), &fake_exe).unwrap();
+        fs::write(upd_src.join("bin\\D3D12\\D3D12Core.dll"), b"AGILITY_NEW").unwrap();
+        let upd_zip = base.join("Hurricane-v2.3.10-update-x86_64-v3.zip");
+        crate::zipio::create_zip_from_dir(&upd_src, &upd_zip).expect("create update zip");
+
+        apply_update_zip(&root, &upd_zip, "Hurricane-v2.3.10").expect("apply lightweight update");
+        assert!(has_render_pack(&root), "lightweight update must preserve local render.pack");
+        assert_eq!(fs::read(root.join("bin\\D3D12\\render.pack")).unwrap(), b"MOCK_RENDER_PACK_DATA");
+        assert_eq!(fs::read(root.join("bin\\D3D12\\D3D12Core.dll")).unwrap(), b"AGILITY_NEW");
 
         let _ = fs::remove_dir_all(&base);
     }

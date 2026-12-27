@@ -19,10 +19,26 @@ use super::slow::{self, On};
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
 /// Maximum total time spent waiting on cold graphics PSO compiles during a single frame on AMD
-/// (prevents hundreds of sequential 100–2,500 ms `amdxc64` compiles from freezing frame 1).
+/// (prevents hundreds of sequential 100–2,500 ms `amdxc64` compiles from freezing live gameplay).
 const AMD_GFX_FRAME_BUDGET_US: u64 = 250_000;
-/// Maximum wait for any single cold graphics PSO on AMD before letting worker threads finish in parallel.
+/// Maximum wait for any single cold graphics PSO on AMD during live gameplay before letting workers finish in parallel.
 const AMD_GFX_ONE_WAIT: Duration = Duration::from_millis(50);
+/// During initial cold AMD world entry (`!world_drawn()`), wait cleanly for one-shot compute lighting/GI
+/// passes and frame-1 atlas draws instead of skipping them at 5 s / 50 ms (while displaying the live
+/// "Preparing graphics programs" progress window with a "Play now" bypass).
+const AMD_COLD_LOAD_COMPUTE_WAIT: Duration = Duration::from_secs(120);
+const AMD_COLD_LOAD_GFX_WAIT: Duration = Duration::from_secs(30);
+const AMD_COLD_LOAD_SLICE: Duration = Duration::from_millis(200);
+const AMD_COLD_LOAD_SHOW_AFTER: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct ColdLoadProgress {
+    began: Option<Instant>,
+    waited: Duration,
+    baseline_made: u64,
+    opened: bool,
+    skipped: bool,
+}
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -58,6 +74,7 @@ pub(crate) struct Programs {
     gfx_wait_us: AtomicU64,
     gfx_budget_us: u64,
     force_gfx_budget: bool,
+    cold_load: Mutex<ColdLoadProgress>,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
@@ -76,6 +93,12 @@ pub(crate) struct Counts {
 }
 
 impl Program {
+    /// Its compute program's hash, if it has one.
+    #[inline]
+    pub(crate) fn compute(&self) -> Option<u64> {
+        self.of.compute
+    }
+
     /// Its pixel program's hash, if it has one.
     #[inline]
     pub(crate) fn pixel(&self) -> Option<u64> {
@@ -115,6 +138,7 @@ impl Programs {
             gfx_wait_us: AtomicU64::new(0),
             gfx_budget_us,
             force_gfx_budget: false,
+            cold_load: Mutex::default(),
             drawn: None,
             counts: Counts::default(),
             failed: Mutex::default(),
@@ -235,9 +259,64 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
             return None;
         }
-        // On AMD, cold world loads hit hundreds of brand-new graphics PSOs (~100-2,500 ms each in amdxc64).
-        // Bound per-frame graphics compile waits so Present() never freezes while all worker threads
-        // compile the queued NOW pipelines in parallel. Compute dispatches keep full wait budget.
+        // During cold first-load world entry on AMD (`!world_drawn()`), wait cleanly for one-shot
+        // lighting/GI compute shaders and frame-1 atlas draws while showing a live progress window
+        // (with "Play now" bypass), instead of silently skipping them or showing a silent black screen.
+        let amd_cold_load = !self.force_gfx_budget
+            && super::card::is_amd()
+            && !super::frames::world_drawn()
+            && !self.wait.is_zero()
+            && !self.cold_load.lock().unwrap_or_else(|e| e.into_inner()).skipped;
+        if amd_cold_load {
+            let cold_limit = if p.of.compute.is_some() {
+                self.wait.max(AMD_COLD_LOAD_COMPUTE_WAIT)
+            } else {
+                self.wait.max(AMD_COLD_LOAD_GFX_WAIT)
+            };
+            let began = Instant::now();
+            let mut there = false;
+            let mut user_bypassed = false;
+            loop {
+                let elapsed = began.elapsed();
+                if elapsed >= cold_limit {
+                    break;
+                }
+                let slice = (cold_limit - elapsed).min(AMD_COLD_LOAD_SLICE);
+                if made.wait(slice).is_some() {
+                    there = true;
+                    break;
+                }
+                let action = self.tick_cold_load_ui(slice);
+                match action {
+                    crate::panels::waiting::Wish::Wait => {}
+                    crate::panels::waiting::Wish::GoOn => {
+                        user_bypassed = true;
+                        break;
+                    }
+                    crate::panels::waiting::Wish::End => {
+                        crate::panels::waiting::over();
+                        tracing::info!("the player closed the shader preparation window during initial load");
+                        crate::system::gone(0);
+                    }
+                }
+            }
+            let elapsed = began.elapsed();
+            self.counts.waited_us.fetch_add(elapsed.as_micros() as u64, Relaxed);
+            slow::spent(On::Programs, elapsed);
+            if !there {
+                if !user_bypassed && made.mark_timed_out() {
+                    tracing::warn!(
+                        pipeline = %made.programs_label(),
+                        waited_ms = elapsed.as_millis() as u64,
+                        "PC renderer: cold-load pipeline still compiling past safety limit; skipping draw non-blocking until ready"
+                    );
+                }
+                self.counts.late.fetch_add(1, Relaxed);
+            }
+            return there.then_some(made);
+        }
+        // On AMD during live gameplay (`world_drawn()`), bound per-frame graphics compile waits so
+        // Present() stays responsive while background workers finish new graphics PSOs in parallel.
         let budgeted_gfx = (self.force_gfx_budget || super::card::is_amd()) && p.of.compute.is_none();
         let wait_limit = if budgeted_gfx {
             let frame = super::frames::now();
@@ -274,6 +353,48 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
+    }
+
+    fn tick_cold_load_ui(&self, waited_slice: Duration) -> crate::panels::waiting::Wish {
+        let mut st = self.cold_load.lock().unwrap_or_else(|e| e.into_inner());
+        if st.skipped {
+            return crate::panels::waiting::Wish::GoOn;
+        }
+        st.waited += waited_slice;
+        let stats = self.pipelines.stats();
+        if !st.opened && st.waited >= AMD_COLD_LOAD_SHOW_AFTER {
+            st.opened = crate::panels::waiting::open_topmost();
+            st.began = Some(Instant::now());
+            st.baseline_made = stats.made;
+            if st.opened {
+                tracing::info!(
+                    made = stats.made,
+                    waiting = stats.waiting,
+                    "PC renderer: opened shader preparation progress window during initial AMD world load"
+                );
+            }
+        }
+        if !st.opened {
+            return crate::panels::waiting::Wish::Wait;
+        }
+        let done_since = stats.made.saturating_sub(st.baseline_made);
+        let total = done_since.saturating_add(stats.waiting).max(1);
+        let part = (done_since as f32 / total as f32).clamp(0.0, 0.99);
+        let left = st.began.and_then(|began| {
+            let secs = began.elapsed().as_secs_f64();
+            (done_since >= 4 && secs >= 1.5 && stats.waiting > 0).then(|| {
+                let rate = done_since as f64 / secs;
+                Duration::from_secs_f64((stats.waiting as f64 / rate).min(3600.0))
+            })
+        });
+        crate::panels::waiting::at(part, left);
+        let wish = crate::panels::waiting::wish();
+        if wish == crate::panels::waiting::Wish::GoOn {
+            st.skipped = true;
+            crate::panels::waiting::over();
+            tracing::info!("PC renderer: player selected 'Play now' during initial AMD shader preparation");
+        }
+        wish
     }
 
     fn say(&self, why: &str) {

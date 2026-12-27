@@ -266,6 +266,27 @@ pub(super) unsafe fn after_the_draws(list: &ID3D12GraphicsCommandList7) {
     unsafe { list.Barrier(&group) };
 }
 
+/// Global compute UAV -> UAV|SRV drain before compute passes whose preceding clear/write lacks an
+/// explicit engine barrier (e.g., exposure histogram sum `0x214c_ae4f_6e1e_f745`).
+///
+/// # Safety
+/// `list` must be an open command list supporting compute barriers.
+pub(super) unsafe fn compute_uav_drain(list: &ID3D12GraphicsCommandList7) {
+    let all = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+    }];
+    // SAFETY: caller guarantees an open command list and `all` lives for the call.
+    unsafe { list.Barrier(&group) };
+}
+
 /// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
 fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
     if !memory && textures.is_empty() {

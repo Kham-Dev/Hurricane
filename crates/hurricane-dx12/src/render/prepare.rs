@@ -399,8 +399,17 @@ impl Drop for Shared {
 /// begin behind this; what is not kept is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     if super::amd_shaders::enabled() {
-        tracing::info!("PC renderer: AMD-native shader translator active; skipping NVIDIA render.pack pre-compilation");
-        return;
+        let amd_root = places.pipelines.parent().unwrap_or(&places.pipelines).join("shaders-amd");
+        if !super::amd_shaders::AmdShaders::has_cached_shaders(
+            &amd_root,
+            card::is_rdna2(),
+            larp_shader::emit::host_rx_9000(),
+            card::supports_wave64(),
+        ) {
+            tracing::info!("PC renderer: AMD-native shader translator active (cold first launch); in-game shader preparation progress will track initial world load");
+            return;
+        }
+        tracing::info!("PC renderer: AMD-native shader cache detected; pre-compiling cached AMD pipelines before play");
     }
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
@@ -772,7 +781,17 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    let mut pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    if super::amd_shaders::enabled() {
+        let amd_root = places.pipelines.parent().unwrap_or(&places.pipelines).join("shaders-amd");
+        let amd = super::amd_shaders::AmdShaders::new(
+            &amd_root,
+            card::is_rdna2(),
+            larp_shader::emit::host_rx_9000(),
+            card::supports_wave64(),
+        );
+        pack = pack.with_amd(amd);
+    }
     pack.read_ahead();
     let pipelines = Pipelines::with(device, Arc::new(pack), 0, Some(compiled))?.finishing(finished).leaving(fallen(device, places));
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
@@ -849,10 +868,15 @@ fn all(
     let wanted = in_order(listed, drawn);
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
-    let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
-        Ok(Missing::Nothing) => {}
-        Ok(what) => lock(&missing).push((i, what)),
-        Err(why) => lock(&failed).push(why),
+    let looked = each(wanted.len(), threads, &mut looks, &|i| {
+        if !pipelines.pack_ready(&wanted[i].1.0, wanted[i].1.1) {
+            return;
+        }
+        match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
+            Ok(Missing::Nothing) => {}
+            Ok(what) => lock(&missing).push((i, what)),
+            Err(why) => lock(&failed).push(why),
+        }
     });
     let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
     missing.sort_unstable_by_key(|(i, _)| *i);

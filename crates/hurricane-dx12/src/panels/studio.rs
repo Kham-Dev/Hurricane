@@ -28,7 +28,7 @@ fn version_label() -> String {
     let build = option_env!("LARP_BUILD")
         .or(option_env!("HURRICANE_BUILD_ID"))
         .unwrap_or("Hurricane-v2.0.0");
-    format!("{build} · Native DX12")
+    format!("{build} · DX12")
 }
 
 /// Converts a premultiplied-RGB + alpha `larp_overlay::Picture` into a premultiplied-BGRA `Pane`.

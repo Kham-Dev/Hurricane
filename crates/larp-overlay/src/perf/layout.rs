@@ -104,7 +104,7 @@ fn compact_bar_width(view: &PerfView) -> f32 {
     let mut w = 12.0 + 18.0 + 7.0 + text::measure("Hurricane", BRAND_STYLE);
     let ver = short_version(&view.version);
     if !ver.is_empty() {
-        let ver_fit = text::fit(ver, VER_STYLE, 74.0);
+        let ver_fit = text::fit(ver, VER_STYLE, 124.0);
         w += 7.0 + text::measure(&ver_fit, VER_STYLE) + 12.0;
     }
 

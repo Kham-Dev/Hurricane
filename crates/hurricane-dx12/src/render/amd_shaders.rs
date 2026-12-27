@@ -239,8 +239,7 @@ pub(super) struct AmdShaders {
 }
 
 impl AmdShaders {
-    /// Creates an AMD-native shader translator backed by `<cache_root>/<profile>-<digest>`.
-    pub(super) fn new(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> Arc<Self> {
+    fn cache_dir_for(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> PathBuf {
         let family = if rdna2 {
             "rdna2"
         } else if rx9000 {
@@ -251,7 +250,25 @@ impl AmdShaders {
         let wave = if wave64 { "w64" } else { "w32" };
         let digest_short = emit::key::SOURCES_DIGEST.get(..12).unwrap_or(emit::key::SOURCES_DIGEST);
         let opt = emit::shader_opt();
-        let cache_dir = cache_root.join(format!("{family}-{wave}-o{opt:x}-v2-{digest_short}"));
+        cache_root.join(format!("{family}-{wave}-o{opt:x}-v2-{digest_short}"))
+    }
+
+    /// Returns true if this AMD profile already has translated `.amds1` shaders cached on disk
+    /// (so `prepare::before_play()` can pre-compile known pipelines with the progress window).
+    pub(super) fn has_cached_shaders(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> bool {
+        let dir = Self::cache_dir_for(cache_root, rdna2, rx9000, wave64);
+        let Ok(rd) = std::fs::read_dir(&dir) else { return false };
+        rd.flatten().any(|e| {
+            e.path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("amds1"))
+        })
+    }
+
+    /// Creates an AMD-native shader translator backed by `<cache_root>/<profile>-<digest>`.
+    pub(super) fn new(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> Arc<Self> {
+        let cache_dir = Self::cache_dir_for(cache_root, rdna2, rx9000, wave64);
         let _ = std::fs::create_dir_all(&cache_dir);
         tracing::info!(dir = %cache_dir.display(), "PC renderer: AMD-native shader cache active");
         Arc::new(Self {

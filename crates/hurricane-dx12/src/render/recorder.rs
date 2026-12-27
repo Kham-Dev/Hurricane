@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::RECT;
@@ -487,12 +487,28 @@ pub(crate) enum Work {
 
 /// The pixel program that draws lit windows on distant buildings.
 const FAR_WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
+/// Compute shader that sums the exposure histogram immediately after `0xd511_f57a_b09c_0a90` clears it
+/// without an explicit engine UAV barrier; without a drain, GPU overlap wipes the histogram mid-sum
+/// and drives auto-exposure to blinding white glare.
+const EXPOSURE_SUMS: u64 = 0x214c_ae4f_6e1e_f745;
 
 /// Whether a draw waits for preceding dispatches even without an explicit engine barrier.
 /// A compute culling dispatch populates the visible window list and indirect draw arguments right
 /// before this draw without a covering barrier, causing distant lit windows to stay white or flash at night.
 fn waits_for_windows(pixel: Option<u64>, work: Work) -> bool {
     pixel == Some(FAR_WINDOWS) && matches!(work, Work::Indirect { .. })
+}
+
+fn exposure_uav_barrier_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_EXPOSURE_UAV_BARRIER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn waits_for_exposure_histogram(compute: Option<u64>) -> bool {
+    compute == Some(EXPOSURE_SUMS) && exposure_uav_barrier_enabled()
 }
 
 /// Where a table's entry leads.
@@ -1233,6 +1249,16 @@ impl Recorder {
                 parts = 1;
             }
             self.tracker.emit(commands(&self.open));
+            if waits_for_exposure_histogram(self.program.as_ref().and_then(|(_, p)| p.compute())) {
+                static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !HEARTBEAT.swap(true, Relaxed) {
+                    tracing::info!(
+                        hash = format_args!("{EXPOSURE_SUMS:016x}"),
+                        "PC renderer: exposure histogram compute UAV barrier active (LARP_EXPOSURE_UAV_BARRIER=0 disables)"
+                    );
+                }
+                super::layouts::compute_uav_drain(commands(&self.open));
+            }
             let began = slow::begins();
             for part in 0..parts {
                 if part != 0 || cut.is_some() {

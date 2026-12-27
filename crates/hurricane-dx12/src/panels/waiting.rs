@@ -75,11 +75,28 @@ fn now() -> MutexGuard<'static, (Now, Option<Instant>)> {
 
 /// Shows it. Whether it is there: without it all goes on the same, only nobody sees it.
 pub(crate) fn open() -> bool {
+    open_with(false)
+}
+
+/// Shows it topmost so it stays visible above an already-open borderless fullscreen game window
+/// during cold first-load shader compilation.
+pub(crate) fn open_topmost() -> bool {
+    open_with(true)
+}
+
+pub(crate) fn is_open() -> bool {
+    WINDOW.load(Acquire) != 0
+}
+
+fn open_with(topmost: bool) -> bool {
+    if WINDOW.load(Acquire) != 0 {
+        return true;
+    }
     *now() = Default::default();
     WISH.store(Wish::Wait as u8, Release);
     let (tell, there) = channel();
     let lives = move || {
-        let window = make();
+        let window = make(topmost);
         let _ = tell.send(window.is_some());
         if window.is_some() {
             // SAFETY: messages for this thread's window, with room for one.
@@ -218,7 +235,7 @@ fn em(window: HWND) -> f32 {
     EM * unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0
 }
 
-fn make() -> Option<HWND> {
+fn make(topmost: bool) -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (class, name) = (wide("hurricane-waiting"), wide("Hurricane"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
@@ -239,7 +256,8 @@ fn make() -> Option<HWND> {
         screen.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(monitor, &mut screen);
         let r = screen.rcWork;
-        let (more, style) = (WS_EX_LAYERED | WS_EX_APPWINDOW, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
+        let more = WS_EX_LAYERED | WS_EX_APPWINDOW | if topmost { WS_EX_TOPMOST } else { 0 };
+        let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
         // (How large everything is shown is the screen's: the window is there first, and then as large as that makes it.)
         let window = CreateWindowExW(more, class.as_ptr(), name.as_ptr(), style, r.left, r.top, 1, 1, null_mut(), null_mut(), module, null());
         if window.is_null() {
