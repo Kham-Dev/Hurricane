@@ -29,22 +29,13 @@
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
-    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
-    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
-    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
-    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
-    // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
-    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
-    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
-    // The four remaining PPPC tiled shadow passes: stripped form left 35-81 conditional
-    // group barriers (including per-wave early returns before bit-14 flag writes).
-    // ce79/fa0b have zero DPP/permlane/readlane ops; 20b7/f133 only use the same two
-    // WaveActiveMin/Max reductions as 922e/be6c. With #5604 restored in bitcode/pairs.rs,
-    // all four translate cleanly to 1-barrier LanePairs.
+    // The two non-CB PPPC tiled shadow passes: stripped form left 43 conditional group
+    // barriers (including per-wave early returns before bit-14 flag writes). With #5604
+    // restored in bitcode/pairs.rs, both translate cleanly to 1-barrier LanePairs.
+    // The four Checkerboard sun-shadow variants (be6c, 922e, 20b7, f133) stay on the
+    // stripped form: LanePairs produces 16x16 dark blocks on pure-skin tiles.
     (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
     (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
-    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
-    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:

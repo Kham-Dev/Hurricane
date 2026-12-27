@@ -445,29 +445,46 @@ fn create_context(
         .filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
         .and_then(|asked| offered.iter().find(|(_, n)| n.contains(asked.trim())).map(|(id, _)| *id));
 
-    let mut backend = rt::backend(device);
-    let mut ov = OverrideVersion {
-        header: Header { kind: rt::OVERRIDE_VERSION, next: &mut backend.header },
-        id: pinned_id.unwrap_or(0),
-    };
-    let next = if pinned_id.is_some() { &mut ov.header } else { &mut backend.header };
-    let mut ver = CreateVersion {
-        header: Header { kind: rt::CREATE_FRAMEGENERATION_VERSION, next },
-        version: HEADERS_VERSION,
-    };
-    let mut desc = CreateDesc {
-        header: Header { kind: rt::CREATE_FRAMEGENERATION, next: &mut ver.header },
-        flags,
-        display: size,
-        max_render: size,
-        format: fmt,
-    };
-    let mut handle: rt::Context = std::ptr::null_mut();
     let wanted = crate::render::between_passes::wanted();
-    // SAFETY: descriptor chain alive for call duration; vtable hook is scoped to `create`.
-    let (code, ours) = crate::render::between_passes::making(device, flags & DEPTH_INVERTED != 0, wanted, || unsafe {
-        (api.create)(&mut handle, &mut desc.header, std::ptr::null())
-    });
+    let try_make = |with_version: bool| -> (u32, rt::Context, crate::render::between_passes::Ours) {
+        let mut backend = rt::backend(device);
+        let mut ov = OverrideVersion {
+            header: Header { kind: rt::OVERRIDE_VERSION, next: &mut backend.header },
+            id: pinned_id.unwrap_or(0),
+        };
+        let next = if pinned_id.is_some() { &mut ov.header } else { &mut backend.header };
+        let mut ver = CreateVersion {
+            header: Header { kind: rt::CREATE_FRAMEGENERATION_VERSION, next },
+            version: HEADERS_VERSION,
+        };
+        let mut desc = CreateDesc {
+            header: Header {
+                kind: rt::CREATE_FRAMEGENERATION,
+                next: if with_version { &mut ver.header } else { next },
+            },
+            flags,
+            display: size,
+            max_render: size,
+            format: fmt,
+        };
+        let mut handle: rt::Context = std::ptr::null_mut();
+        // SAFETY: descriptor chain alive for call duration; vtable hook is scoped to `create`.
+        let (code, ours) = crate::render::between_passes::making(device, flags & DEPTH_INVERTED != 0, wanted, || unsafe {
+            (api.create)(&mut handle, &mut desc.header, std::ptr::null())
+        });
+        if code != rt::OK && !handle.is_null() {
+            // SAFETY: clean up partial handle returned alongside error.
+            unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+            handle = std::ptr::null_mut();
+        }
+        (code, handle, ours)
+    };
+
+    let (mut code, mut handle, mut ours) = try_make(true);
+    if (code != rt::OK || handle.is_null()) && !rt::device_removed(device) {
+        tracing::warn!(code, "FSR FG: create with version header refused; retrying without version header");
+        (code, handle, ours) = try_make(false);
+    }
     if code != rt::OK || handle.is_null() {
         return Err(format!("FSR FG ffxCreateContext failed ({code})"));
     }

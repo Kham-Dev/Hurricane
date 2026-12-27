@@ -13,7 +13,6 @@ use super::ffx::Create;
 use super::ffx_runtime::{self as rt, Header, OverrideVersion, Resource};
 
 const AMD_VENDOR_ID: u32 = 0x1002;
-const HEADERS_VERSION: u32 = (3 << 22) | (1 << 12) | 4;
 
 type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 
@@ -24,12 +23,6 @@ struct CreateUpscale {
     max_render: [u32; 2],
     max_upscale: [u32; 2],
     message: Option<Message>,
-}
-
-#[repr(C)]
-struct UpscaleVersion {
-    header: Header,
-    version: u32,
 }
 
 #[repr(C)]
@@ -158,14 +151,12 @@ impl Fsr {
                 header: Header::new(rt::OVERRIDE_VERSION),
                 id: pin_id.unwrap_or(0),
             };
-            let mut ver = UpscaleVersion {
-                header: Header {
-                    kind: rt::CREATE_UPSCALE_VERSION,
-                    next: if pin_id.is_some() { &mut ov.header } else { std::ptr::null_mut() },
-                },
-                version: HEADERS_VERSION,
-            };
-            backend.header.next = &mut ver.header;
+            // Match Classic (`larp-gpu::fsr`): do not chain a hardcoded 3.1.4
+            // `CREATE_UPSCALE_VERSION` struct, which AMD's FSR 4.1.x driver provider
+            // rejects with `FFX_API_RETURN_ERROR_PARAMETER` (6).
+            if pin_id.is_some() {
+                backend.header.next = &mut ov.header;
+            }
             let mut desc = CreateUpscale {
                 header: Header { kind: rt::CREATE_UPSCALE, next: &mut backend.header },
                 flags: create.raw_flags,
@@ -187,18 +178,45 @@ impl Fsr {
             }
         };
 
-        let mut handle = match try_create(pinned.as_ref().map(|(id, _)| *id)) {
-            Ok(h) => h,
-            Err(code) if pinned.is_some() => {
-                tracing::warn!(
-                    code,
-                    pinned = pinned.as_ref().map_or("?", |(_, n)| n.as_str()),
-                    "FSR: pinned upscaler version refused; retrying with runtime default"
-                );
-                try_create(None).map_err(|e| format!("ffxCreateContext failed ({e})"))?
+        let mut candidates: Vec<(Option<u64>, String)> = Vec::with_capacity(3);
+        if let Some((id, ref name)) = pinned {
+            candidates.push((Some(id), name.clone()));
+            if wanted_major == Some(4)
+                && let Some((id3, name3)) = pick_version(&self.offered, 3)
+                && id3 != id
+            {
+                candidates.push((Some(id3), name3));
             }
-            Err(code) => return Err(format!("ffxCreateContext failed ({code})")),
-        };
+        }
+        candidates.push((None, "runtime default".into()));
+
+        let mut handle = std::ptr::null_mut();
+        let mut last_err = 0u32;
+        for (idx, (pin_id, label)) in candidates.iter().enumerate() {
+            if rt::device_removed(&self.device) {
+                return Err("D3D12 device removed".into());
+            }
+            match try_create(*pin_id) {
+                Ok(h) => {
+                    handle = h;
+                    break;
+                }
+                Err(code) => {
+                    last_err = code;
+                    if idx + 1 < candidates.len() {
+                        tracing::warn!(
+                            code,
+                            tried = %label,
+                            next = %candidates[idx + 1].1,
+                            "FSR: upscaler version refused; trying fallback"
+                        );
+                    }
+                }
+            }
+        }
+        if handle.is_null() {
+            return Err(format!("ffxCreateContext failed ({last_err})"));
+        }
 
         let provider = rt::provider(&mut handle).unwrap_or_else(|| "3.1".into());
         static HEARTBEAT: AtomicBool = AtomicBool::new(false);

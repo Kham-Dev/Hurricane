@@ -182,7 +182,7 @@ fn set_up() -> Result<Option<usize>, String> {
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
-    let truekeys = load_truekeys(&at.program, live_size_of_image);
+    let truekeys = load_truekeys(&at.program);
     let host = hurricane_input::Host {
         image: image.clone(),
         frame: render::frames::now,
@@ -220,9 +220,17 @@ fn set_up() -> Result<Option<usize>, String> {
         // Install last: verifies whole-function hashes so any earlier engine hooks are respected.
         engine::fast_simulation::install(base)?;
     }
+    // Now that Windows loader, D3D12 Agility SDK, and all internal PE scanners have completed,
+    // restore in-memory `OptionalHeader.SizeOfImage` to the stock title's value (`0x0B06D000`)
+    // so every mod/ASI checking PE build fingerprints matches automatically on Native DX12.
+    let effective_size_of_image = restore_pe_size_of_image(main_base, live_size_of_image, image.info().size_of_image);
     let mut libraries = system::libraries().to_vec();
     if let Some(tk) = truekeys {
-        libraries.push(("truekeys.dll".to_owned(), tk));
+        if patch_truekeys_image_size_gate(tk.base(), tk.info().size_of_image as usize, effective_size_of_image) {
+            libraries.push(("truekeys.dll".to_owned(), tk));
+        } else {
+            tracing::warn!("truekeys: SizeOfImage gate could not be aligned; skipping truekeys.dll entry");
+        }
     }
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)
@@ -280,6 +288,51 @@ fn start_ultrawide(base: usize, program_dir: &std::path::Path, game_dir: &std::p
             hosted = started.hosted,
             "ultrawide: patches were not applied in Native DX12; falling back to listed output size"
         );
+    }
+}
+
+/// Restores the in-memory `OptionalHeader.SizeOfImage` of `hurricane-native.exe` back to the
+/// unpatched title's `orig_size` (`0x0B06D000`) after Windows/D3D12 Agility SDK initialization
+/// so every `.asi`/`.dll` mod that validates PE build fingerprints matches automatically.
+/// Opt-out via `LARP_RESTORE_IMAGE_SIZE=0`. Returns the active in-memory `SizeOfImage`.
+fn restore_pe_size_of_image(base: usize, live_size: u32, orig_size: u32) -> u32 {
+    if base == 0 || live_size == orig_size || orig_size < 0x1000 {
+        return live_size;
+    }
+    if variable("LARP_RESTORE_IMAGE_SIZE")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    {
+        tracing::info!("mods: in-memory OptionalHeader.SizeOfImage restore disabled (LARP_RESTORE_IMAGE_SIZE=0)");
+        return live_size;
+    }
+    // SAFETY: `base` is the live process PE image base (`GetModuleHandleW(NULL)`), validated below.
+    unsafe {
+        if (base as *const u16).read_unaligned() != 0x5A4D {
+            return live_size;
+        }
+        let pe_off = ((base + 0x3C) as *const u32).read_unaligned() as usize;
+        if pe_off == 0 || pe_off > 0x1000 || ((base + pe_off) as *const u32).read_unaligned() != 0x0000_4550 {
+            return live_size;
+        }
+        let field = (base + pe_off + 24 + 56) as *mut u32;
+        if field.read_unaligned() != live_size {
+            return field.read_unaligned();
+        }
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+        let mut old_prot: u32 = 0;
+        if VirtualProtect(field.cast(), 4, PAGE_READWRITE, &mut old_prot) == 0 {
+            tracing::warn!("mods: VirtualProtect failed while restoring OptionalHeader.SizeOfImage");
+            return live_size;
+        }
+        field.write_unaligned(orig_size);
+        let mut _tmp = 0u32;
+        let _ = VirtualProtect(field.cast(), 4, old_prot, &mut _tmp);
+        tracing::info!(
+            from = format_args!("{live_size:#x}"),
+            to = format_args!("{orig_size:#x}"),
+            "mods: restored in-memory OptionalHeader.SizeOfImage for universal mod/ASI build compatibility"
+        );
+        orig_size
     }
 }
 
@@ -422,7 +475,7 @@ fn patch_truekeys_image_size_gate(tk_base: usize, tk_size: usize, live_size_of_i
 
 /// Loads `bin\truekeys\truekeys.dll` when `LARP_TRUEKEYS=1` is active, preparing it inside
 /// `bin\truekeys\` so `GetModuleFileNameW` natively finds `truekeys.ini` and `input_icons_truekeys.gfx`.
-fn load_truekeys(program_dir: &std::path::Path, live_size_of_image: u32) -> Option<larp_loader::LoadedImage> {
+fn load_truekeys(program_dir: &std::path::Path) -> Option<larp_loader::LoadedImage> {
     let wanted = variable("LARP_TRUEKEYS")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
     if !wanted {
@@ -461,10 +514,6 @@ fn load_truekeys(program_dir: &std::path::Path, live_size_of_image: u32) -> Opti
     match loaded {
         Ok(img) => match img.bind_imports(&TkResolver, larp_loader::UnimplementedPolicy::ReturnZero) {
             Ok(report) if report.missing.is_empty() => {
-                if !patch_truekeys_image_size_gate(img.base(), img.info().size_of_image as usize, live_size_of_image) {
-                    tracing::warn!("truekeys: falling back to built-in KB+M controls because SizeOfImage gate could not be aligned");
-                    return None;
-                }
                 hurricane_input::register_truekeys_image(img.base(), img.info().size_of_image as usize);
                 tracing::info!(
                     base = format_args!("{:#x}", img.base()),

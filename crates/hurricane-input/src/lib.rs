@@ -26,6 +26,7 @@ mod prompts;
 mod ps5_trigger;
 mod rumble;
 mod script;
+mod sdl;
 mod touchpad;
 mod truekeys;
 mod vehicle;
@@ -103,7 +104,9 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     // The engine's functions being ours now, this is the first time.
     let _ = HOST.set(host);
     frame::begin(script::load());
-    xinput::start();
+    if !sdl::start() {
+        xinput::start();
+    }
     rumble::start();
     // SAFETY: the caller's promise; each compares the program's code before it changes any.
     unsafe {

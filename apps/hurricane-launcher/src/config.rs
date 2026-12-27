@@ -745,6 +745,7 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_DLSS_JITTER_32",
     "LARP_DLSS_BIAS_MASK",
     "LARP_RR_PRESET",
+    "LARP_D3D12_DRED",
 ];
 
 fn is_inherited_env_allowed(key: &str) -> bool {

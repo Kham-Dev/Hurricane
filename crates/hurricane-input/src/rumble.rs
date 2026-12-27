@@ -56,7 +56,11 @@ pub(crate) fn strength_changed(feedback: Feedback) {
 
 fn tell(target: MotorTarget, motors: Motors) {
     match target {
-        MotorTarget::Host(place) => xinput::rumble(place, motors),
+        MotorTarget::Host(place) => {
+            if !crate::sdl::rumble(place, motors) {
+                xinput::rumble(place, motors);
+            }
+        }
         MotorTarget::Hid(id) => playstation::rumble(id, motors),
     }
 }

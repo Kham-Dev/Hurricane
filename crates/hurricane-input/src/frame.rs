@@ -174,7 +174,9 @@ pub(crate) fn next() -> Keys {
     if let Some(script) = &mut reader.script {
         script.advance(Instant::now(), made, world);
     }
-    xinput::read(&mut reader.pads);
+    if !crate::sdl::read(&mut reader.pads) {
+        xinput::read(&mut reader.pads);
+    }
     let now = reader.began.elapsed().as_micros() as u64;
     let Pads { all, used } = reader.pads(playstation::mode(), focused, now, playstation::pads_into);
     rumble::route(&reader.motors);

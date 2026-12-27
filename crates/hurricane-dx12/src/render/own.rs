@@ -53,10 +53,12 @@ fn declared_bindings(code: &[u8]) -> Option<Vec<[u32; 4]>> {
 ///    use the 49-tap smooth lamp shadow filter (`shadow_smoothing`) on `b1eb`.
 /// 5. The material mask generator (`f0c91b4d2578f5bf`) decodes specular colour with
 ///    `specSq * (2.0 - specSq)`.
-/// 6. The seven tiled shadow passes (`ab5455fc6abb804f`, `31d703207b51549a`,
-///    `1d44a723bdebbf27`, `ce79e9eba7ae0348`, `fa0bd10a35bfef3c`, `20b78ee12ecdb57d`,
-///    `f133e35efed2a48a`) replace the stripped multi-barrier pack forms with validated
-///    8-bit `LanePairs` (1-barrier) DXIL + `VSH5` bindings.
+/// 6. The five tiled shadow passes (`ab5455fc6abb804f`, `31d703207b51549a`,
+///    `1d44a723bdebbf27`, `ce79e9eba7ae0348`, `fa0bd10a35bfef3c`) replace the stripped
+///    multi-barrier pack forms with validated 8-bit `LanePairs` (1-barrier) DXIL + `VSH5`
+///    bindings, while the two Checkerboard sun-shadow passes (`be6ce5d849d51127`,
+///    `922e1d0ee1e19a85`) override `render.pack`'s `LanePairs` forms with validated 8-bit
+///    stripped Wave32 DXILs to prevent 16x16 dark tile blocks on pure-skin tiles.
 /// 7. AMD-only GPU-hang overrides (`bad01f53f53248e5` on AMD GPUs, `3e28ebd6128bd351`
 ///    on RDNA 2 / RX 6000) prevent device hangs (`0x887A0006`) without touching NVIDIA.
 ///
@@ -86,10 +88,8 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const SHADOW_CASCADES_PPPC_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_ce79.vsh5");
     const SHADOW_MISC_ALPHA_PPPC_CODE: &[u8] = include_bytes!("../../shaders/shadow_fa0b.dxil");
     const SHADOW_MISC_ALPHA_PPPC_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_fa0b.vsh5");
-    const SHADOW_CASCADES_CB_PPPC_CODE: &[u8] = include_bytes!("../../shaders/shadow_20b7.dxil");
-    const SHADOW_CASCADES_CB_PPPC_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_20b7.vsh5");
-    const SHADOW_CASCADES_ALPHA_CB_PPPC_CODE: &[u8] = include_bytes!("../../shaders/shadow_f133.dxil");
-    const SHADOW_CASCADES_ALPHA_CB_PPPC_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_f133.vsh5");
+    const SHADOW_CASCADES_CB: &[u8] = include_bytes!("../../shaders/shadow_be6c.dxil");
+    const SHADOW_CASCADES_ALPHA_CB: &[u8] = include_bytes!("../../shaders/shadow_922e.dxil");
     const RT_DISTANT_SHADOW_TILED: &[u8] = include_bytes!("../../shaders/shadow_a1b2.dxil");
     const RT_DISTANT_LOD_LIGHT: &[u8] = include_bytes!("../../shaders/shadow_b0f7.dxil");
     const SHADOW_FILTER_A: &[u8] = include_bytes!("../../shaders/shadow_b1eb.dxil");
@@ -109,8 +109,6 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     static SHADOW_MISC_HAIR_ALPHA_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SHADOW_CASCADES_PPPC_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SHADOW_MISC_ALPHA_PPPC_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
-    static SHADOW_CASCADES_CB_PPPC_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
-    static SHADOW_CASCADES_ALPHA_CB_PPPC_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SHADOW_FILTER_A_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SHADOW_FILTER_B_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static AMD_BAD0_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
@@ -229,18 +227,20 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
                 .clone();
             (1 << 19, "ShadowTiledMiscAlphaPPPC", "8-bit LanePairs tiled misc alpha shadow fix", SHADOW_MISC_ALPHA_PPPC_CODE, Some(b))
         }
-        0x20b7_8ee1_2ecd_b57d => {
-            let b = SHADOW_CASCADES_CB_PPPC_PARSED
-                .get_or_init(|| Arc::new(Bindings::read(SHADOW_CASCADES_CB_PPPC_BINDINGS).expect("embedded 20b7 VSH5")))
-                .clone();
-            (1 << 20, "ShadowTiledCascadesCBPPPC", "8-bit LanePairs tiled cascade CB shadow fix", SHADOW_CASCADES_CB_PPPC_CODE, Some(b))
-        }
-        0xf133_e35e_fed2_a48a => {
-            let b = SHADOW_CASCADES_ALPHA_CB_PPPC_PARSED
-                .get_or_init(|| Arc::new(Bindings::read(SHADOW_CASCADES_ALPHA_CB_PPPC_BINDINGS).expect("embedded f133 VSH5")))
-                .clone();
-            (1 << 21, "ShadowTiledCascadesAlphaCBPPPC", "8-bit LanePairs tiled cascade alpha CB shadow fix", SHADOW_CASCADES_ALPHA_CB_PPPC_CODE, Some(b))
-        }
+        0xbe6c_e5d8_49d5_1127 => (
+            1 << 20,
+            "ShadowTiledCascadesCB",
+            "8-bit stripped Wave32 checkerboard sun-shadow fix",
+            match_psv(&[SHADOW_CASCADES_CB])?,
+            None,
+        ),
+        0x922e_1d0e_e1e1_9a85 => (
+            1 << 21,
+            "ShadowTiledCascadesAlphaCB",
+            "8-bit stripped Wave32 checkerboard alpha sun-shadow fix",
+            match_psv(&[SHADOW_CASCADES_ALPHA_CB])?,
+            None,
+        ),
         _ => return None,
     };
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -388,8 +388,6 @@ mod tests {
             0x1d44_a723_bdeb_bf27,
             0xce79_e9eb_a7ae_0348,
             0xfa0b_d10a_35bf_ef3c,
-            0x20b7_8ee1_2ecd_b57d,
-            0xf133_e35e_fed2_a48a,
         ] {
             let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("tiled shadow override");
             let len = u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize;
@@ -436,8 +434,6 @@ mod tests {
             0x1d44_a723_bdeb_bf27,
             0xce79_e9eb_a7ae_0348,
             0xfa0b_d10a_35bf_ef3c,
-            0x20b7_8ee1_2ecd_b57d,
-            0xf133_e35e_fed2_a48a,
         ] {
             let (code, bindings) = override_program(hash, Stage::Compute, &[]).expect("embedded override");
             let b = bindings.expect("embedded VSH5 bindings");
@@ -488,8 +484,8 @@ mod tests {
                 0x1d44_a723_bdeb_bf27,
                 0xce79_e9eb_a7ae_0348,
                 0xfa0b_d10a_35bf_ef3c,
-                0x20b7_8ee1_2ecd_b57d,
-                0xf133_e35e_fed2_a48a,
+                0xbe6c_e5d8_49d5_1127,
+                0x922e_1d0e_e1e1_9a85,
             ] {
                 let prog = pack.program(hash, Stage::Compute).expect("pack + override program");
                 assert!(prog.code.is_own(), "{hash:016x} must come from override_program");
