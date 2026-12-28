@@ -45,6 +45,13 @@ const CABIN: usize = 14;
 const EMITTERS: usize = 15;
 const KINDS: usize = 16;
 
+/// Viewpoint list length on a detail component and further-camera count global.
+/// Title's stack array holds 256 distances without bounds checks; clamp before tick/straight
+/// so long pauses never overflow the stack.
+const POINTS: usize = 0x4cc;
+const CAMERAS: usize = 0xab5_6fa4;
+const DISTANCES: u32 = 256;
+
 struct Row {
     vehicle: AtomicU32,
     seen: AtomicU32,
@@ -287,6 +294,30 @@ fn drifts(row: &Row, id: u32) -> bool {
     row.away.load(Ordering::Acquire) && !turn(id, AWAY_TURNS)
 }
 
+fn room(cameras: u32) -> u32 {
+    (DISTANCES / cameras.max(1).saturating_add(1)).saturating_sub(1)
+}
+
+fn crowded(points: u32, cameras: u32) -> bool {
+    points > room(cameras) / 2
+}
+
+unsafe fn shorten(component: *mut u8, cameras: u32) -> bool {
+    unsafe {
+        let count = component.add(POINTS).cast::<u32>();
+        let long = count.read() > room(cameras);
+        if long {
+            count.write(room(cameras));
+        }
+        long
+    }
+}
+
+fn cameras() -> u32 {
+    let Some(title) = TITLE.get() else { return 0 };
+    unsafe { ((title.base + CAMERAS) as *const u32).read_volatile() }
+}
+
 unsafe fn stirred(entity: *mut u8) -> bool {
     unsafe {
         let methods: *const u8 = read(entity, 0);
@@ -326,7 +357,10 @@ unsafe fn spared<const KIND: usize>(component: *mut u8) -> bool {
                 !row.posed.load(Ordering::Acquire)
                     && (drifts(row, id) || waits(row, id, SEEN_TURNS))
             }
-            DETAIL => drifts(row, id) || waits(row, id, SEEN_TURNS),
+            DETAIL => {
+                (drifts(row, id) || waits(row, id, SEEN_TURNS))
+                    && !crowded(read(component, POINTS), cameras())
+            }
             OUTLINE => drifts(row, id) || waits(row, id, TURNS),
             SHOWN => waits(row, id, SEEN_TURNS),
             _ => waits(row, id, TURNS),
@@ -339,6 +373,9 @@ unsafe extern "win64" fn tick<const KIND: usize>(component: *mut u8) -> usize {
         if spared::<KIND>(component) {
             return 1;
         }
+        if KIND == DETAIL {
+            shorten(component, cameras());
+        }
         std::mem::transmute::<usize, Tick>(REAL[KIND].load(Ordering::Acquire))(component)
     }
 }
@@ -348,6 +385,9 @@ unsafe extern "win64" fn straight<const KIND: usize>(component: *mut u8) -> usiz
         if let Some((row, ..)) = row(component) {
             row.still.store(0, Ordering::Release);
             row.posed.store(true, Ordering::Release);
+        }
+        if KIND == DETAIL {
+            shorten(component, cameras());
         }
         std::mem::transmute::<usize, Tick>(REAL[KIND].load(Ordering::Acquire))(component)
     }

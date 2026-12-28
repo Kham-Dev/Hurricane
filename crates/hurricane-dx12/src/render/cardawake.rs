@@ -103,8 +103,6 @@ impl Watch {
 
 /// How often [`COUNTS`] goes round: 1.3 ms on a 4080. The title's next frame waits for so much at the most.
 const ROUNDS: u32 = 125_000;
-/// Before the world is drawn a frame gets so many counts and no more: the title loads, and the card has some of that to do.
-const STARTING: u32 = 2;
 
 /// One group that only counts. Its sum goes to a buffer nobody reads, so that no compiler leaves it out.
 const COUNTS: &[u8] = include_bytes!("../../shaders/awake.dxil");
@@ -357,13 +355,14 @@ pub(super) fn frame(draws: u64) {
         (watch.frame(draws, now), watch.dark(now))
     };
     static COUNTING: AtomicBool = AtomicBool::new(false);
-    if load && (dark || COUNTING.load(Relaxed)) {
+    // Never spin up a second D3D12 compute queue during cold boot while thousands of PSOs
+    // and title heaps are initializing; keep clocks awake behind menus/loads once in-world.
+    if load && super::frames::world_drawn() && (dark || COUNTING.load(Relaxed)) {
         if COUNTING.swap(dark, Relaxed) && !dark {
             tracing::info!("behind a black screen: the card has counted {} times so far, since the last one for {:.1} ms, {:.2} ms the longest", SENT.load(Relaxed),
                 TOOK.swap(0, Relaxed) as f64 / 1000.0, LONGEST.swap(0, Relaxed) as f64 / 1000.0);
         }
-        let counts_at_most = if super::frames::world_drawn() { u32::MAX } else { STARTING };
-        let wish = dark.then(|| Wish { until: now + FRAME, drawn: drawn(), counts: counts_at_most });
+        let wish = dark.then(|| Wish { until: now + FRAME, drawn: drawn(), counts: u32::MAX });
         if let Some(of) = counts() {
             of.wants(wish);
         }

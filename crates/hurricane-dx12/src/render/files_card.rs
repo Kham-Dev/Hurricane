@@ -42,6 +42,10 @@ const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (256, 48 << 20)];
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
+/// Thresholds for migrating Windows-evicted file textures into fresh local heaps ([`Card::fetch_back`]).
+const OUTSIDE: u64 = 192 << 20;
+const ROOM: u64 = 384 << 20;
+const STEADY: Duration = Duration::from_secs(10);
 /// The card is short of memory when Windows lets us have less than so much more.
 /// Textures nobody has any more stay for the next ones of their kind: so many bytes of them, for so long. (None while the card is short.)
 const SPARE: u64 = 192 << 20;
@@ -232,6 +236,16 @@ struct Heap {
     closing: Option<Instant>,
     /// That came to nothing, then.
     rests: Option<Instant>,
+    born: Instant,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Back {
+    #[default]
+    No,
+    Wanted(Instant),
+    Moving(Instant, u64),
+    Over(Instant, u64),
 }
 
 /// A stretch of a heap: of which kind and number, where, and how long.
@@ -331,7 +345,7 @@ impl Tex {
     pub(super) fn there(&self) -> Option<Arc<Made>> {
         let mut made = lock(&self.made);
         if let Stand::New = *made {
-            *made = self.make().map_or_else(|stand| stand, Stand::There);
+            *made = self.make(None).map_or_else(|stand| stand, Stand::There);
         }
         if let Stand::There(m) = &*made { Some(m.clone()) } else { None }
     }
@@ -352,9 +366,9 @@ impl Tex {
     }
 
     /// One in a new place, or how it stands without.
-    fn make(&self) -> Result<Arc<Made>, Stand> {
+    fn make(&self, since: Option<Instant>) -> Result<Arc<Made>, Stand> {
         let began = Instant::now();
-        let made = self.placed().map_err(|(stand, why)| {
+        let made = self.placed(since).map_err(|(stand, why)| {
             self.card.failed(&format!("a texture of a file's: {why}"));
             stand
         });
@@ -375,9 +389,11 @@ impl Tex {
         Like { dimension, width: d.Width, height: d.Height, depth: d.DepthOrArraySize, levels: d.MipLevels, format, small }
     }
 
-    fn placed(&self) -> Result<Made, (Stand, String)> {
+    fn placed(&self, since: Option<Instant>) -> Result<Made, (Stand, String)> {
         let like = self.like();
-        if let Some((resource, place)) = self.card.spare(&like, &self.me) {
+        if since.is_none()
+            && let Some((resource, place)) = self.card.spare(&like, &self.me)
+        {
             self.card.counts.again.fetch_add(1, Relaxed);
             return Ok(Made { card: self.card.clone(), resource, place, like });
         }
@@ -389,7 +405,7 @@ impl Tex {
         if bytes == u64::MAX {
             return Err((Stand::Never, format!("{:?}: no texture of a card's", self.desc)));
         }
-        let (heap, place) = self.card.take(kind, bytes, &self.me).map_err(|why| (Stand::New, why))?;
+        let (heap, place) = self.card.take(kind, bytes, &self.me, since).map_err(|why| (Stand::New, why))?;
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
@@ -548,6 +564,8 @@ pub(super) struct Card {
     moves: Mutex<VecDeque<Weak<Tex>>>,
     /// Windows lets us have little more than we have.
     short: AtomicBool,
+    /// Evicted VRAM recovery state and baseline residual bytes.
+    back: Mutex<(Back, u64)>,
     /// It gave us no memory for a heap: nobody asks for another before the worker says so ([`Worker::next`]).
     full: AtomicBool,
     /// How long a texture waits for memory.
@@ -595,6 +613,7 @@ impl Card {
                 graves: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
+                back: Mutex::default(),
                 full: AtomicBool::new(false),
                 patience: Mutex::new(PATIENCE),
                 #[cfg(test)]
@@ -636,7 +655,7 @@ impl Card {
     }
 
     /// A stretch of a heap of this kind for a texture, and the heap.
-    fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>) -> Result<(ID3D12Heap, Place), String> {
+    fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>, since: Option<Instant>) -> Result<(ID3D12Heap, Place), String> {
         #[cfg(test)]
         if self.none.load(Relaxed) {
             self.full.store(true, Relaxed);
@@ -647,6 +666,7 @@ impl Card {
         for (n, h) in heaps[kind].iter_mut().enumerate() {
             if let Some(h) = h
                 && h.closing.is_none()
+                && since.is_none_or(|s| h.born >= s)
                 && let Some(at) = h.stretches.take(bytes)
             {
                 h.empty = None;
@@ -672,7 +692,7 @@ impl Card {
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None });
+        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, born: Instant::now() });
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -719,7 +739,8 @@ impl Card {
     /// its textures are to move.
     fn choose(&self) {
         let short = self.is_short();
-        let mut moves = Vec::new();
+        let since = self.moving();
+        let (mut moves, mut busy) = (Vec::new(), false);
         for (kind, heaps) in lock(&self.heaps).iter_mut().enumerate() {
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for h in heaps.iter_mut().flatten() {
@@ -731,16 +752,68 @@ impl Card {
                 free += h.bytes - h.used;
                 closing += usize::from(h.closing.is_some());
             }
+            let rested = |h: &Heap| h.closing.is_none() && h.used > 0 && h.rests.is_none_or(|r| r.elapsed() >= REST);
+            if let Some(since) = since {
+                if closing == 0
+                    && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.born < since && rested(h)).min_by_key(|h| h.born)
+                {
+                    h.closing = Some(Instant::now());
+                    closing = 1;
+                    moves.extend(h.of.values().cloned());
+                }
+                busy |= closing > 0;
+                continue;
+            }
             if closing >= if short { 3 } else { 1 } || free < floor(kind, all, short) {
                 continue;
             }
-            let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
-            if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.closing.is_none() && h.used > 0 && fits_elsewhere(h, free) && rested(h)).min_by_key(|h| h.used) {
+            if let Some(h) = heaps.iter_mut().flatten().filter(|h| rested(h) && fits_elsewhere(h, free)).min_by_key(|h| h.used) {
                 h.closing = Some(Instant::now());
                 moves.extend(h.of.values().cloned());
             }
         }
         lock(&self.moves).extend(moves);
+        if since.is_some() && !busy {
+            let mut back = lock(&self.back);
+            if let (Back::Moving(_, outside), _) = *back {
+                back.0 = Back::Over(Instant::now(), outside);
+            }
+        }
+    }
+
+    fn moving(&self) -> Option<Instant> {
+        if let (Back::Moving(since, _), _) = *lock(&self.back) { Some(since) } else { None }
+    }
+
+    /// Migrates file textures into fresh local heaps once Windows has left significant VRAM evicted and headroom is steady.
+    pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
+        if super::strayed::on_wine() {
+            return;
+        }
+        let mut back = lock(&self.back);
+        let (now, stayed) = *back;
+        if let Some(next) = fetch_back_step(now, stayed, outside, used, room) {
+            match next.0 {
+                Back::Moving(_, _) if !matches!(now, Back::Moving(_, _)) => {
+                    tracing::info!("PC renderer: Windows evicted {} MiB of VRAM and headroom returned; migrating file textures into fresh local heaps", outside >> 20);
+                }
+                Back::No if matches!(now, Back::Over(_, _)) => {
+                    if let Back::Over(_, before) = now {
+                        tracing::info!("PC renderer: evicted VRAM recovery finished ({} MiB -> {} MiB outside)", before >> 20, outside >> 20);
+                    }
+                }
+                Back::No if matches!(now, Back::Moving(_, _)) => {
+                    tracing::info!("PC renderer: pausing evicted VRAM recovery as headroom tightened ({} of {} MiB used)", used >> 20, room >> 20);
+                }
+                _ => {}
+            }
+            *back = next;
+        }
+    }
+
+    pub(super) fn luid(&self) -> windows::Win32::Foundation::LUID {
+        // SAFETY: plain adapter LUID query on a live device.
+        unsafe { self.device.GetAdapterLuid() }
     }
 
     /// Free bytes inside live texture heaps (plus spare pool) that background compaction can return to Windows.
@@ -1030,7 +1103,7 @@ impl Card {
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed), {} of them out of ones nobody had any more, \
              of which there are {spares} with {spare} MiB; {} lists copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not",
+             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB evicted by Windows",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1049,8 +1122,24 @@ impl Card {
             n(&c.moved_bytes) >> 20,
             n(&c.emptied),
             n(&c.stubborn),
+            super::strayed::bytes() >> 20,
         )
     }
+}
+
+fn fetch_back_step(now: Back, stayed: u64, outside: u64, used: u64, room: u64) -> Option<(Back, u64)> {
+    let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
+    let abort = used + HEAP[1] > room;
+    let next = match now {
+        Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
+        Back::No => (Back::No, stayed.min(outside)),
+        Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
+        Back::Wanted(since) if since.elapsed() >= STEADY => (Back::Moving(Instant::now(), outside), stayed),
+        Back::Moving(_, _) if abort => (Back::No, outside),
+        Back::Over(at, _) if at.elapsed() >= STEADY => (Back::No, outside),
+        _ => return None,
+    };
+    Some(next)
 }
 
 /// Puts those that are `so` before all others, either in the order they were in. How many there are.
@@ -1354,10 +1443,11 @@ impl Worker {
         if some.is_empty() {
             return;
         }
+        let since = card.moving();
         // (Copies of whole textures nobody writes. What was in their places before is of no interest.)
         let (mut moves, mut held, mut copies) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
         for t in some {
-            let Some((old, new)) = t.there().zip(t.make().ok()) else { continue };
+            let Some((old, new)) = t.there().zip(t.make(since).ok()) else { continue };
             let copied = t.filled.load(Relaxed);
             if copied {
                 copies.push((new.clone(), old.clone()));

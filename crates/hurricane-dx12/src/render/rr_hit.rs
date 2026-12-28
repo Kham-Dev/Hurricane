@@ -1,6 +1,6 @@
 //! How far mirrored light went, kept for Ray Reconstruction where the engine has it for a moment only.
 //!
-//! When the program that lays its reflections over those of the frames before ([`RESOLVE`]) runs, one of the textures it reads has that distance in
+//! When the program that lays its reflections over those of the frames before ([`RESOLVES`]) runs, one of the textures it reads has that distance in
 //! red, already smoothed by the engine's own filter; later in the frame other textures lie in the same memory. So it is copied right behind that
 //! dispatch. At half the size, only the corner at the top left is in use: the program's constants say how large the reflections are. From Hurricane's
 //! `crates/larp-gpu/src/rrhit.rs`, after upstream v0.6.3 and upstream's larp (GPL-3.0-or-later).
@@ -17,11 +17,23 @@ use super::records::Says;
 use super::rr::{GONE, held, says};
 use super::textures::Tex;
 
-pub(super) const RESOLVE: u64 = 0x7188_3e40_620a_567a;
-/// Where the texture is among what the program is given, and the constants that begin with how large the reflections are.
-const DISTANCE: (u8, u32) = (1, 2);
+/// Half-resolution (`full_reflections = off`) and full-resolution (`full_reflections = on`)
+/// `TemporalResolve2_Opaque_FrameStatistics` compute shaders.
+/// Verified directly from `render.pack` VSH5 bindings + DXIL disassembly:
+/// - Half-res (`0x7188_3e40_620a_567a`): signed hit distance at `(1, 2)` (`t9`), reflection size at `cb128[0].xy` (`(0, 129)` offset `0`).
+/// - Full-res (`0x4031_c6c0_5fa7_ec48`): signed hit distance at `(1, 5)` (`t9`), render size at `cb128[3].xy` (`(0, 129)` offset `48`).
+const RESOLVE_HALF: u64 = 0x7188_3e40_620a_567a;
+const RESOLVE_FULL: u64 = 0x4031_c6c0_5fa7_ec48;
+pub(super) const RESOLVES: [u64; 2] = [RESOLVE_HALF, RESOLVE_FULL];
+/// Per-variant binding table coordinates: `(distance_slot_entry, cb128_size_byte_offset)`.
+const DISTANCE_HALF: (u8, u32) = (1, 2);
+const DISTANCE_FULL: (u8, u32) = (1, 5);
 const SIZE: (u8, u32) = (0, 129);
 const DEPTH: (u8, u32) = (0, 94);
+
+fn variant_layout(hash: u64) -> ((u8, u32), usize) {
+    if hash == RESOLVE_FULL { (DISTANCE_FULL, 48) } else { (DISTANCE_HALF, 0) }
+}
 /// For so many frames it still counts: lists of a frame are recorded beside each other, so what is told may be of the frame before, while the card
 /// has this frame's in the same texture by then.
 const FRESH: u64 = 4;
@@ -83,40 +95,50 @@ pub(super) fn kept(depth: u32, now: u64) -> Option<(ID3D12Resource, DXGI_FORMAT,
 }
 
 impl Recorder {
-    /// [`RESOLVE`] was just dispatched.
+    /// One of [`RESOLVES`] was just dispatched.
     ///
     /// # Safety
     /// As [`Recorder::dispatch`], right behind it.
-    pub(super) unsafe fn keep_distance(&mut self, pipe: Pipe) {
+    pub(super) unsafe fn keep_distance(&mut self, pipe: Pipe, hash: u64) {
         if !wanted() {
             return;
         }
         let r = self.shared();
         let now = r.space.frames();
+        let (distance_at, size_offset) = variant_layout(hash);
         // SAFETY: the caller's, all the way down.
         unsafe {
             let mut seen = |(slot, entry): (u8, u32)| match self.says(pipe, slot, entry) {
                 Some(Says::Shader { resource, .. }) => r.textures.get(resource.object),
                 _ => None,
             };
-            let (from, depth) = (seen(DISTANCE), seen(DEPTH));
+            let (from, depth) = (seen(distance_at), seen(DEPTH));
+            let need = size_offset + 8;
             let said = match self.says(pipe, SIZE.0, SIZE.1) {
-                Some(Says::Constant { address, size }) if size >= 8 => {
+                Some(Says::Constant { address, size }) if size as usize >= need => {
                     let mut bytes = [0u8; 8];
-                    let read = r.space.read(r.space.title_address(address), bytes.as_mut_ptr(), 8);
+                    let read = r.space.read(r.space.title_address(address) + size_offset as u64, bytes.as_mut_ptr(), 8);
                     read.then(|| [0, 4].map(|i| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])))
                 }
                 _ => None,
             };
             let size = |t: &Arc<Tex>| [t.title.width as u32, t.title.height];
-            let format = |t: &Arc<Tex>| [10, 54, 41].into_iter().find(|&f| t.view_format(0, false, 0) == Some(f)).map(|f| DXGI_FORMAT(f as i32));
+            // Accept R16G16B16A16_FLOAT (10), R16_FLOAT (54), R32_FLOAT (41), R16G16_FLOAT (34), R32G32_FLOAT (16).
+            let format = |t: &Arc<Tex>| [10, 54, 41, 34, 16].into_iter().find(|&f| t.view_format(0, false, 0) == Some(f)).map(|f| DXGI_FORMAT(f as i32));
             let found = from.as_ref().zip(depth.as_ref()).and_then(|(from, depth)| Some((from, depth, format(from)?, in_use(size(from), said, Some(size(depth)))?)));
             let ours = found.and_then(|(from, depth, format, size)| Some((from, depth, size, place(&r.device, size, format).ok()?)));
             let Some((from, depth, size, ours)) = ours else {
                 if let Some(kept) = &mut *held(&KEPT) {
                     kept.of = None;
                 }
-                return r.why("Ray Reconstruction: how far mirrored light went is not where it was looked for");
+                let diag = format!(
+                    "hash={hash:016x} from={} fmt={:?} size={:?} depth={} said={said:?}",
+                    from.is_some(),
+                    from.as_ref().map(|t| (t.format, t.view_format(0, false, 0))),
+                    from.as_ref().map(size),
+                    depth.is_some()
+                );
+                return r.why_of("Ray Reconstruction: how far mirrored light went is not where it was looked for", || diag);
             };
             let done = self.aside_at(std::slice::from_ref(from), &[], |list| copy(list, &from.resource, &ours, size));
             if let Some(kept) = held(&KEPT).as_mut().filter(|k| k.texture == ours) {
@@ -164,5 +186,11 @@ pub(super) mod tests {
             assert_eq!(in_use(all, said, Some(all)), None);
         }
         assert_eq!(in_use([0, 1080], Some([960.0, 540.0]), None), None);
+    }
+
+    #[test]
+    fn half_and_full_resolve_variants_use_their_verified_bindings() {
+        assert_eq!(variant_layout(RESOLVE_HALF), ((1, 2), 0));
+        assert_eq!(variant_layout(RESOLVE_FULL), ((1, 5), 48));
     }
 }

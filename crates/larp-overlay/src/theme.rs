@@ -89,24 +89,94 @@ impl Theme {
         }
     }
 
-    /// Hurricane Studio Obsidian-Plum & Vice-Rose palette (matched to `Hurricane.exe`).
+    /// Hurricane Boosted Classic Obsidian-Plum & Neon Vice-Rose palette (matched 1:1 with `Hurricane.exe`, F10 & F9).
     pub const HURRICANE: Self = Self {
         bg: Rgb::hex(0x0e0817),
         panel: Rgb::hex(0x160e22),
         surface: Rgb::hex(0x1f1430),
         hover: Rgb::hex(0x2b1b42),
-        line: Rgb::hex(0x302047),
+        line: Rgb::hex(0x34204d),
         line_strong: Rgb::hex(0x563478),
         fg: Rgb::hex(0xf8f4fc),
         muted: Rgb::hex(0xb8a6cc),
-        subtle: Rgb::hex(0x836f9c),
-        accent: Rgb::hex(0xec4b99),
+        subtle: Rgb::hex(0x8a76a3),
+        accent: Rgb::hex(0xff4d8d),
         on_accent: Rgb::hex(0x120514),
         ok: Rgb::hex(0x34d399),
         warn: Rgb::hex(0xffb454),
         on_warn: Rgb::hex(0x1a1000),
         danger: Rgb::hex(0xff5c7c),
     };
+
+    /// Three-stop Vice-Rose to Sunset-Peach gradient `[rose, magenta, peach]` for the active theme.
+    pub fn sunset_stops(self) -> [Rgb; 3] {
+        if self == Self::HURRICANE {
+            [Rgb::hex(0xff4d8d), Rgb::hex(0xec4899), Rgb::hex(0xff9f68)]
+        } else {
+            [self.accent, self.accent.mix(self.warn, 0.45), self.warn]
+        }
+    }
+
+    /// Warm Vice-Peach highlight (`#FF9F68` on `HURRICANE`, `warn` on other themes).
+    pub fn peach(self) -> Rgb {
+        if self == Self::HURRICANE {
+            Rgb::hex(0xff9f68)
+        } else {
+            self.warn
+        }
+    }
+
+    /// Bright Neon Pink accent text (`#FF79B0` on `HURRICANE`).
+    pub fn pink_ink(self) -> Rgb {
+        if self == Self::HURRICANE {
+            Rgb::hex(0xff79b0)
+        } else {
+            self.accent
+        }
+    }
+
+    /// Deep plum-magenta gradient end (`#D63384` on `HURRICANE`) for solid active pills & FPS badges.
+    pub fn accent_deep(self) -> Rgb {
+        if self == Self::HURRICANE {
+            Rgb::hex(0xd63384)
+        } else {
+            self.accent.mix(self.bg, 0.22)
+        }
+    }
+
+    /// Vibrant purple/pink pill styling `(bg, border, ink)` for Frame Generation FPS badges on F9.
+    pub fn fg_purple_pill(self) -> (Rgb, Rgb, Rgb) {
+        if self == Self::HURRICANE {
+            (Rgb::hex(0x2d1445), Rgb::hex(0xff4d8d), Rgb::hex(0xff79b0))
+        } else {
+            (self.bg.mix(self.accent, 0.16), self.accent, self.accent)
+        }
+    }
+
+    /// Deep obsidian-plum header/bar ink (`#0c0714` on `HURRICANE`).
+    pub fn rail(self) -> Rgb {
+        if self == Self::HURRICANE {
+            Rgb::hex(0x0c0714)
+        } else {
+            self.bg.mix(Rgb::hex(0x000000), 0.28)
+        }
+    }
+
+    /// Soft emerald tint fill (`rgba(52, 211, 153, 0.14)` over obsidian-plum).
+    pub fn aqua_bg(self) -> Rgb {
+        self.bg.mix(self.ok, 0.14)
+    }
+
+    /// Sample the 3-stop gradient at `t` in `0.0..=1.0`.
+    pub fn sample_sunset(self, t: f32) -> Rgb {
+        let [c0, c1, c2] = self.sunset_stops();
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.55 {
+            c0.mix(c1, t / 0.55)
+        } else {
+            c1.mix(c2, (t - 0.55) / 0.45)
+        }
+    }
 
     pub const EMBER: Self = Self {
         bg: Rgb::hex(0x0c0b0a),

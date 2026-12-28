@@ -460,11 +460,29 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
-    /// A single turn visits each subresource at most once.
-    /// Read the engine requests separately from the current layouts being changed.
+    /// Changes the layout of a part: fast path for single-subresource ranges (common RT/depth case),
+    /// one barrier where all subresources share a layout, else per-subresource.
     fn turn(pending: &mut Disjoint<'_>, waits: &mut Waits, state: &mut State, range: Range, fixed: Option<Layout>) {
-        let [mips, slices, _] = shape(&state.tex);
+        let [mips, slices, planes] = shape(&state.tex);
+        if range.mips[1] == 1 && range.slices[1] == 1 && range.planes[1] == 1 {
+            let i = (range.mips[0] + mips * (range.slices[0] + slices * range.planes[0])) as usize;
+            let (now, requested) = state.layouts.rows();
+            let target = fixed.unwrap_or(requested[i]);
+            if state.tex.in_place.is_some() && target != Layout::Home {
+                state.wrote = true;
+            }
+            let from = now[i];
+            if from != target {
+                let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
+                let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+                let whole = mips == 1 && slices == 1 && planes == 1 && range.mips[0] == 0 && range.slices[0] == 0 && range.planes[0] == 0;
+                if pending.push(Change { resource, twins, of: [mips, slices], from, to: target, range: (!whole).then_some(range) }) {
+                    waits.all();
+                }
+                now[i] = target;
+            }
+            return;
+        }
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
         let (now, requested) = state.layouts.rows();
@@ -506,6 +524,12 @@ impl Tracker {
                 now[i] = to;
             }
         }
+    }
+
+    /// True when `self.bound` is already in its target layouts and untouched since the last `bind()`.
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled
     }
 
     fn state_of<'a>(states: &'a mut Map<u32, State>, tex: &Arc<Tex>) -> &'a mut State {

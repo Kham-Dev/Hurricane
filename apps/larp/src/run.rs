@@ -525,6 +525,8 @@ pub fn run(
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::buffer_deadline::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::phone_exposure::install(&hash, image.base());
+    // SAFETY: direct image is validated and no title threads have started yet.
+    unsafe { crate::first_person_fov::install(&hash, image.base()) };
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());

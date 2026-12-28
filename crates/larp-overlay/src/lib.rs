@@ -26,6 +26,46 @@ pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
 
+/// Cached CPU brand string from x86_64 CPUID leaves `0x8000_0002..=0x8000_0004`
+/// with collapsed whitespace and trailing `" Processor"` trimmed for crisp HUD display.
+pub fn cpu_name() -> &'static str {
+    static CPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CPU.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::__cpuid;
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::__cpuid;
+            let max_ext = __cpuid(0x8000_0000).eax;
+            if max_ext >= 0x8000_0004 {
+                let mut bytes = [0u8; 48];
+                for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+                    let res = __cpuid(leaf);
+                    let off = i * 16;
+                    bytes[off..off + 4].copy_from_slice(&res.eax.to_le_bytes());
+                    bytes[off + 4..off + 8].copy_from_slice(&res.ebx.to_le_bytes());
+                    bytes[off + 8..off + 12].copy_from_slice(&res.ecx.to_le_bytes());
+                    bytes[off + 12..off + 16].copy_from_slice(&res.edx.to_le_bytes());
+                }
+                let raw = String::from_utf8_lossy(&bytes);
+                let raw = raw.trim_end_matches('\0');
+                let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                let cleaned = compact
+                    .strip_suffix(" Processor")
+                    .unwrap_or(&compact)
+                    .replace("(R)", "")
+                    .replace("(TM)", "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return cleaned;
+            }
+        }
+        String::new()
+    })
+}
+
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {
     let mut digits = value.to_string();

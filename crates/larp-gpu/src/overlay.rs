@@ -29,6 +29,20 @@ pub fn version() -> &'static str {
     VERSION.get().map_or("", String::as_str)
 }
 
+/// Active GPU adapter name from DXGI `GetDesc1`, for F9 and F10 headers. Set once at start.
+static GPU_NAME: OnceLock<String> = OnceLock::new();
+
+pub fn set_gpu_name(name: &str) {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        let _ = GPU_NAME.set(trimmed.to_owned());
+    }
+}
+
+pub fn gpu_name() -> &'static str {
+    GPU_NAME.get().map_or("", String::as_str)
+}
+
 static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
 
 /// Resize the F9 panel on its next drawing, within 75% to 200%.

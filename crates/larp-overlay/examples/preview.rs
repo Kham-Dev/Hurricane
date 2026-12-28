@@ -368,6 +368,8 @@ fn settings(tab: usize) -> SettingsView {
     };
     SettingsView {
         version: VERSION.into(),
+        gpu_name: Some("NVIDIA GeForce RTX 4090".into()),
+        cpu_name: Some("AMD Ryzen 7 9800X3D 8-Core".into()),
         tabs: TABS.map(String::from).into(),
         tab,
         limiter: Some(limiter()),

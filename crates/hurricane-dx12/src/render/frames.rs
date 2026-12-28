@@ -112,6 +112,8 @@ pub fn world_drawn() -> bool {
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
     crate::engine::reflections::keep();
+    crate::engine::rtultra::frame();
+    crate::engine::finer::frame();
     BEGUN.fetch_add(1, Relaxed) + 1
 }
 
@@ -181,6 +183,9 @@ pub(super) fn shown() {
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
         (past, slow)
     };
+    if super::card::is_amd() && !world_drawn() {
+        tick_amd_startup_progress(now);
+    }
     if let Some(past) = past {
         if let Some(notice) = larp_loader::script_guard_notice() {
             tracing::warn!("{notice}");
@@ -195,6 +200,92 @@ pub(super) fn shown() {
 
 fn ms(microseconds: u32) -> f32 {
     microseconds as f32 / 1000.0
+}
+
+#[derive(Default)]
+struct AmdStartupUi {
+    backlog_since: Option<Instant>,
+    opened_by_us: bool,
+    began: Option<Instant>,
+    baseline_made: u64,
+    last_update: Option<Instant>,
+    skipped: bool,
+}
+
+/// Surfaces the "Preparing graphics programs" progress window during initial AMD grey-screen
+/// startup compilation (when the engine queues hundreds of AMD-native shaders before the first
+/// 3D world frame draws), instead of leaving the player staring at a silent grey screen.
+fn tick_amd_startup_progress(now: Instant) {
+    const SHOW_AFTER: Duration = Duration::from_secs(2);
+    const UPDATE_EVERY: Duration = Duration::from_millis(200);
+    const MIN_BACKLOG: u64 = 4;
+
+    static UI: Mutex<Option<AmdStartupUi>> = Mutex::new(None);
+    let mut guard = UI.lock().unwrap_or_else(PoisonError::into_inner);
+    let st = guard.get_or_insert_with(AmdStartupUi::default);
+    if st.skipped {
+        return;
+    }
+    if st.last_update.is_some_and(|t| now.saturating_duration_since(t) < UPDATE_EVERY) {
+        return;
+    }
+    st.last_update = Some(now);
+    let (made, waiting) = super::pipeline_counts();
+    if waiting < MIN_BACKLOG {
+        st.backlog_since = None;
+        if st.opened_by_us && waiting == 0 {
+            st.opened_by_us = false;
+            crate::panels::waiting::over();
+        }
+        return;
+    }
+    let since = *st.backlog_since.get_or_insert(now);
+    if !st.opened_by_us && !crate::panels::waiting::is_open() {
+        if now.saturating_duration_since(since) < SHOW_AFTER {
+            return;
+        }
+        if crate::panels::waiting::open_topmost() {
+            st.opened_by_us = true;
+            st.began = Some(now);
+            st.baseline_made = made;
+            tracing::info!(
+                made,
+                waiting,
+                "PC renderer: opened startup shader preparation window during AMD grey-screen backlog"
+            );
+        } else {
+            return;
+        }
+    }
+    if !st.opened_by_us {
+        return;
+    }
+    let done_since = made.saturating_sub(st.baseline_made);
+    let total = done_since.saturating_add(waiting).max(1);
+    let part = (done_since as f32 / total as f32).clamp(0.0, 0.99);
+    let left = st.began.and_then(|began| {
+        let secs = now.saturating_duration_since(began).as_secs_f64();
+        (done_since >= 4 && secs >= 1.5 && waiting > 0).then(|| {
+            let rate = done_since as f64 / secs;
+            Duration::from_secs_f64((waiting as f64 / rate).min(3600.0))
+        })
+    });
+    crate::panels::waiting::at(part, left);
+    match crate::panels::waiting::wish() {
+        crate::panels::waiting::Wish::Wait => {}
+        crate::panels::waiting::Wish::GoOn => {
+            st.skipped = true;
+            st.opened_by_us = false;
+            crate::panels::waiting::over();
+            tracing::info!("PC renderer: player dismissed startup AMD shader preparation window");
+        }
+        crate::panels::waiting::Wish::End => {
+            st.opened_by_us = false;
+            crate::panels::waiting::over();
+            tracing::info!("the player closed the shader preparation window during AMD startup");
+            crate::system::gone(0);
+        }
+    }
 }
 
 /// The frames the window has shown: how many, and how long the last of them took (microseconds), each in the place its number leaves over.

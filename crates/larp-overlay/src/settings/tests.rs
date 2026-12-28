@@ -25,6 +25,8 @@ fn page() -> SettingsView {
     rows.extend(vec![setting("Sun shadows", Control::Switch(true)); 12]);
     SettingsView {
         version: "0.7.8".into(),
+        gpu_name: Some("NVIDIA GeForce RTX 4090".into()),
+        cpu_name: Some("AMD Ryzen 7 9800X3D 8-Core".into()),
         tabs: ["Graphics", "Display", "Controls", "Key bindings", "Advanced"].map(String::from).into(),
         tab: 0,
         limiter: None,
@@ -138,18 +140,27 @@ fn a_notice_stays_whole_and_never_pushes_the_facts_or_reset_out() {
         assert!(card.rect.bottom() < FOOT.y && card.rect.contains(card.reset.unwrap().center()));
         assert_eq!(view.target(card.reset.unwrap().center()), Some(Target::Reset));
     }
-    // A warning tag uses the warning colour, and only then.
+    // A warning tag uses the warning colour inside its tag box, and only then.
     let theme = Theme::EMBER;
     view.info = Info::default();
-    let inked = |view: &SettingsView| {
+    let tag_has_warn = |view: &SettingsView| {
         let p = view.draw(&theme, 1.0);
-        p.pixels.contains(&theme.warn.0)
+        let list = List::new(view);
+        let (_, row_rect, _) = list.visible_rows().find(|(i, _, _)| *i == 1).unwrap();
+        let Row::Setting(s) = &view.rows[1] else { unreachable!() };
+        let ctrl = control_rect(&s.control, row_rect.center().y);
+        let tb = label(s, ctrl).tag.unwrap();
+        let x0 = tb.x.floor().max(0.0) as usize;
+        let x1 = (tb.right().ceil() as usize).min(p.width as usize);
+        let y0 = tb.y.floor().max(0.0) as usize;
+        let y1 = (tb.bottom().ceil() as usize).min(p.height as usize);
+        (y0..y1).any(|y| (x0..x1).any(|x| p.pixels[y * p.width as usize + x] == theme.warn.0))
     };
     for warn in [false, true] {
         if let Row::Setting(s) = &mut view.rows[1] {
             s.tag = Some(Tag { text: "Restart required".into(), warn });
         }
-        assert_eq!(inked(&view), warn);
+        assert_eq!(tag_has_warn(&view), warn);
     }
 }
 
@@ -227,31 +238,115 @@ fn empty_page_has_no_scroll_or_row_targets() {
 }
 
 #[test]
-fn menu_hud_and_notices_share_background_opacity() {
+fn menu_hud_and_notices_keep_valid_glass_opacity_and_solid_ink() {
     use crate::{Notice, PerfView};
     let progress = Notice::Progress {
         headline: "Preparing shaders".into(), detail: None, done: Some((1, 2)), warning: None,
     };
-    let perf = PerfView { fps: Some(60.0), frames_ms: vec![16.7; 120], ..Default::default() };
-    for preset in ["paper", "ember"] {
+    let perf = PerfView { fps: Some(60.0), frame_ms: Some(16.7), frames_ms: vec![16.7; 120], ..Default::default() };
+    for preset in ["paper", "ember", "hurricane"] {
         let theme = Theme::parse(preset);
-        for (opacity, alpha) in [(40, 102), (80, 204), (100, 255)] {
-            for (full_bleed, p) in [
-                (true, page().draw_with_opacity(&theme, 1.0, opacity)),
-                (false, perf.draw_with_opacity(&theme, 1.0, opacity)),
-                (false, progress.draw_with_opacity(&theme, 1.0, 520.0, opacity)),
-            ] {
-                if full_bleed {
-                    assert_eq!(p.corner, 0);
-                } else {
-                    assert_eq!(p.alpha[0], 0);
-                }
-                assert!(p.alpha.iter().filter(|&&a| a == alpha).count() > p.alpha.len() / 4);
-                for ink in [theme.fg, theme.accent] {
-                    assert!(p.pixels.iter().zip(&p.alpha).any(|(&rgb, &a)| a == 255 && rgb == ink.0),
-                        "{preset}, {opacity}, width {}, ink {ink:?}", p.width);
-                }
+        for opacity in [40u32, 62, 80, 100] {
+            let menu = page().draw_with_opacity(&theme, 1.0, opacity);
+            let hud = perf.draw_with_opacity(&theme, 1.0, opacity);
+            let note = progress.draw_with_opacity(&theme, 1.0, 520.0, opacity);
+            assert_eq!(menu.corner, 0);
+            assert!(hud.corner >= 9);
+            assert_eq!(note.alpha[0], 0);
+            // See-Through F10 keeps backdrop strictly airier than smoked cards.
+            let u = opacity.clamp(35, 100) as f32 / 100.0;
+            let back_a = ((u * 0.44).clamp(0.16, 0.56) * 255.0).round() as u8;
+            let card_a = ((u * 1.08).clamp(0.56, 0.90) * 255.0).round() as u8;
+            assert!(back_a < card_a, "backdrop must stay airier than cards at {opacity}%");
+            assert!(menu.alpha.contains(&back_a));
+            assert!(menu.alpha.contains(&card_a));
+            for p in [&menu, &hud, &note] {
+                assert!(p.pixels.iter().zip(&p.alpha).all(|(rgb, a)| rgb.iter().all(|v| v <= a)));
+                assert!(p.pixels.iter().zip(&p.alpha).any(|(&rgb, &a)| a == 255 && rgb == theme.fg.0),
+                    "{preset}, {opacity}, width {}", p.width);
             }
         }
     }
+}
+
+#[test]
+fn dump_overlay_previews_when_requested() {
+    let Some(dir) = std::env::var_os("LARP_UI_PREVIEW_DIR") else { return; };
+    let dir = std::path::Path::new(&dir);
+    let _ = std::fs::create_dir_all(dir);
+    let write_ppm = |name: &str, pic: &crate::Picture| {
+        let mut out = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+        out.reserve(pic.pixels.len() * 3);
+        let w = pic.width.max(1) as f32;
+        let h = pic.height.max(1) as f32;
+        for (idx, (&rgb, &a)) in pic.pixels.iter().zip(&pic.alpha).enumerate() {
+            let y = (idx as u32 / pic.width.max(1)) as f32 / h;
+            let _x = (idx as u32 % pic.width.max(1)) as f32 / w;
+            // Warm daylight sky/horizon backdrop behind translucent pixels.
+            let bg = if y < 0.50 {
+                let t = y / 0.50;
+                [(75.0 + 140.0 * t) as u8, (123.0 + 55.0 * t) as u8, (176.0 - 27.0 * t) as u8]
+            } else {
+                let t = (y - 0.50) / 0.50;
+                [(125.0 - 92.0 * t) as u8, (105.0 - 73.0 * t) as u8, (94.0 - 55.0 * t) as u8]
+            };
+            let inv = 255u16 - u16::from(a);
+            out.push((u16::from(rgb[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8);
+            out.push((u16::from(rgb[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8);
+            out.push((u16::from(rgb[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8);
+        }
+        let _ = std::fs::write(dir.join(name), out);
+    };
+
+    let t = Theme::HURRICANE;
+    let mut frames = vec![16.7f32; 160];
+    frames[72] = 36.2;
+    frames[73] = 28.4;
+
+    let mini = crate::PerfView {
+        version: "Hurricane-v2.6.0 · DX12".into(),
+        gpu_name: Some("NVIDIA GeForce RTX 4090".into()),
+        cpu_name: Some("12th Gen Intel Core i7-12700K".into()),
+        fps: Some(60.0),
+        frame_ms: Some(16.7),
+        frames_ms: frames.clone(),
+        frame_generation: Some(crate::perf::FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 120.0 }),
+        render: Some(([2560, 1440], [2560, 1440])),
+        lows: Some(crate::perf::Lows { one_percent_ms: 19.2, tenth_percent_ms: 23.8, longest_ms: 36.2 }),
+        gpu_percent: Some(68.0),
+        limiter: None,
+        full: None,
+    };
+    write_ppm("overlay_f9_mini.ppm", &mini.draw_with_opacity(&t, 1.5, 88));
+
+    let mut full = mini.clone();
+    full.full = Some(Box::new(crate::perf::Full {
+        gpu_percent: Some(68.0),
+        copied_mb: None,
+        cpu: Some(crate::perf::Cpu { own: 41.0, pc: 48.0, busiest_thread: None }),
+        ram: 12_562_779_340,
+        ram_total: 34_359_738_368,
+        vram: Some(crate::Vram { used: 10_630_044_057, target: None, budget: 24_481_313_587, pools: vec![] }),
+        shared: None,
+        frame_warp: None,
+        pipelines: crate::perf::Pipelines { ready: 0, making: 0, queued: 0 },
+    }));
+    write_ppm("overlay_f9_full.ppm", &full.draw_with_opacity(&t, 1.5, 88));
+
+    let mut sv = page();
+    sv.version = "Hurricane-v2.6.0 · DX12".into();
+    sv.tabs = vec!["Picture".into(), "Engine".into(), "Keys and mouse".into()];
+    sv.fps = Some(114.0);
+    sv.vram = Some(crate::Vram { used: 10_630_044_057, target: None, budget: 24_481_313_587, pools: vec![] });
+    if let Row::Setting(s) = &mut sv.rows[1] {
+        s.tag = Some(Tag { text: "Next start".into(), warn: false });
+        s.changed = true;
+    }
+    sv.hints = vec![
+        crate::KeyHint { keys: vec!["F10".into(), "Esc".into()], action: "Close".into() },
+        crate::KeyHint { keys: vec!["↑".into(), "↓".into()], action: "Select".into() },
+        crate::KeyHint { keys: vec!["←".into(), "→".into()], action: "Change".into() },
+        crate::KeyHint { keys: vec!["Tab".into()], action: "Switch tab".into() },
+    ];
+    write_ppm("overlay_f10.ppm", &sv.draw_with_opacity(&t, 0.85, 82));
 }

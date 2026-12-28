@@ -17,16 +17,19 @@ pub mod crowds;
 pub mod effects;
 mod far_objects;
 pub(crate) mod fast_simulation;
+pub(crate) mod finer;
 pub mod first_person;
 mod futex;
 mod glass;
 pub(crate) mod jobs;
+mod jobpool;
 mod joinwake;
 mod loading_frame;
 mod low_latency;
 #[cfg(test)]
 mod mapped;
 mod near_far;
+pub(crate) mod object_room;
 pub(crate) mod order;
 mod phase_room;
 mod phone_exposure;
@@ -35,13 +38,16 @@ mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod record32;
 mod records;
 pub(crate) mod reflections;
 mod reflection_tiles;
+pub(crate) mod rtultra;
 pub mod scene_queue;
 mod small;
 mod spins;
 mod split;
+pub(crate) mod sun_reach;
 mod tables;
 mod textures;
 pub mod threads;
@@ -134,7 +140,14 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (It compares the places `jobs` / `futex` change.)
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
+        if let Err(why) = object_room::install(base) {
+            tracing::warn!(why, "the engine: object pools left as is");
+        }
+        jobpool::install(base);
         bones::install(base)?;
+        if let Err(why) = record32::install(base) {
+            tracing::warn!(why, "the engine: 32-byte record pool left as is");
+        }
         if let Err(why) = records::install(base) {
             tracing::warn!(why, "the engine: its records of draws are left as they are");
         }
@@ -151,8 +164,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;
         reflections::install(base)?;
+        rtultra::install(base);
+        finer::install(base);
         trees::install(base);
         for (what, done) in [
+            ("sun shadow reach", sun_reach::install(base)),
             ("ripples", water_order::install(base)),
             ("the area of full detail", near_far::install(base)),
             ("glass", glass::install(base)),

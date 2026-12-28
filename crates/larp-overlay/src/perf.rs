@@ -15,6 +15,10 @@ use layout::Layout;
 pub struct PerfView {
     /// The version of the `upstream.exe` that runs.
     pub version: String,
+    /// Active GPU adapter model name (e.g. `"NVIDIA GeForce RTX 4090"`).
+    pub gpu_name: Option<String>,
+    /// Active CPU brand string (e.g. `"AMD Ryzen 7 9800X3D 8-Core"`).
+    pub cpu_name: Option<String>,
     /// The title's own frames a second, over the last second.
     pub fps: Option<f32>,
     pub frame_ms: Option<f32>,
@@ -172,7 +176,7 @@ mod tests {
                 assert_eq!(layout.size.height, layout::COMPACT_HEIGHT);
                 assert!(matches!(layout.blocks.as_slice(), [(_, Block::CompactBar(_))]));
                 let picture = v.draw(&Theme::HURRICANE, 1.0);
-                assert!(!picture.span(picture.height - 1).contains(&0));
+                assert!(picture.corner >= 9);
             }
         }
         v.limiter = Some(Limiter {
@@ -188,19 +192,27 @@ mod tests {
     fn generation_without_render_size_keeps_the_badge_and_real_rate() {
         let mut v = PerfView {
             fps: Some(312.0), frame_ms: Some(3.2), frames_ms: vec![3.2; 120],
+            gpu_name: Some("NVIDIA GeForce RTX 4090".into()),
+            cpu_name: Some("AMD Ryzen 7 9800X3D 8-Core".into()),
             frame_generation: Some(FrameGeneration { backend: String::new(), ratio: 4.0, fps: 1248.0 }),
             full: Some(Box::default()),
             ..Default::default()
         };
         let layout = Layout::new(&v);
         assert!(matches!(layout.blocks[0], (_, Block::Header { fg: Some(_), .. })));
-        assert!(matches!(layout.blocks[1], (_, Block::HeroRate { displayed: 1248.0, real: Some(312.0), .. })));
-        assert!(matches!(layout.blocks[2], (_, Block::Graph(_))));
+        assert!(matches!(
+            layout.blocks[1],
+            (_, Block::HeroRate { real_fps: 312.0, fg: Some(fg), .. }) if (fg.fps - 1248.0).abs() < 0.1
+        ));
+        assert!(matches!(layout.blocks[2], (_, Block::Hardware { gpu: Some(_), cpu: Some(_) })));
+        assert!(matches!(layout.blocks[3], (_, Block::Graph(_))));
         check_size(&v, 11.0 / 13.5);
         v.frame_generation = None;
         let native = Layout::new(&v);
-        assert!(matches!(native.blocks[0], (_, Block::Header { fg: None, .. })));
-        assert!(matches!(native.blocks[1], (_, Block::HeroRate { displayed: 312.0, real: None, .. })));
+        assert!(matches!(
+            native.blocks[1],
+            (_, Block::HeroRate { real_fps: 312.0, fg: None, .. })
+        ));
     }
 
     #[test]
@@ -208,6 +220,8 @@ mod tests {
         let long = "A very long name × ".repeat(20);
         let v = PerfView {
             version: long.clone(),
+            gpu_name: Some(long.clone()),
+            cpu_name: Some(long.clone()),
             fps: Some(f32::MAX),
             frame_ms: Some(f32::INFINITY),
             frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),

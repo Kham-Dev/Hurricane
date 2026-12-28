@@ -79,6 +79,7 @@ impl Can {
 
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
 pub(super) struct Card {
+    pub(super) name: String,
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
@@ -207,7 +208,9 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
+    let strayed = super::strayed::bytes();
+    let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB evicted by Windows)", strayed >> 20) };
+    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -359,6 +362,7 @@ pub(super) fn make() -> Result<(), String> {
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
         let _ = CARD.set(Card {
+            name,
             device,
             graphics,
             memory: said.DedicatedVideoMemory as u64,

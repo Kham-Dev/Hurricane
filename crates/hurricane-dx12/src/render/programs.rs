@@ -24,6 +24,13 @@ const AMD_GFX_FRAME_BUDGET_US: u64 = 6_000;
 /// Maximum wait for any single cold graphics PSO on AMD during live gameplay before letting
 /// background workers finish it on the `NOW` queue in parallel.
 const AMD_GFX_ONE_WAIT: Duration = Duration::from_millis(3);
+/// Maximum total time spent waiting on cold compute PSO compiles during a single live-gameplay
+/// frame on AMD across all recording threads combined (prevents 500-4300 ms 2 FPS stalls when
+/// cold compute shaders compile after world entry; `!world_drawn()` stays synchronous behind UI).
+const AMD_COMPUTE_FRAME_BUDGET_US: u64 = 12_000;
+/// Maximum wait for any single cold compute PSO on AMD during live gameplay before letting
+/// background workers finish it on the `NOW` queue in parallel.
+const AMD_COMPUTE_ONE_WAIT: Duration = Duration::from_millis(4);
 /// During initial cold AMD world entry (`!world_drawn()`), wait cleanly for one-shot compute lighting/GI
 /// passes and frame-1 atlas draws instead of skipping them at 5 s / 50 ms (while displaying the live
 /// "Preparing graphics programs" progress window with a "Play now" bypass).
@@ -75,6 +82,12 @@ pub(crate) struct Programs {
     gfx_wait_us: AtomicU64,
     gfx_budget_us: u64,
     force_gfx_budget: bool,
+    /// Per-frame compute compile wait tracker (active on AMD during live gameplay so cold compute PSOs
+    /// cannot freeze gameplay to 2 FPS / 4000 ms spikes while `amdxc64.dll` compiles in the background).
+    compute_wait_frame: AtomicU64,
+    compute_wait_us: AtomicU64,
+    compute_budget_us: u64,
+    force_compute_budget: bool,
     cold_load: Mutex<ColdLoadProgress>,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
@@ -131,10 +144,15 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Arc<Pipelines>, describe: Describe, wait: Duration) -> Programs {
-        let gfx_budget_us = std::env::var("LARP_AMD_GFX_WAIT_MS")
+        let gfx_budget_us = std::env::var("LARP_GFX_WAIT_MS")
+            .or_else(|_| std::env::var("LARP_AMD_GFX_WAIT_MS"))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(AMD_GFX_FRAME_BUDGET_US, |ms| ms.saturating_mul(1000));
+        let compute_budget_us = std::env::var("LARP_AMD_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(AMD_COMPUTE_FRAME_BUDGET_US, |ms| ms.saturating_mul(1000));
         Programs {
             pipelines,
             describe,
@@ -145,6 +163,10 @@ impl Programs {
             gfx_wait_us: AtomicU64::new(0),
             gfx_budget_us,
             force_gfx_budget: false,
+            compute_wait_frame: AtomicU64::new(u64::MAX),
+            compute_wait_us: AtomicU64::new(0),
+            compute_budget_us,
+            force_compute_budget: false,
             cold_load: Mutex::default(),
             drawn: None,
             counts: Counts::default(),
@@ -322,19 +344,36 @@ impl Programs {
             }
             return there.then_some(made);
         }
-        // On AMD during live gameplay (`world_drawn()`), strictly cap total graphics compile wait
-        // across all concurrent recording threads by reserving budget upfront before sleeping (and
-        // refunding unused time when a PSO finishes early). This prevents 8 threads from piling up
-        // simultaneous 50+ ms stalls into 200-665 ms traversal hitches while keeping background
-        // `NOW` compiles running at full speed.
-        let budgeted_gfx = (self.force_gfx_budget || super::card::is_amd()) && p.of.compute.is_none();
+        // During live gameplay (`world_drawn()`) on all GPUs (and always on AMD), strictly cap
+        // total graphics PSO compile wait across all concurrent recording threads by reserving
+        // budget upfront before sleeping (and refunding unused time when a PSO finishes early).
+        // On AMD during live gameplay (`world_drawn()`), also cap cold compute PSO waits so a burst
+        // of uncompiled compute shaders cannot stall gameplay to 2 FPS / multi-second spikes while
+        // `amdxc64.dll` compiles on background workers (`!world_drawn()` stays synchronous behind UI).
+        let is_compute = p.of.compute.is_some();
+        let budgeted_gfx = !is_compute && (self.force_gfx_budget || super::card::is_amd() || super::frames::world_drawn());
+        let budgeted_compute = is_compute
+            && (self.force_compute_budget || (super::card::is_amd() && super::frames::world_drawn()))
+            && self.compute_budget_us > 0;
         let (wait_limit, reserved_us) = if budgeted_gfx {
             let frame = super::frames::now();
             if self.gfx_wait_frame.swap(frame, Relaxed) != frame {
                 self.gfx_wait_us.store(0, Relaxed);
             }
             let one_us = self.wait.min(AMD_GFX_ONE_WAIT).as_micros().min(u64::MAX as u128) as u64;
-            let reserved = self.reserve_gfx_wait(one_us);
+            let reserved = Self::reserve_wait(&self.gfx_wait_us, self.gfx_budget_us, one_us);
+            if reserved == 0 {
+                self.counts.late.fetch_add(1, Relaxed);
+                return None;
+            }
+            (Duration::from_micros(reserved), reserved)
+        } else if budgeted_compute {
+            let frame = super::frames::now();
+            if self.compute_wait_frame.swap(frame, Relaxed) != frame {
+                self.compute_wait_us.store(0, Relaxed);
+            }
+            let one_us = self.wait.min(AMD_COMPUTE_ONE_WAIT).as_micros().min(u64::MAX as u128) as u64;
+            let reserved = Self::reserve_wait(&self.compute_wait_us, self.compute_budget_us, one_us);
             if reserved == 0 {
                 self.counts.late.fetch_add(1, Relaxed);
                 return None;
@@ -349,11 +388,31 @@ impl Programs {
         let elapsed_us = elapsed.as_micros() as u64;
         self.counts.waited_us.fetch_add(elapsed_us, Relaxed);
         if budgeted_gfx && reserved_us > elapsed_us {
-            self.refund_gfx_wait(reserved_us - elapsed_us);
+            Self::refund_wait(&self.gfx_wait_us, reserved_us - elapsed_us);
+        } else if budgeted_compute && reserved_us > elapsed_us {
+            Self::refund_wait(&self.compute_wait_us, reserved_us - elapsed_us);
         }
         slow::spent(On::Programs, elapsed);
         if !there {
-            if !budgeted_gfx && !wait_limit.is_zero() && made.mark_timed_out() {
+            if budgeted_gfx {
+                static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !HEARTBEAT.swap(true, Relaxed) {
+                    tracing::info!(
+                        pipeline = %made.programs_label(),
+                        budget_ms = self.gfx_budget_us / 1000,
+                        "PC renderer: live-gameplay graphics PSO compile cap active; deferring cold draw to background worker (LARP_GFX_WAIT_MS)"
+                    );
+                }
+            } else if budgeted_compute {
+                static COMPUTE_HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !COMPUTE_HEARTBEAT.swap(true, Relaxed) {
+                    tracing::info!(
+                        pipeline = %made.programs_label(),
+                        budget_ms = self.compute_budget_us / 1000,
+                        "PC renderer: live-gameplay AMD compute PSO compile cap active; deferring cold dispatch to background worker (LARP_AMD_COMPUTE_WAIT_MS)"
+                    );
+                }
+            } else if !wait_limit.is_zero() && made.mark_timed_out() {
                 tracing::warn!(
                     pipeline = %made.programs_label(),
                     waited_ms = wait_limit.as_millis() as u64,
@@ -365,34 +424,46 @@ impl Programs {
         there.then_some(made)
     }
 
-    /// Atomically reserves up to `want_us` from the current frame's graphics compile wait budget.
-    fn reserve_gfx_wait(&self, want_us: u64) -> u64 {
-        let mut cur = self.gfx_wait_us.load(Relaxed);
+    /// Atomically reserves up to `want_us` from a frame's compile wait budget.
+    fn reserve_wait(spent: &AtomicU64, budget_us: u64, want_us: u64) -> u64 {
+        let mut cur = spent.load(Relaxed);
         loop {
-            if cur >= self.gfx_budget_us {
+            if cur >= budget_us {
                 return 0;
             }
-            let take = want_us.min(self.gfx_budget_us - cur);
+            let take = want_us.min(budget_us - cur);
             if take == 0 {
                 return 0;
             }
-            match self.gfx_wait_us.compare_exchange_weak(cur, cur + take, Relaxed, Relaxed) {
+            match spent.compare_exchange_weak(cur, cur + take, Relaxed, Relaxed) {
                 Ok(_) => return take,
                 Err(next) => cur = next,
             }
         }
     }
 
-    /// Returns unused reserved microseconds back to the current frame's wait budget.
-    fn refund_gfx_wait(&self, unused_us: u64) {
-        let mut cur = self.gfx_wait_us.load(Relaxed);
+    /// Returns unused reserved microseconds back to a frame's wait budget.
+    fn refund_wait(spent: &AtomicU64, unused_us: u64) {
+        let mut cur = spent.load(Relaxed);
         loop {
             let next = cur.saturating_sub(unused_us);
-            match self.gfx_wait_us.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            match spent.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
                 Ok(_) => return,
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Atomically reserves up to `want_us` from the current frame's graphics compile wait budget.
+    #[cfg(test)]
+    fn reserve_gfx_wait(&self, want_us: u64) -> u64 {
+        Self::reserve_wait(&self.gfx_wait_us, self.gfx_budget_us, want_us)
+    }
+
+    /// Returns unused reserved microseconds back to the current frame's wait budget.
+    #[cfg(test)]
+    fn refund_gfx_wait(&self, unused_us: u64) {
+        Self::refund_wait(&self.gfx_wait_us, unused_us)
     }
 
     fn tick_cold_load_ui(&self, waited_slice: Duration) -> crate::panels::waiting::Wish {
@@ -447,6 +518,11 @@ impl Programs {
 
     pub(crate) fn waiting(&self) -> u64 {
         self.pipelines.stats().waiting
+    }
+
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        let s = self.pipelines.stats();
+        (s.made, s.waiting)
     }
 
     pub(crate) fn line(&self) -> String {
@@ -554,5 +630,36 @@ mod tests {
         programs.refund_gfx_wait(2_000);
         assert_eq!(programs.reserve_gfx_wait(3_000), 2_000);
         assert_eq!(programs.reserve_gfx_wait(1_000), 0);
+    }
+
+    #[test]
+    fn amd_compute_compile_budget_prevents_2fps_stall_in_live_gameplay() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut entries = Vec::new();
+        for i in 0..12u64 {
+            entries.push((0x400 + i, 3, 0, Data::of(COMPUTE).written(), b"cs".to_vec()));
+        }
+        let pk = Arc::new(pack("cs_budget", &entries));
+        let pipelines = Arc::new(Pipelines::new(&gpu.device, pk, 0).expect("pipelines"));
+        let mut words_list: Vec<Arc<[u8]>> = Vec::new();
+        for i in 0..12u64 {
+            let mut w = vec![1u8, 5];
+            w.extend((0x400 + i).to_le_bytes());
+            w.push(0);
+            words_list.push(w.into());
+        }
+        let wl = words_list.clone();
+        let mut programs = Programs::new(pipelines, Box::new(move |obj| wl.get(obj - 1).cloned()), Duration::from_secs(5));
+        programs.force_compute_budget = true;
+        programs.compute_budget_us = 8_000;
+
+        let progs: Vec<_> = (1..=12).map(|i| programs.of(i).expect("cs program")).collect();
+        let t0 = Instant::now();
+        for p in &progs {
+            assert!(programs.ready(p, false).is_none());
+        }
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(80), "12 cold compute PSOs froze frame for {elapsed:?}");
+        assert_eq!(programs.counts.late.load(Relaxed), 12);
     }
 }

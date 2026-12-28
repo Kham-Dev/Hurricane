@@ -22,7 +22,9 @@ pub(crate) mod between_car;
 pub(crate) mod between_passes;
 pub mod bindings;
 pub(crate) mod bright;
+mod asked;
 pub(crate) mod buffers;
+mod changed;
 mod cached;
 mod card;
 mod cardawake;
@@ -49,6 +51,7 @@ mod ends;
 pub(crate) mod engine;
 mod fast;
 mod field;
+mod filling;
 mod finished;
 mod given_back;
 pub(crate) mod files;
@@ -94,6 +97,7 @@ pub(crate) mod slow;
 pub(crate) mod space;
 mod start;
 mod stock;
+pub(crate) mod strayed;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
@@ -126,6 +130,11 @@ pub fn pipelines_waiting() -> u64 {
     hooks::pipelines_waiting()
 }
 
+/// Compiled (`ready`) and pending (`waiting`) pipeline counts for the F9 telemetry overlay and startup UI.
+pub fn pipeline_counts() -> (u64, u64) {
+    hooks::pipeline_counts()
+}
+
 /// How many bytes of the card's memory are in pictures that the engine gave up and that are not gone yet.
 pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
@@ -152,6 +161,11 @@ pub(crate) fn through(when: std::time::Instant) -> bool {
 }
 
 /// How many bytes of memory the card has (0: there is no card yet).
+/// The active GPU adapter's DXGI model name.
+pub(crate) fn card_name() -> Option<&'static str> {
+    card::get().map(|card| card.name.as_str()).filter(|s| !s.is_empty())
+}
+
 pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }

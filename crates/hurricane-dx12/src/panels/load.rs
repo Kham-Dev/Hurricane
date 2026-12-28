@@ -68,7 +68,9 @@ impl Load {
         }
         figures.card = render::card_busy();
         figures.card_memory = render::card_memory_used();
-        figures.waiting = render::pipelines_waiting();
+        let (ready, waiting) = render::pipeline_counts();
+        figures.ready = ready;
+        figures.waiting = waiting;
     }
 }
 

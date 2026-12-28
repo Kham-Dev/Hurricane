@@ -35,9 +35,15 @@ pub(crate) enum On {
     Memory,
     /// The driver takes its time with a draw or a dispatch (known only while its calls are timed).
     Driver,
+    /// NVIDIA Reflex paces the start of the frame (`slReflexSleep`).
+    Reflex,
+    /// Ray-tracing BLAS/TLAS acceleration structure recording & compaction.
+    Structures,
+    /// Upscaler / Ray Reconstruction / Streamline frame description recording.
+    Upscaler,
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 15] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -50,6 +56,9 @@ const NAMES: [&str; 12] = [
     "handing the picture over",
     "memory from Windows",
     "long calls of the driver",
+    "waiting for Reflex",
+    "ray-tracing structures",
+    "upscaling / Ray Reconstruction",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;

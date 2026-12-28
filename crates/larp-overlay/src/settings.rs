@@ -17,6 +17,10 @@ pub const SIZE: Size = Size::new(1600.0, 900.0);
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
     pub version: String,
+    /// Active GPU adapter model name shown in the F10 top-right header.
+    pub gpu_name: Option<String>,
+    /// Active CPU brand name shown below the GPU name in the F10 header.
+    pub cpu_name: Option<String>,
     pub tabs: Vec<String>,
     pub tab: usize,
     pub limiter: Option<Limiter>,

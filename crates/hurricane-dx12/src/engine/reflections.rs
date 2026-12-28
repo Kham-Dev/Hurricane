@@ -5,8 +5,6 @@
 //! chunks by `render::parts`, so full-resolution car reflections work cleanly at any size.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
-use larp_loader::callhook::{self, Regs};
-
 const ROWS: usize = 0x06B4_D760;
 const ROW: usize = 0x100;
 const HALVED: usize = 0x20;
@@ -17,9 +15,7 @@ const GETS: [u32; 3] = [0, 1, 1];
 const SWITCH: usize = 0x06B4_DF58;
 const MAKES_NOW: usize = 0x0876_E10C;
 const QUALITY: usize = 0x58;
-const FREES: usize = 0x0358_D170;
-const FREES_BEGINS: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
-const TEXTURES: usize = 0x0876_E640;
+#[cfg(test)]
 const SHARED: [usize; 6] = [0, 1, 2, 4, 5, 6];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -65,6 +61,7 @@ pub(crate) fn keep() {
     }
 }
 
+#[cfg(test)]
 fn once(textures: &mut [u64; 16]) -> usize {
     let (traced, ends) = textures.split_at_mut(8);
     let shared = SHARED
@@ -73,11 +70,6 @@ fn once(textures: &mut [u64; 16]) -> usize {
         .collect::<Vec<_>>();
     shared.iter().for_each(|&i| traced[i] = 0);
     shared.len()
-}
-
-unsafe extern "C" fn frees(_: *mut Regs) {
-    // SAFETY: engine's reflection texture table, accessed synchronously on the freeing thread.
-    once(unsafe { &mut *((BASE.load(Relaxed) + TEXTURES) as *mut [u64; 16]) });
 }
 
 fn bytes(numbers: [u32; 3]) -> [u8; 12] {
@@ -100,10 +92,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     }
     BASE.store(base, Relaxed);
     // SAFETY: byte-checked hook and quality table patch before engine threads start.
-    // `+0x1EEA9E0` is already detoured by `reflection_tiles`, which calls `before_makes`.
+    // `+0x1EEA9E0` is detoured by `reflection_tiles` (which calls `before_makes`), and
+    // `+0x358D170` (`SR_DESTROY`) aliased-pointer cleanup is owned unconditionally by `rtultra`.
     unsafe {
-        callhook::hook_entry(base + FREES, &FREES_BEGINS, frees)
-            .map_err(|e| format!("the engine: reflection free hook: {e}"))?;
         super::change(base, ROWS + FINE * ROW + HALVED, &bytes(HAS), &bytes(GETS), "full reflection layer size")?;
     }
     ACTIVE.store(true, Release);

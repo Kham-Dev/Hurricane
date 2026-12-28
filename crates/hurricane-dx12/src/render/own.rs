@@ -44,6 +44,20 @@ fn amd_own_override(default_on: bool) -> bool {
     }
 }
 
+/// Whether Pass 30 O(1) `WaveMatch` ray-binning histograms for the 6 Wave32 RT V-buffer
+/// shaders are enabled (default ON on non-AMD Wave32 GPUs; set `LARP_RAY_BIN_OPT=0` to disable).
+fn ray_bin_opt_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        let s = v.trim();
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+    })
+}
+
+fn ray_bin_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| ray_bin_opt_for(std::env::var("LARP_RAY_BIN_OPT").ok().as_deref()))
+}
+
 pub(super) fn has_amd_override_for(hash: u64, stage: Stage, is_amd: bool, is_rdna2: bool, _supports_wave64: bool) -> bool {
     if stage != Stage::Compute {
         return false;
@@ -141,6 +155,12 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const AMD_3E28_BINDINGS: &[u8] = include_bytes!("../../shaders/amd_3e28.vsh5");
     const DECAL_CLASSIFY: &[u8] = include_bytes!("../../shaders/decal_0e90.dxil");
     const MATERIAL_MASKS: &[&[u8]] = &[include_bytes!("../../shaders/material_f0c9.dxil")];
+    const RT_VBUF_08E5: &[u8] = include_bytes!("../../shaders/rt_08e5.dxil");
+    const RT_VBUF_0FA0: &[u8] = include_bytes!("../../shaders/rt_0fa0.dxil");
+    const RT_VBUF_381E: &[u8] = include_bytes!("../../shaders/rt_381e.dxil");
+    const RT_VBUF_41D9: &[u8] = include_bytes!("../../shaders/rt_41d9.dxil");
+    const RT_VBUF_6D7F: &[u8] = include_bytes!("../../shaders/rt_6d7f.dxil");
+    const RT_VBUF_8E5D: &[u8] = include_bytes!("../../shaders/rt_8e5d.dxil");
     static SUN_TILE_DEPTH_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SUN_TILE_CLASSIFY_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SHADOW_CASCADES_ALPHA_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
@@ -279,6 +299,48 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             "ProjDecalClassify",
             "Wave32 8x8 tile shared-memory projected-decal fix",
             match_psv(&[DECAL_CLASSIFY])?,
+            None,
+        ),
+        0x08e5_0a38_1bf0_a55d if !super::card::is_amd() && ray_bin_opt_enabled() => (
+            1 << 23,
+            "RtVBuffer08e5",
+            "Wave32 O(1) WaveMatch ray-binning histogram",
+            match_psv(&[RT_VBUF_08E5])?,
+            None,
+        ),
+        0x0fa0_a1fc_b90a_8d21 if !super::card::is_amd() && ray_bin_opt_enabled() => (
+            1 << 24,
+            "RtVBuffer0fa0",
+            "Wave32 O(1) WaveMatch ray-binning histogram",
+            match_psv(&[RT_VBUF_0FA0])?,
+            None,
+        ),
+        0x381e_f164_94cc_782d if !super::card::is_amd() && ray_bin_opt_enabled() => (
+            1 << 25,
+            "RtVBuffer381e",
+            "Wave32 O(1) WaveMatch ray-binning histogram",
+            match_psv(&[RT_VBUF_381E])?,
+            None,
+        ),
+        0x41d9_4341_5588_0e8a if !super::card::is_amd() && ray_bin_opt_enabled() => (
+            1 << 26,
+            "RtVBuffer41d9",
+            "Wave32 O(1) WaveMatch ray-binning histogram",
+            match_psv(&[RT_VBUF_41D9])?,
+            None,
+        ),
+        0x6d7f_e774_5ab9_c6d8 if !super::card::is_amd() && ray_bin_opt_enabled() => (
+            1 << 27,
+            "RtVBuffer6d7f",
+            "Wave32 O(1) WaveMatch ray-binning histogram",
+            match_psv(&[RT_VBUF_6D7F])?,
+            None,
+        ),
+        0x8e5d_070d_8d47_93ea if !super::card::is_amd() && ray_bin_opt_enabled() => (
+            1 << 28,
+            "RtVBuffer8e5d",
+            "Wave32 O(1) WaveMatch ray-binning histogram",
+            match_psv(&[RT_VBUF_8E5D])?,
             None,
         ),
         _ => return None,
@@ -541,6 +603,12 @@ mod tests {
                 0xbe6c_e5d8_49d5_1127,
                 0x922e_1d0e_e1e1_9a85,
                 0x0e90_505e_ff27_4aa4,
+                0x08e5_0a38_1bf0_a55d,
+                0x0fa0_a1fc_b90a_8d21,
+                0x381e_f164_94cc_782d,
+                0x41d9_4341_5588_0e8a,
+                0x6d7f_e774_5ab9_c6d8,
+                0x8e5d_070d_8d47_93ea,
             ] {
                 let prog = pack.program(hash, Stage::Compute).expect("pack + override program");
                 assert!(prog.code.is_own(), "{hash:016x} must come from override_program");
@@ -573,5 +641,10 @@ mod tests {
         assert!(!has_amd_override_for(0xbad0_1f53_f532_48e5, Stage::Pixel, true, true, true));
         assert!(!has_amd_override_for(0x9991_e29f_eaa2_6e3e, Stage::Compute, true, true, true));
         assert!(!has_amd_override_for(0xab54_55fc_6abb_804f, Stage::Compute, true, true, true));
+        assert!(ray_bin_opt_for(None));
+        assert!(ray_bin_opt_for(Some("1")));
+        assert!(!ray_bin_opt_for(Some("0")));
+        assert!(!ray_bin_opt_for(Some("off")));
+        assert!(!ray_bin_opt_for(Some("false")));
     }
 }

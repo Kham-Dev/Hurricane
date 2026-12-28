@@ -37,20 +37,20 @@ use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, IDYES, IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
-    MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO, MINMAXINFO, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
-    SM_CYSMICON, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateWindowExW,
+    DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GWLP_USERDATA,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTSIZE, LR_SHARED,
+    LoadCursorW, LoadImageW, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO, MINMAXINFO, MSG, MSGFLT_ALLOW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use config::{BUILD_TAG, GraphicsPreset, LauncherConfig, restore_pgo_binary};
@@ -75,6 +75,7 @@ unsafe extern "system" {
     fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn AdjustWindowRectExForDpi(lprect: *mut RECT, dwstyle: u32, bmenu: i32, dwexstyle: u32, dpi: u32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -236,13 +237,32 @@ impl App {
     }
 
     fn resize_canvas(&mut self, w: u32, h: u32) {
-        let (w, h) = (w.max(320), h.max(240));
+        if w == 0 || h == 0 {
+            return;
+        }
         if self.canvas.size() == (w, h) {
             return;
         }
-        if let Some(fresh) = Canvas::new(w, h) {
+        if self.canvas.resize(w, h) {
+            self.repaint();
+        } else if let Some(fresh) = Canvas::new(w, h) {
             self.canvas = fresh;
             self.repaint();
+        }
+    }
+
+    fn sync_canvas_to_client(&mut self) {
+        if unsafe { IsIconic(self.hwnd) } != 0 {
+            return;
+        }
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            GetClientRect(self.hwnd, &mut client);
+        }
+        let cw = (client.right - client.left).max(0) as u32;
+        let ch = (client.bottom - client.top).max(0) as u32;
+        if cw > 0 && ch > 0 && self.canvas.size() != (cw, ch) {
+            self.resize_canvas(cw, ch);
         }
     }
 
@@ -1652,6 +1672,41 @@ impl App {
                 }
                 self.repaint();
             }
+            Action::SetEngineMode(mode) => {
+                if self.cfg.engine_mode != mode {
+                    self.cfg.engine_mode = mode;
+                    match self.cfg.save_all() {
+                        Ok(()) => {
+                            let label = match mode {
+                                config::EngineMode::NativeDx12 => "Native DX12 Core",
+                                config::EngineMode::Classic => "Classic Core",
+                                config::EngineMode::Auto => "Auto (Native DX12)",
+                            };
+                            self.ui.status_text = format!("Graphics engine set to {label}");
+                            self.ui.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.ui.status_text = e;
+                            self.ui.status_is_error = true;
+                        }
+                    }
+                    self.repaint();
+                }
+            }
+            Action::ResetRecommendedPreset => {
+                let (name, preset) = render::recommended_preset_for_hw(&self.hw);
+                match self.cfg.apply_graphics_preset(preset) {
+                    Ok(()) => {
+                        self.ui.status_text = format!("Applied recommended preset for your GPU: {name}");
+                        self.ui.status_is_error = false;
+                    }
+                    Err(e) => {
+                        self.ui.status_text = e;
+                        self.ui.status_is_error = true;
+                    }
+                }
+                self.repaint();
+            }
             Action::SetCustomTier(preset) => {
                 if preset == GraphicsPreset::Custom || preset == self.cfg.graphics_preset {
                     return;
@@ -1669,6 +1724,7 @@ impl App {
                 self.repaint();
             }
             Action::CycleSetting(row_id, delta) => {
+                self.ui.selected_inspect = Some(row_id);
                 if row_id == RowId::DepthOfField {
                     self.ui.pending_shader_warning = Some(PendingShaderChange::ToggleDepthOfField {
                         target_on: !self.cfg.depth_of_field,
@@ -1893,7 +1949,8 @@ impl App {
                 self.ui.settings_search_focused = false;
                 self.ui.settings_search.clear();
                 self.ui.filter_modified_only = false;
-                if self.ui.sub_tab != sub || self.ui.list_scroll != 0 {
+                if self.ui.tab != Tab::Settings || self.ui.sub_tab != sub || self.ui.list_scroll != 0 {
+                    self.ui.tab = Tab::Settings;
                     self.ui.sub_tab = sub;
                     self.ui.list_scroll = 0;
                     self.ui.selected_inspect = None;
@@ -2815,7 +2872,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     bottom: (MIN_CLIENT_H * scale).round() as i32,
                 };
                 unsafe {
-                    AdjustWindowRectEx(&mut rc, WINDOW_STYLE, 0, 0);
+                    if AdjustWindowRectExForDpi(&mut rc, WINDOW_STYLE, 0, 0, dpi) == 0 {
+                        AdjustWindowRectEx(&mut rc, WINDOW_STYLE, 0, 0);
+                    }
                     let mmi = &mut *(lparam as *mut MINMAXINFO);
                     mmi.ptMinTrackSize.x = rc.right - rc.left;
                     mmi.ptMinTrackSize.y = rc.bottom - rc.top;
@@ -2842,13 +2901,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             }
             if !app_ptr.is_null() {
-                let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                unsafe { GetClientRect(hwnd, &mut client) };
-                let cw = (client.right - client.left).max(0) as u32;
-                let ch = (client.bottom - client.top).max(0) as u32;
-                if cw >= 320 && ch >= 240 {
-                    unsafe { (*app_ptr).resize_canvas(cw, ch) };
-                }
+                unsafe { (*app_ptr).sync_canvas_to_client() };
             }
             0
         }
@@ -2856,13 +2909,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if !app_ptr.is_null() && wparam as u32 != SIZE_MINIMIZED {
                 let cw = (lparam & 0xFFFF) as u32;
                 let ch = ((lparam >> 16) & 0xFFFF) as u32;
-                if cw >= 320 && ch >= 240 {
-                    unsafe { (*app_ptr).resize_canvas(cw, ch) };
+                if cw > 0 && ch > 0 {
+                    unsafe {
+                        (*app_ptr).resize_canvas(cw, ch);
+                        UpdateWindow(hwnd);
+                    }
+                } else {
+                    unsafe { (*app_ptr).sync_canvas_to_client() };
+                }
+            }
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            if !app_ptr.is_null() {
+                unsafe {
+                    (*app_ptr).sync_canvas_to_client();
+                    UpdateWindow(hwnd);
                 }
             }
             0
         }
         WM_PAINT => {
+            if !app_ptr.is_null() {
+                unsafe { (*app_ptr).sync_canvas_to_client() };
+            }
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if !app_ptr.is_null() {
@@ -2875,6 +2945,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEMOVE => {
             if !app_ptr.is_null() {
                 let app = unsafe { &mut *app_ptr };
+                app.sync_canvas_to_client();
                 let x = (lparam & 0xFFFF) as i16 as f32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 let hit = app.hits.iter().find(|h| h.contains(x, y));
@@ -2904,6 +2975,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDOWN => {
             if !app_ptr.is_null() {
                 let app = unsafe { &mut *app_ptr };
+                app.sync_canvas_to_client();
                 let x = (lparam & 0xFFFF) as i16 as f32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(act) = app.hits.iter().find(|h| h.contains(x, y)).map(|h| h.action) {
@@ -3239,7 +3311,7 @@ fn main() {
     }
 
     let class_name = wide("HurricaneLauncherWindow");
-    let title = wide(&format!("Hurricane | Vice  —  {BUILD_TAG}"));
+    let title = wide(&format!("Hurricane | Vice DX12  —  {BUILD_TAG}"));
     let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let icon_big = unsafe {
         LoadImageW(
@@ -3263,7 +3335,7 @@ fn main() {
     };
 
     let wc = WNDCLASSW {
-        style: 0,
+        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -3318,7 +3390,9 @@ fn main() {
     let ch = (BASE_H as f32 * scale).round() as i32;
     let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
     unsafe {
-        AdjustWindowRectEx(&mut rc, style, 0, 0);
+        if AdjustWindowRectExForDpi(&mut rc, style, 0, 0, dpi) == 0 {
+            AdjustWindowRectEx(&mut rc, style, 0, 0);
+        }
         let win_w = rc.right - rc.left;
         let win_h = rc.bottom - rc.top;
         let sx = GetSystemMetrics(SM_CXSCREEN);
@@ -3327,10 +3401,10 @@ fn main() {
         let y = ((sy - win_h) / 2).max(20);
         windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(hwnd, std::ptr::null_mut(), x, y, win_w, win_h, 0x0004);
 
-        // Native dark Hurricane Obsidian-Plum title bar (Windows 11 22H2+).
+        // Native dark Sunset Dusk rail title bar (#090611 in COLORREF 0x00BBGGRR, Windows 11 22H2+).
         let dark: u32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const u32).cast(), size_of::<u32>() as u32);
-        let caption_bgr: u32 = 0x0011_060B; // #0B0611 (HURRICANE | VICE BAR_TOP) in COLORREF (0x00BBGGRR)
+        let caption_bgr: u32 = 0x0011_0609;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&caption_bgr as *const u32).cast(), size_of::<u32>() as u32);
     }
 
@@ -3400,7 +3474,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::recommended_nv_heap_mb;
+    use super::*;
 
     #[test]
     fn recommended_nv_heap_scales_safely_by_vram() {
@@ -3408,5 +3482,150 @@ mod tests {
         assert_eq!(recommended_nv_heap_mb(10_240), 1024);
         assert_eq!(recommended_nv_heap_mb(12_288), 2048);
         assert_eq!(recommended_nv_heap_mb(24_576), 2048);
+    }
+
+    #[test]
+    fn win32_window_resize_updates_canvas_and_hits() {
+        let dpi_res = unsafe { SetProcessDpiAwarenessContext(-4isize) };
+        let class_name = wide("HurricaneResizeProbeWin");
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        unsafe { RegisterClassW(&wc); }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("probe").as_ptr(),
+                WINDOW_STYLE,
+                0,
+                0,
+                1180,
+                720,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetClientRect(hwnd, &mut client); }
+        let cw = (client.right - client.left).max(320) as u32;
+        let ch = (client.bottom - client.top).max(240) as u32;
+        eprintln!("INIT: dpi_res={dpi_res} dpi={dpi} client={cw}x{ch}");
+        let hw = hw::HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4090".into(),
+            vendor: hw::GpuVendor::Nvidia,
+            device_id: 0,
+            vram_mb: 24_564,
+            shared_vram_mb: 0,
+            cpu_threads: 20,
+            ram_gb: 32,
+            commit_gb: 80,
+            monitor_w: 2560,
+            monitor_h: 1440,
+            native_dx12: Default::default(),
+        };
+        let root = std::env::temp_dir().join(format!("hurricane_win32_resize_{}", std::process::id()));
+        let mut cfg = LauncherConfig::load(root.clone(), &hw);
+        cfg.game_dir = r"C:\Games\HurricaneDemo\game".into();
+        let ui = UiState::new(&cfg, &hw);
+        let canvas = Canvas::new(cw, ch).expect("canvas");
+        let mut app = Box::new(App {
+            hwnd,
+            cfg,
+            hw,
+            ui,
+            canvas,
+            hits: Vec::new(),
+            updates: Arc::new(Mutex::new(AsyncUpdates::default())),
+            nv_heap_prompted: false,
+            mod_fetch_gen: 0,
+            mod_watching: None,
+            rpc_stop: None,
+            shader_prep_handle: None,
+            native_relaunch_pending: false,
+        });
+        app.repaint();
+        let ptr = Box::into_raw(app);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize); }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetGuiResources(hprocess: *mut c_void, uiflags: u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+        }
+        let gdi_before = unsafe { GetGuiResources(GetCurrentProcess(), 0) };
+
+        // Simulate a 40-tick live border drag across multiple DPI/aspect sizes.
+        for step in 0..40 {
+            let tw = 960 + (step * 36);
+            let th = 600 + (step * 18);
+            unsafe {
+                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        let gdi_after_drag = unsafe { GetGuiResources(GetCurrentProcess(), 0) };
+        eprintln!("GDI handles: before={gdi_before} after_40_resizes={gdi_after_drag}");
+        assert!(
+            gdi_after_drag <= gdi_before + 80,
+            "GDI handle leak during resize drag: before={gdi_before} after={gdi_after_drag}"
+        );
+
+        for (tw, th) in [(1600, 960), (960, 620), (2200, 1280)] {
+            unsafe {
+                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+                GetClientRect(hwnd, &mut client);
+            }
+            let rcw = (client.right - client.left) as u32;
+            let rch = (client.bottom - client.top) as u32;
+            let app_ref = unsafe { &*ptr };
+            eprintln!("AFTER SetWindowPos({tw}x{th}): client={rcw}x{rch} canvas={:?} hits={}", app_ref.canvas.size(), app_ref.hits.len());
+            assert_eq!(app_ref.canvas.size(), (rcw, rch));
+
+            // Click Mods sidebar button
+            let mods_hit = app_ref.hits.iter().find(|h| h.action == Action::SelectTab(Tab::Mods)).expect("mods hit");
+            let mx = ((mods_hit.x0 + mods_hit.x1) * 0.5).round() as i32;
+            let my = ((mods_hit.y0 + mods_hit.y1) * 0.5).round() as i32;
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 1, ((my as isize & 0xFFFF) << 16) | (mx as isize & 0xFFFF)); }
+            let app_ref2 = unsafe { &*ptr };
+            assert_eq!(app_ref2.ui.tab, Tab::Mods, "click Mods failed at {tw}x{th}");
+
+            // Click Graphics sidebar button
+            let gfx_hit = app_ref2.hits.iter().find(|h| h.action == Action::SelectSubTab(render::SettingsSubTab::Graphics)).expect("gfx hit");
+            let gx = ((gfx_hit.x0 + gfx_hit.x1) * 0.5).round() as i32;
+            let gy = ((gfx_hit.y0 + gfx_hit.y1) * 0.5).round() as i32;
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 1, ((gy as isize & 0xFFFF) << 16) | (gx as isize & 0xFFFF)); }
+            let app_ref3 = unsafe { &*ptr };
+            assert_eq!(app_ref3.ui.tab, Tab::Settings, "click Graphics failed at {tw}x{th}");
+
+            // Click a toggle (Ray Reconstruction) and verify state flips
+            let rr_before = app_ref3.cfg.ray_reconstruction;
+            let rr_hit = app_ref3.hits.iter().find(|h| h.action == Action::ToggleSetting(RowId::RayReconstruction)).expect("rr hit");
+            let rx = ((rr_hit.x0 + rr_hit.x1) * 0.5).round() as i32;
+            let ry = ((rr_hit.y0 + rr_hit.y1) * 0.5).round() as i32;
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 1, ((ry as isize & 0xFFFF) << 16) | (rx as isize & 0xFFFF)); }
+            let app_ref4 = unsafe { &*ptr };
+            assert_ne!(app_ref4.cfg.ray_reconstruction, rr_before, "toggle Ray Reconstruction failed at {tw}x{th}");
+        }
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4,15 +4,15 @@ use crate::{Pool, Rect, Size, count};
 
 pub(super) const PAD: f32 = 15.0;
 pub(super) const ROW: f32 = 19.0;
-pub(super) const CAPTION: f32 = 6.0 + ROW;
-pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 13.0);
-pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 13.0);
+pub(super) const CAPTION: f32 = 24.0;
+pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 12.5);
+pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 12.5);
 pub(super) const TITLE: TextStyle = TextStyle::new(Face::Bold, 14.5);
 pub(super) const COLUMN_GAP: f32 = 18.0;
 pub(super) const POOL_LABEL_X: f32 = 15.0;
 pub(super) const POOL_GAP: f32 = 4.0;
 pub(super) const COMPACT_HEIGHT: f32 = 40.0;
-pub(super) const FULL_WIDTH: f32 = 340.0;
+pub(super) const FULL_WIDTH: f32 = 344.0;
 
 // Prefer two columns, but give long names such as "Ray Reconstruction"
 // their own row. Reserve three digits so changing usage won't move rows.
@@ -33,16 +33,33 @@ pub(super) fn pool_rows(mut pools: &[Pool], width: f32) -> impl Iterator<Item = 
 pub(super) struct Layout<'a> {
     pub size: Size,
     pub blocks: Vec<(Rect, Block<'a>)>,
+    pub wide_meters: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeterKind {
+    Gpu,
+    Cpu,
+    Ram,
+    Other,
 }
 
 pub(super) enum Block<'a> {
     CompactBar(&'a PerfView),
     Header { version: &'a str, fg: Option<&'a FrameGeneration> },
-    HeroRate { displayed: f32, real: Option<f32>, frame_ms: Option<f32>, render: Option<([u32; 2], [u32; 2])> },
+    HeroRate {
+        /// Primary real/native FPS shown first in bold white.
+        real_fps: f32,
+        /// Optional Frame Generation output shown beside real FPS in purple/pink.
+        fg: Option<&'a FrameGeneration>,
+        frame_ms: Option<f32>,
+        render: Option<([u32; 2], [u32; 2])>,
+    },
+    Hardware { gpu: Option<&'a str>, cpu: Option<&'a str> },
     Graph(&'a PerfView),
     Lows(Lows),
     Limiter { heading: Vec<String>, tip: Vec<String>, urgent: bool },
-    Meter { label: &'static str, value: String, fraction: Option<f32>, warn: bool },
+    Meter { label: &'static str, value: String, fraction: Option<f32>, warn: bool, kind: MeterKind },
     Line { label: &'static str, value: String, warn: bool },
     Memory(&'a Vram),
     Divider,
@@ -54,35 +71,44 @@ pub(super) fn short_version(raw: &str) -> &str {
     if s.eq_ignore_ascii_case("dev") { "" } else { s }
 }
 
-pub(super) fn fg_badge_text(fg: &FrameGeneration) -> String {
-    let backend = if fg.backend.is_empty() { "FG" } else { fg.backend.trim() };
-    let ratio = fg.ratio;
+pub(super) fn fg_mult_text(ratio: f32) -> String {
     let nearest = ratio.round();
-    let mult = if (nearest - 0.15..=nearest + 0.15).contains(&ratio) {
+    if (nearest - 0.15..=nearest + 0.15).contains(&ratio) {
         format!("{nearest:.0}X")
     } else {
         format!("{ratio:.1}X")
-    };
-    format!("{backend} {mult}")
+    }
 }
 
-/// Compact F9 mint badge showing the generated FPS alongside the active backend/multiplier:
-/// e.g. `FG 117 · DLSS 3X`, `FG 78 · FSR 2X`, `FG 156 · MVFG 4X`, or `FG 117 · 3X`.
+/// Top-right emerald badge on F9 Full Card: `DLSS FG 2X`, `FSR FG 2X`, `FG 2X`, etc.
+pub(super) fn fg_badge_text(fg: &FrameGeneration) -> String {
+    let backend = fg.backend.trim();
+    let mult = fg_mult_text(fg.ratio);
+    if backend.is_empty() {
+        format!("FG {mult}")
+    } else if backend.to_ascii_uppercase().contains("FG") {
+        format!("{backend} {mult}")
+    } else {
+        format!("{backend} FG {mult}")
+    }
+}
+
+/// Purple/pink side badge on F9 Mini Bar: `120 FG · 2X` or `120 FG · DLSS 2X`.
 pub(super) fn fg_compact_badge_text(fg: &FrameGeneration) -> String {
     let fg_fps = fg.fps.clamp(0.0, 9999.0);
     let backend = fg.backend.trim();
-    let ratio = fg.ratio;
-    let nearest = ratio.round();
-    let mult = if (nearest - 0.15..=nearest + 0.15).contains(&ratio) {
-        format!("{nearest:.0}X")
-    } else {
-        format!("{ratio:.1}X")
-    };
+    let mult = fg_mult_text(fg.ratio);
     if backend.is_empty() {
-        format!("FG {fg_fps:.0} · {mult}")
+        format!("{fg_fps:.0} FG · {mult}")
     } else {
-        format!("FG {fg_fps:.0} · {backend} {mult}")
+        format!("{fg_fps:.0} FG · {backend} {mult}")
     }
+}
+
+/// Purple/pink side badge beside real FPS in F9 Full Card hero: `120 FG`.
+pub(super) fn fg_hero_pill_text(fg: &FrameGeneration) -> String {
+    let fg_fps = fg.fps.clamp(0.0, 9999.0);
+    format!("{fg_fps:.0} FG")
 }
 
 pub(super) fn compact_gpu_percent(view: &PerfView) -> Option<f32> {
@@ -92,21 +118,15 @@ pub(super) fn compact_gpu_percent(view: &PerfView) -> Option<f32> {
 }
 
 fn compact_bar_width(view: &PerfView) -> f32 {
-    const BRAND_STYLE: TextStyle = TextStyle::new(Face::Bold, 14.0);
-    const VER_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 11.0);
+    const BRAND_STYLE: TextStyle = TextStyle::new(Face::Bold, 13.5);
     const FPS_NUM: TextStyle = TextStyle::new(Face::Bold, 19.0);
-    const FPS_UNIT: TextStyle = TextStyle::new(Face::SemiBold, 11.5);
-    const BADGE_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 11.5);
-    const STAT_VAL: TextStyle = TextStyle::new(Face::SemiBold, 13.5);
+    const FPS_UNIT: TextStyle = TextStyle::new(Face::Bold, 10.5);
+    const BADGE_STYLE: TextStyle = TextStyle::new(Face::Bold, 11.0);
+    const STAT_VAL: TextStyle = TextStyle::new(Face::SemiBold, 13.0);
     const STAT_LBL: TextStyle = TextStyle::new(Face::Regular, 11.5);
     const SEP_SPAN: f32 = 17.0;
 
-    let mut w = 12.0 + 18.0 + 7.0 + text::measure("Hurricane", BRAND_STYLE);
-    let ver = short_version(&view.version);
-    if !ver.is_empty() {
-        let ver_fit = text::fit(ver, VER_STYLE, 124.0);
-        w += 7.0 + text::measure(&ver_fit, VER_STYLE) + 12.0;
-    }
+    let mut w = 13.0 + 18.0 + 7.0 + text::measure("Hurricane", BRAND_STYLE);
 
     let fg = view.frame_generation.as_ref();
     let real_fps = view.fps.or_else(|| fg.map(|f| f.fps));
@@ -116,7 +136,7 @@ fn compact_bar_width(view: &PerfView) -> f32 {
     }
     if let Some(fg) = fg {
         let tag = text::fit(&fg_compact_badge_text(fg), BADGE_STYLE, 176.0);
-        w += 8.0 + text::measure(&tag, BADGE_STYLE) + 14.0;
+        w += 9.0 + text::measure(&tag, BADGE_STYLE) + 16.0;
     }
     if let Some(ms) = view.frame_ms.filter(|v| v.is_finite() && *v >= 0.0) {
         let val = format!("{ms:.1}");
@@ -130,15 +150,14 @@ fn compact_bar_width(view: &PerfView) -> f32 {
         let val = format!("{:.0}%", gpu.clamp(0.0, 100.0));
         w += SEP_SPAN + text::measure("GPU", STAT_LBL) + 4.0 + text::measure(&val, STAT_VAL);
     }
-    (w + 13.0).clamp(220.0, 820.0).ceil()
+    (w + 14.0).clamp(180.0, 820.0).ceil()
 }
 
 impl<'a> Layout<'a> {
     pub fn new(view: &'a PerfView) -> Self {
         let Some(full) = view.full.as_deref() else {
-            // Hurricane iconic 1-line horizontal glass HUD pill (`small.rs` Studio look).
             let width = compact_bar_width(view);
-            let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(2) };
+            let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(2), wide_meters: false };
             layout.blocks.push((Rect::new(0.0, 0.0, width, COMPACT_HEIGHT), Block::CompactBar(view)));
             layout.size.height = COMPACT_HEIGHT;
             if let Some(limit) = &view.limiter {
@@ -160,29 +179,39 @@ impl<'a> Layout<'a> {
             return layout;
         };
 
-        // Hurricane Studio Obsidian-Plum full telemetry card (`medium.rs` look).
         let width = FULL_WIDTH;
-        let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(20) };
+        let wide_meters = full.cpu.is_some_and(|c| c.pc >= 90.0 || c.pc - c.own >= 20.0 || c.busiest_thread.is_some());
+        let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(22), wide_meters };
         let fg = view.frame_generation.as_ref();
-        layout.push(11.0, 22.0, Block::Header { version: &view.version, fg });
-        if let Some(displayed) = fg.map(|f| f.fps).or(view.fps) {
+        layout.push(13.0, 22.0, Block::Header { version: &view.version, fg });
+
+        if let Some(real_fps) = view.fps.or_else(|| fg.map(|f| f.fps)) {
             layout.push(
-                9.0,
-                54.0,
+                10.0,
+                44.0,
                 Block::HeroRate {
-                    displayed,
-                    real: fg.and(view.fps),
+                    real_fps,
+                    fg: view.fps.and(fg),
                     frame_ms: view.frame_ms,
                     render: view.render,
                 },
             );
         }
+
+        let gpu = view.gpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let cpu = view.cpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if gpu.is_some() || cpu.is_some() {
+            layout.push(9.0, 26.0, Block::Hardware { gpu, cpu });
+        }
+
         if !view.frames_ms.is_empty() {
-            layout.push(10.0, CAPTION + 76.0, Block::Graph(view));
+            layout.push(10.0, CAPTION + 64.0, Block::Graph(view));
         }
+
         if let Some(lows) = view.lows {
-            layout.push(9.0, ROW * 2.0 + 2.0, Block::Lows(lows));
+            layout.push(10.0, 40.0, Block::Lows(lows));
         }
+
         if let Some(limit) = &view.limiter {
             let inner_w = width - 2.0 * PAD;
             let heading = text::wrap(&limit.headline, TITLE, inner_w, 2);
@@ -195,18 +224,19 @@ impl<'a> Layout<'a> {
             let height = 9.0 + ROW * (heading.len() + tip.len()) as f32 + 9.0;
             layout.push(10.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
         }
+
         layout.resources(full);
         if let Some(warp) = &full.frame_warp {
             layout.warp(warp);
         }
         layout.pipelines(full.pipelines);
-        layout.size.height += 13.0;
+        layout.size.height += 14.0;
         layout
     }
 
     fn push(&mut self, gap: f32, height: f32, block: Block<'a>) {
         let inset = match block {
-            Block::CompactBar(_) | Block::Graph(_) | Block::Limiter { .. } => 0.0,
+            Block::CompactBar(_) | Block::Limiter { .. } => 0.0,
             _ => PAD,
         };
         let rect = Rect::new(inset, self.size.height + gap, self.size.width - 2.0 * inset, height);
@@ -218,33 +248,34 @@ impl<'a> Layout<'a> {
         self.push(gap, ROW, Block::Line { label, value, warn });
     }
 
-    fn meter(&mut self, label: &'static str, value: String, fraction: Option<f32>, warn: bool) {
-        let gap = if matches!(self.blocks.last(), Some((_, Block::Meter { .. }))) { 3.0 } else { 11.0 };
-        self.push(gap, ROW, Block::Meter { label, value, fraction, warn });
+    fn meter(&mut self, label: &'static str, value: String, fraction: Option<f32>, warn: bool, kind: MeterKind) {
+        let gap = if matches!(self.blocks.last(), Some((_, Block::Meter { .. }))) { 5.0 } else { 12.0 };
+        self.push(gap, ROW, Block::Meter { label, value, fraction, warn, kind });
     }
 
     fn resources(&mut self, full: &'a Full) {
         if let Some(gpu) = full.gpu_percent {
-            self.meter("GPU", percent(gpu), Some(gpu / 100.0), false);
+            self.meter("GPU", percent(gpu), Some(gpu / 100.0), false, MeterKind::Gpu);
         }
         if let Some(Cpu { own, pc, busiest_thread }) = full.cpu {
-            self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0);
+            self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0, MeterKind::Cpu);
             if pc >= 90.0 || pc - own >= 20.0 {
-                self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0);
+                self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0, MeterKind::Other);
             }
             if let Some(thread) = busiest_thread {
-                self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0);
+                self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0, MeterKind::Other);
             }
         }
         let ram = (full.ram_total > 0).then(|| full.ram as f32 / full.ram_total as f32);
-        self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0));
+        self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0), MeterKind::Ram);
         if let Some(mb) = full.copied_mb {
-            self.line(3.0, "Copied per frame", format!("{mb:.1} MB"), false);
+            self.line(4.0, "Copied per frame", format!("{mb:.1} MB"), false);
         }
         if let Some(vram) = &full.vram {
+            self.push(11.0, 1.0, Block::Divider);
             let rows = pool_rows(&vram.pools, self.size.width - 2.0 * PAD).count() as f32;
             let legend = if rows > 0.0 { 8.0 + rows * (ROW + 1.0) - 1.0 } else { 0.0 };
-            self.push(12.0, ROW + 6.0 + 8.0 + legend, Block::Memory(vram));
+            self.push(9.0, ROW + 7.0 + 8.0 + legend, Block::Memory(vram));
             if vram.budget > 0 && vram.target.is_some_and(|target| target > 0 && target != vram.budget) {
                 self.line(4.0, "Windows budget", format!("{:.1} GB", gb(vram.budget)), vram.used > vram.budget);
             }
@@ -281,10 +312,22 @@ impl<'a> Layout<'a> {
     }
 
     fn pipelines(&mut self, p: Pipelines) {
-        self.push(9.0, 1.0, Block::Divider);
-        self.line(9.0, "Pipelines", format!("{} ready", count(p.ready)), false);
+        // Hide empty pipeline counts (e.g. Native DX12 idle steady state with 0 building).
+        if p.ready == 0 && p.making == 0 && p.queued == 0 {
+            return;
+        }
+        self.push(10.0, 1.0, Block::Divider);
+        if p.ready > 0 {
+            self.line(8.0, "Pipelines", format!("{} ready", count(p.ready)), false);
+        }
         if p.making > 0 || p.queued > 0 {
-            self.line(1.0, "In progress", format!("{} building, {} queued", count(p.making), count(p.queued)), false);
+            let gap = if p.ready > 0 { 2.0 } else { 8.0 };
+            let detail = if p.queued > 0 {
+                format!("{} building, {} queued", count(p.making), count(p.queued))
+            } else {
+                format!("{} building", count(p.making))
+            };
+            self.line(gap, if p.ready > 0 { "In progress" } else { "Pipelines" }, detail, false);
         }
     }
 }

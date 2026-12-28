@@ -16,7 +16,9 @@ use super::ffx::Create;
 
 pub(crate) const MODEL: &str = "nvngx_dlss.dll";
 
-/// DLSS Transformer default preset "K" (`NVSDK_NGX_DLSS_Hint_Render_Preset_K`).
+/// DLSS CNN fast default preset "E" (`NVSDK_NGX_DLSS_Hint_Render_Preset_E`).
+pub(crate) const PRESET_E: u32 = 5;
+/// DLSS Transformer preset "K" (`NVSDK_NGX_DLSS_Hint_Render_Preset_K`).
 pub(crate) const PRESET_K: u32 = 11;
 /// DLSS Transformer presets "L" (Ultra Performance) and "M" (Performance).
 pub(crate) const PRESET_L: u32 = 12;
@@ -840,7 +842,7 @@ mod tests {
         let all_tex = crate::render::textures::Textures::new(&gpu.device).expect("textures");
         let dummy = all_tex.of(0x9990, &[3, 0, 0, 0, small[0], 0, small[1], 1 | 1 << 16, 20, 1, 0, 0, 2, 0]).expect("dummy depth");
         let found = crate::render::rr::Found::for_test(dummy);
-        let guides = crate::render::rr::Guides { surfaces: [diffuse, specular, normals, hits], mask: Some(mask) };
+        let guides = crate::render::rr::Guides { surfaces: [diffuse, specular, normals, hits], mask: Some(mask), color: None };
         for i in 0..3 {
             let pic = Picture {
                 colour: &colour,
@@ -858,5 +860,144 @@ mod tests {
             gpu.run(|list| feature.evaluate_rr(list, &pic, &found, &guides).expect("RR evaluate"));
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    #[ignore = "benchmarks 1440p RR guides and NGX presets on local GPU"]
+    fn bench_1440p_rr_and_guides() {
+        let Some(models) = std::env::var_os("HURRICANE_DLSS") else { return };
+        let Some(gpu) = Gpu::get() else { return };
+        let ngx = Arc::new(Ngx::start(&gpu.device, models.as_ref(), &std::env::temp_dir()).expect("DLSS"));
+        let res = [2560u32, 1440u32];
+        let half_res = [1280u32, 720u32];
+        let all_tex = crate::render::textures::Textures::new(&gpu.device).expect("textures");
+        let made_tex = |obj: usize, sz: [u32; 2], fmt: u32, flags: u32| {
+            all_tex.of(obj, &[3, 0, 0, 0, sz[0], 0, sz[1], 1 | 1 << 16, fmt, 1, 0, 0, flags, 0]).expect("tex")
+        };
+        // Non-zero G-buffer surfaces (roughness ~ 0.15 so glossy hit-distance branch is active!)
+        let colour_g = made_tex(0x1100, res, 28, 5);
+        let facing_g = made_tex(0x1200, res, 28, 5);
+        let head_on_g = made_tex(0x1300, res, 28, 5);
+        let depth_g = made_tex(0x1400, res, 20, 2);
+        let color_hdr = made_tex(0x1500, res, 10, 5);
+        let light_m = made_tex(0x1600, res, 61, 5);
+        let hit_full = made_tex(0x1700, res, 10, 5);
+        let hit_half = made_tex(0x1800, half_res, 10, 5);
+        // Clear facing/colour/head_on/depth to non-zero via RTV/UAV or copy so pixels aren't early-out sky!
+        let fill_const = |tex: &ID3D12Resource, fmt: DXGI_FORMAT, sz: [u32; 2], pixel: &[u8]| {
+            let bpp = pixel.len() as u32;
+            let row = (sz[0] * bpp).next_multiple_of(256);
+            let mut row_bytes = vec![0u8; row as usize];
+            for x in 0..sz[0] as usize {
+                row_bytes[x * pixel.len()..(x + 1) * pixel.len()].copy_from_slice(pixel);
+            }
+            let mut all = Vec::with_capacity((row * sz[1]) as usize);
+            for _ in 0..sz[1] {
+                all.extend_from_slice(&row_bytes);
+            }
+            let up = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, all.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+            gpu.write_buffer(&up, 0, &all);
+            gpu.copy_rows(tex, &up, fmt, sz, row, true);
+        };
+        fill_const(&colour_g.resource, DXGI_FORMAT_R8G8B8A8_UNORM, res, &[200, 100, 50, 255]);
+        // facing: r = smoothness 0xD8 (roughness 0.15 < 0.48), gba = valid oct normal
+        fill_const(&facing_g.resource, DXGI_FORMAT_R8G8B8A8_UNORM, res, &[0xD8, 0xFF, 0x0F, 0x80]);
+        fill_const(&head_on_g.resource, DXGI_FORMAT_R8G8B8A8_UNORM, res, &[128, 128, 128, 255]);
+        fill_const(&depth_g.resource, DXGI_FORMAT_R32_TYPELESS, res, &0.01f32.to_le_bytes());
+        fill_const(&color_hdr.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, res, &[0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C]);
+        fill_const(&hit_full.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, res, &[0x00, 0x49, 0, 0, 0, 0, 0, 0]);
+        fill_const(&hit_half.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, half_res, &[0x00, 0x49, 0, 0, 0, 0, 0, 0]);
+
+        // Timestamp helper
+        let qheap: ID3D12QueryHeap = unsafe {
+            let mut h = None;
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 64, NodeMask: 0 }, &mut h).unwrap();
+            h.unwrap()
+        };
+        let qbuf = committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, 512, D3D12_RESOURCE_FLAG_NONE);
+        let freq = unsafe {
+            let q: ID3D12CommandQueue = gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            q.GetTimestampFrequency().unwrap() as f64 / 1000.0
+        };
+        let time_op = |iters: u32, f: &mut dyn FnMut(&ID3D12GraphicsCommandList7)| -> f64 {
+            let mut times = Vec::new();
+            for i in 0..(iters + 5) {
+                gpu.run(|list| {
+                    unsafe { list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+                    f(list);
+                    unsafe {
+                        list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &qbuf, 0);
+                    }
+                });
+                let mut ptr = std::ptr::null_mut();
+                unsafe { qbuf.Map(0, None, Some(&mut ptr)).unwrap() };
+                let pair = unsafe { *(ptr as *const [u64; 2]) };
+                unsafe { qbuf.Unmap(0, None) };
+                if i >= 5 {
+                    times.push((pair[1].saturating_sub(pair[0])) as f64 / freq);
+                }
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            times[times.len() / 2]
+        };
+
+        // 1. Benchmark guides.dxil in 3 configurations
+        let mut found = crate::render::rr::Found::for_bench([colour_g.clone(), facing_g.clone(), head_on_g.clone()], depth_g.clone(), None);
+        let beside = crate::render::rr::Beside { color: &color_hdr, masks: [Some(&light_m), None], planes: [1000.0, 0.1], inverted: true };
+        let ms_no_hit = time_op(20, &mut |list| { let _ = crate::render::rr::guides(&gpu.device, list, &found, res, &beside).unwrap(); });
+        found = crate::render::rr::Found::for_bench([colour_g.clone(), facing_g.clone(), head_on_g.clone()], depth_g.clone(), Some((hit_half.resource.clone(), DXGI_FORMAT_R16G16B16A16_FLOAT, half_res)));
+        let ms_half_hit = time_op(20, &mut |list| { let _ = crate::render::rr::guides(&gpu.device, list, &found, res, &beside).unwrap(); });
+        found = crate::render::rr::Found::for_bench([colour_g.clone(), facing_g.clone(), head_on_g.clone()], depth_g.clone(), Some((hit_full.resource.clone(), DXGI_FORMAT_R16G16B16A16_FLOAT, res)));
+        let ms_full_hit = time_op(20, &mut |list| { let _ = crate::render::rr::guides(&gpu.device, list, &found, res, &beside).unwrap(); });
+        println!("BENCH guides.dxil @ 2560x1440 (glossy): no_hit={ms_no_hit:.3} ms | half_hit={ms_half_hit:.3} ms | full_hit={ms_full_hit:.3} ms");
+
+        // 2. Benchmark NGX DLSS SR (E, K) and DLSS RR (A..=E) at 2560x1440 Native DLAA
+        let motion = texture(&gpu, res, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let output = texture(&gpu, res, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let of = Create {
+            raw_flags: (1 << 0) | (1 << 3) | (1 << 5),
+            hdr: true,
+            full_size_motion: false,
+            jittered_motion: false,
+            depth_inverted: true,
+            auto_exposure: true,
+            most_render: res,
+            most_output: res,
+        };
+        let mut guides_out = None;
+        gpu.run(|list| guides_out = Some(crate::render::rr::guides(&gpu.device, list, &found, res, &beside).unwrap()));
+        let guides_out = guides_out.unwrap();
+
+        for (name, preset) in [("SR-E (CNN)", PRESET_E), ("SR-K (Trans)", PRESET_K)] {
+            let mut feat = None;
+            gpu.run(|list| feat = Some(ngx.feature(list, &of, res, res, preset).unwrap()));
+            let feat = feat.unwrap();
+            let mut first = true;
+            let ms = time_op(20, &mut |list| {
+                let pic = Picture {
+                    colour: &color_hdr.resource, depth: &depth_g.resource, motion: &motion, exposure: None, output: &output,
+                    jitter: [0.0; 2], motion_scale: [1.0; 2], render: res, pre_exposure: 1.0, frame_ms: 16.0, reset: first,
+                };
+                first = false;
+                feat.evaluate(list, &pic).unwrap();
+            });
+            println!("BENCH NGX {name:14} @ 2560x1440 DLAA: {ms:.3} ms");
+        }
+        for (name, preset) in [("RR-A", 1u32), ("RR-B", 2), ("RR-C", 3), ("RR-D (Trans1)", 4), ("RR-E (Trans2)", 5)] {
+            let mut feat = None;
+            gpu.run(|list| feat = ngx.rr_feature(list, &of, res, res, preset, true).ok());
+            let Some(feat) = feat else { println!("BENCH NGX {name}: unsupported"); continue };
+            let mut first = true;
+            let ms = time_op(20, &mut |list| {
+                let pic = Picture {
+                    colour: guides_out.color.as_ref().unwrap_or(&color_hdr.resource), depth: &depth_g.resource, motion: &motion, exposure: None, output: &output,
+                    jitter: [0.0; 2], motion_scale: [1.0; 2], render: res, pre_exposure: 1.0, frame_ms: 16.0, reset: first,
+                };
+                first = false;
+                feat.evaluate_rr(list, &pic, &found, &guides_out).unwrap();
+            });
+            println!("BENCH NGX {name:14} @ 2560x1440 DLAA: {ms:.3} ms");
+        }
     }
 }

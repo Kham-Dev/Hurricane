@@ -119,12 +119,17 @@ impl Ready {
 
     /// `head`: names the card and what belongs to it ([`compiled::card`]). `files`: a file that is another one has another length or time.
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {
+        Self::new_with_salt(folder, program, head, files, &[])
+    }
+
+    fn new_with_salt(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf], salt: &[u8]) -> Ready {
         let program = compiled::name(NAMELESS, program.to_string_lossy().to_lowercase().as_bytes());
         let of = files.iter().fold(compiled::name(NAMELESS, head), |of, file| {
             let is = std::fs::metadata(file).ok();
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
         });
+        let of = if salt.is_empty() { of } else { compiled::name(of, salt) };
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
     }
 
@@ -398,18 +403,23 @@ impl Drop for Shared {
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
 /// begin behind this; what is not kept is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
+    let mut amd_salt = Vec::new();
     if super::amd_shaders::enabled() {
         let amd_root = places.pipelines.parent().unwrap_or(&places.pipelines).join("shaders-amd");
-        if !super::amd_shaders::AmdShaders::has_cached_shaders(
+        let Some((count, bytes)) = super::amd_shaders::AmdShaders::cache_fingerprint(
             &amd_root,
             card::is_rdna2(),
             larp_shader::emit::host_rx_9000(),
             card::supports_wave64(),
-        ) {
+        )
+        .filter(|&(count, _)| count > 0) else {
             tracing::info!("PC renderer: AMD-native shader translator active (cold first launch); in-game shader preparation progress will track initial world load");
             return;
-        }
-        tracing::info!("PC renderer: AMD-native shader cache detected; pre-compiling cached AMD pipelines before play");
+        };
+        amd_salt.extend_from_slice(b"AMDREADY2");
+        amd_salt.extend_from_slice(&count.to_le_bytes());
+        amd_salt.extend_from_slice(&bytes.to_le_bytes());
+        tracing::info!(cached_shaders = count, "PC renderer: AMD-native shader cache detected; pre-compiling cached AMD pipelines before play");
     }
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
@@ -418,7 +428,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     let Ok(program) = std::env::current_exe() else { return };
-    let ready = Ready::new(&folder, &program, &head, &depends(places));
+    let ready = Ready::new_with_salt(&folder, &program, &head, &depends(places), &amd_salt);
     if let Some(place) = ready.place() {
         let before = looked_again(&folder, ready.of);
         let _ = LOOKED.set((before, ready.of));
@@ -771,6 +781,7 @@ impl ByGame {
 
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
+    super::filling::watch(super::filling::Memory::is_too_much);
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     if std::env::var_os(ONLY_OPENS).is_some() {
         driver::wake(device)?;
@@ -867,9 +878,11 @@ fn all(
     }
     let wanted = in_order(listed, drawn);
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
+    let skipped_unready = AtomicUsize::new(0);
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
     let looked = each(wanted.len(), threads, &mut looks, &|i| {
         if !pipelines.pack_ready(&wanted[i].1.0, wanted[i].1.1) {
+            skipped_unready.fetch_add(1, Relaxed);
             return;
         }
         match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
@@ -878,6 +891,14 @@ fn all(
             Err(why) => lock(&failed).push(why),
         }
     });
+    let unready = skipped_unready.load(Relaxed);
+    if unready > 0 {
+        tracing::info!(
+            unready,
+            total = wanted.len(),
+            "PC renderer: AMD-native shader cache is partial; deferring ready marker until remaining shaders are translated"
+        );
+    }
     let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
     missing.sort_unstable_by_key(|(i, _)| *i);
     let there = wanted.len() - missing.len() - lock(&failed).len();
@@ -942,7 +963,7 @@ fn all(
     if pipelines.not_kept() >= LOST {
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
-    Ok((said(at), whole))
+    Ok((said(at), whole && unready == 0))
 }
 
 /// The order to compile `missing` in (places in `wanted`: [`in_order`]), each with what it costs.

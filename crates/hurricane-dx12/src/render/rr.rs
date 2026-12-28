@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::engine::Pipe;
 use super::layouts::Bound;
-use super::passes::{Is, Pass, plain, texture, turn};
+use super::passes::{Is, Pass, plain, texture, turn_many};
 use super::recorder::{Recorder, Renderer};
 use super::records::Says;
 use super::textures::Tex;
@@ -349,7 +349,7 @@ impl Recorder {
         // Where the camera's constants are, and whether its picture is the one that is drawn for sure.
         let (camera, drawn) = match (compute, vertex, pixel) {
             // SAFETY: the caller's.
-            (Some(super::rr_hit::RESOLVE), ..) => return unsafe { self.keep_distance(pipe) },
+            (Some(c), ..) if super::rr_hit::RESOLVES.contains(&c) => return unsafe { self.keep_distance(pipe, c) },
             (Some(c), ..) if TRACED.contains(&c) => ((1, 18), false),
             (Some(FILTERED_GROUPS), ..) => ((1, 11), false),
             (None, Some(v), Some(p)) if [v, p] == MOVED || [p, v] == MOVED => ((1, 1), true),
@@ -419,6 +419,11 @@ impl Found {
 
     #[cfg(test)]
     pub(crate) fn for_test(depth: Arc<Tex>) -> Found {
+        Self::for_bench([depth.clone(), depth.clone(), depth.clone()], depth, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_bench(surfaces: [Arc<Tex>; 3], depth: Arc<Tex>, mirrored: Option<(ID3D12Resource, DXGI_FORMAT, [u32; 2])>) -> Found {
         let mut bytes = [0u8; VIEW];
         let mut words = [0f32; VIEW / 4];
         for i in 0..4 {
@@ -427,7 +432,7 @@ impl Found {
         }
         (words[16], words[21], words[27], words[30]) = (1.5, 2.5, -1.0, 0.1);
         bytes.chunks_exact_mut(4).zip(words).for_each(|(b, w)| b.copy_from_slice(&w.to_le_bytes()));
-        Found { view: View::of(&bytes), surfaces: [depth.clone(), depth.clone(), depth.clone()], mirrored: None, depth }
+        Found { view: View::of(&bytes), surfaces, mirrored, depth }
     }
 }
 
@@ -530,16 +535,24 @@ const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
 const WORDS: usize = 20;
 const READS: u32 = 9;
 
-/// Colours; what is mirrored head on; the way surfaces face and how rough they are; how far what they mirror is; where the picture of now counts.
-const FORMATS: [DXGI_FORMAT; 5] =
-    [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8_UNORM];
-type Made5 = [ID3D12Resource; 5];
+/// Colours; what is mirrored head on; the way surfaces face and how rough they are; how far what they mirror is; where the picture of now counts; sanitized HDR color.
+const FORMATS: [DXGI_FORMAT; 6] = [
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+];
+type Made6 = [ID3D12Resource; 6];
 
 /// What Ray Reconstruction is given beside the picture. All of them are at home.
 pub(crate) struct Guides {
     /// The first four of [`FORMATS`].
     pub(crate) surfaces: [ID3D12Resource; 4],
     pub(crate) mask: Option<ID3D12Resource>,
+    /// Depth-aware 3x3 firefly-clamped HDR color (`None` when disabled via `LARP_RR_FIREFLY=0`).
+    pub(crate) color: Option<ID3D12Resource>,
 }
 
 impl Guides {
@@ -562,9 +575,9 @@ pub(crate) struct Beside<'a> {
 #[derive(Default)]
 struct Made {
     pass: Option<Pass>,
-    guides: Option<([u32; 2], Made5)>,
+    guides: Option<([u32; 2], Made6)>,
     /// Those that lists on their way may still use.
-    left: Vec<(Instant, Made5)>,
+    left: Vec<(Instant, Made6)>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -597,8 +610,26 @@ const HAS_DEPTH: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 const HAS_LIGHT: u32 = 1 << 4;
 const HAS_THROUGH: u32 = 1 << 5;
+const FIREFLY: u32 = 1 << 6;
+const FIREFLY_STRONG: u32 = 1 << 7;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
+/// Full-resolution hit-distance snapshot (`hit_size == render`, e.g. `full_reflections = on`).
+const FULL_HIT: u32 = 1 << 11;
+
+/// Depth-aware 3x3 HDR firefly clamp before DLSS-RR (`LARP_RR_FIREFLY=0|1|2|off|normal|strong`, default `1`).
+fn parse_firefly_mode(value: Option<&str>) -> u32 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => 0,
+        Some("2" | "strong" | "high") => 2,
+        _ => 1,
+    }
+}
+
+fn firefly_mode() -> u32 {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    *MODE.get_or_init(|| parse_firefly_mode(std::env::var("LARP_RR_FIREFLY").ok().as_deref()))
+}
 
 /// The two distances the engine gives in either order, the nearer one first, if depth can be made a distance by them.
 fn near_and_far(planes: [f32; 2]) -> Option<[f32; 2]> {
@@ -631,8 +662,8 @@ pub(crate) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         all.left.extend(all.guides.take().map(|g| (Instant::now(), g.1)));
     }
     if all.guides.is_none() {
-        let [a, b, c, d, e] = FORMATS.map(|f| texture(device, render, f));
-        all.guides = Some((render, [a?, b?, c?, d?, e?]));
+        let [a, b, c, d, e, f] = FORMATS.map(|fmt| texture(device, render, fmt));
+        all.guides = Some((render, [a?, b?, c?, d?, e?, f?]));
     }
     let (Some(pass), Some((_, guides))) = (&mut all.pass, &all.guides) else { return Err("no guides".into()) };
     let seen = |t: &'_ Arc<Tex>, format: u32| t.view_format(format, false, 0).map(|f| DXGI_FORMAT(f as i32)).unwrap_or_else(|| plain(DXGI_FORMAT(t.format as i32)));
@@ -646,6 +677,8 @@ pub(crate) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let masked = unread.is_none() && (light.is_some() || through.is_some() || policy.by_brightness());
     let distance = found.mirrored.as_ref();
     let size = distance.map_or([0; 2], |d| d.2);
+    let ff = firefly_mode();
+    let do_firefly = ff != 0 && beside.color.title.width >= u64::from(render[0]) && beside.color.title.height >= render[1];
     let flags = [
         (distance.is_some(), HAS_DISTANCE),
         (masked, HAS_MASK),
@@ -653,7 +686,10 @@ pub(crate) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         (beside.inverted, DEPTH_INVERTED),
         (light.is_some(), HAS_LIGHT),
         (through.is_some(), HAS_THROUGH),
+        (do_firefly, FIREFLY),
+        (do_firefly && ff == 2, FIREFLY_STRONG),
         (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
+        (distance.is_some() && size == render, FULL_HIT),
     ];
     let flags = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
     let reads = [
@@ -667,14 +703,15 @@ pub(crate) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         light,
         through,
     ];
-    let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    guides.iter().for_each(|g| turn(list, g, Is::Home, Is::Written));
+    let writes = [0, 1, 2, 3, 4, 5].map(|i| (&guides[i], FORMATS[i]));
+    let active_guides = if do_firefly { &guides[..] } else { &guides[..5] };
+    turn_many(list, active_guides, Is::Home, Is::Written);
     let words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
     pass.run(device, list, &words, &reads, &writes, render.map(|s| s.div_ceil(8)));
-    guides.iter().for_each(|g| turn(list, g, Is::Written, Is::Home));
-    let [a, b, c, d, mask] = guides.clone();
+    turn_many(list, active_guides, Is::Written, Is::Home);
+    let [a, b, c, d, mask, clamped] = guides.clone();
     let mask = if masked { Some(mask) } else { unread.map(|t| t.resource.clone()) };
-    Ok(Guides { surfaces: [a, b, c, d], mask })
+    Ok(Guides { surfaces: [a, b, c, d], mask, color: do_firefly.then_some(clamped) })
 }
 
 #[cfg(test)]
@@ -831,7 +868,8 @@ mod tests {
             }
         };
         let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-3);
-        let Guides { surfaces: [colours, mirrors, faces, hits], mask } = out_guides.unwrap();
+        let Guides { surfaces: [colours, mirrors, faces, hits], mask, color } = out_guides.unwrap();
+        assert!(color.is_some());
         let (colours, mirrors, faces) = (read(&colours, FORMATS[0], 8), read(&mirrors, FORMATS[1], 8), read(&faces, FORMATS[2], 8));
         let hits = read(&hits, FORMATS[3], 2);
         assert!(near(&colours(5, 0), &[0.5, 0.5, 0.5, 1.0]) && near(&mirrors(5, 0), &[0.0, 0.0, 0.0, 1.0]) && near(&faces(5, 0), &[0.0; 4]) && hits(5, 0)[0] == 64.0);

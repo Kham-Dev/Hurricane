@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.5.0",
+    _ => "Hurricane-v2.6.0",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -542,6 +542,11 @@ pub struct LauncherConfig {
     pub shadow_smoothing: bool, // Smooth 49-tap local lamp shadow filter (settings.ini [picture] shadow_smoothing; OFF by default)
     pub fast_simulation: bool,  // Throttle distant/off-screen ped, traffic, and sound simulation (settings.ini [picture] fast_simulation; ON by default)
     pub tree_lod_scale: String, // 3D tree model distance multiplier ("1x".."10x", default "1x")
+    pub rt_ultra: String,            // Native DX12 Ultra RT reflections ("off" | "crisp" | "max", default "off")
+    pub ultra_gi: bool,              // Native DX12 Ultra GI probe budget (settings.ini [picture] ultra_gi; OFF by default)
+    pub rt_far_objects: bool,        // Opt-in distant RT reflections (hurricane.ini -> LARP_RT_FAR_OBJECTS=1; OFF by default to avoid zoom/exterior BLAS churn)
+    pub sun_shadow_distance: String, // Native DX12 sun shadow cascade distance ("1x" | "1.5x" | "2x" | "2.5x" | "3x", default "1x")
+    pub sharper_textures: bool,      // Native DX12 sharper streamed texture mip bias (settings.ini [picture] sharper_textures; OFF by default)
     pub independent_flip: bool, // Borderless Independent Flip topmost Z-order (hurricane.ini; ON by default)
     pub scope_precision: bool,  // FOV-scaled optical scope mouse aim (hurricane.ini; OFF by default)
     pub kbm_enabled: bool,      // Enable keyboard & mouse input (hurricane.ini; ON by default; OFF = controller-only)
@@ -552,6 +557,7 @@ pub struct LauncherConfig {
     pub frame_rate: String,       // "default" (Unlimited) | "30" | "40" | "45" | "60" | "90" | "120"
     pub upscaler: String,         // "dlss" | "fsr" | "off"
     pub upscaler_mode: String,    // "native" | "ultra quality" | "quality" | "balanced" | "performance" | "ultra performance"
+    pub dlss_preset: String,      // "auto" | "e" | "j" | "k" | "l" | "m" (default "auto" -> Preset E CNN)
     pub upscaler_sharpening: String, // "off" | "0.1" .. "1"
     pub texture_detail: String,   // "full" | "1 level down" | "2 levels down"
     pub frame_generation: String, // "2x" | "3x" | "4x" | "5x" | "6x" | "off"
@@ -678,6 +684,12 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_SECONDARY_MIP_BIAS",
     "LARP_RT_DROP_CLEAR",
     "LARP_RT_COMPACT_PREBUILT",
+    "LARP_RAY_BIN_OPT",
+    "LARP_RR_FIREFLY",
+    "LARP_RR_REFLECTION_BYPASS",
+    "LARP_PC_RAYS_BATCH",
+    "LARP_PC_RENDER_CHANGED",
+    "LARP_PC_RENDER_ROWS_ALL",
     "LARP_WINDOW_CULL_BARRIER",
     "LARP_FMA_SPLIT",
     "LARP_AMD_FAST_FP",
@@ -1139,6 +1151,10 @@ impl LauncherConfig {
             &["quality", "balanced", "performance", "ultra quality", "native", "ultra performance"],
             "quality",
         );
+        let dlss_preset = match ini_get(&set_text, "dlss_preset").as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref s) if matches!(s.as_str(), "e" | "j" | "k" | "l" | "m") => s.clone(),
+            _ => "auto".to_owned(),
+        };
         let upscaler_sharpening = pick_one(
             ini_get(&set_text, "upscaler_sharpening"),
             &["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"],
@@ -1232,6 +1248,18 @@ impl LauncherConfig {
                 _ => "1x".to_owned(),
             }
         };
+        let rt_ultra = pick_one(
+            ini_get(&set_text, "rt_ultra"),
+            &["off", "crisp", "max"],
+            "off",
+        );
+        let ultra_gi = ini_on_off(&set_text, "ultra_gi", false);
+        let sun_shadow_distance = pick_one(
+            ini_get(&set_text, "sun_shadow_distance"),
+            &["1x", "1.5x", "2x", "2.5x", "3x"],
+            "1x",
+        );
+        let sharper_textures = ini_on_off(&set_text, "sharper_textures", false);
         let reflex = pick_one(
             ini_get(&set_text, "reflex"),
             &["default", "off", "on", "boost"],
@@ -1341,6 +1369,7 @@ impl LauncherConfig {
         let audio_stereo_downmix = ini_bool(&kham_text, "audio_stereo_downmix", false);
         let discord_rpc = ini_bool(&kham_text, "discord_rpc", true);
         let fg_driving_pause = ini_bool(&kham_text, "fg_driving_pause", false);
+        let rt_far_objects = ini_bool(&kham_text, "rt_far_objects", false);
         let weather_mode = pick_one(
             ini_get(&kham_text, "weather_mode"),
             &["varied", "fix", "off"],
@@ -1376,6 +1405,11 @@ impl LauncherConfig {
             shadow_smoothing,
             fast_simulation,
             tree_lod_scale,
+            rt_ultra,
+            ultra_gi,
+            rt_far_objects,
+            sun_shadow_distance,
+            sharper_textures,
             scope_precision,
             kbm_enabled,
             resolution,
@@ -1384,6 +1418,7 @@ impl LauncherConfig {
             frame_rate,
             upscaler,
             upscaler_mode,
+            dlss_preset,
             upscaler_sharpening,
             texture_detail,
             frame_generation,
@@ -1497,6 +1532,7 @@ impl LauncherConfig {
         "frame_rate",
         "upscaler",
         "upscaler_mode",
+        "dlss_preset",
         "upscaler_sharpening",
         "scaling_mode",
         "frame_generation",
@@ -1510,6 +1546,10 @@ impl LauncherConfig {
         "shadow_smoothing",
         "fast_simulation",
         "tree_lod_scale",
+        "rt_ultra",
+        "ultra_gi",
+        "sun_shadow_distance",
+        "sharper_textures",
         "hdr",
         "crowd_density",
         "traffic_density",
@@ -1559,6 +1599,10 @@ impl LauncherConfig {
         "shadow_smoothing",
         "fast_simulation",
         "tree_lod_scale",
+        "rt_ultra",
+        "ultra_gi",
+        "sun_shadow_distance",
+        "sharper_textures",
         "neural_rendering",
         "neural_rendering_preset",
         "neural_rendering_mode",
@@ -1877,6 +1921,7 @@ impl LauncherConfig {
         }
         .to_owned();
         self.upscaler_mode = "quality".to_owned();
+        self.dlss_preset = "auto".to_owned();
         self.frame_generation = "2x".to_owned();
         self.frame_generator = match vendor {
             GpuVendor::Nvidia => "dlss",
@@ -2392,6 +2437,7 @@ impl LauncherConfig {
         };
         if self.upscaler != def_upsc { n += 1; }
         if self.upscaler_mode != "quality" { n += 1; }
+        if hw.vendor == GpuVendor::Nvidia && self.dlss_preset != "auto" { n += 1; }
         if self.upscaler_sharpening != "0.2" { n += 1; }
         if self.texture_detail != "full" { n += 1; }
         if self.frame_generation != "2x" { n += 1; }
@@ -2421,6 +2467,10 @@ impl LauncherConfig {
         if self.preload_threads != "medium" { n += 1; }
         if self.kept_mips_override != "auto" { n += 1; }
         if self.fg_driving_pause { n += 1; }
+        if self.rt_far_objects { n += 1; }
+        if !self.rt_ultra.eq_ignore_ascii_case("off") { n += 1; }
+        if self.ultra_gi { n += 1; }
+        if self.full_reflections { n += 1; }
         if self.perf_overlay != "0" { n += 1; }
         if !self.discord_rpc { n += 1; }
         n
@@ -3232,6 +3282,10 @@ impl LauncherConfig {
         set_text = ini_upsert(&set_text, Some("picture"), "frame_rate", &self.frame_rate);
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler", &self.upscaler);
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler_mode", &self.upscaler_mode);
+        if !self.is_amd_host {
+            let preset_out = if self.dlss_preset == "auto" { "default" } else { self.dlss_preset.as_str() };
+            set_text = ini_upsert(&set_text, Some("picture"), "dlss_preset", preset_out);
+        }
         set_text = ini_upsert(&set_text, Some("picture"), "upscaler_sharpening", &self.upscaler_sharpening);
         set_text = ini_upsert(&set_text, Some("picture"), "texture_detail", &self.texture_detail);
         // With Upscaler = Off, set scaling_mode = 1/1 so the title's own TAA2 renders and
@@ -3340,6 +3394,30 @@ impl LauncherConfig {
             "tree_lod_scale",
             &self.tree_lod_scale,
         );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "rt_ultra",
+            if self.rt_ultra.eq_ignore_ascii_case("off") { "default" } else { &self.rt_ultra },
+        );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "ultra_gi",
+            if self.ultra_gi { "on" } else { "off" },
+        );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "sun_shadow_distance",
+            if self.sun_shadow_distance.eq_ignore_ascii_case("1x") { "default" } else { &self.sun_shadow_distance },
+        );
+        set_text = ini_upsert(
+            &set_text,
+            Some("picture"),
+            "sharper_textures",
+            if self.sharper_textures { "on" } else { "off" },
+        );
         set_text = ini_upsert(&set_text, Some("picture"), "panel_scale", &self.hud_scale);
         set_text = ini_upsert(&set_text, Some("picture"), "gamma", &self.exposure);
         set_text = ini_upsert(
@@ -3383,6 +3461,7 @@ impl LauncherConfig {
              audio_stereo_downmix = {}\r\n\
              discord_rpc = {}\r\n\
              fg_driving_pause = {}\r\n\
+             rt_far_objects = {}\r\n\
              weather_mode = {}\r\n\
              weather_variance = {}\r\n\
              diagnostics_mode = {}\r\n\
@@ -3420,6 +3499,7 @@ impl LauncherConfig {
             b01(self.audio_stereo_downmix),
             b01(self.discord_rpc),
             b01(self.fg_driving_pause),
+            b01(self.rt_far_objects),
             self.weather_mode,
             self.weather_variance,
             b01(self.diagnostics_mode),
@@ -3709,6 +3789,11 @@ impl LauncherConfig {
                 redact_user_path(&self.title_exe().display().to_string())
             ));
         }
+        if let Some((pid, exe)) = crate::setup::find_running_game_process() {
+            return Err(format!(
+                "{exe} (PID {pid}) is still running — close it in Task Manager (or restart Windows if stuck in GPU driver) before launching again"
+            ));
+        }
         let live_exe = self.bin_larp_exe();
         let pgo_src = self.pgo_gen_exe();
         let pgo_bak = self.pgo_saved_exe();
@@ -3795,6 +3880,9 @@ impl LauncherConfig {
             if self.audio_stereo_downmix && std::env::var_os("LARP_AUDIO_STEREO_DOWNMIX").is_none() {
                 cmd.env("LARP_AUDIO_STEREO_DOWNMIX", "1");
             }
+            if self.rt_far_objects && std::env::var_os("LARP_RT_FAR_OBJECTS").is_none() {
+                cmd.env("LARP_RT_FAR_OBJECTS", "1");
+            }
             let xess_dir = bin_dir.join("xess");
             if xess_dir.join("libxess.dll").is_file() {
                 cmd.env("LARP_XESS_PATH", &xess_dir);
@@ -3805,6 +3893,12 @@ impl LauncherConfig {
             if self.admin_tools_enabled() && self.dred_mode {
                 cmd.env("LARP_D3D12_DRED", "1");
             }
+            if self.admin_tools_enabled()
+                && self.diagnostics_mode
+                && std::env::var_os("LARP_PC_RENDER_TIMES").is_none()
+            {
+                cmd.env("LARP_PC_RENDER_TIMES", "1");
+            }
             if std::env::var_os("LARP_INDEPENDENT_FLIP").is_none()
                 && (!self.independent_flip || self.capture_mode)
             {
@@ -3812,6 +3906,10 @@ impl LauncherConfig {
             }
             if std::env::var_os("LARP_MNK").is_none() && !self.kbm_enabled {
                 cmd.env("LARP_MNK", "0");
+            }
+            let bind_path = self.bindings_path();
+            if bind_path.is_file() && std::env::var_os("LARP_MNK_BINDINGS").is_none() {
+                cmd.env("LARP_MNK_BINDINGS", bind_path);
             }
             if self.mods_dir().is_dir() {
                 cmd.env("LARP_MODS_DIR", self.mods_dir());
@@ -3829,6 +3927,9 @@ impl LauncherConfig {
             }
             if std::env::var_os("LARP_WEATHER").is_none() {
                 cmd.env("LARP_WEATHER", &self.weather_mode);
+            }
+            if self.weather_mode != "off" && std::env::var_os("LARP_WEATHER_FIX").is_none() {
+                cmd.env("LARP_WEATHER_FIX", "1");
             }
             if self.weather_mode == "varied" && std::env::var_os("LARP_WEATHER_VARIANCE").is_none() {
                 cmd.env("LARP_WEATHER_VARIANCE", &self.weather_variance);

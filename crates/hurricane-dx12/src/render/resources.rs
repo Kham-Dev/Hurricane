@@ -10,8 +10,8 @@
 //! place is another.
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize};
+use std::sync::atomic::Ordering::{AcqRel, Relaxed, SeqCst};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::objects::{DONE, Head, Method, RESOURCE, Table, none, object, one_of};
@@ -92,6 +92,22 @@ pub(super) struct Of {
     pub(super) _memory: Option<Block>,
 }
 
+/// How the title came by the CPU address of a GPU-written texture (`asked.rs`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Way {
+    NotSoFar,
+    Made,
+    Address,
+    Lock,
+}
+
+impl Way {
+    fn of(n: u8) -> Way {
+        [Way::NotSoFar, Way::Made, Way::Address, Way::Lock][usize::from(n.min(3))]
+    }
+}
+
 #[repr(C)]
 struct Resource {
     head: Head,
@@ -100,6 +116,8 @@ struct Resource {
     open: AtomicU32,
     /// Which one it is of those that have had this place. (Not 0: that is nobody.)
     turn: AtomicU16,
+    /// Whether the title has obtained the CPU address of this texture (`Way`).
+    asked: AtomicU8,
     hears: Option<Arc<dyn Hears>>,
 }
 
@@ -126,6 +144,15 @@ impl Resource {
     /// One with memory that the processor can write into, which the card does not write.
     fn filled(&self) -> bool {
         self.of.desc[0] != BUFFER && self.of.desc[12] & DRAWN == 0 && !super::files::is_handle(self.of.address)
+    }
+
+    /// Marks that the title obtained this texture's address via `way`.
+    fn ask(&self, way: Way) {
+        let was = Way::of(self.asked.load(Relaxed));
+        if was > Way::Made || self.of.desc[0] == BUFFER || (was == Way::Made && self.of.desc[12] & DRAWN == 0) {
+            return;
+        }
+        let _ = self.asked.fetch_max(way as u8, SeqCst);
     }
 
     fn tell(&self, f: impl FnOnce(&dyn Hears, usize)) {
@@ -164,7 +191,8 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         let place = place as *mut Resource;
         let before = (*(&raw const (*place).turn)).load(Relaxed);
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
-        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, hears: hears.clone() });
+        let asked = AtomicU8::new(Way::Made as u8);
+        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, asked, hears: hears.clone() });
     }
     if let Some(hears) = hears {
         hears.made(place, address, drawn);
@@ -182,6 +210,14 @@ fn at<'a>(api: usize) -> Option<&'a Resource> {
 #[inline]
 pub(crate) fn what(api: usize) -> Option<What> {
     at(api).map(Resource::what)
+}
+
+/// Marks a newly created texture whose backing memory was self-allocated by the engine
+/// without recording its CPU pointer (`Way::NotSoFar` until explicitly locked or queried).
+pub(super) fn nobody_has(api: usize) {
+    if let Some(r) = at(api) {
+        let _ = r.asked.compare_exchange(Way::Made as u8, Way::NotSoFar as u8, SeqCst, SeqCst);
+    }
 }
 
 /// An object as a record names it: see the module.
@@ -203,6 +239,13 @@ impl Name {
     #[inline]
     pub(crate) fn what(self) -> Option<What> {
         at(self.object).filter(|r| r.turn.load(Relaxed) == self.turn).map(Resource::what)
+    }
+
+    /// How the title came by its address, if the object is still alive.
+    #[inline]
+    pub(crate) fn asked(self) -> Option<Way> {
+        let r = at(self.object).filter(|r| r.turn.load(Relaxed) == self.turn)?;
+        Some(Way::of(r.asked.load(SeqCst)))
     }
 }
 
@@ -235,6 +278,7 @@ extern "system" fn opened(this: &Resource, _part: u32, _reads: usize, out: *mut 
     if this.filled() {
         this.open.fetch_add(1, Relaxed);
     }
+    this.ask(Way::Lock);
     if !out.is_null() {
         // SAFETY: the engine's place for the address.
         unsafe { out.write(this.of.address) };
@@ -257,6 +301,7 @@ extern "system" fn description(this: &Resource, out: *mut [u32; 14]) {
 }
 
 extern "system" fn address(this: &Resource) -> u64 {
+    this.ask(Way::Address);
     this.of.address
 }
 

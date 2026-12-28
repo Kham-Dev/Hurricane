@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
+use super::changed::{self, Changed};
 use super::files;
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
@@ -66,6 +67,11 @@ impl Seen {
         (self.flags & INSIDE == 0 && !self.texture() && begin < end && end <= self.len).then(|| (begin, end - begin))
     }
 
+    /// The card only reads this buffer (vertex/index/constant/SRV) and it is not GPU-coherent.
+    fn only_read(&self) -> bool {
+        self.bind != 0 && self.bind & !0xf == 0 && !self.coherent()
+    }
+
     /// The processor and the card see each other's writes in this memory.
     fn coherent(&self) -> bool {
         self.flags & 3 >= 2
@@ -98,6 +104,8 @@ pub(crate) struct Buffers {
     /// Those shown where they lie, by object: address and bytes.
     in_place: Mutex<HashMap<usize, (u64, u64)>>,
     in_place_len: AtomicUsize,
+    /// Shadow-diffing cache for recurring read-only buffer uploads.
+    changed: Changed,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -151,7 +159,17 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), in_place_len: AtomicUsize::new(0), constants, moved, counts: Counts::default(), whys: Mutex::default() }
+        Buffers {
+            space,
+            books: Mutex::default(),
+            in_place: Mutex::default(),
+            in_place_len: AtomicUsize::new(0),
+            changed: Changed::default(),
+            constants,
+            moved,
+            counts: Counts::default(),
+            whys: Mutex::default(),
+        }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -192,9 +210,33 @@ impl Buffers {
     /// `from` is readable for `len` bytes.
     unsafe fn put(&self, address: u64, from: usize, len: u64) {
         // SAFETY: the caller's.
-        match unsafe { self.space.write(address, from as *const u8, len) } {
+        unsafe { self.sent(address, from as *const u8, len) };
+        self.changed.other(address, len);
+    }
+
+    unsafe fn sent(&self, address: u64, from: *const u8, len: u64) -> bool {
+        // SAFETY: the caller's.
+        let done = unsafe { self.space.write(address, from, len) };
+        match &done {
             Ok(()) => _ = self.counts.bytes.fetch_add(len, Relaxed),
-            Err(why) => self.why(&why),
+            Err(why) => self.why(why),
+        }
+        done.is_ok()
+    }
+
+    /// Dirty-range upload diffing for recurring read-only buffers.
+    unsafe fn put_again(&self, address: u64, from: usize, len: u64, only_read: bool) {
+        if !changed::enabled() || !Changed::takes(len as usize) {
+            return unsafe { self.put(address, from, len) };
+        }
+        let Some(place) = only_read.then(|| self.space.places(address, len)).flatten() else {
+            self.changed.unfit.fetch_add(len, Relaxed);
+            return unsafe { self.put(address, from, len) };
+        };
+        unsafe {
+            self.changed.write(address, place, from as *const u8, len as usize, |at, ptr, n| {
+                self.sent(address + at as u64, ptr, n as u64)
+            });
         }
     }
 
@@ -330,7 +372,7 @@ impl Buffers {
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
         // SAFETY: the memory of the lock, or the part of it that was written.
-        unsafe { self.put(address + at, from + at as usize, len) };
+        unsafe { self.put_again(address + at, from + at as usize, len, s.only_read()) };
         self.took(began);
     }
 
@@ -364,6 +406,7 @@ impl Buffers {
         }
         let held = self.books().remove(object);
         if let Some((address, len)) = held {
+            self.changed.other(address, len);
             self.space.let_go(address, len);
         }
         held.is_some()
@@ -387,6 +430,7 @@ impl Buffers {
         }
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
         for (address, len) in gone {
+            self.changed.other(address, len);
             self.space.let_go(address, len);
         }
     }
@@ -427,7 +471,7 @@ impl Buffers {
         let held = self.books().by_object.len();
         format!(
             "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part), \
-             {} filled; {} MiB copied, {:.1} ms; {:?}",
+             {} filled; {} MiB copied, {:.1} ms ({}); {:?}",
             n(&c.made),
             n(&c.shown),
             n(&c.beside),
@@ -440,6 +484,7 @@ impl Buffers {
             n(&c.filled),
             n(&c.bytes) >> 20,
             n(&c.microseconds) as f64 / 1000.0,
+            self.changed.line(),
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         )
     }

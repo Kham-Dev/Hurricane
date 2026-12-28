@@ -19,6 +19,8 @@ pub(super) struct Figures {
     pub(super) memory: Option<[u64; 2]>,
     /// Physical memory installed in the PC (bytes).
     pub(super) ram_total: u64,
+    /// Pipelines compiled and ready to draw.
+    pub(super) ready: u64,
     /// Pipelines that are being made.
     pub(super) waiting: u64,
 }

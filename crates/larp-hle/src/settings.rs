@@ -401,13 +401,27 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::AnisotropicFiltering
         | Target::FullReflections
         | Target::ShadowSmoothing
-        | Target::FastSimulation => {
+        | Target::FastSimulation
+        | Target::UltraGi
+        | Target::SharperTextures => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
                 _ => None,
             }
         }
+        Target::RtUltra => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "crisp" => Some(1.0),
+            "2" | "max" => Some(2.0),
+            _ => None,
+        },
+        Target::SunShadowDistance => text
+            .trim()
+            .trim_end_matches(['x', 'X'])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (1.0..=3.0).contains(v)),
         Target::TreeLodScale => text
             .trim()
             .trim_end_matches(['x', 'X'])
@@ -536,7 +550,12 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::ShadowSmoothing => SHADOW_SMOOTHING.store(value == Some(1.0), Ordering::Relaxed),
-        Target::FastSimulation | Target::TreeLodScale => {}
+        Target::FastSimulation
+        | Target::TreeLodScale
+        | Target::RtUltra
+        | Target::UltraGi
+        | Target::SunShadowDistance
+        | Target::SharperTextures => {}
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -632,6 +651,10 @@ fn ours_status(def: &Setting) -> String {
         | Target::ShadowSmoothing
         | Target::FastSimulation
         | Target::TreeLodScale
+        | Target::RtUltra
+        | Target::UltraGi
+        | Target::SunShadowDistance
+        | Target::SharperTextures
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -1231,6 +1254,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ShadowSmoothing
             | Target::FastSimulation
         | Target::TreeLodScale
+            | Target::RtUltra
+            | Target::UltraGi
+            | Target::SunShadowDistance
+            | Target::SharperTextures
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1297,6 +1324,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ShadowSmoothing
             | Target::FastSimulation
         | Target::TreeLodScale
+            | Target::RtUltra
+            | Target::UltraGi
+            | Target::SunShadowDistance
+            | Target::SharperTextures
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)

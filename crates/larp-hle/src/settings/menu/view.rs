@@ -63,8 +63,12 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     let item = items.get(selected).copied().flatten();
     s.menu.positions[page].item = item;
     s.menu.items = items;
+    let gpu = overlay::gpu_name();
+    let cpu = larp_overlay::cpu_name();
     let mut view = SettingsView {
         version: overlay::version().into(),
+        gpu_name: (!gpu.is_empty()).then(|| gpu.to_owned()),
+        cpu_name: (!cpu.is_empty()).then(|| cpu.to_owned()),
         tabs: Tab::ALL.map(|t| t.name().into()).into(),
         tab: page,
         limiter: overlay::advisor::latest().and_then(|d| d.limiter()),

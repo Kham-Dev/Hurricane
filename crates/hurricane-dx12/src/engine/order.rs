@@ -602,6 +602,9 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     // SAFETY: the function this stands in for, with its arguments.
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32, u32)>(MADE.load(Acquire))(job, record, number, index, count) };
     if let Some(s) = STATE.get() {
+        if index == 0 {
+            super::object_room::look();
+        }
         // SAFETY: the engine's record; it puts the job into the ring after this.
         let needs = unsafe { s.beside.is_some_and(|b| b.on() && b.needs(record)) };
         s.queued(number, index, needs, None);

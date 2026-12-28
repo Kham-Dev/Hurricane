@@ -71,6 +71,54 @@ fn overlap(start: f32, end: f32, pixel: f32) -> f32 {
     (end.min(pixel + 1.0) - start.max(pixel)).max(0.0)
 }
 
+fn sample_stops(stops: &[(f32, Rgb)], t: f32) -> Rgb {
+    if stops.is_empty() {
+        return Rgb::hex(0);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        if t <= w[1].0 {
+            let span = (w[1].0 - w[0].0).max(1e-5);
+            return w[0].1.mix(w[1].1, ((t - w[0].0) / span).clamp(0.0, 1.0));
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+fn sample_tri(stops: [Rgb; 3], t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.52 {
+        stops[0].mix(stops[1], t / 0.52)
+    } else {
+        stops[1].mix(stops[2], (t - 0.52) / 0.48)
+    }
+}
+
+/// Porter-Duff Source-Over of straight `colour` with opacity `src_a` (0..=1) onto premultiplied `(pixel, alpha)`.
+fn blend_over(pixel: &mut [u8; 3], alpha: &mut u8, colour: Rgb, src_a: f32) {
+    let a = src_a.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    if a >= 1.0 {
+        *pixel = colour.0;
+        *alpha = 255;
+        return;
+    }
+    let inv = 1.0 - a;
+    let dst_a = f32::from(*alpha) / 255.0;
+    let out_a = (a + dst_a * inv).clamp(0.0, 1.0);
+    let out_a_u8 = (out_a * 255.0).round() as u8;
+    for i in 0..3 {
+        let v = (f32::from(colour.0[i]) * a + f32::from(pixel[i]) * inv).round();
+        pixel[i] = (v.clamp(0.0, f32::from(out_a_u8))) as u8;
+    }
+    *alpha = out_a_u8;
+}
+
 fn paint_row(pixels: &mut [[u8; 3]], alpha: &mut [u8], colour: Rgb, coverage: &[f32]) {
     let mut x = 0;
     while x < pixels.len() {
@@ -113,22 +161,20 @@ impl Canvas {
         }
     }
 
-    /// Full-screen translucent Hurricane Studio backdrop (`width` × `height` pixels)
-    /// with deep Obsidian-Plum 4-corner gradient and soft Vice-rose / violet glows,
-    /// cached per `(width, height, bg, accent, opacity)` so redraws reuse it in one memcpy.
+    /// Full-screen See-Through Obsidian-Plum smoked-glass backdrop (`width` × `height` pixels).
+    /// Backdrop uses airy glass (`back_a = (u * 0.44).clamp(0.16, 0.56)`) so the live scene
+    /// stays clearly visible behind F10 while floating cards paint at crisp smoked glass
+    /// (`card_a = (u * 1.08).clamp(0.56, 0.90)`).
     pub fn fullscreen_backdrop(
         viewport: (u32, u32),
         scale: f32,
         bg: Rgb,
-        accent: Rgb,
+        _accent: Rgb,
         percent: u32,
     ) -> Self {
-        use std::sync::Mutex;
-
-        type CacheKey = (u32, u32, Rgb, Rgb, u8);
-        static BACKDROP_CACHE: Mutex<Option<(CacheKey, Vec<[u8; 3]>)>> = Mutex::new(None);
-
-        let opacity = ((percent.clamp(40, 100) * 255 + 50) / 100) as u8;
+        let u = percent.clamp(35, 100) as f32 / 100.0;
+        let back_alpha = ((u * 0.44).clamp(0.16, 0.56) * 255.0).round() as u8;
+        let card_alpha = ((u * 1.08).clamp(0.56, 0.90) * 255.0).round() as u8;
         let (width, height) = viewport;
         let valid = scale.is_finite()
             && scale > 0.0
@@ -140,79 +186,14 @@ impl Canvas {
         if !valid {
             return Self::panel(Size::new(1.0, 1.0), 1.0, bg, percent);
         }
-
-        let key = (width, height, bg, accent, opacity);
         let pixel_count = width as usize * height as usize;
-        let pixels = {
-            let mut guard = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_key, cached_px)) = guard.as_ref()
-                && *cached_key == key
-                && cached_px.len() == pixel_count
-            {
-                cached_px.clone()
-            } else {
-                let mut buf = vec![[0u8; 3]; pixel_count];
-                let dark = (u16::from(bg.0[0]) + u16::from(bg.0[1]) + u16::from(bg.0[2])) < 384;
-                let bg_tl = if dark { bg.mix(Rgb::hex(0x160c24), 0.65) } else { bg };
-                let bg_bl = if dark { bg.mix(Rgb::hex(0x09050f), 0.55) } else { bg.mix(Rgb::hex(0xe8e4dc), 0.25) };
-                let bg_tr = if dark { bg.mix(Rgb::hex(0x231234), 0.75) } else { bg };
-                let bg_br = if dark { bg.mix(Rgb::hex(0x0c0714), 0.55) } else { bg.mix(Rgb::hex(0xe8e4dc), 0.25) };
-                let glow_a = accent.0.map(f32::from);
-                let glow_b = [168.0f32, 85.0, 247.0];
-                let op = f32::from(opacity) / 255.0;
-                let fw = (width.max(2) - 1) as f32;
-                let fh = (height.max(2) - 1) as f32;
-                for y in 0..height as usize {
-                    let ty = y as f32 / fh;
-                    let l = bg_tl.mix(bg_bl, ty);
-                    let r = bg_tr.mix(bg_br, ty);
-                    let dy1 = (ty - 0.10) / 0.55;
-                    let dy1_2 = dy1 * dy1;
-                    let dy2 = (ty - 0.90) / 0.60;
-                    let dy2_2 = dy2 * dy2;
-                    let row = &mut buf[y * width as usize..(y + 1) * width as usize];
-                    for (x, px) in row.iter_mut().enumerate() {
-                        let tx = x as f32 / fw;
-                        let mut rf = f32::from(l.0[0]) + (f32::from(r.0[0]) - f32::from(l.0[0])) * tx;
-                        let mut gf = f32::from(l.0[1]) + (f32::from(r.0[1]) - f32::from(l.0[1])) * tx;
-                        let mut bf = f32::from(l.0[2]) + (f32::from(r.0[2]) - f32::from(l.0[2])) * tx;
-                        if dark {
-                            let dx1 = (tx - 0.86) / 0.65;
-                            let d1 = dx1 * dx1 + dy1_2;
-                            if d1 < 1.0 {
-                                let g1 = (1.0 - d1) * (1.0 - d1) * 0.17;
-                                rf += (glow_a[0] - rf) * g1;
-                                gf += (glow_a[1] - gf) * g1;
-                                bf += (glow_a[2] - bf) * g1;
-                            }
-                            let dx2 = (tx - 0.14) / 0.50;
-                            let d2 = dx2 * dx2 + dy2_2;
-                            if d2 < 1.0 {
-                                let g2 = (1.0 - d2) * (1.0 - d2) * 0.12;
-                                rf += (glow_b[0] - rf) * g2;
-                                gf += (glow_b[1] - gf) * g2;
-                                bf += (glow_b[2] - bf) * g2;
-                            }
-                        }
-                        *px = [
-                            (rf * op).round().clamp(0.0, f32::from(opacity)) as u8,
-                            (gf * op).round().clamp(0.0, f32::from(opacity)) as u8,
-                            (bf * op).round().clamp(0.0, f32::from(opacity)) as u8,
-                        ];
-                    }
-                }
-                *guard = Some((key, buf.clone()));
-                buf
-            }
-        };
-
         Self {
             scale,
             width,
             height,
-            pixels,
-            alpha: vec![opacity; pixel_count],
-            opacity,
+            pixels: vec![premultiply(bg, back_alpha); pixel_count],
+            alpha: vec![back_alpha; pixel_count],
+            opacity: card_alpha,
             columns: 0..width as i32,
             rows: 0..height as i32,
         }
@@ -297,6 +278,44 @@ impl Canvas {
         self.draw_rect(rect, radius, 0.0, 0.0, colour, colour, self.opacity);
     }
 
+    /// Replaces pixels in `rect` with `colour` at explicit `alpha` (`0..=255`).
+    pub fn surface_alpha(&mut self, rect: Rect, radius: f32, colour: Rgb, alpha: u8) {
+        let colour = Rgb(premultiply(colour, alpha));
+        self.draw_rect(rect, radius, 0.0, 0.0, colour, colour, alpha);
+    }
+
+    /// Composites a translucent rectangle over existing pixels using Porter-Duff Source-Over.
+    pub fn blend_rect(&mut self, rect: Rect, colour: Rgb, alpha: f32) {
+        let s = self.scale;
+        let (l, r) = (rect.x * s, rect.right() * s);
+        let (t, b) = (rect.y * s, rect.bottom() * s);
+        if ![l, r, t, b, alpha].iter().all(|v| v.is_finite()) || l >= r || t >= b || alpha <= 0.0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        for y in self.rows.start.max(t.floor() as i32)..self.rows.end.min(b.ceil() as i32) {
+            let py = y as f32;
+            let cov_y = overlap(t, b, py);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            let start = self.columns.start.max(l.floor() as i32);
+            let end = self.columns.end.min(r.ceil() as i32);
+            if start >= end {
+                continue;
+            }
+            let row = y as usize * self.width as usize;
+            let pixels = &mut self.pixels[row..row + self.width as usize];
+            let alphas = &mut self.alpha[row..row + self.width as usize];
+            for x in start..end {
+                let cov = cov_y * overlap(l, r, x as f32);
+                if cov > 0.0 {
+                    blend_over(&mut pixels[x as usize], &mut alphas[x as usize], colour, a * cov);
+                }
+            }
+        }
+    }
+
     pub fn rounded(&mut self, rect: Rect, radius: f32, colour: Rgb) {
         self.draw_rect(rect, radius, 0.0, 0.0, colour, colour, 255);
     }
@@ -304,6 +323,99 @@ impl Canvas {
     /// Solid rounded rectangle shaded horizontally from `left` to `right`.
     pub fn grad_x(&mut self, rect: Rect, radius: f32, left: Rgb, right: Rgb) {
         self.draw_rect_grad_x(rect, radius, left, right, 255);
+    }
+
+    /// Solid 3-stop horizontal Sunset gradient (`stops[0] -> 0.52: stops[1] -> stops[2]`).
+    pub fn grad_x_stops(&mut self, rect: Rect, stops: [Rgb; 3]) {
+        let s = self.scale;
+        let (l, r) = (rect.x * s, rect.right() * s);
+        let (t, b) = (rect.y * s, rect.bottom() * s);
+        if ![l, r, t, b].iter().all(|v| v.is_finite()) || l >= r || t >= b {
+            return;
+        }
+        let span = (r - l).max(1.0);
+        for y in self.rows.start.max(t.floor() as i32)..self.rows.end.min(b.ceil() as i32) {
+            let cov_y = overlap(t, b, y as f32);
+            let start = self.columns.start.max(l.floor() as i32);
+            let end = self.columns.end.min(r.ceil() as i32);
+            if start >= end || cov_y <= 0.0 {
+                continue;
+            }
+            let row = y as usize * self.width as usize;
+            let pixels = &mut self.pixels[row..row + self.width as usize];
+            let alphas = &mut self.alpha[row..row + self.width as usize];
+            for x in start..end {
+                let px = x as f32;
+                let cov = cov_y * overlap(l, r, px);
+                if cov > 0.0 {
+                    let frac = ((px + 0.5 - l) / span).clamp(0.0, 1.0);
+                    let colour = sample_tri(stops, frac);
+                    paint(&mut pixels[x as usize], &mut alphas[x as usize], colour, 255, cov);
+                }
+            }
+        }
+    }
+
+    /// Solid 3-stop vertical Sunset gradient (`stops[0] -> 0.52: stops[1] -> stops[2]`).
+    pub fn grad_y_stops(&mut self, rect: Rect, stops: [Rgb; 3]) {
+        let s = self.scale;
+        let (l, r) = (rect.x * s, rect.right() * s);
+        let (t, b) = (rect.y * s, rect.bottom() * s);
+        if ![l, r, t, b].iter().all(|v| v.is_finite()) || l >= r || t >= b {
+            return;
+        }
+        let span = (b - t).max(1.0);
+        for y in self.rows.start.max(t.floor() as i32)..self.rows.end.min(b.ceil() as i32) {
+            let py = y as f32;
+            let cov_y = overlap(t, b, py);
+            let start = self.columns.start.max(l.floor() as i32);
+            let end = self.columns.end.min(r.ceil() as i32);
+            if start >= end || cov_y <= 0.0 {
+                continue;
+            }
+            let frac = ((py + 0.5 - t) / span).clamp(0.0, 1.0);
+            let colour = sample_tri(stops, frac);
+            let row = y as usize * self.width as usize;
+            let pixels = &mut self.pixels[row..row + self.width as usize];
+            let alphas = &mut self.alpha[row..row + self.width as usize];
+            for x in start..end {
+                let cov = cov_y * overlap(l, r, x as f32);
+                if cov > 0.0 {
+                    paint(&mut pixels[x as usize], &mut alphas[x as usize], colour, 255, cov);
+                }
+            }
+        }
+    }
+
+    /// Solid anti-aliased disc shaded vertically across its diameter with multi-stop colors.
+    pub fn circle_grad_y(&mut self, center: Point, radius: f32, stops: &[(f32, Rgb)]) {
+        if !radius.is_finite() || radius <= 0.0 || !center.x.is_finite() || !center.y.is_finite() {
+            return;
+        }
+        let s = self.scale;
+        let cx = center.x * s;
+        let cy = center.y * s;
+        let r = radius * s;
+        let top = (cy - r).floor() as i32;
+        let bot = (cy + r).ceil() as i32;
+        let left = (cx - r).floor() as i32;
+        let right = (cx + r).ceil() as i32;
+        let span = (2.0 * r).max(1.0);
+        for y in self.rows.start.max(top)..self.rows.end.min(bot) {
+            let dy = (y as f32 + 0.5) - cy;
+            let frac = ((y as f32 + 0.5 - (cy - r)) / span).clamp(0.0, 1.0);
+            let colour = sample_stops(stops, frac);
+            let row = y as usize * self.width as usize;
+            let pixels = &mut self.pixels[row..row + self.width as usize];
+            let alphas = &mut self.alpha[row..row + self.width as usize];
+            for x in self.columns.start.max(left)..self.columns.end.min(right) {
+                let dx = (x as f32 + 0.5) - cx;
+                let cov = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    paint(&mut pixels[x as usize], &mut alphas[x as usize], colour, 255, cov);
+                }
+            }
+        }
     }
 
     /// Panel-opacity rounded rectangle shaded horizontally from `left` to `right`.
@@ -451,22 +563,78 @@ impl Canvas {
 
     /// A filled shape, even-odd, its edges smoothed.
     pub fn polygon(&mut self, points: &[Point], colour: Rgb) {
-        if points.len() < 3 {
+        self.polygon_shaded(points, |_, _| colour, 1.0);
+    }
+
+    /// A translucent filled shape composited over existing pixels (Porter-Duff Over).
+    pub fn polygon_alpha(&mut self, points: &[Point], colour: Rgb, alpha: f32) {
+        self.polygon_shaded(points, |_, _| colour, alpha);
+    }
+
+    /// A solid filled shape shaded horizontally across `x0..x1` with 3 Sunset stops.
+    pub fn polygon_grad_x(&mut self, points: &[Point], x0: f32, x1: f32, stops: [Rgb; 3]) {
+        let span = (x1 - x0).max(1e-3);
+        self.polygon_shaded(points, |x, _| sample_tri(stops, (x - x0) / span), 1.0);
+    }
+
+    /// A solid filled shape shaded linearly from `p0` to `p1` with arbitrary gradient stops.
+    pub fn polygon_grad_diag(&mut self, points: &[Point], p0: Point, p1: Point, stops: &[(f32, Rgb)]) {
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let len_sq = (dx * dx + dy * dy).max(1e-3);
+        self.polygon_shaded(points, |x, y| {
+            let t = ((x - p0.x) * dx + (y - p0.y) * dy) / len_sq;
+            sample_stops(stops, t)
+        }, 1.0);
+    }
+
+    fn polygon_shaded(&mut self, points: &[Point], shade: impl Fn(f32, f32) -> Rgb, opacity: f32) {
+        if points.len() < 3 || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
-        let top = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min) * self.scale;
-        let bottom = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max) * self.scale;
+        let s = self.scale;
+        let mut left = self.columns.end;
+        let mut right = self.columns.start;
+        let mut top_px = self.rows.end;
+        let mut bottom_px = self.rows.start;
+        let mut path = Vec::with_capacity(points.len());
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in points {
+            let (x, y) = (p.x * s, p.y * s);
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            left = left.min(x.floor() as i32);
+            right = right.max(x.ceil() as i32);
+            top_px = top_px.min(y.floor() as i32);
+            bottom_px = bottom_px.max(y.ceil() as i32);
+            path.push(Point::new(x, y));
+        }
+        left = left.max(self.columns.start);
+        right = right.min(self.columns.end);
+        top_px = top_px.max(self.rows.start);
+        bottom_px = bottom_px.min(self.rows.end);
+        if left >= right || top_px >= bottom_px {
+            return;
+        }
+        for p in &mut path {
+            p.x -= left as f32;
+        }
+        let op = opacity.clamp(0.0, 1.0);
         let mut crossings = Vec::new();
-        self.path(points, 0.0, colour, |path, y, row| {
-            // Integrate each horizontal interval exactly. Only the vertical
-            // axis needs sampling, even for self-intersecting paths.
+        let mut row = vec![0.0; (right - left) as usize];
+        for y in top_px..bottom_px {
+            row.fill(0.0);
             const SLICES: usize = 8;
-            let step = overlap(top, bottom, y) / SLICES as f32;
+            let step = overlap(min_y, max_y, y as f32) / SLICES as f32;
             for slice in 0..SLICES {
-                let scan = y.max(top) + (slice as f32 + 0.5) * step;
+                let scan = (y as f32).max(min_y) + (slice as f32 + 0.5) * step;
                 crossings.clear();
                 let mut a = path[path.len() - 1];
-                for &b in path {
+                for &b in &path {
                     if (a.y > scan) != (b.y > scan) {
                         let t = (scan - a.y) / (b.y - a.y);
                         crossings.push(a.x + t * (b.x - a.x));
@@ -474,7 +642,6 @@ impl Canvas {
                     a = b;
                 }
                 crossings.sort_unstable_by(f32::total_cmp);
-                // Store changes in coverage so long spans cost two updates.
                 for (i, &edge) in crossings.iter().enumerate() {
                     let x = edge.clamp(0.0, row.len() as f32);
                     let k = x as usize;
@@ -488,11 +655,89 @@ impl Canvas {
                 }
             }
             let mut sum = 0.0;
-            for cover in row {
+            let offset = y as usize * self.width as usize + left as usize;
+            let dy = (y as f32 + 0.5) / s;
+            for (i, cover) in row.iter_mut().enumerate() {
                 sum += *cover;
-                *cover = sum * step;
+                let c = (sum * step).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    let dx = ((left as usize + i) as f32 + 0.5) / s;
+                    let col = shade(dx, dy);
+                    if op >= 1.0 {
+                        paint(&mut self.pixels[offset + i], &mut self.alpha[offset + i], col, 255, c);
+                    } else {
+                        blend_over(&mut self.pixels[offset + i], &mut self.alpha[offset + i], col, c * op);
+                    }
+                }
             }
-        });
+        }
+    }
+
+    /// A translucent stroked line through `points`, `width` thick, with round joins.
+    pub fn line_alpha(&mut self, points: &[Point], width: f32, colour: Rgb, alpha: f32) {
+        if points.len() < 2 || !width.is_finite() || width <= 0.0 || !alpha.is_finite() || alpha <= 0.0 {
+            return;
+        }
+        let op = alpha.clamp(0.0, 1.0);
+        if op >= 1.0 {
+            self.line(points, width, colour);
+            return;
+        }
+        let reach = (width * self.scale).max(1.0) * 0.5 + 0.5;
+        let mut left = self.columns.end;
+        let mut right = self.columns.start;
+        let mut top = self.rows.end;
+        let mut bottom = self.rows.start;
+        let mut path = Vec::with_capacity(points.len());
+        for p in points {
+            let (x, y) = (p.x * self.scale, p.y * self.scale);
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            left = left.min((x - reach).floor() as i32);
+            right = right.max((x + reach).ceil() as i32);
+            top = top.min((y - reach).floor() as i32);
+            bottom = bottom.max((y + reach).ceil() as i32);
+            path.push(Point::new(x, y));
+        }
+        left = left.max(self.columns.start);
+        right = right.min(self.columns.end);
+        top = top.max(self.rows.start);
+        bottom = bottom.min(self.rows.end);
+        if left >= right || top >= bottom {
+            return;
+        }
+        for p in &mut path {
+            p.x -= left as f32;
+        }
+        let mut row = vec![0.0f32; (right - left) as usize];
+        for y in top..bottom {
+            row.fill(0.0);
+            let py = y as f32 + 0.5;
+            for pair in path.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if py < a.y.min(b.y) - reach || py > a.y.max(b.y) + reach {
+                    continue;
+                }
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let length_sq = dx * dx + dy * dy;
+                let start = (a.x.min(b.x) - reach).floor().max(0.0) as usize;
+                let end = ((a.x.max(b.x) + reach).ceil() as usize).min(row.len());
+                for x in start..end {
+                    let (u, v) = (x as f32 + 0.5 - a.x, py - a.y);
+                    let t = if length_sq > 0.0 { ((u * dx + v * dy) / length_sq).clamp(0.0, 1.0) } else { 0.0 };
+                    let (rx, ry) = (u - t * dx, v - t * dy);
+                    row[x] = row[x].max(reach - (rx * rx + ry * ry).sqrt());
+                }
+            }
+            let offset = y as usize * self.width as usize + left as usize;
+            for (i, &cov) in row.iter().enumerate() {
+                let c = cov.clamp(0.0, 1.0);
+                if c > 0.0 {
+                    blend_over(&mut self.pixels[offset + i], &mut self.alpha[offset + i], colour, c * op);
+                }
+            }
+        }
     }
 
     /// A line through `points`, `width` thick, with round joins.

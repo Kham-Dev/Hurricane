@@ -77,6 +77,16 @@ pub(crate) fn visible() -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd }
 }
 
+/// Whether the game window is visible on screen and not minimized (regardless of whether another
+/// app on a second monitor or voice overlay temporarily holds Win32 foreground focus).
+pub(crate) fn on_screen() -> bool {
+    let Some(hwnd) = ours() else {
+        return true;
+    };
+    // SAFETY: plain read-only queries on our live window handle.
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
 // ---- Where it stands ---------------------------------------------------------------------------------------------------------------------
 
 /// Whether it is to cover the screen or to be an ordinary one: when it comes, or from now on. (The player's setting.)

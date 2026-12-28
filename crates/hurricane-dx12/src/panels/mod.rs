@@ -257,12 +257,177 @@ impl Pads {
     }
 }
 
-/// All settings as the menu shows them.
+/// Whether the active GPU is non-NVIDIA (AMD/Intel), used to hide NVIDIA-only F10 options.
+fn is_non_nvidia_gpu() -> bool {
+    render::card_vendor_device().is_some_and(|(vendor, _)| vendor != 0x10DE)
+}
+
+fn is_nvidia_only_key(key: &str) -> bool {
+    matches!(key, "reflex" | "ray_reconstruction" | "dlss_preset" | "frame_warp" | "frame_warp_reach")
+}
+
+/// Maps setting keys into Hurricane's 4 AAA F10 categories (`Graphics`, `Display`, `Advanced Graphics`, `Controls`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum F10Tab {
+    Graphics,
+    Display,
+    Advanced,
+    Controls,
+}
+
+fn classify_f10_tab(key: &str, page: larp_game::settings::Page) -> F10Tab {
+    match key {
+        // Core Graphics + RT (includes RT Reflection Tuning & Ultra Global Illumination on main Graphics tab)
+        "upscaler"
+        | "upscaler_mode"
+        | "frame_generation"
+        | "frame_generator"
+        | "reflex"
+        | "ray_reconstruction"
+        | "full_reflections"
+        | "rt_ultra"
+        | "ultra_gi"
+        | "texture_detail"
+        | "sharper_textures"
+        | "upscaler_sharpening"
+        | "dlss_preset" => F10Tab::Graphics,
+        // Display, Resolution, Frame Cap, HDR & Overlay
+        "resolution"
+        | "display_mode"
+        | "frame_rate"
+        | "frame_pacing"
+        | "hdr"
+        | "hdr_paper_white"
+        | "gamma"
+        | "exposure"
+        | "panel_scale"
+        | "panel_position"
+        | "menu_scale"
+        | "overlay_opacity" => F10Tab::Display,
+        // Camera controls belong with Controls
+        "first_person" | "first_person_fov" => F10Tab::Controls,
+        // Post-processing, World, Shadows & Engine tuning
+        _ => {
+            let _ = page;
+            F10Tab::Advanced
+        }
+    }
+}
+
+fn f10_sort_rank(key: &str) -> usize {
+    const ORDER: &[&str] = &[
+        // Graphics
+        "upscaler",
+        "upscaler_mode",
+        "frame_generation",
+        "frame_generator",
+        "reflex",
+        "ray_reconstruction",
+        "full_reflections",
+        "rt_ultra",
+        "ultra_gi",
+        "texture_detail",
+        "sharper_textures",
+        "upscaler_sharpening",
+        "dlss_preset",
+        // Display
+        "resolution",
+        "display_mode",
+        "frame_rate",
+        "frame_pacing",
+        "hdr",
+        "hdr_paper_white",
+        "gamma",
+        "exposure",
+        "panel_scale",
+        "panel_position",
+        "menu_scale",
+        "overlay_opacity",
+        // Advanced Graphics
+        "depth_of_field",
+        "motion_blur",
+        "sun_shadow_distance",
+        "shadow_smoothing",
+        "crowd_density",
+        "traffic_density",
+        "tree_lod_scale",
+        "draw_scale",
+        "fast_simulation",
+        "rain_fix",
+        // Controls additions
+        "first_person",
+        "first_person_fov",
+    ];
+    ORDER.iter().position(|&k| k == key).unwrap_or(ORDER.len())
+}
+
+fn friendly_label(key: &str, fallback: &'static str) -> &'static str {
+    match key {
+        "upscaler" => "Upscaling",
+        "upscaler_mode" => "Upscaling Quality",
+        "frame_generation" => "Frame Generation",
+        "frame_generator" => "Frame Generator",
+        "reflex" => "NVIDIA Reflex",
+        "ray_reconstruction" => "Ray Reconstruction",
+        "full_reflections" => "Ray-Traced Reflections",
+        "rt_ultra" => "RT Reflection Tuning",
+        "ultra_gi" => "Ultra Global Illumination",
+        "texture_detail" => "Texture Detail",
+        "sharper_textures" => "Sharper Textures",
+        "upscaler_sharpening" => "Image Sharpness",
+        "dlss_preset" => "DLSS Model Preset",
+        "resolution" => "Resolution",
+        "display_mode" => "Display Mode",
+        "frame_rate" => "Frame Rate Cap",
+        "frame_pacing" => "Adaptive Frame Pacing",
+        "hdr" => "HDR Output",
+        "hdr_paper_white" => "HDR UI Brightness",
+        "gamma" => "Brightness / Gamma",
+        "exposure" => "Exposure Offset",
+        "panel_scale" => "Performance HUD Size (F9)",
+        "panel_position" => "Performance HUD Corner",
+        "menu_scale" => "Menu Size (F10)",
+        "overlay_opacity" => "Overlay Opacity",
+        "depth_of_field" => "Depth of Field",
+        "motion_blur" => "Motion Blur",
+        "sun_shadow_distance" => "Sun Shadow Distance",
+        "shadow_smoothing" => "Soft Lamp Shadows",
+        "crowd_density" => "Crowd Density",
+        "traffic_density" => "Traffic Density",
+        "tree_lod_scale" => "Tree Draw Distance",
+        "draw_scale" => "World Draw Scale",
+        "fast_simulation" => "Fast Background Simulation",
+        "first_person" => "First-Person Camera (F7)",
+        "first_person_fov" => "First-Person FOV",
+        _ => fallback,
+    }
+}
+
+/// All settings as the menu shows them: 4 clean AAA categories synced with the Launcher.
 fn leaves() -> Vec<Leaf> {
-    use larp_game::settings::Page;
-    let all = settings::shown();
-    let leaf = |name, page| Leaf { name, items: all.iter().filter(|o| o.def.page == page).map(item).collect() };
-    vec![leaf("Picture", Page::Picture), leaf("Engine", Page::Untested), controls::leaf()]
+    let hide_nv = is_non_nvidia_gpu();
+    let all: Vec<_> = settings::shown()
+        .into_iter()
+        .filter(|o| !(hide_nv && is_nvidia_only_key(o.def.key)))
+        .collect();
+    let collect_tab = |tab: F10Tab| -> Vec<Item> {
+        let mut subset: Vec<_> = all
+            .iter()
+            .filter(|o| classify_f10_tab(o.def.key, o.def.page) == tab)
+            .collect();
+        subset.sort_by_key(|o| f10_sort_rank(o.def.key));
+        subset.into_iter().map(item).collect()
+    };
+    let mut ctrl = controls::leaf();
+    let mut ctrl_items = collect_tab(F10Tab::Controls);
+    ctrl_items.append(&mut ctrl.items);
+    ctrl.items = ctrl_items;
+    vec![
+        Leaf { name: "Graphics", items: collect_tab(F10Tab::Graphics) },
+        Leaf { name: "Display", items: collect_tab(F10Tab::Display) },
+        Leaf { name: "Advanced Graphics", items: collect_tab(F10Tab::Advanced) },
+        ctrl,
+    ]
 }
 
 fn format_choice(key: &str, text: &str) -> String {
@@ -297,6 +462,17 @@ fn format_choice(key: &str, text: &str) -> String {
 /// Offers all 16:9 `TITLE_SIZES` plus every non-16:9 / ultrawide preset covered by in-process
 /// `larp-ultrawide` hosted pools (keeping `current` visible if saved so indexing never shifts).
 fn visible_choice_indices(def: &larp_game::settings::Setting, current: Option<usize>) -> Vec<usize> {
+    if matches!(def.key, "upscaler" | "frame_generator") && is_non_nvidia_gpu() {
+        let indices: Vec<usize> = def
+            .choices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!c.text.eq_ignore_ascii_case("dlss") || current == Some(i)).then_some(i))
+            .collect();
+        if !indices.is_empty() {
+            return indices;
+        }
+    }
     if def.key != "resolution" {
         return (0..def.choices.len()).collect();
     }
@@ -338,12 +514,12 @@ fn item(o: &settings::Shown) -> Item {
     };
     let when = match (o.def.key, o.def.when) {
         ("frame_generation", _) if larp_core::optiscaler::holds_fg() => Some(larp_core::optiscaler::F10_HOLD_STATUS),
-        ("upscaler" | "frame_generator", _) => Some("It counts from the next start on."),
+        ("upscaler" | "frame_generator", _) => Some("Next Launch"),
         (_, When::Now) => None,
-        (_, When::Reset) => Some("The engine makes its pictures anew for it, which takes a moment."),
-        (_, When::Start(_)) => Some("It counts from the next start on."),
+        (_, When::Reset) => Some("Quick Refresh"),
+        (_, When::Start(_)) => Some("Next Launch"),
     };
-    Item { key: o.def.key, label: o.def.label, about: o.def.about.into(), when, is }
+    Item { key: o.def.key, label: friendly_label(o.def.key, o.def.label), about: o.def.about.into(), when, is }
 }
 
 /// What the thread has.
@@ -603,7 +779,12 @@ impl Panels {
             let scale_pct = (settings::panel_scale() * 100.0).round().clamp(50.0, 200.0) as u32;
             self.painted[1] = studio::paint_perf(&numbers, all, picture, scale_pct, settings::panel_corner(), opacity);
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        let panes: Vec<_> = if self.menu.is_some() {
+            // Hide F9 telemetry behind full-screen see-through F10 so the live world stays clean.
+            self.painted[0].iter().cloned().collect()
+        } else {
+            self.painted.iter().rev().flatten().cloned().collect()
+        };
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);

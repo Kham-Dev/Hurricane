@@ -62,15 +62,15 @@ pub(crate) const STEP: u64 = 2 << 30;
 pub(crate) const GRANULE: u64 = 64 << 10;
 /// Granules between the beginnings of two windows.
 const PER: u64 = STEP / GRANULE;
-/// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
-/// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+/// The size of a heap whose granules are dealt out one by one. 1 MiB heaps cut internal waste and
+/// half-empty heap fragmentation under heavy streaming without regressing allocation throughput.
+const HEAP: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good.
-const SPARE: usize = 12;
+/// ... and so many heaps with nothing in them stay for good (48 MiB burst reserve, >= [`LOW`]).
+const SPARE: usize = (48 << 20) / HEAP as usize;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -183,6 +183,8 @@ struct Backing {
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
+    /// Granules populated by `copy_for_now` (not owned by a real buffer) that must be re-copied on reuse.
+    copied: BTreeSet<u64>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -290,6 +292,7 @@ pub(crate) struct Space {
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
+    copied_granules: AtomicUsize,
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
@@ -329,6 +332,8 @@ pub(crate) struct Counts {
     pub(crate) instead: AtomicU64,
     /// Buffers of the card's alone that lie in the title's own memory, because something needs that in the same 64 KiB.
     pub(crate) with_others: AtomicU64,
+    /// Those of them that begin in the card's memory and end in the title's.
+    in_two: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
     /// Granules with a second address now, and constants that got none.
@@ -444,7 +449,9 @@ impl Space {
                 held: HashMap::new(),
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
+                copied: BTreeSet::new(),
             }),
+            copied_granules: AtomicUsize::new(0),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
@@ -567,6 +574,19 @@ impl Space {
         (end - address).min(self.room(address))
     }
 
+    /// Fingerprint of the GPU-owned backing granules for `[address, address + len)` (`None` if
+    /// unbacked, in-arena, or mapped to title memory — only pure GPU-owned buffers are diffed).
+    pub(crate) fn places(&self, address: u64, len: u64) -> Option<u64> {
+        if len == 0 || !Self::holds(address, len) || self.in_arena(address) {
+            return None;
+        }
+        (address / GRANULE..=(address + len - 1) / GRANULE).try_fold(0u64, |all, g| {
+            let (p, i) = (self.part(g / PER)?, (g % PER) as usize);
+            let at = p.granules[i].load(Acquire) as u64;
+            (at != 0 && p.shown_at[i].load(Acquire) == 0).then(|| all.rotate_left(7) ^ at.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        })
+    }
+
     /// The card's address of a title address (0 where nothing was ever put).
     #[inline]
     pub(crate) fn va(&self, address: u64) -> u64 {
@@ -574,6 +594,81 @@ impl Space {
             return s.va + (address - s.from);
         }
         self.window_at(address).map_or(0, |w| w.va + address % STEP)
+    }
+
+    /// Fused `backed()` + `va()` fast path avoiding duplicate `shown()` + granule/window lookups
+    /// on every vertex stream, index buffer, and root SRV/UAV.
+    #[inline]
+    pub(crate) fn va_if_backed(&self, address: u64, len: u64) -> Option<u64> {
+        if address == 0 || !Self::holds(address, len) {
+            return None;
+        }
+        let g0 = address / GRANULE;
+        if let Some(p) = self.part(g0 / PER) {
+            let bits = p.shown_at[(g0 % PER) as usize].load(Acquire);
+            let n = bits & BLOCK;
+            if n != 0 {
+                if let Some(s) = self.shown[usize::from(n) - 1].get()
+                    && address + len <= s.to
+                {
+                    return Some(s.va + (address - s.from));
+                }
+                return None;
+            }
+            if Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g))) {
+                return Some(self.window_at(address)?.va + address % STEP);
+            }
+        }
+        None
+    }
+
+    /// Fused `backed()` + `va()` + `short()` lookup for CBV/raw-SRV view resolution.
+    #[inline]
+    pub(crate) fn va_and_short_if_backed(&self, address: u64, len: u64) -> Option<(u64, Option<u64>)> {
+        if address == 0 || !Self::holds(address, len) {
+            return None;
+        }
+        let g0 = address / GRANULE;
+        let p = self.part(g0 / PER)?;
+        let bits = p.shown_at[(g0 % PER) as usize].load(Acquire);
+        let n = bits & BLOCK;
+        if n != 0 {
+            if let Some(s) = self.shown[usize::from(n) - 1].get()
+                && address + len <= s.to
+            {
+                return Some((s.va + (address - s.from), None));
+            }
+            return None;
+        }
+        if !Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g))) {
+            return None;
+        }
+        let va = self.window_at(address)?.va + address % STEP;
+        let short = if address % 16 != 0 {
+            None
+        } else if address + len <= SHORT {
+            Some(address)
+        } else if let Some(b) = self.arena.get()
+            && address.wrapping_sub(b.address) < b.named
+        {
+            (b.short != 0).then(|| b.short + (address - b.address))
+        } else {
+            let last_g = (address + len.max(1) - 1) / GRANULE;
+            let fast = if last_g == g0 {
+                let sn = p.second[(g0 % PER) as usize].load(Acquire);
+                (sn != 0).then(|| self.second_from + u64::from(sn - 1) * GRANULE + address % GRANULE)
+            } else {
+                None
+            };
+            fast.or_else(|| {
+                let found = self.second(address, len);
+                if found.is_none() {
+                    self.counts.no_second.fetch_add(1, Relaxed);
+                }
+                found
+            })
+        };
+        Some((va, short))
     }
 
     /// What lies at one of the card's addresses, for the report of a card that stopped.
@@ -1034,10 +1129,87 @@ impl Space {
             }
         }
         self.back_locked(&mut b, address, len, shown && !needed)?;
+        if needed && !self.backed(address, len) {
+            const TOLD: u64 = 16;
+            if self.counts.in_two.fetch_add(1, Relaxed) < TOLD {
+                tracing::warn!("space: {len} bytes at {address:#x} begin in the card's memory and end in the title's: no address of the card's has them all");
+            }
+        }
         for (g, _) in Self::touched(address, len) {
+            b.copied.remove(&g);
             *b.held.entry(g).or_default() += 1;
         }
+        self.copied_granules.store(b.copied.len(), Release);
         Ok(shown && !needed)
+    }
+
+    /// Whether any granule in `[address, address + len)` is showing the title's own memory in place.
+    pub(crate) fn any_shown(&self, address: u64, len: u64) -> bool {
+        Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
+    }
+
+    /// Whether any granule in `[address, address + len)` was populated by [`Self::copy_for_now`].
+    pub(crate) fn any_copied(&self, address: u64, len: u64) -> bool {
+        if self.copied_granules.load(Acquire) == 0 || !Self::holds(address, len) {
+            return false;
+        }
+        let b = self.lock();
+        Self::touched(address, len).any(|(g, _)| b.copied.contains(&g))
+    }
+
+    fn hold_for_copy(&self, address: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+        let mut b = self.lock();
+        if !Self::holds(address, len) || len > STEP {
+            return Ok(None);
+        }
+        if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
+            return Ok(None);
+        }
+        self.back_locked(&mut b, address, len, false)?;
+        let end = address + len.max(1);
+        let mut writes = Vec::new();
+        for (g, _) in Self::touched(address, len) {
+            let entry = b.held.entry(g).or_default();
+            let was_free = *entry == 0;
+            *entry += 1;
+            if was_free || b.copied.contains(&g) {
+                b.copied.insert(g);
+                let lo = address.max(g * GRANULE);
+                let hi = end.min((g + 1) * GRANULE);
+                if hi > lo {
+                    writes.push((lo, hi - lo));
+                }
+            }
+        }
+        self.copied_granules.store(b.copied.len(), Release);
+        Ok(Some(writes))
+    }
+
+    /// Copies streamed title memory that has no active buffer into temporary card tiles without pinning
+    /// the host page via `OpenExistingHeapFromAddress`. Returns `Ok(false)` if any touched granule is
+    /// already shown in place so the caller falls back to the in-place path.
+    pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<bool, String> {
+        if self.any_shown(address, len) {
+            return Ok(false);
+        }
+        let mut there = vec![0u8; len as usize];
+        if !files::copied(address, &mut there) {
+            return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
+        }
+        let Some(writes) = self.hold_for_copy(address, len)? else {
+            return Ok(false);
+        };
+        let mut done = Ok(());
+        for (at, bytes) in writes {
+            let offset = (at - address) as usize;
+            // SAFETY: `there[offset..offset + bytes]` is our own slice and `hold_for_copy` holds the destination tiles.
+            if let Err(why) = unsafe { self.write(at, there[offset..].as_ptr(), bytes) } {
+                done = Err(why);
+                break;
+            }
+        }
+        self.let_go(address, len);
+        done.map(|()| true)
     }
 
     /// The buffer that lay there is gone.
@@ -1074,6 +1246,8 @@ impl Space {
             if !b.held.contains_key(&g)
                 && let Some(tile) = b.places.remove(&g)
             {
+                b.copied.remove(&g);
+                self.copied_granules.store(b.copied.len(), Release);
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
                 if heap.used == 0 {

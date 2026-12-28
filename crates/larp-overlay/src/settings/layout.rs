@@ -8,28 +8,28 @@ use crate::{widgets, Point, Rect};
 
 pub(super) const EDGE: f32 = 36.0;
 pub(super) const BRAND_HEIGHT: f32 = 60.0;
-pub(super) const TAB_BAR: Rect = Rect::new(0.0, BRAND_HEIGHT, SIZE.width, 52.0);
-const FOOT_HEIGHT: f32 = 48.0;
+pub(super) const TAB_BAR: Rect = Rect::new(0.0, BRAND_HEIGHT, SIZE.width, 48.0);
+const FOOT_HEIGHT: f32 = 46.0;
 pub(super) const FOOT: Rect = Rect::new(0.0, SIZE.height - FOOT_HEIGHT, SIZE.width, FOOT_HEIGHT);
 
-const MARK: f32 = 30.0;
+const MARK: f32 = 28.0;
 pub(super) const LOGO: Rect = Rect::new(EDGE, (BRAND_HEIGHT - MARK) / 2.0 + 1.0, MARK, MARK);
-const CLOSE_WIDTH: f32 = 106.0;
+const CLOSE_WIDTH: f32 = 114.0;
 const CLOSE_HEIGHT: f32 = 34.0;
-const TAB_HEIGHT: f32 = 36.0;
+const TAB_HEIGHT: f32 = 32.0;
 pub(super) const CLOSE: Rect =
     Rect::new(SIZE.width - EDGE - CLOSE_WIDTH, (BRAND_HEIGHT - CLOSE_HEIGHT) / 2.0 + 1.0, CLOSE_WIDTH, CLOSE_HEIGHT);
 
-pub(super) const TAB: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
-pub(super) const TITLE: TextStyle = TextStyle::new(Face::Heading, 19.5);
-pub(super) const GROUP_TITLE: TextStyle = TextStyle::new(Face::Bold, 15.5);
-pub(super) const NOTE: TextStyle = TextStyle::new(Face::Regular, 14.0);
-pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 15.0);
-pub(super) const BODY: TextStyle = TextStyle::new(Face::Regular, 15.0);
+pub(super) const TAB: TextStyle = TextStyle::new(Face::Bold, 14.5);
+pub(super) const TITLE: TextStyle = TextStyle::new(Face::Heading, 20.0);
+pub(super) const GROUP_TITLE: TextStyle = TextStyle::new(Face::Bold, 14.0);
+pub(super) const NOTE: TextStyle = TextStyle::new(Face::Regular, 13.5);
+pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 14.5);
+pub(super) const BODY: TextStyle = TextStyle::new(Face::Regular, 14.5);
 pub(super) const RESET: &str = "Reset to default";
 
 pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> + '_ {
-    const GAP: f32 = 8.0;
+    const GAP: f32 = 10.0;
     let mut x = EDGE;
     let y = TAB_BAR.y + (TAB_BAR.height - TAB_HEIGHT) / 2.0;
     let right_limit = SIZE.width - EDGE;
@@ -42,15 +42,15 @@ pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> +
     })
 }
 
-const BODY_TOP: f32 = 132.0;
+const BODY_TOP: f32 = 128.0;
 const BODY_BOTTOM: f32 = FOOT.y - 18.0;
 const BODY_HEIGHT: f32 = BODY_BOTTOM - BODY_TOP;
 const COLUMN_GAP: f32 = 24.0;
 
-pub(super) const CARD_WIDTH: f32 = 516.0;
+pub(super) const CARD_WIDTH: f32 = 508.0;
 pub(super) const SIDE: f32 = SIZE.width - EDGE - CARD_WIDTH;
 
-/// Left glass studio card containing the limiter strip and scrollable rows.
+/// Left glass studio card containing the section header and scrollable rows.
 pub(super) const LEFT_CARD: Rect = Rect::new(EDGE, BODY_TOP, SIDE - COLUMN_GAP - EDGE, BODY_HEIGHT);
 pub(super) const LEAD: Rect = Rect::new(LEFT_CARD.x, LEFT_CARD.y, LEFT_CARD.width, 46.0);
 
@@ -94,12 +94,11 @@ pub(super) struct Line {
 
 impl List {
     pub fn new(view: &SettingsView) -> Self {
-        let mut top = 12.0;
+        let mut top = 10.0;
         let mut rows = Vec::with_capacity(view.rows.len());
         let mut reveal_from = 0;
         let note_wrap_w = (ROW_WIDTH - 36.0).max(320.0);
         for (index, row) in view.rows.iter().enumerate() {
-            // A section heading and its first group can be consecutive.
             if index > 0 && matches!(view.rows[index - 1], Row::Setting(_)) {
                 reveal_from = index;
             }
@@ -108,9 +107,9 @@ impl List {
             let height = match row {
                 Row::Setting(_) => ROW_HEIGHT,
                 Row::Heading { major, note, .. } => {
-                    let gap = if *major { 26.0 } else if index == 0 { 2.0 } else { 18.0 };
+                    let gap = if *major { 24.0 } else if index == 0 { 2.0 } else { 16.0 };
                     top += gap;
-                    let (offset, title_height, after) = if *major { (20.0, 26.0, 4.0) } else { (0.0, 22.0, 4.0) };
+                    let (offset, title_height, after) = if *major { (18.0, 26.0, 4.0) } else { (0.0, 22.0, 4.0) };
                     title_middle = offset + title_height / 2.0;
                     note_top = offset + title_height + after;
                     let mut height = note_top;
@@ -168,7 +167,6 @@ pub(super) fn control_rect(control: &Control, middle: f32) -> Rect {
     let place = |x: f32, width, height| Rect::new(x - width, middle - height / 2.0, width, height);
     match control {
         Control::Switch(_) => place(VALUE_RIGHT, 48.0, 26.0),
-        // Reserve the widest readout so the track stays put during a drag.
         Control::Slider { .. } => place(VALUE_RIGHT - measure("4000 nits", VALUE).ceil() - VALUE_GAP, 204.0, 24.0),
         Control::Key { text, .. } => {
             place(RIGHT, (measure(text, widgets::BUTTON_STYLE) + 28.0).clamp(132.0, CONTROL_WIDTH), BUTTON_HEIGHT)
@@ -178,8 +176,6 @@ pub(super) fn control_rect(control: &Control, middle: f32) -> Rect {
     }
 }
 
-/// Measures with the exact style and horizontal padding [`widgets::button`] uses,
-/// so labels like `"Reset to default"` never clip with an ellipsis.
 pub(super) fn button_width(text: &str, max_width: f32) -> f32 {
     (measure(text, widgets::BUTTON_STYLE).ceil() + widgets::BUTTON_PADDING * 2.0 + 6.0).min(max_width)
 }
@@ -189,19 +185,22 @@ pub(super) fn slider_value(track: Rect) -> Rect {
     Rect::new(x, track.y, VALUE_RIGHT - x, track.height)
 }
 
-pub(super) const TAG: TextStyle = TextStyle::new(Face::SemiBold, 12.5);
-pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 16.0);
+pub(super) const TAG: TextStyle = TextStyle::new(Face::Bold, 11.0);
+pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 15.5);
 
 pub(super) struct Label {
     pub text: String,
     pub tag: Option<Rect>,
+    pub tag_text: Option<String>,
     pub dot: Option<Point>,
 }
 
 pub(super) fn label(setting: &Setting, control: Rect) -> Label {
     const TAG_GAP: f32 = 10.0;
     const DOT_GAP: f32 = 9.0;
-    let tag_width = setting.tag.as_ref().map(|s| (measure(&s.text, TAG) + 16.0).min(170.0));
+    let tag_text = setting.tag.as_ref().map(|s| s.text.to_ascii_uppercase());
+    // Always size tag boxes from their exact uppercase glyphs + generous padding so "NEXT START" never clips.
+    let tag_width = tag_text.as_deref().map(|s| (measure(s, TAG).ceil() + 20.0).min(200.0));
     let extra = tag_width.map_or(0.0, |w| w + TAG_GAP)
         + if setting.changed { DOT_GAP + 2.0 * DOT_RADIUS } else { 0.0 };
     let text = fit(&setting.label, LABEL, control.x - LABEL_X - 18.0 - extra);
@@ -209,7 +208,7 @@ pub(super) fn label(setting: &Setting, control: Rect) -> Label {
     let y = control.center().y;
     let tag = tag_width.map(|w| Rect::new(x + TAG_GAP, y - 10.5, w, 21.0));
     let dot = setting.changed.then(|| Point::new(tag.map_or(x, |r| r.right()) + DOT_GAP + DOT_RADIUS, y));
-    Label { text, tag, dot }
+    Label { text, tag, tag_text, dot }
 }
 
 pub(super) const DOT_RADIUS: f32 = 3.5;
@@ -269,6 +268,7 @@ pub(super) const NOTICE_PAD_Y: f32 = 10.0;
 
 pub(super) struct InfoCard {
     pub rect: Rect,
+    pub eyebrow_y: f32,
     pub title: Vec<String>,
     pub notice_box: Option<Rect>,
     pub notice: Vec<String>,
@@ -290,13 +290,13 @@ impl InfoCard {
         const FACT_MARGINS: f32 = BEFORE_FACTS + 14.0 - (FACT_HEIGHT - NOTE_HEIGHT);
         let Info { title, notice, about, facts, reset } = &view.info;
         let y = if view.vram.is_some() { VRAM.bottom() + 16.0 } else { VRAM.y };
+        let eyebrow_y = y + 22.0;
         let title = wrap(title, TITLE, INNER, 2);
-        let title_y = y + 20.0;
+        let title_y = eyebrow_y + 14.0;
         let rule_y = title_y + title.len() as f32 * TITLE_HEIGHT + 8.0;
         let notice_top = rule_y + 14.0;
         let reset_height = if *reset { BUTTON_HEIGHT + 4.0 } else { 0.0 };
         let available = BODY_BOTTOM - BOTTOM - reset_height - notice_top;
-        // Reserve space for facts and reset before wrapping the description.
         let fact_count = facts.len().min(((available - FACT_MARGINS - NOTE_HEIGHT) / FACT_HEIGHT).max(0.0) as usize);
         let facts_height = if fact_count > 0 { FACT_MARGINS + fact_count as f32 * FACT_HEIGHT } else { 0.0 };
         let notice_inner_w = (INNER - NOTICE_PAD_X * 2.0).max(120.0);
@@ -326,9 +326,9 @@ impl InfoCard {
         let facts_y = end + BEFORE_FACTS;
         let reset_top = end + facts_height + 4.0;
         let reset = reset.then(|| Rect::new(SIDE + INSET, reset_top, button_width(RESET, INNER), BUTTON_HEIGHT));
-        let min_h = (end + facts_height + reset_height + BOTTOM - y).max(200.0);
+        let min_h = (end + facts_height + reset_height + BOTTOM - y).max(210.0);
         let max_h = (BODY_BOTTOM - y).max(min_h);
         let rect = Rect::new(SIDE, y, CARD_WIDTH, min_h.min(max_h));
-        Self { rect, title, notice_box, notice, about, title_y, rule_y, notice_y, about_y, facts_y, fact_count, reset }
+        Self { rect, eyebrow_y, title, notice_box, notice, about, title_y, rule_y, notice_y, about_y, facts_y, fact_count, reset }
     }
 }

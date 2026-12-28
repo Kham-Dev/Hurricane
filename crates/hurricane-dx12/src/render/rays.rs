@@ -273,6 +273,11 @@ const CODE: [&[u8]; 4] = [
     include_bytes!("../../shaders/rays_instances.dxil"),
 ];
 
+const BATCHED_CODE: [&[u8]; 2] = [
+    include_bytes!("../../shaders/rays_triangles_batch.dxil"),
+    include_bytes!("../../shaders/rays_corners_batch.dxil"),
+];
+
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -307,6 +312,8 @@ pub(crate) struct Rays {
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
+    /// Batched table-driven triangle/corner unpack PSOs (`LARP_PC_RAYS_BATCH=0` disables).
+    pub(super) batched: Option<[ID3D12PipelineState; 2]>,
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
@@ -418,7 +425,7 @@ impl Rays {
         }
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
-        let (queue, signature, programs) = unsafe {
+        let (queue, signature, programs, batched) = unsafe {
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .map_err(err("the structures' queue"))?;
@@ -433,7 +440,14 @@ impl Rays {
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
                 made.map_err(err("a program for builds"))
             };
-            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
+            let batch_on = !std::env::var("LARP_PC_RAYS_BATCH")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+            let batched = if batch_on {
+                Some([make(BATCHED_CODE[0])?, make(BATCHED_CODE[1])?])
+            } else {
+                None
+            };
+            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?], batched)
         };
         let structures = Field::new(device, mapper, SPAN, true)?;
         let pool = Field::new(device, mapper, POOL, false)?;
@@ -464,6 +478,7 @@ impl Rays {
             dealt: Mutex::default(),
             signature,
             programs,
+            batched,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
@@ -655,6 +670,19 @@ impl Rays {
             return None;
         }
         self.taken_read().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+    }
+
+    /// For diagnostics: describes what lies at an address where no structure's memory begins.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.structures.va;
+        if let Some((from, len)) = self.taken_read().iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at)) {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back or never dealt out" })
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.

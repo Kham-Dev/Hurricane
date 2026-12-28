@@ -1,4 +1,4 @@
-//! `LARP_RT_FAR_OBJECTS` (on; `0`: the engine's own): cars and people enter ray-traced
+//! `LARP_RT_FAR_OBJECTS` (off by default; `1`: enabled): cars and people enter ray-traced
 //! reflections from farther away (`1.0` degree instead of `1.5`–`2.0` degrees).
 //!
 //! The engine adds a moving object to the ray-traced scene once its radius fills a threshold
@@ -30,7 +30,7 @@ const GUARDS: &[(usize, &[u8])] = &[
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 fn enabled() -> bool {
-    !std::env::var("LARP_RT_FAR_OBJECTS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    std::env::var("LARP_RT_FAR_OBJECTS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn farther(own: f32) -> f32 {

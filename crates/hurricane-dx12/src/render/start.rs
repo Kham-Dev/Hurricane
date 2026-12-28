@@ -35,8 +35,13 @@ use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
-/// Threads that make pipelines.
+/// Default pipeline compiler thread count (scales up to 12 on 16+ logical-processor CPUs).
 const PIPELINE_THREADS: usize = 8;
+
+fn pipeline_threads() -> usize {
+    let lps = std::thread::available_parallelism().map_or(PIPELINE_THREADS, usize::from);
+    if lps >= 16 { 12 } else { PIPELINE_THREADS }
+}
 /// Threads that lay out textures which came whole with their resource.
 const LOAD_THREADS: usize = 2;
 /// How long a draw waits for its pipeline before it is left out.
@@ -115,7 +120,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     let pack = Arc::new(pack);
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
-    let pipelines = Arc::new(Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).leaving(prepare::fallen(&device, places)));
+    let pipelines = Arc::new(Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).leaving(prepare::fallen(&device, places)));
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -248,6 +253,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    // SAFETY: as above, and no code of the title runs yet.
+    unsafe { super::asked::install(base) };
     // SAFETY: as above, and no code of the title runs yet.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");

@@ -27,7 +27,7 @@ fn theme() -> Theme {
 fn version_label() -> String {
     let build = option_env!("LARP_BUILD")
         .or(option_env!("HURRICANE_BUILD_ID"))
-        .unwrap_or("Hurricane-v2.0.0");
+        .unwrap_or("Hurricane-v2.6.0");
     format!("{build} · DX12")
 }
 
@@ -90,14 +90,17 @@ pub(super) fn paint_perf(
             shared: None,
             frame_warp: None,
             pipelines: Pipelines {
-                ready: 0,
+                ready: figures.ready,
                 making: figures.waiting,
                 queued: 0,
             },
         })
     });
+    let cpu = larp_overlay::cpu_name();
     let view = PerfView {
         version: version_label(),
+        gpu_name: crate::render::card_name().map(str::to_owned),
+        cpu_name: (!cpu.is_empty()).then(|| cpu.to_owned()),
         fps,
         frame_ms: figures.frame,
         frames_ms: figures.last.clone(),
@@ -217,8 +220,13 @@ pub(super) fn build_settings_view(
             Is::Fixed { value, .. } => (Control::Fixed(value.clone()), false),
         };
         let tag = match (&item.is, item.when) {
-            (Is::Fixed { .. }, _) => Some(Tag { text: "Environment".into(), warn: false }),
-            (_, Some(w)) if w.contains("next start") => Some(Tag { text: "Next start".into(), warn: false }),
+            (Is::Fixed { .. }, _) => Some(Tag { text: "Locked".into(), warn: false }),
+            (_, Some(w)) if w.eq_ignore_ascii_case("Next Launch") || w.contains("next start") => {
+                Some(Tag { text: "Next Launch".into(), warn: false })
+            }
+            (_, Some(w)) if w.eq_ignore_ascii_case("Quick Refresh") => {
+                Some(Tag { text: "Quick Refresh".into(), warn: true })
+            }
             _ => None,
         };
         rows.push(Row::Setting(Setting {
@@ -234,9 +242,10 @@ pub(super) fn build_settings_view(
         facts.push((
             "Applies".to_owned(),
             match item.when {
-                None => "Immediately".to_owned(),
-                Some(w) if w.contains("next start") => "Next start".to_owned(),
-                Some(_) => "Live (resets targets)".to_owned(),
+                None => "Live".to_owned(),
+                Some(w) if w.eq_ignore_ascii_case("Next Launch") || w.contains("next start") => "Next Launch".to_owned(),
+                Some(w) if w.eq_ignore_ascii_case("Quick Refresh") => "Quick Refresh".to_owned(),
+                Some(other) => other.to_owned(),
             },
         ));
         let (notice, reset) = match &item.is {
@@ -275,8 +284,11 @@ pub(super) fn build_settings_view(
         crate::streamline::active_fg_ratio().map_or(base, |(ratio, _)| base * ratio)
     });
 
+    let cpu = larp_overlay::cpu_name();
     SettingsView {
         version: version_label(),
+        gpu_name: crate::render::card_name().map(str::to_owned),
+        cpu_name: (!cpu.is_empty()).then(|| cpu.to_owned()),
         tabs,
         tab: leaf_idx,
         limiter: None,

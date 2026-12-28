@@ -10,9 +10,6 @@
 //! `LARP_TITLE_WATCHDOG=0` sends the engine's thread away. A game that hangs stays then as it is.
 //!
 
-//!
-
-
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
@@ -24,21 +21,35 @@ const ENDS: (usize, [u8; 11]) = (0x23C_F683, [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00
 
 const EVERY: Duration = Duration::from_millis(500);
 const PATIENCE: Duration = Duration::from_secs(120);
+/// Bounded startup grace after our Rust pipeline queue empties while the GPU driver's
+/// background compiler threads (`D3D Background Thread`) finish compiling PSOs before
+/// the first world frame is presented.
+const DRIVER_SETTLE: Duration = Duration::from_secs(60);
 
 /// How the making of pipelines goes on.
 struct Work {
     waiting: u64,
     /// Since when it is so many.
     since: Instant,
+    /// True once pipelines have started compiling in this run.
+    saw_work: bool,
 }
 
 impl Work {
-    /// `waiting`: how many are still to be made. Whether somebody is at it.
-    fn goes_on(&mut self, waiting: u64, now: Instant) -> bool {
-        if waiting != self.waiting {
-            *self = Work { waiting, since: now };
+    /// `waiting`: how many are still to be made. `world_drawn`: whether gameplay has begun.
+    fn goes_on(&mut self, waiting: u64, world_drawn: bool, now: Instant) -> bool {
+        if waiting != 0 {
+            self.saw_work = true;
         }
-        waiting != 0 && now.duration_since(self.since) < PATIENCE
+        if waiting != self.waiting {
+            self.waiting = waiting;
+            self.since = now;
+        }
+        if waiting != 0 {
+            now.duration_since(self.since) < PATIENCE
+        } else {
+            self.saw_work && !world_drawn && now.duration_since(self.since) < DRIVER_SETTLE
+        }
     }
 }
 
@@ -54,14 +65,18 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let (alive, leaves) = unsafe { (AtomicU64::from_ptr((base + ALIVE) as *mut u64), AtomicU8::from_ptr((base + LEAVES) as *mut u8)) };
     let away = std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0");
     let help = move || {
-        let mut work = Work { waiting: 0, since: Instant::now() };
+        let mut work = Work { waiting: 0, since: Instant::now(), saw_work: false };
         let mut told = false;
         loop {
             std::thread::sleep(EVERY);
             if away {
                 // (Again and again: the engine clears it while it starts.)
                 leaves.fetch_or(1, SeqCst);
-            } else if work.goes_on(crate::render::pipelines_waiting(), Instant::now()) {
+            } else if work.goes_on(
+                crate::render::pipelines_waiting(),
+                crate::render::frames::world_drawn(),
+                Instant::now(),
+            ) {
                 alive.fetch_add(1, Relaxed);
                 if !std::mem::replace(&mut told, true) {
                     tracing::info!("the engine: its watchdog waits while pipelines are made");
@@ -83,12 +98,13 @@ mod tests {
     #[test]
     fn the_watchdog_waits_while_somebody_makes_pipelines_and_no_longer() {
         let began = Instant::now();
-        let mut work = Work { waiting: 0, since: began };
-        let mut after = |seconds: u64, waiting| work.goes_on(waiting, began + Duration::from_secs(seconds));
-        assert!(!after(1000, 0), "there is nothing to do");
-        assert_eq!([(1001, 3), (1120, 3), (1121, 3), (1400, 3)].map(|(s, n)| after(s, n)), [true, true, false, false], "nobody is at it any more");
-        assert_eq!([(1401, 2), (1520, 2), (1522, 2)].map(|(s, n)| after(s, n)), [true, true, false], "one was finished");
-        assert_eq!([(1600, 9), (1601, 0), (1602, 0)].map(|(s, n)| after(s, n)), [true, false, false]);
+        let mut work = Work { waiting: 0, since: began, saw_work: false };
+        let mut after = |seconds: u64, waiting, world| work.goes_on(waiting, world, began + Duration::from_secs(seconds));
+        assert!(!after(1000, 0, false), "there is nothing to do");
+        assert_eq!([(1001, 3), (1120, 3), (1121, 3), (1400, 3)].map(|(s, n)| after(s, n, false)), [true, true, false, false], "nobody is at it any more");
+        assert_eq!([(1401, 2), (1520, 2), (1522, 2)].map(|(s, n)| after(s, n, false)), [true, true, false], "one was finished");
+        assert_eq!([(1600, 9, false), (1601, 0, false), (1660, 0, false), (1661, 0, false)].map(|(s, n, w)| after(s, n, w)), [true, true, true, false]);
+        assert_eq!([(1700, 5, true), (1701, 0, true), (1702, 0, true)].map(|(s, n, w)| after(s, n, w)), [true, false, false]);
     }
 
     #[test]

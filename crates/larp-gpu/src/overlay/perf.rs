@@ -692,8 +692,12 @@ mod sampler {
         fn view_with(&self, fg: FrameGen, _diagnosis: Option<advisor::Diagnosis>) -> PerfView {
             let full = Size::of(self.toggles) == Size::Full;
             let rate = self.rate();
+            let gpu = overlay::gpu_name();
+            let cpu = larp_overlay::cpu_name();
             PerfView {
                 version: overlay::version().into(),
+                gpu_name: (!gpu.is_empty()).then(|| gpu.to_owned()),
+                cpu_name: (!cpu.is_empty()).then(|| cpu.to_owned()),
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),

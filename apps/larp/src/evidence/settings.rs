@@ -80,13 +80,27 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
         | Target::AnisotropicFiltering
         | Target::FullReflections
         | Target::ShadowSmoothing
-        | Target::FastSimulation => {
+        | Target::FastSimulation
+        | Target::UltraGi
+        | Target::SharperTextures => {
             match t.to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
                 _ => None,
             }
         }
+        Target::RtUltra => match t.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "crisp" => Some(1.0),
+            "2" | "max" => Some(2.0),
+            _ => None,
+        },
+        Target::SunShadowDistance => t
+            .trim()
+            .trim_end_matches(['x', 'X'])
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (1.0..=3.0).contains(v)),
         Target::TreeLodScale => t
             .trim()
             .trim_end_matches(['x', 'X'])

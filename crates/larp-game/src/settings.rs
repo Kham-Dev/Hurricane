@@ -116,6 +116,14 @@ pub enum Target {
     FastSimulation,
     /// Distance multiplier for 3D tree models before flat billboards stand in for them (`1..=10`, default `1`).
     TreeLodScale,
+    /// Native DX12 Ultra RT reflections mode: 0 off (default), 1 crisp, 2 max.
+    RtUltra,
+    /// Native DX12 Ultra Global Illumination probe/SSR budget: 0 off (default), 1 on.
+    UltraGi,
+    /// Native DX12 sun shadow cascade distance multiplier (`1.0..=3.0`, default `1.0`).
+    SunShadowDistance,
+    /// Native DX12 sharper streamed texture mip bias: 0 off (default), 1 on.
+    SharperTextures,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -205,6 +213,10 @@ impl Target {
             Target::ShadowSmoothing => Some("off"),
             Target::FastSimulation => Some("on"),
             Target::TreeLodScale => Some("1x"),
+            Target::RtUltra => Some("off"),
+            Target::UltraGi => Some("off"),
+            Target::SunShadowDistance => Some("1x"),
+            Target::SharperTextures => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -260,6 +272,10 @@ impl Target {
             | Target::ShadowSmoothing
             | Target::FastSimulation
             | Target::TreeLodScale
+            | Target::RtUltra
+            | Target::UltraGi
+            | Target::SunShadowDistance
+            | Target::SharperTextures
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -547,6 +563,14 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// Ray-tracing BVH quality supports the engine's 5th tier (`4` = Ultra+) for extended BVH draw distance.
+const QUALITY_BVH: &[Choice] = &[
+    c("low", 0.0),
+    c("medium", 1.0),
+    c("high", 2.0),
+    c("ultra", 3.0),
+    c("ultra+", 4.0),
+];
 const DRAW_SCALE: &[Choice] = &[
     c("20%", 0.20),
     c("30%", 0.30),
@@ -867,7 +891,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model preset",
-        about: "DLSS Super Resolution model preset: Auto (K on Quality/Balanced, M on Performance), E (CNN), J, K, L or M. Switches live.",
+        about: "DLSS Super Resolution model preset: Auto (Preset E CNN for fastest speed), E (CNN), J, K, L or M. Switches live.",
         target: Target::DlssPreset,
         choices: &[
             c("auto", 0.0),
@@ -1162,6 +1186,52 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("tree distance hooks are installed at start"),
         env: Some("LARP_TREE_LOD_SCALE"),
+    },
+    Setting {
+        key: "rt_ultra",
+        page: Page::Picture,
+        label: "Ultra RT reflections",
+        about: "Upgrades ray-traced reflection resolution and rays in Native DX12: Off (game default), Crisp (sharper high-detail), or Max (full-res multi-ray). Switches live.",
+        target: Target::RtUltra,
+        choices: &[c("off", 0.0), c("crisp", 1.0), c("max", 2.0)],
+        when: When::Now,
+        env: Some("LARP_RT_ULTRA"),
+    },
+    Setting {
+        key: "ultra_gi",
+        page: Page::Picture,
+        label: "Ultra global illumination",
+        about: "Doubles screen-space/ray-traced global illumination probe budgets on High+ in Native DX12. Heavy GPU cost.",
+        target: Target::UltraGi,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("global illumination budgets are applied at start"),
+        env: Some("LARP_ULTRA_GI"),
+    },
+    Setting {
+        key: "sun_shadow_distance",
+        page: Page::Picture,
+        label: "Sun shadow distance",
+        about: "Extends sun shadow cascade draw distance up to 3x in Native DX12 without altering the outer shadow bounds. Switches live.",
+        target: Target::SunShadowDistance,
+        choices: &[
+            c("1x", 1.0),
+            c("1.5x", 1.5),
+            c("2x", 2.0),
+            c("2.5x", 2.5),
+            c("3x", 3.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_SUN_SHADOW_DISTANCE"),
+    },
+    Setting {
+        key: "sharper_textures",
+        page: Page::Picture,
+        label: "Sharper textures",
+        about: "Requests one mip level finer from the texture streamer when upscaling in Native DX12. Uses slightly more VRAM. Switches live.",
+        target: Target::SharperTextures,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_SHARPER_TEXTURES"),
     },
     Setting {
         key: "depth_of_field",
@@ -1472,7 +1542,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (Low to Ultra+).", 0x4f8, Kind::I32, QUALITY_BVH, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),

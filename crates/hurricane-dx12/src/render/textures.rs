@@ -9,7 +9,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicU8, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -87,8 +87,13 @@ impl Shape {
 /// Where the title's processor reads a texture that the card writes: in the title's memory, row by row, as in a buffer of the card's. (On the
 /// console it is the texture itself that lies there. What a frame wrote goes there at its end, `Recorder::rows_in_place`: the title looks a frame
 /// or more later.)
+/// How many initial copies of an unasked row-major texture are made before skipping unread readbacks.
+const UNASKED_COPIES: u32 = 64;
+
 pub(crate) struct InPlace {
     pub(crate) rows: Rows,
+    name: resources::Name,
+    copies: AtomicU32,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
     stage: AtomicU8,
 }
@@ -122,6 +127,19 @@ impl InPlace {
 
     pub(crate) fn given_up(&self) -> bool {
         self.stage.load(Acquire) == Self::GIVEN_UP
+    }
+
+    /// True if the title's CPU side can read this texture (initial warmup, address known/queried, or forced all).
+    #[inline]
+    pub(crate) fn wanted(&self) -> bool {
+        self.copies.load(Relaxed) < UNASKED_COPIES
+            || self.name.asked().is_some_and(|way| way != resources::Way::NotSoFar)
+            || super::asked::rows_all()
+    }
+
+    #[inline]
+    pub(crate) fn note_copied(&self) {
+        self.copies.fetch_add(1, Relaxed);
     }
 
     /// The engine gave the texture up. Whether the memory was shown for it.
@@ -472,6 +490,9 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Bumped on texture release or object-address reuse so per-`Recorder` barrier caches
+    /// invalidate lock-free without acquiring `by_object`'s `RwLock` on every barrier.
+    release_epoch: AtomicU64,
 }
 
 #[derive(Default)]
@@ -520,7 +541,14 @@ impl Textures {
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             left: OnceLock::new(),
+            release_epoch: AtomicU64::new(0),
         })
+    }
+
+    /// Monotonic epoch bumped whenever a texture is released or replaced at a reused object address.
+    #[inline]
+    pub(crate) fn release_epoch(&self) -> u64 {
+        self.release_epoch.load(Acquire)
     }
 
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
@@ -660,7 +688,12 @@ impl Textures {
         // SAFETY: plain questions about a live texture.
         unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), None, None) };
         let bytes = u64::from(at.Footprint.RowPitch) * u64::from(rows);
-        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, stage: AtomicU8::new(InPlace::NOT_YET) })
+        Some(InPlace {
+            rows: Rows { address, bytes, footprint: at.Footprint },
+            name: resources::Name::of(object),
+            copies: AtomicU32::new(0),
+            stage: AtomicU8::new(InPlace::NOT_YET),
+        })
     }
 
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
@@ -699,7 +732,11 @@ impl Textures {
                         self.counts.given_up.fetch_add(t.bytes, Relaxed);
                         return Some(first);
                     }
-                    all.insert(object, t.clone())
+                    let prev = all.insert(object, t.clone());
+                    if prev.is_some() {
+                        self.release_epoch.fetch_add(1, Release);
+                    }
+                    prev
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
@@ -759,6 +796,7 @@ impl Textures {
         if all.get(&object).is_some_and(|t| t.id == id)
             && let Some(t) = all.remove(&object)
         {
+            self.release_epoch.fetch_add(1, Release);
             drop(all);
             self.counts.released.fetch_add(1, Relaxed);
             self.retire(t);

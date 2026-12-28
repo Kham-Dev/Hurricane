@@ -2,6 +2,8 @@
 //
 //   dxc -T cs_6_6 -E triangles -Fo rays_triangles.dxil rays.hlsl
 //   dxc -T cs_6_6 -E corners -Fo rays_corners.dxil rays.hlsl
+//   dxc -T cs_6_6 -D DECODE_TABLE -E triangles -Fo rays_triangles_batch.dxil rays.hlsl
+//   dxc -T cs_6_6 -D DECODE_TABLE -E corners -Fo rays_corners_batch.dxil rays.hlsl
 //   dxc -T cs_6_6 -E positions -Fo rays_positions.dxil rays.hlsl
 //   dxc -T cs_6_6 -E instances -Fo rays_instances.dxil rays.hlsl
 //
@@ -29,6 +31,19 @@ ByteAddressBuffer others : register(t1);
 RWByteAddressBuffer to : register(u0);
 RWByteAddressBuffer beside : register(u1);
 
+#ifdef DECODE_TABLE
+// One 32-byte row per geometry. Addresses and end stay relative to the original
+// aligned root so packed-data bounds checks are identical to the scalar PSO.
+static uint count, at, end, most, turned, source_base, output_base;
+void select_job(uint row) {
+    uint4 a = others.Load4(row * 32);
+    uint3 b = others.Load3(row * 32 + 16);
+    count = a.x; at = a.y; end = a.z; most = a.w;
+    turned = b.x; source_base = b.y; output_base = b.z;
+}
+#else
+static const uint source_base = 0, output_base = 0;
+void select_job(uint row) {}
 cbuffer Unpacking : register(b0) {
     // Triangles, or corners.
     uint count;
@@ -39,9 +54,10 @@ cbuffer Unpacking : register(b0) {
     // Triangles: the first corner and the last change places.
     uint turned;
 };
+#endif
 
 // (`a` on four bytes. An address given to the card directly has no end of its own.)
-uint word(uint a) { return a < end && end - a >= 4 ? from.Load(a) : 0; }
+uint word(uint a) { return a < end && end - a >= 4 ? from.Load(source_base + a) : 0; }
 uint half_word(uint a) { return (word(a & ~3u) >> (8 * (a & 2))) & 0xffff; }
 
 struct Packed {
@@ -64,6 +80,7 @@ uint3 triangle_at(Packed p, uint n) {
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void triangles(uint3 id : SV_DispatchThreadID) {
+    select_job(id.y);
     if (2 * id.x >= count) return;
     Packed p;
     p.blocks = word(at) & 0x1ffff;
@@ -72,12 +89,13 @@ void triangles(uint3 id : SV_DispatchThreadID) {
     if (p.words >= end || p.described > (end - p.words) / 4) p.described = 0;
     p.numbers = p.words + 4 * p.described;
     uint3 a = triangle_at(p, 2 * id.x), b = triangle_at(p, 2 * id.x + 1);
-    to.Store3(12 * id.x, uint3(a.x + (a.y << 16), a.z + (b.x << 16), b.y + (b.z << 16)));
+    to.Store3(output_base + 12 * id.x, uint3(a.x + (a.y << 16), a.z + (b.x << 16), b.y + (b.z << 16)));
 }
 
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void corners(uint3 id : SV_DispatchThreadID) {
+    select_job(id.y);
     if (id.x >= count) return;
     float3 begin = asfloat(uint3(word(at), word(at + 4), word(at + 8)));
     float3 far_a_step = asfloat(uint3(word(at + 16), word(at + 20), word(at + 24)));
@@ -86,7 +104,7 @@ void corners(uint3 id : SV_DispatchThreadID) {
     float3 p = float3(low >> 8, ((high & 0xffff) << 8) + (low & 0xff), high >> 16) * far_a_step + begin;
     uint3 bits = asuint(order == 0 ? p.zyx : order == 1 ? p.yzx : p);
     // (1e10, as bits: a comparison of floats may be taken for one of numbers.)
-    to.Store3(12 * id.x, any((bits & 0x7fffffff) > 0x501502f9) ? 0x7fc00000 : bits);
+    to.Store3(output_base + 12 * id.x, any((bits & 0x7fffffff) > 0x501502f9) ? 0x7fc00000 : bits);
 }
 
 cbuffer Keeping : register(b0) {

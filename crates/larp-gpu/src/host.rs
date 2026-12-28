@@ -4436,6 +4436,7 @@ fn create(
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
+        crate::overlay::set_gpu_name(name);
         // With a 32-lane maximum, wave64 compute programs whose cross-lane
         // operations stay inside 32-lane halves can use waves of 32.
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();

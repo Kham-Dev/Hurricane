@@ -302,6 +302,10 @@ fn tell(o: &Opt) {
         Target::Reflex => crate::streamline::set_reflex(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u32)),
         Target::RainFix => engine::rain::set(value.map(|v| v != 0.0)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
+        Target::RtUltra => engine::rtultra::set_mode(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u32)),
+        Target::UltraGi => engine::rtultra::set_ultra_gi(value == Some(1.0)),
+        Target::SunShadowDistance => engine::sun_reach::set(value),
+        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
         _ => {}
     }
@@ -883,9 +887,9 @@ mod tests {
 
     #[test]
     fn the_log_names_what_cannot_be_done_yet() {
-        let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
+        let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nframe_warp = off\nframe_rate = 60\npanel_scale = 100%\n";
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
-        assert_eq!(missing, vec!["ray_reconstruction"]);
+        assert_eq!(missing, vec!["frame_warp"]);
     }
 
     #[test]
@@ -1050,7 +1054,7 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["ray_reconstruction", "neural_rendering", "sync_interval", "scaling_mode"];
+        let nothing = ["frame_warp", "neural_rendering", "sync_interval", "scaling_mode"];
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
     }

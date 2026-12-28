@@ -2138,6 +2138,19 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    let fp = footprint.Footprint;
+    let snapshot = subresource == 0
+        && (fp.Width, fp.Height, fp.Depth) == (960, 536, 1)
+        && fp.RowPitch == 3840;
+    if snapshot {
+        tracing::info!(
+            format = fp.Format.0,
+            pitch = fp.RowPitch,
+            transition = bracket.is_some(),
+            "copyback: ordered 960x536 snapshot"
+        );
+        crate::barriers::sync_wait(list);
+    }
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
@@ -2164,6 +2177,9 @@ pub(crate) fn copy_into_block(
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait_for_block(list, crate::barriers::Wait::CopyAfter, layout);
+    }
+    if snapshot {
+        crate::barriers::sync_wait(list);
     }
     list.keep(buffer);
     true

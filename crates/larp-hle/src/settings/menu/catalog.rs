@@ -186,7 +186,7 @@ options! {
             "Lower modes render fewer pixels for more FPS. Native renders at full resolution.")
             .when(|v| v("upscaler") > 0.0),
         "dlss_preset" => row("DLSS model preset",
-            "Switches the DLSS Super Resolution model live. Auto picks K on Quality/Balanced and M on Performance. Presets L and M need RTX 40/50 for full speed.")
+            "Switches the DLSS Super Resolution model live. Auto picks Preset E (CNN) for fastest speed. Presets J, K, L, and M use the Transformer model.")
             .when(|v| v("upscaler") == 1.0),
         "upscaler_sharpening" => row("Sharpness",
             "Raise it for crisper detail. Too high adds bright halos around edges.")
@@ -233,6 +233,14 @@ options! {
              after a restart, which prepares some shaders again."),
         "full_reflections" => row("Full-detail reflections",
             "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
+        "rt_ultra" => row("Ultra RT reflections",
+            "Upgrades ray-traced reflection detail and ray count (Off, Crisp, Max). Native DX12 only; switches live."),
+        "ultra_gi" => row("Ultra global illumination",
+            "Doubles global illumination probe budgets on High+ quality. Native DX12 only; applies after a restart."),
+        "sun_shadow_distance" => row("Sun shadow distance",
+            "Extends sun shadow cascade distance up to 3x. Native DX12 only; switches live."),
+        "sharper_textures" => row("Sharper textures",
+            "Loads one texture mip level finer when upscaling. Native DX12 only; switches live."),
         "tree_lod_scale" => row("Tree LOD distance",
             "Keeps full 3D tree models visible farther away before flat billboards stand in. Native DX12 only. Applies after a restart."),
         "draw_scale" => row("Draw distance",

@@ -958,6 +958,46 @@ fn scan_running_tools() -> (Vec<String>, bool, bool, Option<PathBuf>) {
     (found, steam_running, rtss_running, rtss_dir)
 }
 
+/// Checks whether a previous Hurricane engine process is still running (or stuck in kernel teardown)
+/// before launching a new session, so PLAY surfaces a clear error instead of rotating `play.log`
+/// and silently failing 16 seconds later with "already running".
+pub(crate) fn find_running_game_process() -> Option<(u32, String)> {
+    const TH32CS_SNAPPROCESS: u32 = 0x2;
+    const INVALID_HANDLE: isize = -1;
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == INVALID_HANDLE {
+        return None;
+    }
+    let mut entry = ProcessEntry32W {
+        dw_size: size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; 260],
+    };
+    let mut found = None;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let nul = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len());
+        let raw = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+        let exe = raw.to_ascii_lowercase();
+        if exe == "hurricane-native.exe" || exe == "larp-hurricane.exe" {
+            found = Some((entry.th32_process_id, raw));
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
 fn query_free_disk_gb(dir: &Path) -> u64 {
     let w = wide_z(&dir.to_string_lossy());
     let mut avail = 0u64;

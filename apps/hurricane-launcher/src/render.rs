@@ -11,7 +11,7 @@ use crate::hw::{HardwareInfo, HeapStatus, ProfileChoice};
 
 #[path = "render_v2.rs"]
 mod v2;
-pub use v2::{SettingsSubTab, SystemSubTab};
+pub use v2::{SettingsSubTab, SystemSubTab, recommended_preset_for_hw};
 
 pub const BASE_W: u32 = 1180;
 pub const BASE_H: u32 = 720;
@@ -21,75 +21,77 @@ pub const PICKER_VISIBLE_ROWS: usize = 9;
 
 pub type Rgb = (u8, u8, u8);
 
-// Unified HURRICANE | VICE Deep-Plum & Vice-Rose palette (matched pixel-for-pixel with F10 & F9).
-const BAR_TOP: Rgb = (0x0B, 0x06, 0x11);
-const BAR_BOT: Rgb = (0x0E, 0x08, 0x16);
-const RAIL_BG: Rgb = (0x10, 0x0A, 0x19);
-const FOOT_BG: Rgb = (0x0B, 0x06, 0x11);
+// Hurricane Boosted Classic Obsidian-Plum & Neon Vice-Rose palette (matched 1:1 with F9 & F10).
+const BAR_TOP: Rgb = (0x13, 0x0A, 0x20);
+const BAR_BOT: Rgb = (0x0E, 0x08, 0x18);
+const RAIL_BG: Rgb = (0x10, 0x08, 0x1B);
+const FOOT_BG: Rgb = (0x0B, 0x06, 0x12);
 
-const CARD_TOP: Rgb = (0x17, 0x0F, 0x23);
-const CARD_BOT: Rgb = (0x14, 0x0C, 0x1E);
-const ELEV_BG: Rgb = (0x20, 0x15, 0x30);
-const RECESS_BG: Rgb = (0x0E, 0x08, 0x17);
-const BORDER_SUBTLE: Rgb = (0x2B, 0x1D, 0x3E);
-const BORDER_HOVER: Rgb = (0x4C, 0x2C, 0x66);
-const TRACK_BG: Rgb = (0x24, 0x17, 0x36);
-const PILL_BG: Rgb = (0x1E, 0x13, 0x2D);
-const TAB_ACTIVE: Rgb = (0x27, 0x16, 0x39);
+const CARD_TOP: Rgb = (0x12, 0x0A, 0x1E);
+const CARD_BOT: Rgb = (0x12, 0x0A, 0x1E);
+const ELEV_BG: Rgb = (0x1A, 0x0F, 0x2C);
+const RECESS_BG: Rgb = (0x0C, 0x07, 0x14);
+const BORDER_SUBTLE: Rgb = (0x2B, 0x1B, 0x42);
+const BORDER_HOVER: Rgb = (0x56, 0x34, 0x78);
+const TRACK_BG: Rgb = (0x24, 0x15, 0x38);
+const PILL_BG: Rgb = (0x26, 0x14, 0x3B);
+const TAB_ACTIVE: Rgb = (0x2B, 0x16, 0x44);
 
-const FLUXER_L: Rgb = (0x21, 0x15, 0x3A);
-const FLUXER_R: Rgb = (0x2C, 0x15, 0x36);
-const FLUXER_RIM: Rgb = (0x68, 0x44, 0x8F);
+const FLUXER_L: Rgb = (0x24, 0x11, 0x35);
+const FLUXER_R: Rgb = (0x18, 0x0D, 0x27);
+const FLUXER_RIM: Rgb = (0x5E, 0x2F, 0x7A);
 
-const MODAL_BG: Rgb = (0x17, 0x0F, 0x23);
-const MODAL_FOOT: Rgb = (0x0E, 0x08, 0x17);
-const CALLOUT_BG: Rgb = (0x14, 0x0C, 0x20);
+const MODAL_BG: Rgb = (0x12, 0x0A, 0x1E);
+const MODAL_FOOT: Rgb = (0x0E, 0x08, 0x18);
+const CALLOUT_BG: Rgb = (0x16, 0x0D, 0x24);
 
-const ROW_SEL_L: Rgb = (0x34, 0x18, 0x44);
-const ROW_SEL_R: Rgb = (0x20, 0x14, 0x30);
-const ROW_HOV: Rgb = (0x1E, 0x13, 0x2D);
+const ROW_SEL_L: Rgb = (0x3A, 0x15, 0x36);
+const ROW_SEL_R: Rgb = (0x1E, 0x11, 0x30);
+const ROW_HOV: Rgb = (0x1D, 0x12, 0x2E);
 const SWITCH_OFF: Rgb = TRACK_BG;
-const SELECT_INK: Rgb = (0x10, 0x06, 0x18);
+const SELECT_INK: Rgb = (0x12, 0x05, 0x14);
 
-const WHITE: Rgb = (0xF8, 0xF4, 0xFC);
-const BODY_TEXT: Rgb = (0xE3, 0xD8, 0xEE);
-const LILAC: Rgb = (0xB3, 0xA1, 0xC7);
-const DIM: Rgb = (0x7E, 0x6B, 0x94);
-const PINK: Rgb = (0xEC, 0x4B, 0x99);
-const PINK_HOVER: Rgb = (0xFF, 0x6E, 0xB5);
-const PEACH: Rgb = (0xFF, 0x8C, 0xC5);
-const PEACH_HI: Rgb = (0xFF, 0xAF, 0xD7);
-const PINK_LIGHT: Rgb = PEACH;
+const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+const BODY_TEXT: Rgb = (0xE8, 0xDF, 0xF2);
+const LILAC: Rgb = (0xB8, 0xA6, 0xCC);
+const DIM: Rgb = (0x83, 0x6F, 0x9C);
+const PINK: Rgb = (0xFF, 0x4D, 0x8D);
+const PINK_HOVER: Rgb = (0xFF, 0x79, 0xB0);
+const PEACH: Rgb = (0xFF, 0x9F, 0x68);
+const PEACH_HI: Rgb = (0xFF, 0xB8, 0x8C);
+const PINK_LIGHT: Rgb = (0xFF, 0x79, 0xB0);
 const MINT: Rgb = (0x34, 0xD3, 0x99);
 const MINT_HI: Rgb = (0x6E, 0xE7, 0xB7);
-const MINT_BG: Rgb = (0x11, 0x26, 0x1F);
-const AMBER: Rgb = (0xF5, 0xB0, 0x41);
-const AMBER_BG: Rgb = (0x24, 0x18, 0x1F);
-const WARN_RED: Rgb = (0xF8, 0x71, 0x85);
-const WARN_BG: Rgb = (0x2D, 0x13, 0x22);
-const NEUTRAL_BG: Rgb = (0x1F, 0x15, 0x30);
+const MINT_BG: Rgb = (0x12, 0x2A, 0x27);
+const AMBER: Rgb = (0xFF, 0xB4, 0x54);
+const AMBER_BG: Rgb = (0x28, 0x1E, 0x14);
+const WARN_RED: Rgb = (0xFF, 0x5C, 0x7C);
+const WARN_BG: Rgb = (0x2E, 0x14, 0x22);
+const NEUTRAL_BG: Rgb = (0x1A, 0x0F, 0x2C);
 
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Segoe UI";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
-    Settings = 0,
-    Shaders = 1,
-    Saves = 2,
-    Mods = 3,
-    System = 4,
+    Play = 0,
+    Settings = 1,
+    Shaders = 2,
+    Saves = 3,
+    Mods = 4,
+    System = 5,
 }
 
 impl Tab {
-    pub const TOP_NAV: [Tab; 5] = [
+    pub const TOP_NAV: [Tab; 6] = [
+        Tab::Play,
         Tab::Settings,
         Tab::Shaders,
         Tab::Saves,
         Tab::Mods,
         Tab::System,
     ];
-    pub const ALL: [Tab; 5] = Self::TOP_NAV;
+    pub const ALL: [Tab; 6] = Self::TOP_NAV;
 
     pub fn visible_tabs(_advanced: bool) -> &'static [Tab] {
         &Self::TOP_NAV
@@ -97,6 +99,7 @@ impl Tab {
 
     pub fn label(self) -> &'static str {
         match self {
+            Tab::Play => "Play",
             Tab::Settings => "Settings",
             Tab::Shaders => "Shaders",
             Tab::Saves => "Saves",
@@ -153,6 +156,8 @@ pub enum Action {
     OpenSupport,
     OpenHurricaneGitHub,
     // HURRICANE | VICE unified redesign actions
+    SetEngineMode(crate::config::EngineMode),
+    ResetRecommendedPreset,
     SetGraphicsMode(GraphicsMode),
     SetCustomTier(GraphicsPreset),
     CycleSetting(RowId, i32),
@@ -276,6 +281,7 @@ pub enum RowId {
     FrameRate,
     Upscaler,
     UpscalerMode,
+    DlssPreset,
     UpscalerSharpening,
     TextureDetail,
     FrameGeneration,
@@ -286,6 +292,11 @@ pub enum RowId {
     ShadowSmoothing,
     FastSimulation,
     TreeLodScale,
+    RtUltra,
+    UltraGi,
+    RtFarObjects,
+    SunShadowDistance,
+    SharperTextures,
     DepthOfField,
     MotionBlur,
     RainFix,
@@ -515,7 +526,7 @@ impl UiState {
             shader_prep.phase_text = "Cache synced with current settings & 96 shader replacements (~96,022 cached)".to_owned();
         }
         Self {
-            tab: Tab::Settings,
+            tab: Tab::Play,
             sub_tab: SettingsSubTab::Graphics,
             system_sub_tab: SystemSubTab::Health,
             play_menu_open: false,
@@ -609,7 +620,7 @@ pub fn rows_for_tab_all(
 ) -> Vec<UiRow> {
     match tab {
         Tab::System => build_setup_rows(cfg, hw, heap_status, setup),
-        Tab::Settings | Tab::Shaders | Tab::Saves | Tab::Mods => Vec::new(),
+        Tab::Play | Tab::Settings | Tab::Shaders | Tab::Saves | Tab::Mods => Vec::new(),
     }
 }
 
@@ -1385,6 +1396,31 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 current: cur,
             })
         }
+        RowId::DlssPreset => {
+            let vals: [(&str, &str, &str, bool); 6] = [
+                ("auto", "Auto (Preset E CNN)", "Fast CNN model — highest FPS & zero transformer overhead", true),
+                ("e", "Preset E (CNN)", "Explicit DLSS 3.7+ CNN model — sharpest perf/quality balance", false),
+                ("j", "Preset J (Transformer)", "DLSS 4 Transformer model — richer fine detail, heavier GPU cost", false),
+                ("k", "Preset K (Transformer)", "DLSS 4 Transformer tuned for cleaner thin edges & foliage", false),
+                ("l", "Preset L (Transformer)", "DLSS 4.5 Transformer tuned for Ultra Performance / lower render scale", false),
+                ("m", "Preset M (Transformer)", "DLSS 4.5 Transformer tuned for Performance & Balanced modes", false),
+            ];
+            let cur = vals.iter().position(|(k, _, _, _)| k.eq_ignore_ascii_case(&cfg.dlss_preset)).unwrap_or(0);
+            let options = vals
+                .iter()
+                .enumerate()
+                .map(|(i, (_, lbl, sub, rec))| {
+                    opt((*lbl).into(), Some((*sub).into()), rec.then(|| "RECOMMENDED".into()), true, i == cur)
+                })
+                .collect();
+            Some(PickerMeta {
+                title: "DLSS MODEL PRESET".into(),
+                subtitle: "Switches DLSS Super Resolution neural network live in F10".into(),
+                confirm_label: None,
+                options,
+                current: cur,
+            })
+        }
         RowId::FrameGeneration => {
             let allows_multi = matches!(cfg.frame_generator.as_str(), "mvfg" | "auto" | "fsr");
             let vals: Vec<(&str, &str, &str, bool)> = if is_nvidia {
@@ -1585,6 +1621,48 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 current: cur,
             })
         }
+        RowId::RtUltra => {
+            let vals = [
+                ("off", "Off (Default)", "Game default RT reflection resolution and rays"),
+                ("crisp", "Crisp", "Sharper high-detail RT reflections (live in F10)"),
+                ("max", "Max", "Full-resolution multi-ray RT reflections (heaviest GPU cost)"),
+            ];
+            let cur = vals.iter().position(|(k, _, _)| k.eq_ignore_ascii_case(&cfg.rt_ultra)).unwrap_or(0);
+            let options = vals
+                .iter()
+                .enumerate()
+                .map(|(i, (_, lbl, sub))| opt((*lbl).into(), Some((*sub).into()), (i == 0).then(|| "DEFAULT".into()), true, i == cur))
+                .collect();
+            Some(PickerMeta {
+                title: "ULTRA RT REFLECTIONS".into(),
+                subtitle: "Upgrade ray-traced reflection resolution and rays in Native DX12 (switches live)".into(),
+                confirm_label: None,
+                options,
+                current: cur,
+            })
+        }
+        RowId::SunShadowDistance => {
+            let vals = [
+                ("1x", "1x (Default)", "Keep the game's original sun shadow cascade distance"),
+                ("1.5x", "1.5x", "50% farther crisp sun shadow cascades (light GPU cost)"),
+                ("2x", "2x", "Double sun shadow cascade distance"),
+                ("2.5x", "2.5x", "2.5x sun shadow cascade distance"),
+                ("3x", "3x (Max)", "Triple sun shadow cascade distance (heaviest shadow cost)"),
+            ];
+            let cur = vals.iter().position(|(k, _, _)| k.eq_ignore_ascii_case(&cfg.sun_shadow_distance)).unwrap_or(0);
+            let options = vals
+                .iter()
+                .enumerate()
+                .map(|(i, (_, lbl, sub))| opt((*lbl).into(), Some((*sub).into()), (i == 0).then(|| "DEFAULT".into()), true, i == cur))
+                .collect();
+            Some(PickerMeta {
+                title: "SUN SHADOW DISTANCE".into(),
+                subtitle: "Extend sun shadow cascade reach in Native DX12 without clipping outer bounds (switches live)".into(),
+                confirm_label: None,
+                options,
+                current: cur,
+            })
+        }
         RowId::UpscalerSharpening => {
             let vals = [
                 ("off", "Off", "No post-upscale sharpening"),
@@ -1741,6 +1819,11 @@ pub fn apply_picker_index(
                 cfg.upscaler_mode = v.to_owned();
             }
         }
+        RowId::DlssPreset => {
+            if let Some(&v) = ["auto", "e", "j", "k", "l", "m"].get(idx) {
+                cfg.dlss_preset = v.to_owned();
+            }
+        }
         RowId::FrameGeneration => {
             let list: &[&str] = if is_nvidia || matches!(cfg.frame_generator.as_str(), "mvfg" | "auto" | "fsr") {
                 &["2x", "3x", "4x", "5x", "6x", "off"]
@@ -1788,6 +1871,16 @@ pub fn apply_picker_index(
         RowId::TreeLodScale => {
             if let Some(&v) = ["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"].get(idx) {
                 cfg.tree_lod_scale = v.to_owned();
+            }
+        }
+        RowId::RtUltra => {
+            if let Some(&v) = ["off", "crisp", "max"].get(idx) {
+                cfg.rt_ultra = v.to_owned();
+            }
+        }
+        RowId::SunShadowDistance => {
+            if let Some(&v) = ["1x", "1.5x", "2x", "2.5x", "3x"].get(idx) {
+                cfg.sun_shadow_distance = v.to_owned();
             }
         }
         RowId::AimSensitivity => {
@@ -1970,6 +2063,9 @@ pub fn apply_toggle_setting(
         RowId::FullReflections => cfg.full_reflections = !cfg.full_reflections,
         RowId::ShadowSmoothing => cfg.shadow_smoothing = !cfg.shadow_smoothing,
         RowId::FastSimulation => cfg.fast_simulation = !cfg.fast_simulation,
+        RowId::UltraGi => cfg.ultra_gi = !cfg.ultra_gi,
+        RowId::RtFarObjects => cfg.rt_far_objects = !cfg.rt_far_objects,
+        RowId::SharperTextures => cfg.sharper_textures = !cfg.sharper_textures,
         RowId::DepthOfField => cfg.depth_of_field = !cfg.depth_of_field,
         RowId::MotionBlur => cfg.motion_blur = !cfg.motion_blur,
         RowId::RainFix => cfg.rain_fix = !cfg.rain_fix,
@@ -2110,6 +2206,9 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
                 dir,
             );
         }
+        RowId::DlssPreset => {
+            cfg.dlss_preset = cycle_str(&cfg.dlss_preset, &["auto", "e", "j", "k", "l", "m"], dir);
+        }
         RowId::UpscalerSharpening => {
             cfg.upscaler_sharpening = cycle_str(&cfg.upscaler_sharpening, &["off", "0.1", "0.2", "0.3", "0.5", "0.7", "1"], dir);
         }
@@ -2222,10 +2321,23 @@ pub fn apply_row_id_action(row_id: RowId, delta: i32, cfg: &mut LauncherConfig, 
         RowId::FullReflections => cfg.full_reflections = !cfg.full_reflections,
         RowId::ShadowSmoothing => cfg.shadow_smoothing = !cfg.shadow_smoothing,
         RowId::FastSimulation => cfg.fast_simulation = !cfg.fast_simulation,
+        RowId::UltraGi => cfg.ultra_gi = !cfg.ultra_gi,
+        RowId::RtFarObjects => cfg.rt_far_objects = !cfg.rt_far_objects,
+        RowId::SharperTextures => cfg.sharper_textures = !cfg.sharper_textures,
         RowId::TreeLodScale => {
             cfg.tree_lod_scale = cycle_str(
                 &cfg.tree_lod_scale,
                 &["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"],
+                dir,
+            );
+        }
+        RowId::RtUltra => {
+            cfg.rt_ultra = cycle_str(&cfg.rt_ultra, &["off", "crisp", "max"], dir);
+        }
+        RowId::SunShadowDistance => {
+            cfg.sun_shadow_distance = cycle_str(
+                &cfg.sun_shadow_distance,
+                &["1x", "1.5x", "2x", "2.5x", "3x"],
                 dir,
             );
         }
@@ -2280,6 +2392,7 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
     match id {
         RowId::Upscaler => cfg.upscaler = def_upsc.to_owned(),
         RowId::UpscalerMode => cfg.upscaler_mode = "quality".to_owned(),
+        RowId::DlssPreset => cfg.dlss_preset = "auto".to_owned(),
         RowId::UpscalerSharpening => cfg.upscaler_sharpening = "0.2".to_owned(),
         RowId::TextureDetail => cfg.texture_detail = "full".to_owned(),
         RowId::FrameGeneration => cfg.frame_generation = "2x".to_owned(),
@@ -2293,6 +2406,11 @@ pub fn reset_single_setting(id: RowId, cfg: &mut LauncherConfig, hw: &HardwareIn
         RowId::ShadowSmoothing => cfg.shadow_smoothing = false,
         RowId::FastSimulation => cfg.fast_simulation = true,
         RowId::TreeLodScale => cfg.tree_lod_scale = "1x".to_owned(),
+        RowId::RtUltra => cfg.rt_ultra = "off".to_owned(),
+        RowId::UltraGi => cfg.ultra_gi = false,
+        RowId::RtFarObjects => cfg.rt_far_objects = false,
+        RowId::SunShadowDistance => cfg.sun_shadow_distance = "1x".to_owned(),
+        RowId::SharperTextures => cfg.sharper_textures = false,
         RowId::DepthOfField => cfg.depth_of_field = true,
         RowId::MotionBlur => cfg.motion_blur = true,
         RowId::RainFix => cfg.rain_fix = true,
@@ -2368,6 +2486,7 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
         SettingsSubTab::Graphics => &[
             RowId::Upscaler,
             RowId::UpscalerMode,
+            RowId::DlssPreset,
             RowId::UpscalerSharpening,
             RowId::TextureDetail,
             RowId::FrameGeneration,
@@ -2381,6 +2500,10 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::ShadowSmoothing,
             RowId::FastSimulation,
             RowId::TreeLodScale,
+            RowId::RtUltra,
+            RowId::UltraGi,
+            RowId::SunShadowDistance,
+            RowId::SharperTextures,
             RowId::DepthOfField,
             RowId::MotionBlur,
             RowId::RainFix,
@@ -2418,9 +2541,23 @@ pub fn reset_settings_subtab(sub: SettingsSubTab, cfg: &mut LauncherConfig, hw: 
             RowId::DiscordRpc,
         ],
         SettingsSubTab::Advanced => &[
+            RowId::DepthOfField,
+            RowId::MotionBlur,
+            RowId::UpscalerSharpening,
+            RowId::WeatherMode,
+            RowId::WeatherVariance,
+            RowId::SunShadowDistance,
+            RowId::ShadowSmoothing,
+            RowId::TreeLodScale,
+            RowId::SharperTextures,
+            RowId::FastSimulation,
+            RowId::DlssPreset,
+            RowId::RtFarObjects,
             RowId::PreloadThreads,
             RowId::KeptMips,
             RowId::FgDrivingPause,
+            RowId::AdaptiveVrs,
+            RowId::FrameWarp,
             RowId::DiagnosticsMode,
             RowId::DredMode,
             RowId::PgoGenMode,
@@ -2549,6 +2686,7 @@ unsafe extern "system" {
         offset: u32,
     ) -> *mut c_void;
     fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
+    fn GetStockObject(i: i32) -> *mut c_void;
     fn DeleteObject(object: *mut c_void) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn CreateFontW(
@@ -2590,6 +2728,7 @@ const TRANSPARENT: i32 = 1;
 const CLEARTYPE_QUALITY: u32 = 5;
 const DEFAULT_CHARSET: u32 = 1;
 const SRCCOPY: u32 = 0x00CC_0020;
+const SYSTEM_FONT: i32 = 13;
 
 type Font = (&'static str, u32, i32);
 
@@ -2602,14 +2741,14 @@ pub struct Canvas {
     pub h: i32,
     fonts: HashMap<Font, *mut c_void>,
     metrics: HashMap<Font, (i32, i32)>,
-    cached_bg: Vec<u8>,
+    gdi_dirty: bool,
     pub update_popup_max_scroll: usize,
     pub list_max_scroll: usize,
     pub list_visible_rows: usize,
 }
 
 impl Canvas {
-    pub fn new(w: u32, h: u32) -> Option<Self> {
+    fn create_dib(dc: *mut c_void, w: u32, h: u32) -> Option<(*mut c_void, *mut u8)> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -2627,35 +2766,81 @@ impl Canvas {
             colors: [0],
         };
         unsafe {
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                return None;
+            }
+            Some((bitmap, bits.cast()))
+        }
+    }
+
+    pub fn new(w: u32, h: u32) -> Option<Self> {
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             if dc.is_null() {
                 return None;
             }
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
-            if bitmap.is_null() || bits.is_null() {
+            let Some((bitmap, bits)) = Self::create_dib(dc, w, h) else {
                 DeleteDC(dc);
                 return None;
-            }
+            };
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            let mut c = Self {
+            Some(Self {
                 dc,
                 bitmap,
                 old,
-                bits: bits.cast(),
+                bits,
                 w: w as i32,
                 h: h as i32,
                 fonts: HashMap::new(),
                 metrics: HashMap::new(),
-                cached_bg: Vec::new(),
+                gdi_dirty: false,
                 update_popup_max_scroll: 0,
                 list_max_scroll: 0,
                 list_visible_rows: 10,
-            };
-            c.bake_background();
-            Some(c)
+            })
         }
+    }
+
+    /// Resizes the backing DIB in-place on the existing HDC (zero DC/font churn,
+    /// zero leaked HFONT handles across live border drags).
+    pub fn resize(&mut self, w: u32, h: u32) -> bool {
+        let (w, h) = (w.max(1), h.max(1));
+        if self.size() == (w, h) {
+            return true;
+        }
+        let Some((new_bmp, new_bits)) = Self::create_dib(self.dc, w, h) else {
+            return false;
+        };
+        unsafe {
+            if self.gdi_dirty {
+                GdiFlush();
+                self.gdi_dirty = false;
+            }
+            SelectObject(self.dc, new_bmp);
+            DeleteObject(self.bitmap);
+            // Cap cached font sizes across continuous drag-resizes so GDI handle
+            // count stays strictly bounded without thrashing steady-state frames.
+            if self.fonts.len() > 64 {
+                SelectObject(self.dc, GetStockObject(SYSTEM_FONT));
+                for f in self.fonts.values() {
+                    DeleteObject(*f);
+                }
+                self.fonts.clear();
+                self.metrics.clear();
+            }
+        }
+        self.bitmap = new_bmp;
+        self.bits = new_bits;
+        self.w = w as i32;
+        self.h = h as i32;
+        true
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -2671,8 +2856,24 @@ impl Canvas {
 
     fn px(&mut self) -> &mut [u8] {
         unsafe {
-            GdiFlush();
+            if self.gdi_dirty {
+                GdiFlush();
+                self.gdi_dirty = false;
+            }
             std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize)
+        }
+    }
+
+    fn clear(&mut self, (r, g, b): Rgb) {
+        let bgra = u32::from_le_bytes([b, g, r, 255]);
+        let len = (self.w * self.h) as usize;
+        unsafe {
+            if self.gdi_dirty {
+                GdiFlush();
+                self.gdi_dirty = false;
+            }
+            let slice = std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), len);
+            slice.fill(bgra);
         }
     }
 
@@ -2728,6 +2929,7 @@ impl Canvas {
             SetTextColor(self.dc, u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
             TextOutW(self.dc, x.round() as i32, top.round() as i32, wide.as_ptr(), wide.len() as i32);
         }
+        self.gdi_dirty = true;
     }
 
     fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
@@ -2781,7 +2983,21 @@ impl Canvas {
         let iy0 = (y0.round() as i32).max(0);
         let ix1 = (x1.round() as i32).min(w);
         let iy1 = (y1.round() as i32).min(h);
-        if ix0 >= ix1 || iy0 >= iy1 {
+        if ix0 >= ix1 || iy0 >= iy1 || a <= 0.001 {
+            return;
+        }
+        if a >= 0.999 {
+            let bgra = u32::from_le_bytes([rgb.2, rgb.1, rgb.0, 255]);
+            let px = self.px();
+            // SAFETY: DIB section is 32-bit aligned (w * h * 4 bytes).
+            let u32_px = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u32>(), (w * h) as usize) };
+            let uw = w as usize;
+            let ux0 = ix0 as usize;
+            let ux1 = ix1 as usize;
+            for y in iy0..iy1 {
+                let row = y as usize * uw;
+                u32_px[row + ux0..row + ux1].fill(bgra);
+            }
             return;
         }
         let px = self.px();
@@ -2824,11 +3040,25 @@ impl Canvas {
         let iy0 = (y0.round() as i32).max(0);
         let ix1 = (x1.round() as i32).min(w);
         let iy1 = (y1.round() as i32).min(h);
-        if ix0 >= ix1 || iy0 >= iy1 {
+        if ix0 >= ix1 || iy0 >= iy1 || a <= 0.001 {
             return;
         }
         let span = (y1 - y0).max(1.0);
         let px = self.px();
+        if a >= 0.999 {
+            let u32_px = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u32>(), (w * h) as usize) };
+            let uw = w as usize;
+            let ux0 = ix0 as usize;
+            let ux1 = ix1 as usize;
+            for y in iy0..iy1 {
+                let t = ((y as f32 + 0.5 - y0) / span).clamp(0.0, 1.0);
+                let rgb = lerp_rgb(top, bot, t);
+                let bgra = u32::from_le_bytes([rgb.2, rgb.1, rgb.0, 255]);
+                let row = y as usize * uw;
+                u32_px[row + ux0..row + ux1].fill(bgra);
+            }
+            return;
+        }
         for y in iy0..iy1 {
             let t = ((y as f32 + 0.5 - y0) / span).clamp(0.0, 1.0);
             let rgb = lerp_rgb(top, bot, t);
@@ -2840,6 +3070,9 @@ impl Canvas {
     }
 
     fn rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, rgb: Rgb, a: f32) {
+        if a <= 0.001 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
         let (w, h) = (self.w, self.h);
         let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
         let cx = (x0 + x1) * 0.5;
@@ -2850,24 +3083,66 @@ impl Canvas {
         let iy0 = (y0.floor() as i32 - 1).max(0);
         let ix1 = (x1.ceil() as i32 + 1).min(w);
         let iy1 = (y1.ceil() as i32 + 1).min(h);
+        let flat_x0 = ((x0 + r + 1.0).ceil() as i32).clamp(ix0, ix1);
+        let flat_x1 = ((x1 - r - 1.0).floor() as i32).clamp(ix0, ix1);
+        let opaque = a >= 0.999;
+        let bgra = u32::from_le_bytes([rgb.2, rgb.1, rgb.0, 255]);
         let px = self.px();
         for y in iy0..iy1 {
             let py = y as f32 + 0.5;
             let qy = (py - cy).abs() - hy;
             let row = (y * w) as usize;
-            for x in ix0..ix1 {
-                let pxc = x as f32 + 0.5;
-                let qx = (pxc - cx).abs() - hx;
-                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.001 {
-                    blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+            let in_y_flat = py >= y0 + 1.0 && py <= y1 - 1.0 && flat_x0 < flat_x1;
+            if in_y_flat {
+                for x in ix0..flat_x0 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
+                }
+                if opaque {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            px.as_mut_ptr().add((row + flat_x0 as usize) * 4).cast::<u32>(),
+                            (flat_x1 - flat_x0) as usize,
+                        )
+                    };
+                    dst.fill(bgra);
+                } else {
+                    for x in flat_x0..flat_x1 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a);
+                    }
+                }
+                for x in flat_x1..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
+                }
+            } else {
+                for x in ix0..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+                    }
                 }
             }
         }
     }
 
     fn rounded_rect_grad_h(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, left: Rgb, right: Rgb, a: f32) {
+        if a <= 0.001 || x1 <= x0 || y1 <= y0 {
+            return;
+        }
         let (w, h) = (self.w, self.h);
         let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
         let cx = (x0 + x1) * 0.5;
@@ -2879,20 +3154,62 @@ impl Canvas {
         let iy0 = (y0.floor() as i32 - 1).max(0);
         let ix1 = (x1.ceil() as i32 + 1).min(w);
         let iy1 = (y1.ceil() as i32 + 1).min(h);
+        let flat_x0 = ((x0 + r + 1.0).ceil() as i32).clamp(ix0, ix1);
+        let flat_x1 = ((x1 - r - 1.0).floor() as i32).clamp(ix0, ix1);
+        let opaque = a >= 0.999;
         let px = self.px();
         for y in iy0..iy1 {
             let py = y as f32 + 0.5;
             let qy = (py - cy).abs() - hy;
             let row = (y * w) as usize;
-            for x in ix0..ix1 {
-                let pxc = x as f32 + 0.5;
-                let qx = (pxc - cx).abs() - hx;
-                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.001 {
-                    let t = ((pxc - x0) / span).clamp(0.0, 1.0);
-                    let rgb = lerp_rgb(left, right, t);
-                    blend_px(&mut px[(row + x as usize) * 4..], rgb, a * cov);
+            let in_y_flat = py >= y0 + 1.0 && py <= y1 - 1.0 && flat_x0 < flat_x1;
+            if in_y_flat {
+                for x in ix0..flat_x0 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        let t = ((pxc - x0) / span).clamp(0.0, 1.0);
+                        blend_px(&mut px[(row + x as usize) * 4..], lerp_rgb(left, right, t), a * cov);
+                    }
+                }
+                if opaque {
+                    for x in flat_x0..flat_x1 {
+                        let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+                        let rgb = lerp_rgb(left, right, t);
+                        let i = (row + x as usize) * 4;
+                        px[i] = rgb.2;
+                        px[i + 1] = rgb.1;
+                        px[i + 2] = rgb.0;
+                        px[i + 3] = 255;
+                    }
+                } else {
+                    for x in flat_x0..flat_x1 {
+                        let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+                        blend_px(&mut px[(row + x as usize) * 4..], lerp_rgb(left, right, t), a);
+                    }
+                }
+                for x in flat_x1..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        let t = ((pxc - x0) / span).clamp(0.0, 1.0);
+                        blend_px(&mut px[(row + x as usize) * 4..], lerp_rgb(left, right, t), a * cov);
+                    }
+                }
+            } else {
+                for x in ix0..ix1 {
+                    let pxc = x as f32 + 0.5;
+                    let qx = (pxc - cx).abs() - hx;
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        let t = ((pxc - x0) / span).clamp(0.0, 1.0);
+                        blend_px(&mut px[(row + x as usize) * 4..], lerp_rgb(left, right, t), a * cov);
+                    }
                 }
             }
         }
@@ -3167,21 +3484,24 @@ impl Canvas {
     }
 
     fn draw_swirl_icon(&mut self, cx: f32, cy: f32, r: f32) {
-        self.circle(cx, cy, r * 1.05, PILL_BG, 0.92);
+        let c0: Rgb = (0xFF, 0x5F, 0xA2);
+        let c1: Rgb = PINK;
+        let c2: Rgb = PEACH;
         for petal in 0..5 {
-            let base_a = petal as f32 * std::f32::consts::TAU / 5.0 - 0.35;
-            for step in 0..7 {
-                let t = step as f32 / 6.0;
-                let ang = base_a + t * 1.12;
-                let rad = r * (0.22 + 0.72 * t);
+            let base_a = petal as f32 * std::f32::consts::TAU / 5.0 - 0.55;
+            for step in 0..9 {
+                let t = step as f32 / 8.0;
+                let ang = base_a + t * 1.18;
+                let rad = r * (0.24 + 0.68 * t);
                 let px = cx + ang.cos() * rad;
                 let py = cy + ang.sin() * rad;
-                let dot_r = r * (0.25 - 0.14 * t).max(0.09);
-                let col = lerp_rgb(PEACH, PINK, t);
-                self.circle(px, py, dot_r, col, 0.96);
+                let dot_r = (r * (0.26 - 0.14 * t)).max(r * 0.085);
+                let col = if t < 0.5 { lerp_rgb(c0, c1, t * 2.0) } else { lerp_rgb(c1, c2, (t - 0.5) * 2.0) };
+                self.circle(px, py, dot_r, col, 0.98);
             }
         }
-        self.circle(cx, cy, r * 0.21, WHITE, 0.98);
+        self.circle(cx, cy, r * 0.28, (0xFF, 0x7A, 0xB3), 0.98);
+        self.circle(cx, cy, r * 0.18, (0x12, 0x09, 0x1E), 1.0);
     }
 
     /// Blits a WIC-decoded BGRA thumbnail image cleanly clipped inside the top corners
@@ -3281,6 +3601,14 @@ impl Canvas {
         let t = (sz * 0.11).max(1.0);
         let r = sz * 0.44;
         match tab {
+            Tab::Play => {
+                let a = (cx - r * 0.45, cy - r * 0.72);
+                let b = (cx - r * 0.45, cy + r * 0.72);
+                let c = (cx + r * 0.78, cy);
+                self.aa_seg(a, b, t, col, 0.96);
+                self.aa_seg(b, c, t, col, 0.96);
+                self.aa_seg(c, a, t, col, 0.96);
+            }
             Tab::Settings => {
                 for dy in [-r * 0.62, 0.0, r * 0.62] {
                     self.aa_seg((cx - r * 0.85, cy + dy), (cx + r * 0.85, cy + dy), t * 0.9, col, 0.88);
@@ -3354,60 +3682,6 @@ impl Canvas {
                 }
             }
         }
-    }
-
-    fn bake_background(&mut self) {
-        // Exact HURRICANE | VICE .h-window obsidian-plum canvas (#0B0611) with
-        // top-left Vice-Rose radial glow (18%, -10%) and top-right Violet glow (88%, -8%).
-        let (w, h) = (self.w as usize, self.h as usize);
-        let fw = (w as f32 - 1.0).max(1.0);
-        let fh = (h as f32 - 1.0).max(1.0);
-        let px = self.px();
-        let base_col: Rgb = (0x0B, 0x06, 0x11);
-        let violet_glow: Rgb = (0x7C, 0x3A, 0xED);
-
-        let r_cx = fw * 0.18;
-        let r_cy = -fh * 0.10;
-        let r_rx = (fw * 0.76).max(1.0);
-        let r_ry = (fh * 0.46).max(1.0);
-
-        let v_cx = fw * 0.88;
-        let v_cy = -fh * 0.08;
-        let v_rx = (fw * 0.54).max(1.0);
-        let v_ry = (fh * 0.38).max(1.0);
-
-        for y in 0..h {
-            let fy = y as f32;
-            let r_dy = (fy - r_cy) / r_ry;
-            let r_dy2 = r_dy * r_dy;
-            let v_dy = (fy - v_cy) / v_ry;
-            let v_dy2 = v_dy * v_dy;
-            let row = y * w;
-            for x in 0..w {
-                let fx = x as f32;
-                let r_dx = (fx - r_cx) / r_rx;
-                let r_d = (r_dx * r_dx + r_dy2).sqrt();
-                let r_a = ((1.0 - r_d / 0.65).max(0.0)).powi(2) * 0.14;
-
-                let v_dx = (fx - v_cx) / v_rx;
-                let v_d = (v_dx * v_dx + v_dy2).sqrt();
-                let v_a = ((1.0 - v_d / 0.62).max(0.0)).powi(2) * 0.12;
-
-                let mut rgb = base_col;
-                if r_a > 0.001 {
-                    rgb = lerp_rgb(rgb, PINK, r_a);
-                }
-                if v_a > 0.001 {
-                    rgb = lerp_rgb(rgb, violet_glow, v_a);
-                }
-                let i = (row + x) * 4;
-                px[i] = rgb.2;
-                px[i + 1] = rgb.1;
-                px[i + 2] = rgb.0;
-                px[i + 3] = 255;
-            }
-        }
-        self.cached_bg = self.px().to_vec();
     }
 
     #[allow(dead_code)]
@@ -4918,6 +5192,7 @@ impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
             SelectObject(self.dc, self.old);
+            SelectObject(self.dc, GetStockObject(SYSTEM_FONT));
             for f in self.fonts.values() {
                 DeleteObject(*f);
             }
@@ -5616,9 +5891,9 @@ mod tests {
         ui.status_text = format!("Ready — {BUILD_TAG} · NVIDIA DLSS + Cool Thermal Defaults active");
         ui.status_is_error = false;
 
-        // Verify v2 flat 5-pill top navigation and strict vendor isolation on AMD.
-        assert_eq!(Tab::visible_tabs(false).len(), 5);
-        assert_eq!(Tab::visible_tabs(true).len(), 5);
+        // Verify unified navigation tabs (including Play Hero) and strict vendor isolation on AMD.
+        assert_eq!(Tab::visible_tabs(false).len(), 6);
+        assert_eq!(Tab::visible_tabs(true).len(), 6);
         assert_eq!(rows_for_tab(Tab::System, &cfg, &hw).len(), 10);
 
         let amd_hw = HardwareInfo {
@@ -5668,6 +5943,16 @@ mod tests {
         if let Some(dir) = std::env::var_os("LARP_UI_PREVIEW_DIR") {
             let dir = std::path::Path::new(&dir);
             let _ = std::fs::create_dir_all(dir);
+
+            // 0. Play Hero Front-End (NVIDIA)
+            ui.tab = Tab::Play;
+            ui.hover_inspect = None;
+            ui.selected_inspect = None;
+            ui.play_menu_open = false;
+            ui.picker = None;
+            ui.update_popup_open = false;
+            canvas.paint(&cfg, &hw, &ui);
+            canvas.write_ppm(&dir.join("launcher_v2_play.ppm"));
 
             // 1a. Settings -> Graphics (NVIDIA, Preset Summary Idle View)
             ui.tab = Tab::Settings;
@@ -5965,17 +6250,29 @@ mod tests {
         let mut ui = UiState::new(&cfg, &hw);
         let mut canvas = Canvas::new(BASE_W, BASE_H).expect("canvas");
 
-        // 1. Settings -> Graphics: 5 slanted preset cards (Max FPS..Quality + Custom), no Fluxer pill, no Play arrow
+        // 0. Play Hero tab: default landing tab with engine switch, 5 preset tiles, and launch deck
+        ui.preview_launch_ready = true;
+        assert_eq!(ui.tab, Tab::Play, "launcher must open on the Play Hero front-end");
+        let play_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(play_hits.iter().any(|h| h.action == Action::Launch));
+        assert!(play_hits.iter().any(|h| h.action == Action::SetEngineMode(crate::config::EngineMode::NativeDx12)));
+        assert!(play_hits.iter().any(|h| h.action == Action::SetEngineMode(crate::config::EngineMode::Classic)));
+        assert!(play_hits.iter().any(|h| h.action == Action::SetCustomTier(GraphicsPreset::Ultra)));
+        assert!(play_hits.iter().any(|h| h.action == Action::ResetRecommendedPreset));
+
+        // 1. Settings -> Graphics: 5 preset cards (Max FPS..PS5 Pro), RT Reflection Tuning & Ultra GI on main Graphics tab, AMD vendor filtering
         ui.tab = Tab::Settings;
         ui.sub_tab = SettingsSubTab::Graphics;
         let gfx_hits = canvas.paint(&cfg, &hw, &ui);
         assert!(gfx_hits.iter().any(|h| h.action == Action::SetCustomTier(GraphicsPreset::Potato)));
-        assert!(gfx_hits.iter().any(|h| h.action == Action::SetGraphicsMode(GraphicsMode::SeriesS)));
-        assert!(gfx_hits.iter().any(|h| h.action == Action::SetGraphicsMode(GraphicsMode::SeriesX)));
+        assert!(gfx_hits.iter().any(|h| h.action == Action::SetCustomTier(GraphicsPreset::Low)));
+        assert!(gfx_hits.iter().any(|h| h.action == Action::SetCustomTier(GraphicsPreset::Medium)));
         assert!(gfx_hits.iter().any(|h| h.action == Action::SetCustomTier(GraphicsPreset::High)));
-        assert!(gfx_hits.iter().any(|h| h.action == Action::SetGraphicsMode(GraphicsMode::Custom)));
+        assert!(gfx_hits.iter().any(|h| h.action == Action::SetCustomTier(GraphicsPreset::Ultra)));
         assert!(gfx_hits.iter().any(|h| h.action == Action::CycleSetting(RowId::FrameGeneration, -1)));
         assert!(gfx_hits.iter().any(|h| h.action == Action::CycleSetting(RowId::FrameGeneration, 1)));
+        assert!(gfx_hits.iter().any(|h| h.action == Action::CycleSetting(RowId::RtUltra, 1)), "RT Reflection Tuning must be on main Graphics tab");
+        assert!(gfx_hits.iter().any(|h| h.action == Action::ToggleSetting(RowId::UltraGi)), "Ultra GI must be on main Graphics tab");
         assert!(!gfx_hits.iter().any(|h| h.action == Action::TogglePlayMenu), "little arrow beside PLAY must be removed");
         assert!(!gfx_hits.iter().any(|h| h.action == Action::OpenSupport), "Fluxer/Discord button must be removed");
         assert!(gfx_hits.iter().any(|h| h.action == Action::ResetSection));
@@ -5997,10 +6294,11 @@ mod tests {
         apply_row_id_action(RowId::FrameGeneration, 1, &mut amd_xess_cfg, &hw).unwrap();
         assert_eq!(amd_xess_cfg.frame_generation, "2x");
 
-        // 1b. Settings -> Advanced: quick maintenance tools moved from PLAY arrow menu
+        // 1b. Settings -> Advanced: Far RT Reflections + quick maintenance tools
         ui.sub_tab = SettingsSubTab::Advanced;
-        ui.list_scroll = 5;
+        ui.list_scroll = 12;
         let adv_hits = canvas.paint(&cfg, &hw, &ui);
+        assert!(adv_hits.iter().any(|h| h.action == Action::ToggleSetting(RowId::RtFarObjects)));
         assert!(adv_hits.iter().any(|h| h.action == Action::OpenRoot));
         assert!(adv_hits.iter().any(|h| h.action == Action::ViewPlayLog));
         assert!(adv_hits.iter().any(|h| h.action == Action::ResetConsoleDefaults));
@@ -6083,7 +6381,7 @@ mod tests {
         let mut ui = UiState::new(&cfg, &hw);
         ui.tab = Tab::Settings;
         ui.sub_tab = SettingsSubTab::Advanced;
-        ui.list_scroll = 6;
+        ui.list_scroll = 15;
         let mut canvas = Canvas::new(BASE_W, 960).expect("tall canvas");
         let hits = canvas.paint(&cfg, &hw, &ui);
         let has_diag = hits.iter().any(|h| h.action == Action::ToggleSetting(RowId::DiagnosticsMode));
@@ -6097,6 +6395,54 @@ mod tests {
             assert!(!has_diag, "public build must hide DiagnosticsMode");
             assert!(!has_dred, "public build must hide DredMode");
             assert!(!has_pgo, "public build must hide PgoGenMode");
+        }
+    }
+
+    #[test]
+    fn resized_window_keeps_every_button_hittable_and_fast() {
+        let hw = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4090".into(),
+            vendor: GpuVendor::Nvidia,
+            device_id: 0,
+            vram_mb: 24_564,
+            shared_vram_mb: 0,
+            cpu_threads: 20,
+            ram_gb: 32,
+            commit_gb: 80,
+            monitor_w: 2560,
+            monitor_h: 1440,
+            native_dx12: Default::default(),
+        };
+        let root = std::env::temp_dir().join(format!("hurricane_resize_test_{}", std::process::id()));
+        let mut cfg = LauncherConfig::load(root, &hw);
+        cfg.game_dir = r"C:\Games\HurricaneDemo\game".into();
+        let mut ui = UiState::new(&cfg, &hw);
+        ui.preview_launch_ready = true;
+        for (w, h) in [(760, 480), (1180, 720), (1475, 900), (1920, 1017), (2560, 1369), (1080, 1872)] {
+            let t0 = std::time::Instant::now();
+            let mut canvas = Canvas::new(w, h).expect("canvas");
+            let t1 = std::time::Instant::now();
+            let hits = canvas.paint(&cfg, &hw, &ui);
+            let t2 = std::time::Instant::now();
+            eprintln!(
+                "SIZE {w}x{h}: new={:.1}ms paint={:.1}ms hits={}",
+                (t1 - t0).as_secs_f64() * 1000.0,
+                (t2 - t1).as_secs_f64() * 1000.0,
+                hits.len()
+            );
+            assert!(hits.iter().any(|r| r.action == Action::Launch), "{w}x{h} missing Launch");
+            assert!(hits.iter().any(|r| r.action == Action::SelectTab(Tab::Play)), "{w}x{h} missing Play");
+            assert!(hits.iter().any(|r| r.action == Action::SelectSubTab(SettingsSubTab::Graphics)), "{w}x{h} missing Graphics");
+            assert!(hits.iter().any(|r| r.action == Action::SelectSubTab(SettingsSubTab::Advanced)), "{w}x{h} missing Advanced");
+            assert!(hits.iter().any(|r| r.action == Action::SelectTab(Tab::Shaders)), "{w}x{h} missing Shaders");
+            assert!(hits.iter().any(|r| r.action == Action::SelectTab(Tab::Mods)), "{w}x{h} missing Mods & System");
+            for hr in &hits {
+                assert!(hr.x1 > hr.x0 && hr.y1 > hr.y0, "{w}x{h} invalid hit {hr:?}");
+                assert!(hr.x0 >= -5.0 && hr.x1 <= w as f32 + 5.0 && hr.y0 >= -5.0 && hr.y1 <= h as f32 + 5.0, "{w}x{h} out-of-bounds hit {hr:?}");
+            }
+            if let Some(dir) = std::env::var_os("LARP_UI_PREVIEW_DIR") {
+                canvas.write_ppm(&std::path::Path::new(&dir).join(format!("resize_{w}x{h}.ppm")));
+            }
         }
     }
 }

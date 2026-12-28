@@ -261,17 +261,25 @@ impl AmdShaders {
         cache_root.join(format!("{family}-{wave}-o{opt:x}-v2-{digest_short}"))
     }
 
-    /// Returns true if this AMD profile already has translated `.amds1` shaders cached on disk
-    /// (so `prepare::before_play()` can pre-compile known pipelines with the progress window).
-    pub(super) fn has_cached_shaders(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> bool {
+    /// Counts cached AMD-native `.amds1` / `.amdl1` files and total bytes for the active GPU profile.
+    /// Folded into `prepare::Ready` on AMD so partial caches from earlier runs never poison `ready-*.bin`
+    /// and newly translated shaders automatically trigger out-of-process pre-compilation on next launch.
+    pub(super) fn cache_fingerprint(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> Option<(u64, u64)> {
         let dir = Self::cache_dir_for(cache_root, rdna2, rx9000, wave64);
-        let Ok(rd) = std::fs::read_dir(&dir) else { return false };
-        rd.flatten().any(|e| {
-            e.path()
+        let rd = std::fs::read_dir(&dir).ok()?;
+        let (mut count, mut bytes) = (0u64, 0u64);
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("amds1"))
-        })
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("amds1") || ext.eq_ignore_ascii_case("amdl1"))
+            {
+                count += 1;
+                bytes = bytes.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+            }
+        }
+        Some((count, bytes))
     }
 
     /// Creates an AMD-native shader translator backed by `<cache_root>/<profile>-<digest>`.

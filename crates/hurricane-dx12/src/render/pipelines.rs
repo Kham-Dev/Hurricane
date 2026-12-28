@@ -844,18 +844,20 @@ impl Shared {
     }
 
     /// Effective speculative `ahead` worker cap on AMD:
-    /// - During menus/loading (`!world_drawn()`): allow up to `min(8)` threads so initial world
-    ///   load drains pipelines ~2x faster while reserving dedicated threads for `NOW` draws.
-    /// - During live 3D gameplay (`world_drawn()`): allow up to `min(3)` below-normal threads so
-    ///   cold caches finish ~3x faster without preempting the higher-priority recording threads.
+    /// - During menus/loading (`!world_drawn()`): allow up to `min(10)` threads (reserving 2 threads
+    ///   for `NOW` draws on 12-worker pools) so cold AMD caches drain faster on high-core CPUs.
+    /// - During live 3D gameplay (`world_drawn()`): allow up to `min(6)` below-normal threads on
+    ///   16+ logical-processor CPUs (`min(3)` on smaller CPUs) so backlogs finish without stalling
+    ///   recording threads or leaving 16c/32t CPUs starved at 25-30% CPU.
     fn most_ahead_now(&self) -> usize {
         if !super::card::is_amd() {
             return self.most_ahead;
         }
         if super::frames::world_drawn() {
-            self.most_ahead.min(3)
+            let lps = std::thread::available_parallelism().map_or(8, usize::from);
+            self.most_ahead.min(if lps >= 16 { 6 } else { 3 })
         } else {
-            self.most_ahead.min(8)
+            self.most_ahead.min(10)
         }
     }
 

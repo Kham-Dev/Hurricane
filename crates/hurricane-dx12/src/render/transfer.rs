@@ -405,7 +405,13 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
-        let written = self.r.textures.written();
+        let written: Vec<_> = self
+            .r
+            .textures
+            .written()
+            .into_iter()
+            .filter(|t| t.in_place.as_ref().is_some_and(|p| !p.given_up() && p.wanted()))
+            .collect();
         // SAFETY: the caller's.
         if written.is_empty() || !unsafe { self.begin() } {
             return;
@@ -427,7 +433,8 @@ impl Recorder {
     /// One of those, in a list that has it at home.
     pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Tex) {
         // (One given up since it was written: nobody reads it there.)
-        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up() && p.wanted()) else { return };
+        p.note_copied();
         if let Err(why) = self.rows_to(list, t, 0, p.rows, p.show(&self.r.space)) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
         }

@@ -524,15 +524,19 @@ fn mark(n: u64, place: u32) {
 /// Waits until it is time for the update of frame `n`.
 fn sleep(n: u64) {
     if proxy_fg_mode() {
+        let began = Instant::now();
         proxy_fg::reflex_sleep(n);
+        crate::render::slow::spent(crate::render::slow::On::Reflex, began.elapsed());
         return;
     }
     if !generates() && CPU_BOUND_BYPASS.load(Relaxed) {
         return;
     }
     if let (Some(parts), Some(token)) = (PARTS.get(), token(n)) {
+        let began = Instant::now();
         // SAFETY: as above.
         unsafe { (parts.sleep)(token) };
+        crate::render::slow::spent(crate::render::slow::On::Reflex, began.elapsed());
     }
 }
 
@@ -1280,24 +1284,26 @@ impl Now {
     }
 
     /// Pure watchdog step for detecting silent 1.00x DLSS-G stalls, `FC feedback: 1` metering
-    /// wedges, and Alt+Tab focus-return stalls. Returns the HUD ratio to publish (`Some(x100)`).
+    /// wedges, and Alt+Tab/borderless focus-return stalls. Returns the HUD ratio to publish (`Some(x100)`).
     fn update_stall_watchdog(
         &mut self,
         presented: u32,
-        visible: bool,
+        on_screen: bool,
+        focused: bool,
         fc_feedback_stall: bool,
         now: Instant,
     ) -> Option<u32> {
         const STUCK_1X_FRAMES: u32 = 45;
-        const POST_FOCUS_STUCK_FRAMES: u32 = 30;
+        const POST_FOCUS_STUCK_FRAMES: u32 = 12;
         const FC_FEEDBACK_STUCK_FRAMES: u32 = 12;
+        const HUD_DROP_1X_FRAMES: u32 = 15;
         const MAX_REARM_TRIES: u32 = 5;
 
         if self.between < 1 {
             return None;
         }
         if presented >= 2 {
-            if self.consecutive_1x >= 20 {
+            if self.consecutive_1x >= HUD_DROP_1X_FRAMES {
                 tracing::info!(
                     stalled_frames = self.consecutive_1x,
                     presented,
@@ -1310,13 +1316,17 @@ impl Now {
             self.rearm_pending = false;
             return Some((self.between + 1) * 100);
         }
-        if !visible {
+        if !on_screen {
+            // Minimized / hidden: do not burn rearms, but still drop the stale 2x HUD badge.
             self.was_unfocused = true;
-            self.consecutive_1x = 0;
-            return None;
+            self.consecutive_1x = self.consecutive_1x.saturating_add(1);
+            return (self.consecutive_1x >= HUD_DROP_1X_FRAMES).then_some(100);
         }
-        if self.was_unfocused {
-            // Focus just returned from Alt+Tab: reset rearm budget and recover promptly if DLSS-G woke up at 1.00x.
+        if !focused {
+            self.was_unfocused = true;
+        } else if self.was_unfocused {
+            // Focus just returned from Alt+Tab or a second-monitor app: reset rearm budget and
+            // recover promptly if DLSS-G woke up stuck at 1.00x.
             self.was_unfocused = false;
             self.rearm_tries = 0;
             self.consecutive_1x = self
@@ -1333,7 +1343,7 @@ impl Now {
         if self.consecutive_1x >= STUCK_1X_FRAMES && !cooling && self.rearm_tries < MAX_REARM_TRIES {
             self.rearm_pending = true;
         }
-        if self.consecutive_1x >= 20 { Some(100) } else { None }
+        if self.consecutive_1x >= HUD_DROP_1X_FRAMES { Some(100) } else { None }
     }
 
     fn count(&mut self, parts: &Parts) {
@@ -1355,6 +1365,7 @@ impl Now {
         let fc_stall = FLIP_FEEDBACK_STALL.swap(false, Relaxed);
         if let Some(ratio_x100) = self.update_stall_watchdog(
             state.num_frames_actually_presented,
+            crate::system::window::on_screen(),
             crate::system::window::visible(),
             fc_stall,
             Instant::now(),
@@ -1454,35 +1465,48 @@ pub(crate) mod tests {
         let now = Instant::now();
         let mut s = Now { on: true, between: 2, ..Now::default() };
 
-        // Steady visible 1.00x arms rearm at 45 frames.
+        // Steady visible 1.00x drops HUD badge at 15 frames and arms rearm at 45 frames.
         for _ in 0..44 {
-            s.update_stall_watchdog(1, true, false, now);
+            s.update_stall_watchdog(1, true, true, false, now);
             assert!(!s.rearm_pending);
         }
-        assert_eq!(s.update_stall_watchdog(1, true, false, now), Some(100));
+        assert_eq!(s.update_stall_watchdog(1, true, true, false, now), Some(100));
         assert!(s.rearm_pending);
 
         // Healthy frame clears all stall/rearm state and restores 3.00x ratio.
-        assert_eq!(s.update_stall_watchdog(3, true, false, now), Some(300));
+        assert_eq!(s.update_stall_watchdog(3, true, true, false, now), Some(300));
         assert!(!s.rearm_pending && s.consecutive_1x == 0 && s.rearm_tries == 0);
 
         // `FC feedback: 1` expedites rearm to 12 frames.
         for i in 0..12 {
-            s.update_stall_watchdog(1, true, i == 0, now);
+            s.update_stall_watchdog(1, true, true, i == 0, now);
         }
         assert!(s.rearm_pending);
 
-        // Alt+Tab resets exhausted rearm budget and arms within 30 frames if still stuck at 1.00x.
+        // Unfocused borderless window (`on_screen=true, focused=false`) still drops fake 2x HUD badge
+        // and recovers cleanly when focus returns (resetting exhausted rearm budget within 12 frames).
         s.rearm_pending = false;
         s.rearm_tries = 5;
-        s.update_stall_watchdog(1, false, false, now);
+        s.consecutive_1x = 0;
+        for _ in 0..14 {
+            assert_eq!(s.update_stall_watchdog(1, true, false, false, now), None);
+        }
+        assert_eq!(s.update_stall_watchdog(1, true, false, false, now), Some(100));
         assert!(s.was_unfocused);
-        for _ in 0..29 {
-            s.update_stall_watchdog(1, true, false, now);
+        for _ in 0..11 {
+            s.update_stall_watchdog(1, true, true, false, now);
             assert!(!s.rearm_pending);
         }
         assert_eq!(s.rearm_tries, 0);
-        s.update_stall_watchdog(1, true, false, now);
+        s.update_stall_watchdog(1, true, true, false, now);
         assert!(s.rearm_pending);
+
+        // Minimized window (`on_screen=false`) never burns rearms while still dropping HUD badge.
+        s.rearm_pending = false;
+        s.consecutive_1x = 0;
+        for _ in 0..50 {
+            s.update_stall_watchdog(1, false, false, false, now);
+            assert!(!s.rearm_pending);
+        }
     }
 }

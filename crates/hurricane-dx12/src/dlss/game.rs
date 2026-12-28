@@ -11,7 +11,7 @@ use larp_game::settings::Target;
 
 use super::ffx::{self, Create, Dispatch};
 use super::fsr::{Fsr, FsrFeature, FsrPicture};
-use super::ngx::{Feature as NgxFeature, Ngx, PRESET_K, PRESET_L, PRESET_M, Picture, RR_PRESET_E};
+use super::ngx::{Feature as NgxFeature, Ngx, PRESET_E, Picture, RR_PRESET_E};
 use super::xess::{Xess, XessFeature, XessPicture};
 use crate::render::{self, Recorder, rr};
 use crate::streamline::{self, Scene};
@@ -76,7 +76,7 @@ static SCALE: AtomicU64 = AtomicU64::new(0);
 /// Latched upscaler scale seen by the title's render_size queries (`0` until first query,
 /// updated only inside the title's synchronized frame-reset callback `latch_scale`).
 static TAKEN_SCALE: AtomicU64 = AtomicU64::new(0);
-/// `0` = Auto (Transformer K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance).
+/// `0` = Auto (fast CNN Preset E across all modes; Transformer K/J/L/M remain selectable).
 static PRESET: AtomicU32 = AtomicU32::new(0);
 /// Upscaler sharpening strength (`0.0` = off, `0.0..=1.0`, default `0.2` matching `larp-game`).
 static SHARPNESS: AtomicU32 = AtomicU32::new(0.2f32.to_bits());
@@ -99,14 +99,7 @@ fn preset_now() -> u32 {
     if asked != 0 {
         return asked.clamp(1, 15);
     }
-    let s = scale_now();
-    if s <= 0.35 {
-        PRESET_L
-    } else if s <= 0.52 {
-        PRESET_M
-    } else {
-        PRESET_K
-    }
+    PRESET_E
 }
 
 /// Applies a changed `upscaler_mode` choice. The new scale is latched inside the title's
@@ -429,11 +422,13 @@ extern "system" fn dispatch(at: *mut *mut c_void, desc: *const u8) -> u32 {
         Ok(of) => of,
         Err(code) => return code,
     };
+    let began = Instant::now();
     let mut done = Err("it stopped in the middle".to_owned());
     if !render::for_list(of.list, |r| done = picture(r, context, &of)) {
         done = Err(format!("the list {:#x} is of no context that is known", of.list));
     }
     leave(None);
+    crate::render::slow::spent(crate::render::slow::On::Upscaler, began.elapsed());
     match done {
         Ok(()) => {
             let n = MADE.fetch_add(1, Relaxed) + 1;
@@ -461,6 +456,43 @@ fn fsr_masks_enabled() -> bool {
         !std::env::var("LARP_FSR_MASKS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+fn rr_bypass_mode() -> i32 {
+    static MODE: OnceLock<i32> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("LARP_RR_REFLECTION_BYPASS").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => 0,
+            Some("raw") => 3,
+            Some("1" | "on" | "true" | "yes") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// Arms `rtultra` spatial-blur-only bypass (`SR_DENOISE=1, SR_SPATIAL=0`) once Ray Reconstruction
+/// has >=8 consecutive stable non-reset frames (immediately disables when RR stops or resets).
+/// Opt-in `LARP_RR_REFLECTION_BYPASS=raw` selects legacy `SR_DENOISE=0` raw mode.
+fn note_rr_frame(active: bool, did_reset: bool) {
+    static STREAK: AtomicU64 = AtomicU64::new(0);
+    if active {
+        let s = if did_reset {
+            STREAK.store(1, Relaxed);
+            1
+        } else {
+            STREAK.fetch_add(1, Relaxed) + 1
+        };
+        match rr_bypass_mode() {
+            0 => crate::engine::rtultra::set_rr_bypass(0),
+            2 => crate::engine::rtultra::set_rr_bypass(1),
+            3 if s >= 8 => crate::engine::rtultra::set_rr_bypass(2),
+            1 if s >= 8 => crate::engine::rtultra::set_rr_bypass(1),
+            _ => {}
+        }
+    } else {
+        STREAK.store(0, Relaxed);
+        crate::engine::rtultra::set_rr_bypass(0);
+    }
 }
 
 /// Records one upscaled picture into the engine's context (DLSS, AMD FSR 3.1/4, or Intel XeSS)
@@ -577,7 +609,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                         let was_rr = features.last_rr;
                         let mut rr_done = false;
                         if let Some(found) = rr_found.as_ref() {
-                            let rr_try = (|| -> Result<(), String> {
+                            let rr_try = (|| -> Result<bool, String> {
                                 let beside = rr::Beside {
                                     color: &colour,
                                     masks: [reactive.as_ref(), transparency.as_ref()],
@@ -601,8 +633,9 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                                     );
                                 }
                                 let f = features.rr.as_ref().ok_or("Ray Reconstruction feature missing")?;
+                                let rr_reset = of.reset || !rr_fits || !was_rr;
                                 let pic = Picture {
-                                    colour: &colour.resource,
+                                    colour: guides.color.as_ref().unwrap_or(&colour.resource),
                                     depth: &depth.resource,
                                     motion: &motion.resource,
                                     exposure: exposure.as_ref().map(|t| &t.resource),
@@ -612,20 +645,26 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                                     render: of.render,
                                     pre_exposure: of.pre_exposure,
                                     frame_ms: of.frame_ms,
-                                    reset: of.reset || !rr_fits || !was_rr,
+                                    reset: rr_reset,
                                 };
-                                f.evaluate_rr(list, &pic, found, &guides)
+                                f.evaluate_rr(list, &pic, found, &guides)?;
+                                Ok(rr_reset)
                             })();
                             match rr_try {
-                                Ok(()) => {
+                                Ok(rr_reset) => {
                                     rr::made();
+                                    note_rr_frame(true, rr_reset);
                                     features.last_rr = true;
                                     rr_done = true;
                                 }
-                                Err(why) => rr::refused(&why),
+                                Err(why) => {
+                                    note_rr_frame(false, true);
+                                    rr::refused(&why);
+                                }
                             }
                         }
                         if !rr_done {
+                            note_rr_frame(false, false);
                             features.last_rr = false;
                             if features.sr.is_none() {
                                 features.sr = Some(ActiveFeature::Dlss(ngx.feature(list, &context.of, of.render, output, preset)?));

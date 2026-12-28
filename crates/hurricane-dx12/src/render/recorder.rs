@@ -881,6 +881,11 @@ pub(crate) struct Recorder {
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
     program: Option<(usize, Arc<Program>)>,
+    /// Per-recorder cache of API pipeline objects (`object -> Arc<Program>`) avoiding `RwLock` on draws.
+    program_cache: Map<usize, Arc<Program>>,
+    /// Per-recorder texture barrier cache guarded by `Textures::release_epoch()`.
+    tex_cache: Map<usize, Arc<Tex>>,
+    tex_cache_epoch: u64,
     /// Runs of views put together in this list, keyed by `Run` pointer with masked table stamps (1 entry per `Run`, no zombie growth).
     runs: Map<usize, ([u64; 4], (u32, u32))>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
@@ -974,6 +979,9 @@ impl Recorder {
             bound: Vec::new(),
             object: 0,
             program: None,
+            program_cache: Map::default(),
+            tex_cache: Map::default(),
+            tex_cache_epoch: 0,
             runs: Map::default(),
             copies: Map::default(),
             copies_long: Map::default(),
@@ -1316,11 +1324,29 @@ impl Recorder {
         }
     }
 
+    /// Lock-free per-recorder texture lookup for barriers, invalidated whenever `Textures::release_epoch()` bumps.
+    #[inline]
+    fn cached_texture(&mut self, object: usize, written: bool) -> Option<Arc<Tex>> {
+        let epoch = self.r.textures.release_epoch();
+        if self.tex_cache_epoch != epoch {
+            self.tex_cache.clear();
+            self.tex_cache_epoch = epoch;
+        }
+        if let Some(tex) = self.tex_cache.get(&object) {
+            if !written || tex.written() {
+                return Some(tex.clone());
+            }
+        }
+        let tex = self.r.texture(object, written)?;
+        self.tex_cache.insert(object, tex.clone());
+        Some(tex)
+    }
+
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         const WRITTEN: u32 = 3;
         let after = layouts[1];
-        if let Some(tex) = self.r.texture(object, after == WRITTEN) {
+        if let Some(tex) = self.cached_texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
             self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
@@ -1329,7 +1355,7 @@ impl Recorder {
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
-        if let Some(tex) = self.r.texture(object, written) {
+        if let Some(tex) = self.cached_texture(object, written) {
             self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
         }
     }
@@ -1632,6 +1658,21 @@ impl Recorder {
         true
     }
 
+    /// Fused `reach()` + `space.va()` avoiding redundant `backed()` + `va()` granule/window lookups.
+    #[inline]
+    fn reach_va(&self, who: &'static str, address: u64, len: u64) -> u64 {
+        if address == 0 {
+            return 0;
+        }
+        if let Some(va) = self.r.space.va_if_backed(address, len) {
+            return va;
+        }
+        if let Err(why) = self.r.space.show(address, len, Wants::Always(who)) {
+            self.r.why_of(&format!("an address without memory: {}", why.split(" at ").next().unwrap_or(&why)), || why.clone());
+        }
+        self.r.space.va(address)
+    }
+
     /// Sees to it that memory stands behind bytes named by an address alone.
     fn reach(&self, who: &'static str, address: u64, len: u64) {
         if address != 0 && !self.r.space.backed(address, len) {
@@ -1820,8 +1861,14 @@ impl Recorder {
         {
             return Some(of(p));
         }
+        if let Some(cached) = self.program_cache.get(&object) {
+            let p = cached.clone();
+            let (_, p) = self.program.insert((object, p));
+            return Some(of(p));
+        }
         match self.r.programs.of(object) {
             Some(p) => {
+                self.program_cache.insert(object, p.clone());
                 let (_, p) = self.program.insert((object, p));
                 Some(of(p))
             }
@@ -1873,7 +1920,8 @@ impl Recorder {
             colours += 1;
         }
         views[8] = ctx!(self, at::DEPTH);
-        if self.targets_of != Some((views, colours)) {
+        let changed = self.targets_of != Some((views, colours));
+        if changed {
             self.targets_of = None;
             self.targets.room();
             self.bound.clear();
@@ -1904,7 +1952,9 @@ impl Recorder {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }
-        self.tracker.bind(&self.bound);
+        if changed || !self.tracker.is_settled() {
+            self.tracker.bind(&self.bound);
+        }
         Ok(())
     }
 
@@ -1984,8 +2034,8 @@ impl Recorder {
                 let (_, address, count, stride) = raw;
                 let stride = u32::from(stride);
                 let address = self.r.space.title_address(address);
-                self.reach("indices", address, u64::from(count) * u64::from(stride));
-                (self.r.space.va(address), count * stride, stride == 4)
+                let va = self.reach_va("indices", address, u64::from(count) * u64::from(stride));
+                (va, count * stride, stride == 4)
             };
             if self.fixed.index != Some(set) {
                 self.fixed.index = Some(set);
@@ -2029,9 +2079,9 @@ impl Recorder {
             let bytes = u64::from(stride) * u64::from(elements);
             let address = self.r.space.title_address(address) + offset;
             let remaining = bytes.saturating_sub(offset);
-            self.reach("vertices", address, remaining.max(1));
+            let va = self.reach_va("vertices", address, remaining.max(1));
             let view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.r.space.va(address),
+                BufferLocation: va,
                 SizeInBytes: remaining as u32,
                 StrideInBytes: step,
             };
@@ -2236,8 +2286,15 @@ impl Recorder {
         match bytes {
             Some((address, len)) => {
                 let address = r.space.title_address(address);
-                self.reach("a view of bytes", address, len);
-                let short = if address % 16 == 0 { r.space.short(address, len).map_or(0, short_word) } else { 0 };
+                let (va, short_opt) = match r.space.va_and_short_if_backed(address, len) {
+                    Some(both) => both,
+                    None => {
+                        self.reach("a view of bytes", address, len);
+                        let short = if address % 16 == 0 { r.space.short(address, len) } else { None };
+                        (r.space.va(address), short)
+                    }
+                };
+                let short = short_opt.map_or(0, short_word);
                 if short == 0 && constants.is_some() {
                     // SAFETY: bytes the card would read.
                     if let Some((va, short)) = unsafe { self.copy_constants(address, len as u32) } {
@@ -2245,7 +2302,7 @@ impl Recorder {
                     }
                     r.why_of("constants of a draw the programs cannot name", || format!("{len} bytes at {address:#x}"));
                 }
-                Cell { record, slot: NONE, short, va: r.space.va(address) }
+                Cell { record, slot: NONE, short, va }
             }
             None => Cell { record, slot: NONE, short: 0, va: 0 },
         }
@@ -2633,8 +2690,7 @@ impl Recorder {
                     let mut va = 0;
                     if i < count {
                         let address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
-                        self.reach("a root address", address, 4);
-                        va = r.space.va(address);
+                        va = self.reach_va("a root address", address, 4);
                     }
                     self.set(n, v.param, kind, if va == 0 { nothing } else { va });
                 }
@@ -2814,11 +2870,14 @@ impl Recorder {
                 many = vec![NULL; run.count as usize];
                 &mut many
             };
+            let has_coming = r.views.has_coming();
             let mut shifts = 0;
             for (place, v) in &run.views {
                 let Some(i) = roots.table_at(v.slot) else { continue };
                 let mut slot = self.slot_of(n, i, v.entry);
-                self.bring(slot);
+                if has_coming {
+                    self.bring(slot);
+                }
                 if halves.binary_search(&(v.slot, v.entry)).is_ok() {
                     let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
                     if record != 0 && r.views.twin(twin, record) {

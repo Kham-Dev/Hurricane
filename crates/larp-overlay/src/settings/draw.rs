@@ -4,6 +4,8 @@ use crate::text::{baseline, fit, measure, Face, TextStyle};
 use crate::widgets::{self, ButtonLook, Stepper};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
+const WHITE: Rgb = Rgb::hex(0xffffff);
+
 #[derive(Clone, Copy)]
 struct Frame {
     ox: f32,
@@ -67,95 +69,122 @@ fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
     text(c, rect.center().x - measure(&s, style) / 2.0, rect.center().y, &s, style, colour);
 }
 
+fn parse_version_and_dx12(raw: &str) -> (String, bool) {
+    let s = raw.trim();
+    let s = s.strip_prefix("Hurricane-").unwrap_or(s);
+    if let Some(ver) = s.strip_suffix(" · DX12") {
+        (ver.trim().to_owned(), true)
+    } else if let Some(ver) = s.strip_suffix(" - DX12") {
+        (ver.trim().to_owned(), true)
+    } else {
+        (s.to_owned(), s.contains("DX12"))
+    }
+}
+
 fn header(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
-    // Full-bleed dark-plum studio header band across the entire viewport width.
-    let bar_bg = t.bg.mix(Rgb::hex(0x000000), 0.28);
+    let bar_bg = t.rail();
     let brand_bottom = f.y(BRAND_HEIGHT);
     c.surface(Rect::new(0.0, 0.0, f.vp_w, brand_bottom), 0.0, bar_bg);
-    // Signature 2.6px Vice-rose pink -> peach gradient top edge across full screen.
-    c.grad_x(Rect::new(0.0, 0.0, f.vp_w, 2.6), 0.0, t.accent, widgets::accent_hi(t));
+    // Signature 2.5px Neon Vice-Rose -> Magenta -> Peach top hairline across full screen.
+    c.grad_x_stops(Rect::new(0.0, 0.0, f.vp_w, 2.5), t.sunset_stops());
     c.fill(Rect::new(0.0, brand_bottom - 1.0, f.vp_w, 1.0), t.line);
 
     let logo = f.rect(LOGO);
     let y = logo.center().y;
     widgets::logo(c, t, Point::new(logo.x, logo.y), logo.width);
-    let brand_style = TextStyle::new(Face::Bold, 20.5);
+    let brand_style = TextStyle::new(Face::Bold, 19.5);
     let mut x = logo.right() + 12.0;
     x += text(c, x, y, "HURRICANE", brand_style, t.fg);
-    // Signature Vice-rose vertical bar separating HURRICANE | VICE.
     x += 9.0;
-    c.rounded(Rect::new(x, y - 9.0, 2.2, 18.0), 1.0, t.accent);
+    c.rounded(Rect::new(x, y - 9.0, 2.0, 18.0), 1.0, t.line_strong);
     x += 11.0;
-    x += text(c, x, y, "VICE", brand_style, t.fg);
+    x += text(c, x, y, "VICE", brand_style, t.peach());
 
-    let short = view.version.strip_prefix("Hurricane-").unwrap_or(&view.version);
-    if !short.is_empty() {
+    let (ver, is_dx12) = parse_version_and_dx12(&view.version);
+    if is_dx12 {
         x += 12.0;
-        let ver_style = TextStyle::new(Face::SemiBold, 12.5);
-        let ver_w = (measure(short, ver_style) + 16.0).min(120.0);
-        let ver_rect = Rect::new(x, y - 11.0, ver_w, 22.0);
-        widgets::pill(c, ver_rect, t.surface, t.line_strong, widgets::accent_hi(t), short, ver_style);
-        x = ver_rect.right();
+        let tag_style = TextStyle::new(Face::Bold, 11.5);
+        let tag_w = measure("DX12", tag_style) + 16.0;
+        let tag_r = Rect::new(x, y - 10.5, tag_w, 21.0);
+        widgets::pill(c, tag_r, t.aqua_bg(), t.line_strong.mix(t.ok, 0.45), t.ok, "DX12", tag_style);
+        x = tag_r.right();
     }
-    x += 14.0;
-    c.fill(Rect::new(x, y - 8.0, 1.0, 16.0), t.line_strong);
-    x += 13.0;
-    text(c, x, y, "Settings", TextStyle::new(Face::SemiBold, 15.5), t.muted);
+    let meta = if ver.is_empty() {
+        "Settings".to_owned()
+    } else {
+        format!("{ver} · Settings")
+    };
+    x += 12.0;
+    text(c, x, y, &meta, TextStyle::new(Face::Regular, 13.5), t.muted);
 
-    // Right side: Close [Esc] + crisp live FPS pill.
+    // Right side: Close [Esc] + Glowing Rose FPS pill + Live GPU & CPU readout.
     let close = f.rect(CLOSE);
     let hover = view.hover == Some(Target::Close);
-    if hover {
-        c.rounded(close, 7.0, t.surface);
-        c.outline(close, 7.0, 1.0, t.line_strong);
-    } else {
-        c.surface(close, 7.0, t.panel);
-        c.outline(close, 7.0, 1.0, t.line);
-    }
-    let close_style = TextStyle::new(Face::SemiBold, 14.5);
+    let close_bg = if hover { t.hover } else if *t == Theme::HURRICANE { Rgb::hex(0x1a0f2c) } else { t.surface };
+    let close_rim = if hover { t.accent } else if *t == Theme::HURRICANE { Rgb::hex(0x442766) } else { t.line_strong };
+    c.rounded(close, 8.0, close_bg);
+    c.outline(close, 8.0, 1.0, close_rim);
+    let close_style = TextStyle::new(Face::SemiBold, 14.0);
     let cy = close.center().y;
     let cx = close.x + 12.0;
-    let cw = text(c, cx, cy, "Close", close_style, if hover { t.fg } else { t.muted });
+    let cw = text(c, cx, cy, "Close", close_style, if hover { t.fg } else { t.fg.mix(t.muted, 0.25) });
     widgets::key_cap(c, t, Point::new(cx + cw + 8.0, cy), "Esc");
 
+    let mut right_edge = close.x - 14.0;
     if let Some(fps) = view.fps.filter(|v| v.is_finite() && *v >= 0.0) {
-        let num_style = TextStyle::new(Face::Bold, 15.0);
-        let unit_style = TextStyle::new(Face::SemiBold, 12.0);
+        let num_style = TextStyle::new(Face::Bold, 15.5);
+        let unit_style = TextStyle::new(Face::Bold, 10.5);
         let digits = format!("{fps:.0}");
-        let pw = 11.0 + 7.0 + 7.0 + measure(&digits, num_style) + 4.0 + measure("FPS", unit_style) + 12.0;
-        let pr = Rect::new(close.x - 14.0 - pw, y - 13.0, pw, 26.0);
-        c.rounded(pr, 7.0, t.panel);
-        c.outline(pr, 7.0, 1.0, t.line_strong);
-        c.circle(Point::new(pr.x + 12.0, pr.center().y), 3.2, t.ok);
-        let nx = pr.x + 22.0;
-        let nw = text(c, nx, pr.center().y, &digits, num_style, t.fg);
-        text(c, nx + nw + 4.0, pr.center().y + 0.5, "FPS", unit_style, t.muted);
+        let pw = 14.0 + measure(&digits, num_style) + 4.0 + measure("FPS", unit_style) + 14.0;
+        let pr = Rect::new(right_edge - pw, y - 14.0, pw, 28.0);
+        c.grad_x(pr, 8.0, t.accent, t.accent_deep());
+        let nx = pr.x + 14.0;
+        let nw = text(c, nx, pr.center().y, &digits, num_style, WHITE);
+        text(c, nx + nw + 4.0, pr.center().y + 1.0, "FPS", unit_style, WHITE.mix(t.fg, 0.2));
+        right_edge = pr.x - 16.0;
     }
 
-    // Full-bleed horizontal studio tab strip (upright clean pills + pink -> peach underline).
+    // Stacked GPU & CPU brand names right-aligned beside the FPS pill.
+    let gpu = view.gpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cpu = view.cpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if gpu.is_some() || cpu.is_some() {
+        let max_hw_w = (right_edge - (x + 140.0)).clamp(120.0, 360.0);
+        let gpu_style = TextStyle::new(Face::SemiBold, 13.0);
+        let cpu_style = TextStyle::new(Face::Regular, 11.5);
+        match (gpu, cpu) {
+            (Some(g), Some(cp)) => {
+                let gf = fit(g, gpu_style, max_hw_w);
+                let cf = fit(cp, cpu_style, max_hw_w);
+                text(c, right_edge - measure(&gf, gpu_style), y - 7.5, &gf, gpu_style, t.fg);
+                text(c, right_edge - measure(&cf, cpu_style), y + 8.5, &cf, cpu_style, t.muted);
+            }
+            (Some(g), None) => {
+                let gf = fit(g, gpu_style, max_hw_w);
+                text(c, right_edge - measure(&gf, gpu_style), y, &gf, gpu_style, t.fg);
+            }
+            (None, Some(cp)) => {
+                let cf = fit(cp, gpu_style, max_hw_w);
+                text(c, right_edge - measure(&cf, gpu_style), y, &cf, gpu_style, t.fg);
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Full-bleed horizontal rounded Vice-Rose tab bar.
     let tab_bar = Rect::new(0.0, brand_bottom, f.vp_w, TAB_BAR.height);
-    c.surface(tab_bar, 0.0, t.bg.mix(Rgb::hex(0x000000), 0.14));
+    let tab_bg = if *t == Theme::HURRICANE { Rgb::hex(0x120a1e) } else { t.bg.mix(Rgb::hex(0x000000), 0.14) };
+    c.surface(tab_bar, 0.0, tab_bg);
     c.fill(Rect::new(0.0, tab_bar.bottom() - 1.0, f.vp_w, 1.0), t.line);
     for (i, raw_rect) in tabs(view) {
         let rect = f.rect(raw_rect);
         let active = i == view.tab;
         let hovered = !active && view.hover == Some(Target::Tab(i));
         let colour = if active {
-            let tab_bg = t.surface.mix(t.accent, 0.16);
-            c.rounded(rect, 7.0, tab_bg);
-            c.outline(rect, 7.0, 1.0, t.line_strong);
-            c.clipped(rect, |c| {
-                c.grad_x(
-                    Rect::new(rect.x, rect.bottom() - 2.8, rect.width, 2.8),
-                    0.0,
-                    t.accent,
-                    widgets::accent_hi(t),
-                );
-            });
-            t.fg
+            c.grad_x(rect, 8.0, t.accent, t.accent_deep());
+            WHITE
         } else if hovered {
-            c.rounded(rect, 7.0, t.panel);
-            c.outline(rect, 7.0, 1.0, t.line);
+            c.rounded(rect, 8.0, t.surface);
+            c.outline(rect, 8.0, 1.0, t.line_strong);
             t.fg
         } else {
             t.muted
@@ -187,7 +216,7 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
                 detail.push('.');
             }
         }
-        let head_style = TextStyle::new(Face::Bold, 15.0);
+        let head_style = TextStyle::new(Face::Bold, 14.5);
         let head_col = if limit.urgent { t.warn } else { t.fg };
         let dot_col = if limit.urgent { t.warn } else { t.accent };
         c.circle(Point::new(left_x + 3.5, middle), 3.4, dot_col);
@@ -199,8 +228,11 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
             text(c, dx, middle, &fit(&detail, NOTE, avail), NOTE, t.muted);
         }
     } else {
-        let tab_name = view.tabs.get(view.tab).map(String::as_str).unwrap_or("Settings");
-        text(c, left_x, middle, tab_name, TextStyle::new(Face::Bold, 16.0), t.fg);
+        let tab_name = view.tabs.get(view.tab).map(String::as_str).unwrap_or("Settings").to_ascii_uppercase();
+        text(c, left_x, middle, &tab_name, TextStyle::new(Face::Bold, 13.5), t.pink_ink());
+        let tip = "Live changes apply immediately";
+        let tip_style = TextStyle::new(Face::Regular, 12.0);
+        text(c, lead.right() - 24.0 - measure(tip, tip_style), middle, tip, tip_style, t.subtle);
     }
 }
 
@@ -222,7 +254,7 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
                     if *major {
                         c.fill(rule(lx, rect.y, right), t.line);
                     }
-                    let heading_col = if *major { t.fg } else { widgets::accent_hi(t).mix(t.fg, 0.30) };
+                    let heading_col = if *major { t.fg } else { t.pink_ink() };
                     text(c, lx, y, &fit(title, style, right - lx), style, heading_col);
                     let mut ny = rect.y + line.note_top;
                     for note in &line.notes {
@@ -244,35 +276,35 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, raw_rect: Rect,
     let rect = f.rect(raw_rect);
     let selected = view.selected == i;
     if selected {
-        // Signature Hurricane Studio selected row: soft rose-plum horizontal gradient,
-        // subtle rose rim, and left Vice-rose accent indicator bar.
-        let sel_left = t.surface.mix(t.accent, 0.22);
+        let sel_left = t.surface.mix(t.accent, 0.24);
         let sel_right = t.surface.mix(t.panel, 0.25);
-        let sel_rim = t.line_strong.mix(t.accent, 0.45);
+        let sel_rim = if *t == Theme::HURRICANE { Rgb::hex(0x6b3488) } else { t.line_strong.mix(t.accent, 0.45) };
         c.grad_x_surface(rect, 8.0, sel_left, sel_right);
         c.outline(rect, 8.0, 1.0, sel_rim);
-        c.rounded(Rect::new(rect.x + 3.0, rect.y + 8.0, 3.0, rect.height - 16.0), 1.5, t.accent);
+        c.rounded(Rect::new(rect.x + 2.0, rect.y + 7.0, 3.0, rect.height - 14.0), 1.5, t.accent);
     }
     let raw_y = raw_rect.center().y;
     let raw_control = control_rect(&setting.control, raw_y);
     let label = label(setting, raw_control);
     let y = f.y(raw_y);
     let control = f.rect(raw_control);
-    let label_style = if selected { TextStyle::new(Face::SemiBold, LABEL.size) } else { LABEL };
+    let label_style = if selected { TextStyle::new(Face::Bold, LABEL.size) } else { LABEL };
     text(c, f.x(LABEL_X), y, &label.text, label_style, if selected { t.fg } else { t.fg.mix(t.muted, 0.14) });
-    if let (Some(tag), Some(raw_bounds)) = (&setting.tag, label.tag) {
+    if let (Some(tag), Some(raw_bounds), Some(tag_txt)) = (&setting.tag, label.tag, label.tag_text.as_deref()) {
         let bounds = f.rect(raw_bounds);
         let (bg, line, ink) = if tag.warn {
             (t.bg.mix(t.warn, 0.14), t.warn, t.warn)
+        } else if tag_txt.contains("NEXT START") {
+            (t.aqua_bg(), t.line_strong.mix(t.ok, 0.45), t.ok)
         } else {
             (t.surface, t.line_strong, t.muted)
         };
         c.rounded(bounds, 5.0, bg);
         c.outline(bounds, 5.0, 1.0, line);
-        centred(c, bounds.inset(4.0), &tag.text, TAG, ink);
+        centred(c, bounds.inset(4.0), tag_txt, TAG, ink);
     }
     if let Some(dot) = label.dot {
-        c.circle(f.pt(dot), DOT_RADIUS, t.accent);
+        c.circle(f.pt(dot), DOT_RADIUS, t.peach());
     }
 
     let hover = view.hover;
@@ -315,8 +347,10 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, raw_rect: Rect,
 }
 
 fn card(c: &mut Canvas, t: &Theme, rect: Rect) {
-    c.surface(rect, 12.0, t.panel);
-    c.outline(rect, 12.0, 1.0, t.line);
+    let fill = if *t == Theme::HURRICANE { Rgb::hex(0x10091a) } else { t.panel };
+    let rim = if *t == Theme::HURRICANE { Rgb::hex(0x3d255a) } else { t.line };
+    c.surface(rect, 12.0, fill);
+    c.outline(rect, 12.0, 1.0, rim);
 }
 
 fn vram_suffix(target: Option<u64>, budget: u64) -> String {
@@ -338,7 +372,7 @@ fn vram_label_distinguishes_target_from_budget_and_fits_the_card() {
     let bold = TextStyle::new(Face::Bold, BODY.size);
     for target in [None, Some(128 * gib)] {
         let suffix = vram_suffix(target, 128 * gib);
-        let width = measure("VRAM used", bold) + measure("128.0", bold) + measure(&suffix, BODY);
+        let width = measure("VRAM USED", bold) + measure("128.0", bold) + measure(&suffix, BODY);
         assert!(width + 8.0 <= BAR.width, "VRAM row needs {width} pixels");
     }
 }
@@ -348,15 +382,15 @@ fn vram(c: &mut Canvas, t: &Theme, memory: &Vram, f: Frame) {
     let bar = f.rect(BAR);
     card(c, t, vram_rect);
     let y = vram_rect.y + 28.0;
-    let bold = TextStyle::new(Face::Bold, BODY.size);
-    text(c, bar.x, y, "VRAM used", bold, t.fg);
+    let bold = TextStyle::new(Face::Bold, 13.5);
+    text(c, bar.x, y, "VRAM USED", bold, t.fg);
     let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
     let suffix = vram_suffix(memory.target, memory.budget);
     let x = bar.right() - measure(&suffix, BODY);
     let used = format!("{:.1}", gb(memory.used));
-    text(c, x - measure(&used, bold), y, &used, bold, t.fg);
+    text(c, x - measure(&used, bold), y, &used, bold, t.peach());
     text(c, x, y, &suffix, BODY, t.muted);
-    widgets::vram_bar(c, t, bar, memory);
+    widgets::vram_bar_smooth(c, t, bar, memory);
 }
 
 fn info(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
@@ -364,12 +398,15 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
     let card_rect = f.rect(layout.rect);
     card(c, t, card_rect);
     let x = card_rect.x + INSET;
+
+    let eyebrow = view.tabs.get(view.tab).map(String::as_str).unwrap_or("SETTINGS").to_ascii_uppercase();
+    text(c, x, f.y(layout.eyebrow_y), &eyebrow, TextStyle::new(Face::Bold, 11.0), t.pink_ink());
+
     let mut y = f.y(layout.title_y) + TITLE_HEIGHT / 2.0;
     for title in &layout.title {
         text(c, x, y, title, TITLE, t.fg);
         y += TITLE_HEIGHT;
     }
-    // Signature Vice-rose hairline accent rule below the inspector title.
     c.grad_x(Rect::new(x, f.y(layout.rule_y), INNER, 1.5), 0.75, t.accent, t.line);
 
     if let Some(raw_box) = layout.notice_box {
@@ -396,11 +433,20 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
     }
     let mut fy = f.y(layout.facts_y) + NOTE_HEIGHT / 2.0;
     for (label, value) in view.info.facts.iter().take(layout.fact_count) {
-        let label = fit(label, BODY, INNER * 0.48);
-        let width = text(c, x, fy, &label, BODY, t.muted);
-        let style = TextStyle::new(Face::SemiBold, BODY.size);
-        let value = fit(value, style, INNER - width - 16.0);
-        text(c, x + INNER - measure(&value, style), fy, &value, style, t.fg);
+        let label_upper = label.to_ascii_uppercase();
+        let lbl_style = TextStyle::new(Face::SemiBold, 12.0);
+        let label_fit = fit(&label_upper, lbl_style, INNER * 0.45);
+        let width = text(c, x, fy, &label_fit, lbl_style, t.subtle);
+        let val_style = TextStyle::new(Face::Bold, 13.5);
+        let val_fit = fit(value, val_style, INNER - width - 16.0);
+        let val_col = if label.eq_ignore_ascii_case("Applies")
+            && (value.contains("Immediately") || value.contains("Live"))
+        {
+            t.ok
+        } else {
+            t.fg
+        };
+        text(c, x + INNER - measure(&val_fit, val_style), fy, &val_fit, val_style, val_col);
         fy += FACT_HEIGHT;
     }
 
@@ -413,19 +459,20 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
 fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
     let foot_top = f.y(FOOT.y);
     let foot_bar = Rect::new(0.0, foot_top, f.vp_w, (f.vp_h - foot_top).max(FOOT.height));
-    c.surface(foot_bar, 0.0, t.bg.mix(Rgb::hex(0x000000), 0.28));
+    c.surface(foot_bar, 0.0, t.rail());
     c.fill(Rect::new(0.0, foot_top, f.vp_w, 1.0), t.line);
-    let style = TextStyle::new(Face::SemiBold, 14.0);
+    let style = TextStyle::new(Face::SemiBold, 13.5);
     let y = foot_top + FOOT.height / 2.0;
     let left_edge = f.x(EDGE);
     c.circle(Point::new(left_edge + 3.5, y), 3.2, t.ok);
-    let short = view.version.strip_prefix("Hurricane-").unwrap_or(&view.version);
-    let label = if short.is_empty() {
-        "HURRICANE | VICE".to_owned()
-    } else {
-        format!("HURRICANE | VICE · {short}")
+    let (ver, is_dx12) = parse_version_and_dx12(&view.version);
+    let label = match (is_dx12, ver.is_empty()) {
+        (true, false) => format!("HURRICANE | VICE DX12 · {ver}"),
+        (true, true) => "HURRICANE | VICE DX12".to_owned(),
+        (false, false) => format!("HURRICANE | VICE · {ver}"),
+        (false, true) => "HURRICANE | VICE".to_owned(),
     };
-    let version = fit(&label, style, 280.0);
+    let version = fit(&label, style, 300.0);
     let left = left_edge + 14.0 + text(c, left_edge + 14.0, y, &version, style, t.muted) + 22.0;
     let mut x = f.x(SIZE.width - EDGE);
     for hint in view.hints.iter().rev() {

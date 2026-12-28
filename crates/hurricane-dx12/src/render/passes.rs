@@ -31,20 +31,35 @@ impl Is {
 
 /// All of a texture goes from one to the other.
 pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
+    turn_many(list, std::slice::from_ref(texture), from, to);
+}
+
+/// Batches enhanced barriers for `textures` in a single `ID3D12GraphicsCommandList7::Barrier` call.
+pub(super) fn turn_many(list: &ID3D12GraphicsCommandList7, textures: &[ID3D12Resource], from: Is, to: Is) {
+    if textures.is_empty() {
+        return;
+    }
     let ((sync, access, layout), after) = (from.uses(), to.uses());
-    let barrier = D3D12_TEXTURE_BARRIER {
-        SyncBefore: sync,
-        SyncAfter: after.0,
-        AccessBefore: access,
-        AccessAfter: after.1,
-        LayoutBefore: layout,
-        LayoutAfter: after.2,
-        // SAFETY: the texture is there for the call; nobody counts it.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
-        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    let barriers: Vec<D3D12_TEXTURE_BARRIER> = textures
+        .iter()
+        .map(|texture| D3D12_TEXTURE_BARRIER {
+            SyncBefore: sync,
+            SyncAfter: after.0,
+            AccessBefore: access,
+            AccessAfter: after.1,
+            LayoutBefore: layout,
+            LayoutAfter: after.2,
+            // SAFETY: each texture lives through the call; nobody counts it.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        })
+        .collect();
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
     };
-    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier } };
     // SAFETY: an open list of ours; everything named is there for the call.
     unsafe { list.Barrier(&[group]) };
 }
