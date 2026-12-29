@@ -544,6 +544,11 @@ impl Card for State {
         unsafe { self.r.space.written_back_whole(at, bytes) };
     }
 
+    fn copy_batch(&self, ranges: &[(usize, usize)]) {
+        // SAFETY: disjoint frame heaps + lasting pool, copied in parallel across persistent WC helpers.
+        unsafe { self.r.space.written_back_whole_batch(ranges) };
+    }
+
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.
     fn told(&self, count: u64) {
         // SAFETY: the engine's own variable: where the word is (0: nowhere yet).
@@ -1230,6 +1235,12 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         on256::install(base)?;
+        if let Err(why) = super::written::install(base) {
+            tracing::warn!(why, "PC renderer: exact unlock bounds skipped");
+        }
+        if let Err(why) = super::copies::start() {
+            tracing::warn!(%why, "PC renderer: async large-buffer copy offload skipped");
+        }
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())

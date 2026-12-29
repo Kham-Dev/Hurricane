@@ -13,7 +13,7 @@
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
 use std::hash::Hasher;
 use std::ops::Not;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -73,6 +73,82 @@ pub(super) struct Inputs {
     pub(super) at: u64,
 }
 
+/// Adaptive RT acceleration-structure build flag mode (`LARP_RT_AS_FLAGS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AsFlagMode {
+    /// Engine flags on BLAS, `FAST_TRACE` on TLAS.
+    Default,
+    /// `FAST_TRACE` on static BLAS, `FAST_BUILD` on TLAS and dynamic BLAS.
+    Hybrid,
+    /// `FAST_TRACE` on TLAS and static BLAS; engine flags on dynamic BLAS.
+    Trace,
+    /// `FAST_BUILD` on TLAS and dynamic BLAS; engine flags on static BLAS.
+    Build,
+    /// `FAST_BUILD` on TLAS only; engine flags on BLAS.
+    TlasBuild,
+}
+
+/// Dedicated local-VRAM threshold below which static BLASes keep the engine's own flags
+/// instead of being promoted to `FAST_TRACE`, saving BLAS and scratch memory on 8-16 GiB GPUs.
+const STATIC_FAST_TRACE_MIN_VRAM: u64 = 17 << 30;
+
+fn adaptive_mem_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RT_ADAPTIVE_MEM").is_ok_and(|v| v.trim() == "0"))
+}
+
+pub(super) fn resolve_as_flag_mode(raw: Option<&str>, dedicated_vram: u64, adaptive: bool) -> AsFlagMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("default") => AsFlagMode::Default,
+        Some("hybrid") => AsFlagMode::Hybrid,
+        Some("trace") => AsFlagMode::Trace,
+        Some("build") => AsFlagMode::Build,
+        Some("tlas-build") | Some("tlas_build") => AsFlagMode::TlasBuild,
+        _ if adaptive && dedicated_vram > 0 && dedicated_vram < STATIC_FAST_TRACE_MIN_VRAM => AsFlagMode::Default,
+        _ => AsFlagMode::Trace,
+    }
+}
+
+fn as_flag_mode() -> AsFlagMode {
+    static MODE: std::sync::OnceLock<AsFlagMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_AS_FLAGS").ok();
+        let vram = super::card::get().map_or(0, |c| c.memory);
+        let adaptive = adaptive_mem_enabled();
+        let mode = resolve_as_flag_mode(raw.as_deref(), vram, adaptive);
+        if raw.is_some() && mode != AsFlagMode::Trace {
+            tracing::info!(?mode, "PC renderer: RT acceleration structure build flag override active (LARP_RT_AS_FLAGS)");
+        } else if mode == AsFlagMode::Default && adaptive && vram > 0 && vram < STATIC_FAST_TRACE_MIN_VRAM {
+            tracing::info!(?mode, vram_mib = vram >> 20, "PC renderer: adaptive RT AS flags active for <=16 GiB VRAM (static BLAS FAST_TRACE deferred)");
+        } else if mode == AsFlagMode::Trace && vram >= STATIC_FAST_TRACE_MIN_VRAM {
+            tracing::info!(?mode, vram_mib = vram >> 20, "PC renderer: static BLAS FAST_TRACE enabled for >=17 GiB VRAM");
+        }
+        mode
+    })
+}
+
+pub(super) fn wanted_for(kind: u32, raw_flags: u32, mode: AsFlagMode) -> u32 {
+    let flags = raw_flags & KNOWN & !PERFORM_UPDATE;
+    let dynamic = flags & ALLOW_UPDATE != 0;
+    match mode {
+        AsFlagMode::Default => {
+            if kind == TOP && flags & FAST_BUILD != 0 { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        }
+        AsFlagMode::Hybrid => {
+            if kind == TOP || dynamic { (flags & !FAST_TRACE) | FAST_BUILD } else { (flags & !FAST_BUILD) | FAST_TRACE }
+        }
+        AsFlagMode::Trace => {
+            if kind == TOP || !dynamic { (flags & !FAST_BUILD) | FAST_TRACE } else { flags }
+        }
+        AsFlagMode::Build => {
+            if kind == TOP || dynamic { (flags & !FAST_TRACE) | FAST_BUILD } else { flags }
+        }
+        AsFlagMode::TlasBuild => {
+            if kind == TOP { (flags & !FAST_TRACE) | FAST_BUILD } else { flags }
+        }
+    }
+}
+
 impl Inputs {
     /// A structure rays go through without hitting anything.
     pub(super) fn of_nothing() -> Inputs {
@@ -84,11 +160,19 @@ impl Inputs {
         Inputs { kind, flags, count, layout: 0, at }
     }
 
-    /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast.
+    /// The flags for the card's builder, honoring `LARP_RT_AS_FLAGS` and adaptive VRAM sizing.
     pub(super) fn wanted(&self) -> u32 {
-        let flags = self.flags & KNOWN & !PERFORM_UPDATE;
-        if self.kind == TOP && flags & FAST_BUILD != 0 { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        wanted_for(self.kind, self.flags, as_flag_mode())
+    }
+
+    /// Read geometry `i` (`i < self.count`, `self.kind != TOP && self.at != 0`).
+    ///
+    /// # Safety
+    /// The engine's own, alive for the call.
+    #[inline]
+    pub(super) unsafe fn geometry_at(&self, i: usize) -> Geometry {
+        // SAFETY: the caller's: so many descriptions, or addresses of them, of seven words each.
+        unsafe { Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) }) }
     }
 
     /// The geometries of a structure (none of one of instances).
@@ -100,9 +184,7 @@ impl Inputs {
             return Vec::new();
         }
         // SAFETY: the caller's: so many descriptions, or addresses of them, of seven words each.
-        (0..self.count as usize)
-            .map(|i| unsafe { Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) }) })
-            .collect()
+        (0..self.count as usize).map(|i| unsafe { self.geometry_at(i) }).collect()
     }
 
     /// A number for all that must be the same for a structure to be brought up to date and not built anew.
@@ -222,6 +304,38 @@ impl Geometry {
         D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, Flags: flags, Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: triangles } }
     }
 
+    /// Canonical signature of all fields affecting `GetRaytracingAccelerationStructurePrebuildInfo`.
+    #[inline]
+    fn prebuild_sig(&self) -> GeomSig {
+        let flags = ((self.0[0] >> 32) as u8) & 3;
+        if !self.of_triangles() {
+            return GeomSig {
+                bits: flags << 1,
+                index_fmt: 0,
+                vertex_fmt: 0,
+                index_count: 0,
+                vertex_count: 0,
+                aabb_count: self.0[1],
+                stride: self.stride(),
+            };
+        }
+        let (numbers, corners) = self.counts();
+        let (of_numbers, of_corners) = self.formats();
+        let bits = 1
+            | (flags << 1)
+            | (u8::from(self.transform() != 0) << 3)
+            | (u8::from(numbers != 0) << 4);
+        GeomSig {
+            bits,
+            index_fmt: if self.packed() { NUMBERS_16 } else { of_numbers },
+            vertex_fmt: self.corners_format(),
+            index_count: if self.packed() { 3 * self.triangles() } else { numbers },
+            vertex_count: corners,
+            aabb_count: 0,
+            stride: if of_corners == SMALL { 12 } else { self.stride() },
+        }
+    }
+
     /// The format of its corners on the card.
     pub(super) fn corners_format(&self) -> u32 {
         if self.small() { FLOATS_3 } else { self.formats().1 }
@@ -278,6 +392,49 @@ const BATCHED_CODE: [&[u8]; 2] = [
     include_bytes!("../../shaders/rays_corners_batch.dxil"),
 ];
 
+/// Maximum cached `GetRaytracingAccelerationStructurePrebuildInfo` signatures.
+const PREBUILD_CACHE_CAP: usize = 16_384;
+
+/// Canonical D3D12 prebuild signature for a single geometry (all buffer pointers normalized to presence bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GeomSig {
+    bits: u8,
+    index_fmt: u32,
+    vertex_fmt: u32,
+    index_count: u32,
+    vertex_count: u32,
+    aabb_count: u64,
+    stride: u64,
+}
+
+/// Deterministic lookup key for `GetRaytracingAccelerationStructurePrebuildInfo`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PrebuildKey {
+    Top { flags: u32, count: u32 },
+    Bottom0 { flags: u32 },
+    Bottom1 { flags: u32, geom: GeomSig },
+    Bottom2 { flags: u32, geoms: [GeomSig; 2] },
+    BottomN { flags: u32, geoms: Box<[GeomSig]> },
+}
+
+impl PrebuildKey {
+    #[inline]
+    fn from_inputs(kind: u32, wanted_flags: u32, count: u32, geometries: &[Geometry]) -> Self {
+        if kind == TOP {
+            return Self::Top { flags: wanted_flags, count };
+        }
+        match geometries {
+            [] => Self::Bottom0 { flags: wanted_flags },
+            [a] => Self::Bottom1 { flags: wanted_flags, geom: a.prebuild_sig() },
+            [a, b] => Self::Bottom2 { flags: wanted_flags, geoms: [a.prebuild_sig(), b.prebuild_sig()] },
+            many => Self::BottomN {
+                flags: wanted_flags,
+                geoms: many.iter().map(Geometry::prebuild_sig).collect(),
+            },
+        }
+    }
+}
+
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -291,8 +448,9 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
-    /// Sizes the engine asked for; memory it took and gave back; what there was none for.
+    /// Sizes the engine asked for; cached prebuild hits; memory it took and gave back; what there was none for.
     asked: AtomicU64,
+    prebuild_hits: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -333,6 +491,8 @@ pub(crate) struct Rays {
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    /// Deterministic cache of `GetRaytracingAccelerationStructurePrebuildInfo` results.
+    prebuild_cache: RwLock<Map<PrebuildKey, [u64; 3]>>,
     pub(super) counts: Counts,
 }
 
@@ -482,6 +642,7 @@ impl Rays {
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
+            prebuild_cache: RwLock::default(),
             counts: Counts::default(),
         })
     }
@@ -544,10 +705,38 @@ impl Rays {
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
+        let wanted = of.wanted();
+        let key = PrebuildKey::from_inputs(of.kind, wanted, of.count, geometries);
+        if let Some(&cached) = self.prebuild_cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            self.counts.prebuild_hits.fetch_add(1, Relaxed);
+            static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+            if !HEARTBEAT.swap(true, Relaxed) {
+                tracing::info!("PC renderer: RT PrebuildInfo cache active");
+            }
+            return cached;
+        }
         // (The builder looks whether an address is there, not where it is.)
-        let there = |address: u64| if address != 0 { ALIGN } else { 0 };
-        let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        let to_desc = |g: &Geometry| {
+            let there = |address: u64| if address != 0 { ALIGN } else { 0 };
+            g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])
+        };
+        let result = if of.kind == TOP {
+            ask(&self.device, &inputs(of.kind, wanted, of.count, ALIGN, &[]))
+        } else if geometries.len() <= 8 {
+            let mut stack = [D3D12_RAYTRACING_GEOMETRY_DESC::default(); 8];
+            for (dst, g) in stack.iter_mut().zip(geometries) {
+                *dst = to_desc(g);
+            }
+            ask(&self.device, &inputs(of.kind, wanted, geometries.len() as u32, ALIGN, &stack[..geometries.len()]))
+        } else {
+            let all: Vec<_> = geometries.iter().map(to_desc).collect();
+            ask(&self.device, &inputs(of.kind, wanted, all.len() as u32, ALIGN, &all))
+        };
+        let mut cache = self.prebuild_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < PREBUILD_CACHE_CAP {
+            cache.insert(key, result);
+        }
+        result
     }
 
     /// The same for a description of the engine's.
@@ -558,6 +747,17 @@ impl Rays {
         // SAFETY: the caller's.
         unsafe {
             let of = get::<Inputs>(description);
+            if of.kind == TOP || of.at == 0 || of.count == 0 {
+                return self.sizes(&of, &[]);
+            }
+            if of.count == 1 {
+                let g = of.geometry_at(0);
+                return self.sizes(&of, &[g]);
+            }
+            if of.count == 2 {
+                let gs = [of.geometry_at(0), of.geometry_at(1)];
+                return self.sizes(&of, &gs);
+            }
             self.sizes(&of, &of.geometries())
         }
     }
@@ -781,7 +981,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory",
+             {} sizes asked ({} cached), {} taken, {} given back, {} without memory",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -798,6 +998,7 @@ impl Rays {
             kept >> 20,
             pool >> 20,
             n(&c.asked),
+            n(&c.prebuild_hits),
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused)

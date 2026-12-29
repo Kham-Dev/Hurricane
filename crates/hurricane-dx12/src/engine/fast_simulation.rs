@@ -23,7 +23,7 @@ mod textures;
 
 use crate::engine::fast_simulation::patch::{Call, ReplaceError, replace_all};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 const HERTZ: [f32; 2] = [30.0, 15.0];
 const LEVEL_HERTZ: [f32; 3] = [20.0, 12.0, 7.5];
@@ -36,10 +36,26 @@ const FIGHT_UNSEEN: f32 = 50.0;
 const SEEN: u8 = 0xfb;
 const PED: u8 = 3;
 const SECTOR: f32 = 32.0;
+const FRAME: usize = 0xabb_ef44;
 const TURN: usize = 0xa94_378c;
 const VIEWED: usize = 0xab7_5fb0;
+const BLACKED: usize = 0x745_3ed0;
 const CAMERA: u32 = 1;
 const WIDE: f32 = 50.0;
+
+/// Retail 1.0.2.1 camera director globals (same verified addresses as input cinematic detection).
+const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
+const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
+const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
+const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
+const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
+const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
+
+/// Single-frame camera translation (meters) or FOV jump (degrees) treated as a camera cut.
+const CAM_JUMP_METERS: f32 = 5.0;
+const FOV_JUMP_DEGREES: f32 = 6.0;
+/// Frames to keep full-detail simulation active after a cutscene ends or a camera cut fires.
+const FULL_DETAIL_GRACE_FRAMES: u32 = 30;
 
 #[repr(C)]
 struct Manager {
@@ -109,6 +125,137 @@ static DIFFERENT: AtomicUsize = AtomicUsize::new(0);
 static STEP: AtomicU32 = AtomicU32::new(0);
 static PERIODS: [AtomicU8; 2] = [const { AtomicU8::new(1) }; 2];
 static LEVEL_PERIODS: [AtomicU8; 3] = [const { AtomicU8::new(1) }; 3];
+static FULL_DETAIL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FULL_DETAIL_UNTIL: AtomicU32 = AtomicU32::new(0);
+static CUT_EPOCH: AtomicU32 = AtomicU32::new(1);
+static LAST_CAM_VALID: AtomicBool = AtomicBool::new(false);
+static LAST_CAM: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+#[inline]
+fn ptr_ok(p: u64) -> bool {
+    (0x10000..0x0000_7fff_ffff_0000).contains(&p) && p & 7 == 0
+}
+
+#[inline]
+unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
+    if !ptr_ok(dir) {
+        return false;
+    }
+    if dir == dominant {
+        return true;
+    }
+    // SAFETY: pointer-validated `camBaseDirector*`.
+    unsafe {
+        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
+        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
+        paused == 0 && render_state < 3
+    }
+}
+
+/// True when a non-gameplay camera director (cutscene, scripted, or cinematic camera) owns the view.
+unsafe fn non_gameplay_camera_in(base: usize) -> (bool, &'static str) {
+    // SAFETY: `.data` globals of retail build 1.0.2.1 (or test arena).
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        if director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant) {
+            return (true, "cinematic_director");
+        }
+        if ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay {
+            return (true, "cutscene_or_script_director");
+        }
+        (false, "gameplay")
+    }
+}
+
+/// Pure camera-cut check: returns true on position teleport (`>= 5 m`), FOV snap (`>= 6 deg`), or invalid camera state.
+fn camera_cut(prev: [f32; 4], now: [f32; 4]) -> bool {
+    if now.iter().any(|v| !v.is_finite())
+        || prev.iter().any(|v| !v.is_finite())
+        || !(1.0..179.0).contains(&now[3])
+    {
+        return true;
+    }
+    let dx = now[0] - prev[0];
+    let dy = now[1] - prev[1];
+    let dz = now[2] - prev[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let dfov = (now[3] - prev[3]).abs();
+    dist_sq >= CAM_JUMP_METERS * CAM_JUMP_METERS || dfov >= FOV_JUMP_DEGREES
+}
+
+/// True while cutscenes, black-screen transitions, or recent camera cuts suspend fast-simulation throttling.
+#[inline]
+pub(super) fn full_detail_active() -> bool {
+    FULL_DETAIL_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Monotonic generation bumped on every cutscene start or camera cut to invalidate cached texture/model throttling in O(1).
+#[inline]
+pub(super) fn cut_epoch() -> u32 {
+    CUT_EPOCH.load(Ordering::Acquire)
+}
+
+unsafe fn update_full_detail(title: &Title) -> bool {
+    // SAFETY: reads verified retail camera, frame, screen-fade, and director globals.
+    unsafe {
+        let frame = ((title.base + FRAME) as *const u32).read_volatile();
+        let blacked = ((title.base + BLACKED) as *const u32).read_volatile() != 0;
+        let (non_gameplay, dir_reason) = non_gameplay_camera_in(title.base);
+
+        let cam = title.camera();
+        let [x, y, z]: [f32; 3] = read(cam, 0x70);
+        let sector: [i16; 2] = read(cam, 0x7c);
+        let view = title.view();
+        let now = [
+            x + f32::from(sector[0]) * SECTOR,
+            y + f32::from(sector[1]) * SECTOR,
+            z,
+            view,
+        ];
+        let had_prev = LAST_CAM_VALID.swap(true, Ordering::Relaxed);
+        let mut prev = [0.0f32; 4];
+        for (i, slot) in LAST_CAM.iter().enumerate() {
+            prev[i] = f32::from_bits(slot.swap(now[i].to_bits(), Ordering::Relaxed));
+        }
+        let jumped = !had_prev || camera_cut(prev, now);
+
+        let trigger_reason = if blacked {
+            Some("screen_fade")
+        } else if non_gameplay {
+            Some(dir_reason)
+        } else if jumped {
+            Some("camera_cut")
+        } else {
+            None
+        };
+
+        if trigger_reason.is_some() {
+            FULL_DETAIL_UNTIL.store(frame.wrapping_add(FULL_DETAIL_GRACE_FRAMES), Ordering::Release);
+        }
+
+        let until = FULL_DETAIL_UNTIL.load(Ordering::Acquire);
+        let active = trigger_reason.is_some() || until.wrapping_sub(frame) as i32 > 0;
+        let was_active = FULL_DETAIL_ACTIVE.swap(active, Ordering::AcqRel);
+
+        if jumped || (active && !was_active) {
+            CUT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        if active != was_active {
+            if active {
+                tracing::info!(
+                    reason = trigger_reason.unwrap_or("grace"),
+                    "fast simulation: pausing throttling for cutscene/camera cut (full detail active)"
+                );
+            } else {
+                tracing::info!("fast simulation: resuming normal gameplay throttling");
+            }
+        }
+        active
+    }
+}
 
 unsafe fn read<T: Copy>(at: *const u8, offset: usize) -> T {
     unsafe { at.add(offset).cast::<T>().read_unaligned() }
@@ -287,6 +434,10 @@ unsafe extern "win64" fn levels(manager: *mut Manager, list: *const List) {
     let title = TITLE.get().unwrap();
     unsafe {
         let step = advance(((title.base + 0xa94_3774) as *const f32).read());
+        if update_full_detail(title) {
+            (title.levels)(manager, list);
+            return;
+        }
         keep_close(title, items(list));
         let periods = steady(&LEVEL_PERIODS, LEVEL_HERTZ, step);
         let rates = (*manager).rates;
@@ -470,6 +621,20 @@ mod tests {
     fn a_disabled_option_changes_nothing() {
         // Address 0 is not mapped: reading any code of the title's there would end the test.
         assert_eq!(unsafe { install_if(false, 0) }, Ok(()));
+    }
+
+    #[test]
+    fn camera_cut_detects_teleports_and_fov_snaps_without_tripping_on_driving() {
+        let base = [100.0, 200.0, 10.0, 50.0];
+        // Normal high-speed movement (~2.5 m/frame, 1 deg FOV drift) stays throttled.
+        assert!(!camera_cut(base, [102.5, 200.0, 10.0, 51.0]));
+        // Cutscene shot cut or teleport (>= 5 m) triggers full detail.
+        assert!(camera_cut(base, [105.1, 200.0, 10.0, 50.0]));
+        // Instant lens / portrait zoom FOV snap (>= 6 deg) triggers full detail.
+        assert!(camera_cut(base, [100.0, 200.0, 10.0, 43.5]));
+        // Invalid/zero FOV triggers full detail.
+        assert!(camera_cut(base, [100.0, 200.0, 10.0, 0.0]));
+        assert!(camera_cut(base, [f32::NAN, 200.0, 10.0, 50.0]));
     }
 
     /// `HURRICANE_TEST_PROGRAM=<the game's exe>`: every function is the one this was written for, and every place takes its change. The

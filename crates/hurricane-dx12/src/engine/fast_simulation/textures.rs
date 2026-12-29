@@ -80,11 +80,12 @@ unsafe extern "win64" fn ask(item: *mut u8, view: *const u8) -> bool {
     let title = TITLE.get().unwrap();
     let real = ASK.get().unwrap();
     unsafe {
-        if !settles(item) {
+        if super::full_detail_active() || !settles(item) {
             return real(item, view);
         }
         let frame = ((title.base + FRAME) as *const u32).read_volatile();
-        let key = (read::<u64>(item, 0x70) ^ (view.addr() as u64).rotate_right(20))
+        let epoch = u64::from(super::cut_epoch());
+        let key = (read::<u64>(item, 0x70) ^ (view.addr() as u64).rotate_right(20) ^ epoch.rotate_left(17))
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let slot = &ANSWERS[(key >> 49) as usize];
         let tag = key >> 25 & 0xff_ffff;

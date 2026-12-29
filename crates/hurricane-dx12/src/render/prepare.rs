@@ -54,7 +54,7 @@ use super::pack::Pack;
 use super::pipelines::{Missing, Pair, Pipelines, pair};
 use super::start::{Places, folder, kept, known};
 use super::{card, created, driver, trial};
-use crate::panels::waiting::{self, Wish};
+use crate::panels::waiting::{self, Says, Wish};
 use crate::system::{gone, roomy};
 
 /// So many threads do it (1: all of the processor's but two), and then the process ends.
@@ -81,6 +81,20 @@ const LOOK: Duration = Duration::from_millis(50);
 const SAID: Duration = Duration::from_secs(10);
 /// How long the other process has to end what it has begun when nobody wants to wait any more. (A few pipelines take the driver seconds.)
 const PATIENCE: Duration = Duration::from_secs(12);
+/// How long to wait for a killed or finished compiler process to exit before giving up (a driver stuck in kernel mode may never exit).
+const LEAVES: Duration = Duration::from_secs(5);
+/// Below this `pipelines.bin` size, Windows' D3DSCache file ratio is too noisy to judge.
+const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+
+/// Whether Windows' `D3DSCache` file is large enough relative to `pipelines.bin` to trust it instead of keeping the driver's own cache active.
+fn windows_cache_healthy(place_bytes: u64, code_bytes: u64) -> bool {
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / 4
+}
+
+/// Separate log path beside `log` (`x-prepare.log`) so the compiler child never interleaves with the game's log.
+fn own_log(log: &Path) -> Option<PathBuf> {
+    Some(log.with_file_name(format!("{}-prepare.log", log.file_stem()?.to_str()?)))
+}
 /// How long the driver's own threads are waited for at the end.
 const BETTERED: Duration = Duration::from_secs(30);
 /// When so many could not be written, there is no room on the disk, and the rest would be compiled for nothing.
@@ -90,6 +104,8 @@ const CHECKS: &str = "LARP_PC_RENDER_CHECK";
 /// After so many were compiled that is looked at, and once more if there were as many as [`MANY`] to compile again; so often at the most.
 const MUCH: u32 = if cfg!(test) { 12 } else { 1000 };
 const MANY: u32 = 12;
+/// If AMD's driver compiles this many fresh pipelines over this duration with < 1 MiB saved on disk, warn in the UI.
+const KEEPS: (u32, Duration) = (300, Duration::from_secs(240));
 const CHECKED: usize = 2;
 /// One the driver should only have to be given back, and that took this long, was compiled once more.
 pub(super) const COMPILED: Duration = Duration::from_millis(40);
@@ -138,6 +154,10 @@ impl Ready {
         std::fs::metadata(self.folder.join(compiled::LIST)).map_or(0, |m| m.len())
     }
 
+    fn code_bytes(&self) -> u64 {
+        std::fs::metadata(self.folder.join(compiled::CODE)).map_or(0, |m| m.len())
+    }
+
     /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
     fn place(&self) -> Option<Place> {
         let have = std::fs::read(&self.file).unwrap_or_default();
@@ -155,7 +175,16 @@ impl Ready {
             return Some(Place::default());
         }
         let place = Place { name: name.into(), made, bytes, beside: Beside::of_lines(files)? };
-        place.is_there().then_some(place)
+        let live_bytes = place.current_bytes()?;
+        if !windows_cache_healthy(live_bytes, self.code_bytes()) {
+            tracing::warn!(
+                "PC renderer: Windows D3DSCache is only {} MiB for a {} MiB pipeline cache; keeping the driver's own shader cache active",
+                live_bytes >> 20,
+                self.code_bytes() >> 20
+            );
+            return Some(Place::default());
+        }
+        Some(place)
     }
 
     fn is(&self) -> bool {
@@ -466,7 +495,12 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     let _ = LOOKED.set((looked_again(&folder, ready.of), ready.of));
     let (began, mut speed) = (Instant::now(), Speed::default());
     let (mut tried, mut shown, mut said, mut last, mut fresh) = (false, false, false, Far::default(), 0);
+    let amds = if super::rays::maker(device) == super::rays::AMD { driver::files_of_amds() } else { Vec::new() };
+    let (mut compiles, mut asked) = (None::<Instant>, Instant::now());
     let mut look = |far: Far| {
+        if far.made < last.made {
+            compiles = None;
+        }
         last = far;
         fresh = fresh.max(far.fresh);
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
@@ -481,6 +515,16 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         if !shown {
             return true;
         }
+        if far.made > 0 && !amds.is_empty() {
+            let since = *compiles.get_or_insert_with(Instant::now);
+            if asked.elapsed() >= SAID {
+                if keeps_nothing(far.fresh, since.elapsed(), || driver::has_of_program(&amds)) {
+                    tracing::warn!("PC renderer: the driver has compiled {} pipelines and keeps nothing of them in its files", far.fresh);
+                    waiting::says(Says::NotKept);
+                }
+                asked = Instant::now();
+            }
+        }
         waiting::at(far.done as f32 / far.work.max(1) as f32, speed.left(Instant::now(), far));
         let wish = waiting::wish();
         // (What the other process has begun may take some more seconds.)
@@ -494,9 +538,12 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     let other = || {
         let mut other = Command::new(&program);
         other.env(COMPILES, "1");
+        if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|p| own_log(Path::new(&p))) {
+            other.env("LARP_LOG_FILE", log);
+        }
         other
     };
-    if super::rays::maker(device) == super::rays::AMD && driver::are_new(&driver::files_of_amds()) {
+    if super::rays::maker(device) == super::rays::AMD && driver::are_new(&amds) {
         opens(other());
     }
     let mut fallen = Fallen::read(&folder, ready.of);
@@ -556,6 +603,11 @@ fn opens(mut other: Command) {
     }
 }
 
+/// Whether the driver compiled `fresh` pipelines over `time` without keeping meaningful bytes on disk.
+fn keeps_nothing(fresh: u32, time: Duration, has: impl FnOnce() -> Option<u64>) -> bool {
+    fresh >= KEEPS.0 && time >= KEEPS.1 && has().is_some_and(|bytes| bytes < driver::NEW)
+}
+
 /// Whether the game is to be started once more behind `fresh` pipelines another process compiled.
 fn starts_again(maker: u32, fresh: u32, told: Option<&str>) -> bool {
     maker == super::rays::AMD && fresh >= WORTH && told == Some("1")
@@ -603,6 +655,9 @@ fn have_all(
             fresh = fresh.max(far.fresh);
             look(far)
         };
+        if time > 0 {
+            waiting::says(Says::Checks);
+        }
         let came = persist(other, fallen, &mut heard)?;
         if time > 0 {
             tracing::info!("PC renderer: looked at once more: the driver had not kept {fresh} of the pipelines it had compiled");
@@ -679,11 +734,11 @@ fn by_another(mut other: Command, suspects: &[Pair], look: &mut dyn FnMut(Far) -
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
     let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
-    let ((mut heard, mut last), mut stopped) = ((Instant::now(), Far::default()), None::<Instant>);
+    let ((mut heard, mut last), mut stopped, mut killed) = ((Instant::now(), Far::default()), None::<Instant>, None::<Instant>);
     let ended = loop {
         match other.try_wait() {
             Ok(None) => {}
-            Ok(Some(ended)) => break ended,
+            Ok(Some(ended)) => break Some(ended),
             Err(e) => {
                 let _ = other.kill();
                 return Err(format!("the process that compiles: {e}").into());
@@ -699,8 +754,13 @@ fn by_another(mut other: Command, suspects: &[Pair], look: &mut dyn FnMut(Far) -
         }
         // (Later on one pipeline alone may take a slow processor longer than that, and there is a window to say so.)
         let hangs = far.missing == 0 && heard.elapsed() > SILENT;
-        if hangs || stopped.is_some_and(|since| since.elapsed() > PATIENCE) {
+        if killed.is_none() && (hangs || stopped.is_some_and(|since| since.elapsed() > PATIENCE)) {
             let _ = other.kill();
+            killed = Some(Instant::now());
+        }
+        if killed.is_some_and(|since| since.elapsed() >= LEAVES) {
+            tracing::warn!("PC renderer: the process that compiles did not exit within {} s after stop; continuing without waiting", LEAVES.as_secs());
+            break None;
         }
         std::thread::sleep(LOOK);
     };
@@ -710,9 +770,15 @@ fn by_another(mut other: Command, suspects: &[Pair], look: &mut dyn FnMut(Far) -
     if freed > 0 {
         tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
     }
-    match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
+    match (sheet.whole.load(Acquire) != 0, ended.is_some_and(|e| e.success()) || stopped.is_some()) {
         (whole, true) => Ok((whole, names)),
         (_, false) => {
+            let Some(ended) = ended else {
+                return Err(Ended {
+                    why: "the process that compiles did not exit after hanging".to_owned(),
+                    making: Sheet::pairs(&sheet.making),
+                });
+            };
             // (An error of ours has a small number, an exception one with the highest bit.)
             let fell = ended.code().is_some_and(|code| code < 0);
             Err(Ended { why: format!("the process that compiles ended with {ended}"), making: if fell { Sheet::pairs(&sheet.making) } else { Vec::new() } })

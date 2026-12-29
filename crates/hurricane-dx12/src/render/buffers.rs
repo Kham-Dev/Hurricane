@@ -5,8 +5,8 @@
 //! are to see each other's writes at any time is shown to the card where it is, and nothing is ever copied. But only what was opened for that when it
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed}};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -17,6 +17,11 @@ use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use crate::system::pieces;
 use crate::title::get;
+
+fn render_diag_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RENDER_DIAG").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
+}
 
 /// Of the frames' data only the bytes a lock says were written go to the card (`LARP_PC_RENDER_WRITTEN_PARTS=0`: the whole buffer, as before).
 fn parts_only() -> bool {
@@ -67,11 +72,6 @@ impl Seen {
         (self.flags & INSIDE == 0 && !self.texture() && begin < end && end <= self.len).then(|| (begin, end - begin))
     }
 
-    /// The card only reads this buffer (vertex/index/constant/SRV) and it is not GPU-coherent.
-    fn only_read(&self) -> bool {
-        self.bind != 0 && self.bind & !0xf == 0 && !self.coherent()
-    }
-
     /// The processor and the card see each other's writes in this memory.
     fn coherent(&self) -> bool {
         self.flags & 3 >= 2
@@ -97,15 +97,117 @@ impl Books {
     }
 }
 
+const UNFIT_SLOTS: usize = 32;
+
+struct UnfitSlot {
+    key: AtomicU64,
+    calls: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Default for UnfitSlot {
+    fn default() -> Self {
+        Self { key: AtomicU64::new(0), calls: AtomicU64::new(0), bytes: AtomicU64::new(0) }
+    }
+}
+
+/// Lock-free open-addressed histogram of `(bind, flags, reason)` for buffers bypassed by diffing.
+struct UnfitStats {
+    slots: [UnfitSlot; UNFIT_SLOTS],
+}
+
+impl Default for UnfitStats {
+    fn default() -> Self {
+        Self { slots: std::array::from_fn(|_| UnfitSlot::default()) }
+    }
+}
+
+impl UnfitStats {
+    fn pack(bind: u16, flags: u16, reason: u8, gw_mask: u8) -> u64 {
+        (1u64 << 48) | (u64::from(gw_mask) << 40) | (u64::from(bind) << 24) | (u64::from(flags) << 8) | u64::from(reason)
+    }
+
+    fn reason_name(code: u8) -> &'static str {
+        match code {
+            0 => "bind0",
+            1 => "bindhi",
+            2 => "coherent",
+            3 => "noplaces",
+            4 => "gpu_written",
+            _ => "other",
+        }
+    }
+
+    fn record(&self, bind: u16, flags: u16, reason: u8, gw_mask: u8, len: u64) {
+        let key = Self::pack(bind, flags, reason, gw_mask);
+        let start = ((usize::from(bind).wrapping_mul(31))
+            ^ (usize::from(flags).wrapping_mul(17))
+            ^ (usize::from(gw_mask).wrapping_mul(7))
+            ^ usize::from(reason))
+            & (UNFIT_SLOTS - 1);
+        for probe in 0..UNFIT_SLOTS {
+            let slot = &self.slots[(start + probe) & (UNFIT_SLOTS - 1)];
+            let cur = slot.key.load(Acquire);
+            if cur == key || (cur == 0 && slot.key.compare_exchange(0, key, AcqRel, Acquire).map_or_else(|actual| actual == key, |_| true)) {
+                slot.calls.fetch_add(1, Relaxed);
+                slot.bytes.fetch_add(len, Relaxed);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn top_summary(&self) -> String {
+        let mut entries: Vec<(u64, u64, u16, u16, u8, u8)> = self
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let k = s.key.load(Acquire);
+                (k != 0).then(|| {
+                    let bytes = s.bytes.load(Relaxed);
+                    let calls = s.calls.load(Relaxed);
+                    let gw_mask = ((k >> 40) & 0xff) as u8;
+                    let bind = ((k >> 24) & 0xffff) as u16;
+                    let flags = ((k >> 8) & 0xffff) as u16;
+                    let reason = (k & 0xff) as u8;
+                    (bytes, calls, bind, flags, reason, gw_mask)
+                })
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        entries.truncate(5);
+        entries
+            .into_iter()
+            .map(|(bytes, calls, bind, flags, reason, gw_mask)| {
+                if gw_mask != 0 {
+                    format!("b={bind:#x}/f={flags:#x}/{}(gw={gw_mask:#x})={}MiB/{calls}x", Self::reason_name(reason), bytes >> 20)
+                } else {
+                    format!("b={bind:#x}/f={flags:#x}/{}={}MiB/{calls}x", Self::reason_name(reason), bytes >> 20)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+const BOOK_SHARDS: usize = 32;
+
+#[inline]
+fn book_shard(object: usize) -> usize {
+    ((object >> 4) ^ (object >> 12)) & (BOOK_SHARDS - 1)
+}
+
 /// See the module.
 pub(crate) struct Buffers {
     space: Arc<Space>,
-    books: Mutex<Books>,
-    /// Those shown where they lie, by object: address and bytes.
-    in_place: Mutex<HashMap<usize, (u64, u64)>>,
+    /// Sharded per-object registry eliminating global `RwLock` contention across worker threads.
+    books: [RwLock<Books>; BOOK_SHARDS],
+    /// Those shown where they lie, by object: address and bytes (sharded alongside `books`).
+    in_place: [RwLock<HashMap<usize, (u64, u64)>>; BOOK_SHARDS],
     in_place_len: AtomicUsize,
     /// Shadow-diffing cache for recurring read-only buffer uploads.
     changed: Changed,
+    /// Lock-free breakdown of unfit upload buckets (`bind`, `flags`, `reason`).
+    unfit: UnfitStats,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -124,10 +226,13 @@ struct Counts {
     beside: AtomicU64,
     /// Coherent ones in memory that was not opened when it was new. They get copies, too.
     streamed: AtomicU64,
+    /// Cumulative microseconds spent copying `gpu_written` buffers without diffing (`reason == 4`).
+    gw_put_us: AtomicU64,
     /// Those in the block of the frames' data, which is the card's memory itself.
     framed: AtomicU64,
     nowhere: AtomicU64,
     unlocks: AtomicU64,
+    in_place_unlocks: AtomicU64,
     parts: AtomicU64,
     bytes: AtomicU64,
     filled: AtomicU64,
@@ -161,10 +266,11 @@ impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
         Buffers {
             space,
-            books: Mutex::default(),
-            in_place: Mutex::default(),
+            books: std::array::from_fn(|_| RwLock::default()),
+            in_place: std::array::from_fn(|_| RwLock::default()),
             in_place_len: AtomicUsize::new(0),
             changed: Changed::default(),
+            unfit: UnfitStats::default(),
             constants,
             moved,
             counts: Counts::default(),
@@ -172,12 +278,34 @@ impl Buffers {
         }
     }
 
-    fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
-        self.in_place.lock().unwrap_or_else(|e| e.into_inner())
+    fn in_place_read(&self, object: usize) -> RwLockReadGuard<'_, HashMap<usize, (u64, u64)>> {
+        self.in_place[book_shard(object)].read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn books(&self) -> MutexGuard<'_, Books> {
-        self.books.lock().unwrap_or_else(|e| e.into_inner())
+    fn in_place(&self, object: usize) -> RwLockWriteGuard<'_, HashMap<usize, (u64, u64)>> {
+        self.in_place[book_shard(object)].write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn books_read(&self, object: usize) -> RwLockReadGuard<'_, Books> {
+        self.books[book_shard(object)].read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn books(&self, object: usize) -> RwLockWriteGuard<'_, Books> {
+        self.books[book_shard(object)].write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn books_count(&self) -> usize {
+        self.books.iter().map(|s| s.read().unwrap_or_else(|e| e.into_inner()).by_object.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn book_by_address_keys(&self) -> Vec<(u64, usize)> {
+        let mut keys = Vec::new();
+        for s in &self.books {
+            keys.extend(s.read().unwrap_or_else(|e| e.into_inner()).by_address.keys().copied());
+        }
+        keys.sort_unstable();
+        keys
     }
 
     fn why(&self, whole: &str) {
@@ -209,6 +337,8 @@ impl Buffers {
     /// # Safety
     /// `from` is readable for `len` bytes.
     unsafe fn put(&self, address: u64, from: usize, len: u64) {
+        // Ensure no queued older copy overwrites this newer synchronous copy.
+        super::copies::none_left_in(address, len);
         // SAFETY: the caller's.
         unsafe { self.sent(address, from as *const u8, len) };
         self.changed.other(address, len);
@@ -224,15 +354,64 @@ impl Buffers {
         done.is_ok()
     }
 
-    /// Dirty-range upload diffing for recurring read-only buffers.
-    unsafe fn put_again(&self, address: u64, from: usize, len: u64, only_read: bool) {
+    /// Dirty-range upload diffing for recurring CPU-written buffers, including `UAV` (`0x80`) and
+    /// `CopyDst` (`0x100`) buffers as long as no GPU write (UAV descriptor, root UAV, copy or query
+    /// destination) has ever touched their backing granules.
+    unsafe fn put_again(&self, address: u64, from: usize, len: u64, full_addr: u64, full_len: u64, s: Seen) {
+        /// VB (0x1) | IB (0x2) | CBV (0x4) | SRV (0x8) | UAV (0x80) | CopyDst (0x100).
+        const DIFFABLE_BIND: u16 = 0x0f | 0x80 | 0x100;
         if !changed::enabled() || !Changed::takes(len as usize) {
+            if from as u64 == address && unsafe { super::copies::takes(&self.space, address, len) } {
+                self.changed.other(address, len);
+                return;
+            }
             return unsafe { self.put(address, from, len) };
         }
-        let Some(place) = only_read.then(|| self.space.places(address, len)).flatten() else {
-            self.changed.unfit.fetch_add(len, Relaxed);
-            return unsafe { self.put(address, from, len) };
+        let mut gw_mask = 0u8;
+        let unfit_reason: Option<u8> = if s.bind == 0 {
+            Some(0)
+        } else if s.bind & !DIFFABLE_BIND != 0 {
+            Some(1)
+        } else if s.coherent() {
+            Some(2)
+        } else if s.bind & !0xf != 0 {
+            gw_mask = self.space.gpu_written_mask(full_addr, full_len);
+            (gw_mask != 0).then_some(4)
+        } else {
+            None
         };
+        if unfit_reason.is_none() && s.bind & !0xf != 0 {
+            static HEARTBEAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !HEARTBEAT.swap(true, Relaxed) {
+                tracing::info!(
+                    bind = format_args!("{:#x}", s.bind),
+                    flags = format_args!("{:#x}", s.flags),
+                    len,
+                    "PC renderer: GPU-write-tracked dirty-range diffing active for 0x80/0x100 buffers"
+                );
+            }
+        }
+        let place = if unfit_reason.is_none() { self.space.places(address, len) } else { None };
+        let Some(place) = place else {
+            let reason = unfit_reason.unwrap_or(3);
+            self.changed.unfit.fetch_add(len, Relaxed);
+            let diag = render_diag_enabled() || super::prof::enabled() || crate::engine::frame_diag::enabled() || cfg!(test);
+            if diag {
+                self.unfit.record(s.bind, s.flags, reason, gw_mask, len);
+            }
+            if from as u64 == address && unsafe { super::copies::takes(&self.space, address, len) } {
+                self.changed.other(address, len);
+                return;
+            }
+            let t_gw = (diag && reason == 4).then(Instant::now);
+            // SAFETY: caller's contract.
+            let res = unsafe { self.put(address, from, len) };
+            if let Some(t) = t_gw {
+                self.counts.gw_put_us.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+            }
+            return res;
+        };
+        super::copies::none_left_in(address, len);
         unsafe {
             self.changed.write(address, place, from as *const u8, len as usize, |at, ptr, n| {
                 self.sent(address + at as u64, ptr, n as u64)
@@ -283,7 +462,7 @@ impl Buffers {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
-                    if self.in_place().insert(object, (s.address, s.len)).is_none() {
+                    if self.in_place(object).insert(object, (s.address, s.len)).is_none() {
                         self.in_place_len.fetch_add(1, Relaxed);
                     }
                     true
@@ -303,7 +482,7 @@ impl Buffers {
         if !shown {
             match self.space.hold(s.address, s.len) {
                 Ok(moved) => {
-                    self.books().insert(object, s.address, s.len);
+                    self.books(object).insert(object, s.address, s.len);
                     if readable(s.address, s.len) {
                         // SAFETY: just looked.
                         unsafe { self.put(s.address, s.address as usize, s.len) };
@@ -333,12 +512,14 @@ impl Buffers {
     /// `lock` is a lock of the engine's (64 bytes), its object and the memory it hands out alive for the call.
     pub(crate) unsafe fn unlocked(&self, lock: usize) {
         const TO_READ: u8 = 1;
+        let said_bytes = super::written::said();
         // SAFETY: the caller's.
         let (from, object, mode) = unsafe { (get::<usize>(lock), get::<usize>(lock + 0x30), get::<u8>(lock + 0x3c)) };
         if from == 0 || object == 0 || mode == TO_READ {
             return;
         }
         let began = Instant::now();
+        let prof_t = super::prof::enter_top();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
         if self.space.in_arena(s.address) {
@@ -348,6 +529,7 @@ impl Buffers {
             let part = whole.then(|| s.written_part(unsafe { get::<[u64; 2]>(lock + 0x20) })).flatten().filter(|_| parts_only());
             let (at, len) = part.unwrap_or((0, s.len));
             self.space.in_place(s.address + at, len);
+            super::prof::exit_top(super::prof::BUFFERS, prof_t);
             return;
         }
         if s.texture() {
@@ -358,21 +540,44 @@ impl Buffers {
                 // SAFETY: the memory of the lock.
                 unsafe { self.put(from as u64, from, len) };
             }
+            super::prof::exit_top(super::prof::BUFFERS, prof_t);
             return;
         }
         if s.len == 0 || !Space::holds(s.address, s.len) {
+            super::prof::exit_top(super::prof::BUFFERS, prof_t);
             return;
         }
         // SAFETY: the caller's: what was written, if the engine says it (from the first byte of the whole).
         let part = s.written_part(unsafe { get::<[u64; 2]>(lock + 0x20) });
         let inside = s.flags & INSIDE != 0;
-        let (at, len) = part.unwrap_or((0, s.len));
+        let (at, len, from_written) = match (part, said_bytes) {
+            (Some((a, l)), _) => (a, l, false),
+            (None, Some(bytes)) if !inside && !s.texture() => {
+                let clamped = bytes.min(s.len);
+                if clamped < s.len {
+                    super::written::spared(s.len - clamped);
+                }
+                (0, clamped, true)
+            }
+            _ => (0, s.len, false),
+        };
         self.counts.unlocks.fetch_add(1, Relaxed);
-        self.counts.parts.fetch_add(u64::from(part.is_some()), Relaxed);
+        self.counts.parts.fetch_add(u64::from(part.is_some() || from_written), Relaxed);
         // (Inside another object's bytes the pointer says where.)
         let address = if inside { from as u64 } else { s.address };
+        let dst = address + at;
+        let src = from + at as usize;
+        // Fast-skip buffers whose backing granules are all shown in place at the exact same address:
+        // the GPU already reads the title's live memory directly (`space::write` would be a no-op).
+        if src as u64 == dst && self.space.all_shown(dst, len) {
+            self.counts.in_place_unlocks.fetch_add(1, Relaxed);
+            super::prof::exit_top(super::prof::BUFFERS, prof_t);
+            return;
+        }
+        let check_len = if from_written { len } else { s.len };
         // SAFETY: the memory of the lock, or the part of it that was written.
-        unsafe { self.put_again(address + at, from + at as usize, len, s.only_read()) };
+        unsafe { self.put_again(dst, src, len, address, check_len, s) };
+        super::prof::exit_top(super::prof::BUFFERS, prof_t);
         self.took(began);
     }
 
@@ -381,7 +586,7 @@ impl Buffers {
     /// # Safety
     /// As [`Self::created`].
     pub(crate) unsafe fn filled(&self, object: usize) {
-        let held = self.books().by_object.get(&object).copied();
+        let held = self.books_read(object).by_object.get(&object).copied();
         if let Some((address, len)) = held {
             self.counts.filled.fetch_add(1, Relaxed);
             // SAFETY: the memory of a live buffer of the engine's.
@@ -397,15 +602,20 @@ impl Buffers {
     }
 
     fn let_go(&self, object: usize) -> bool {
-        if self.in_place_len.load(Relaxed) != 0 {
-            let both = self.in_place().remove(&object);
+        if self.in_place_len.load(Relaxed) != 0 && self.in_place_read(object).contains_key(&object) {
+            let both = self.in_place(object).remove(&object);
             if let Some((address, len)) = both {
+                super::copies::none_left_in(address, len);
                 self.in_place_len.fetch_sub(1, Relaxed);
                 self.space.no_longer(address, len);
             }
         }
-        let held = self.books().remove(object);
+        if !self.books_read(object).by_object.contains_key(&object) {
+            return false;
+        }
+        let held = self.books(object).remove(object);
         if let Some((address, len)) = held {
+            super::copies::none_left_in(address, len);
             self.changed.other(address, len);
             self.space.let_go(address, len);
         }
@@ -414,18 +624,23 @@ impl Buffers {
 
     /// Streamed memory goes back: the buffers that lie in it are gone, whatever becomes of their objects.
     pub(crate) fn streamed_out(&self, address: u64, len: u64) {
-        let gone: Vec<(u64, u64)> = {
-            let mut b = self.books();
-            let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
-            objects.into_iter().filter_map(|o| b.remove(o)).collect()
-        };
+        let range_end = address + len.max(1);
+        super::copies::none_left_in(address, len.max(1));
+        let mut gone: Vec<(u64, u64)> = Vec::new();
+        for shard in &self.books {
+            let mut b = shard.write().unwrap_or_else(|e| e.into_inner());
+            let objects: Vec<usize> = b.by_address.range((address, 0)..(range_end, 0)).map(|((_, object), _)| *object).collect();
+            gone.extend(objects.into_iter().filter_map(|o| b.remove(o)));
+        }
         if self.in_place_len.load(Relaxed) != 0 {
-            let both: Vec<_> = {
-                let mut ip = self.in_place();
-                let extracted: Vec<_> = ip.extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
-                self.in_place_len.store(ip.len(), Relaxed);
-                extracted
-            };
+            let mut both: Vec<(u64, u64)> = Vec::new();
+            let mut remaining = 0usize;
+            for shard in &self.in_place {
+                let mut ip = shard.write().unwrap_or_else(|e| e.into_inner());
+                both.extend(ip.extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes));
+                remaining += ip.len();
+            }
+            self.in_place_len.store(remaining, Relaxed);
             both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
         }
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
@@ -441,9 +656,15 @@ impl Buffers {
     /// # Safety
     /// The engine makes and releases no buffer meanwhile (else a line is wrong).
     pub(crate) unsafe fn all(&self) -> String {
-        let meant = self.in_place().clone();
-        let mut all: Vec<(u64, u64, usize, bool)> = self.books().by_object.iter().map(|(&o, &(a, len))| (a, len, o, false)).collect();
-        all.extend(meant.into_iter().map(|(o, (a, len))| (a, len, o, true)));
+        let mut all: Vec<(u64, u64, usize, bool)> = Vec::new();
+        for shard in &self.books {
+            let b = shard.read().unwrap_or_else(|e| e.into_inner());
+            all.extend(b.by_object.iter().map(|(&o, &(a, len))| (a, len, o, false)));
+        }
+        for shard in &self.in_place {
+            let ip = shard.read().unwrap_or_else(|e| e.into_inner());
+            all.extend(ip.iter().map(|(&o, &(a, len))| (a, len, o, true)));
+        }
         all.sort_unstable();
         let mut text = String::new();
         for (address, len, object, meant) in all {
@@ -468,10 +689,18 @@ impl Buffers {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let held = self.books().by_object.len();
+        let held = self.books_count();
+        let unfit_top = self.unfit.top_summary();
+        let unfit_note = if unfit_top.is_empty() {
+            String::new()
+        } else {
+            format!(" gw_put={:.1}ms unfit_top=[{unfit_top}]", n(&c.gw_put_us) as f64 / 1000.0)
+        };
+        let written_note = super::written::line().map_or(String::new(), |l| format!(" {l}"));
+        let copies_note = super::copies::line();
         format!(
-            "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part), \
-             {} filled; {} MiB copied, {:.1} ms ({}); {:?}",
+            "buffers: {} made ({} shown in place, {} beside memory of the card's, {} in the frames' data, {} without memory), {} gone, {} streamed out, {held} held; {} unlocks ({} of a part, {} in place), \
+             {} filled; {} MiB copied, {:.1} ms ({}{unfit_note}{written_note}; {copies_note}); {:?}",
             n(&c.made),
             n(&c.shown),
             n(&c.beside),
@@ -481,6 +710,7 @@ impl Buffers {
             n(&c.streamed_out),
             n(&c.unlocks),
             n(&c.parts),
+            n(&c.in_place_unlocks),
             n(&c.filled),
             n(&c.bytes) >> 20,
             n(&c.microseconds) as f64 / 1000.0,
@@ -529,6 +759,19 @@ mod tests {
         put(at + 0x30, object);
         put(at + 0x3c, mode);
         l
+    }
+
+    #[test]
+    fn unfit_stats_ranks_largest_buckets_lock_free() {
+        let stats = UnfitStats::default();
+        stats.record(0x0, 0x2, 0, 0, 4 << 20);
+        stats.record(0x10, 0x0, 1, 0, 12 << 20);
+        stats.record(0x10, 0x0, 1, 0, 8 << 20);
+        stats.record(0x8, 0x3, 2, 0, 6 << 20);
+        assert_eq!(
+            stats.top_summary(),
+            "b=0x10/f=0x0/bindhi=20MiB/2x, b=0x8/f=0x3/coherent=6MiB/1x, b=0x0/f=0x2/bind0=4MiB/1x"
+        );
     }
 
     #[test]
@@ -586,7 +829,7 @@ mod tests {
         // SAFETY: objects and locks of the test's, here and below.
         unsafe { buffers.created(at(&a)) };
         assert_eq!([0, 4, 16].map(|i| on_card(m + 0x100 + i)), [1, 2, 5]);
-        assert_eq!(buffers.books().by_object[&at(&a)], ((m + 0x100) as u64, 32));
+        assert_eq!(buffers.books(at(&a)).by_object[&at(&a)], ((m + 0x100) as u64, 32));
         // Written again, but the lock says only which part; then all of it; a lock to read changes nothing.
         put(m + 0x100, [10u32, 20, 30, 40, 50]);
         unsafe { buffers.unlocked(lock(m + 0x100, at(&a), [4, 12], 2).as_ptr() as usize) };
@@ -608,6 +851,13 @@ mod tests {
         unsafe { buffers.created(at(&b)) };
         put(new, 77u32);
         assert_eq!((on_card(new), space.pointer(new as u64).unwrap() as usize), (77, new));
+        // Unlocking an in-place buffer fast-skips without inflating bytes copied or unfit counters.
+        let before_bytes = buffers.counts.bytes.load(Relaxed);
+        let before_unfit = buffers.changed.unfit.load(Relaxed);
+        unsafe { buffers.unlocked(lock(new, at(&b), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(buffers.counts.in_place_unlocks.load(Relaxed), 1);
+        assert_eq!(buffers.counts.bytes.load(Relaxed), before_bytes);
+        assert_eq!(buffers.changed.unfit.load(Relaxed), before_unfit);
         // Streamed memory was not: a copy when it is made and whenever the engine has filled it, and Windows gets the page back.
         let dents = object(m + 0x8_0000, 16, 4, 1, 2);
         put(m + 0x8_0000, 70u32);
@@ -658,14 +908,43 @@ mod tests {
         buffers.released(at(&a));
         put(at(&d) + 0x18, far);
         unsafe { buffers.created(at(&d)) };
-        assert_eq!(buffers.books().by_address.keys().copied().collect::<Vec<_>>(), [((m + 0x200) as u64, at(&c)), (far as u64, at(&d))]);
+        assert_eq!(buffers.book_by_address_keys(), [((m + 0x200) as u64, at(&c)), (far as u64, at(&d))]);
         assert!(space.backed(far as u64, 64));
         buffers.streamed_out(far as u64, 0x1000);
-        assert_eq!(buffers.books().by_object.len(), 1);
+        assert_eq!(buffers.books_count(), 1);
         buffers.released(at(&d));
         // (The memory goes some frames later, and only what nobody holds.)
         (0..10).for_each(|_| space.frame());
         assert!(space.backed((m + 0x200) as u64, 16) && !space.backed(far as u64, 16));
+        // GPU-write-tracked diffing for 0x88 / 0x108 / 0x188 buffers:
+        // clean CPU-written UAV/CopyDst buffers spare unchanged bytes after warmup, and once
+        // `space.mark_gpu_written` fires on any granule of the buffer, diffing stops immediately
+        // and the full CPU upload overwrites any GPU modifications cleanly.
+        let uav_addr = m + 0x9_0000;
+        let uav_len = 32_768usize;
+        for i in 0..(uav_len / 4) {
+            put(uav_addr + i * 4, 0xCAFE_0000u32 + i as u32);
+        }
+        let uav = object(uav_addr, (uav_len / 4) as u32, 4, 0x188, 0x168d);
+        unsafe { buffers.created(at(&uav)) };
+        let spared_before = buffers.changed.spared.load(Relaxed);
+        for _ in 0..4 {
+            unsafe { buffers.unlocked(lock(uav_addr, at(&uav), [0, 0], 2).as_ptr() as usize) };
+        }
+        assert!(buffers.changed.spared.load(Relaxed) >= spared_before + uav_len as u64, "clean 0x188 buffer should spare unchanged bytes");
+        // Simulate a GPU shader modifying the card's copy while CPU bytes stay unchanged,
+        // and mark the buffer GPU-written (as Views::buffer / Recorder / Transfer does).
+        unsafe { space.pointer(uav_addr as u64).unwrap().cast::<u32>().write_unaligned(0xDEAD_BEEF) };
+        space.mark_gpu_written((uav_addr + 0x4000) as u64, 4, Space::GPU_SRC_UAV_VIEW);
+        assert!(space.any_gpu_written(uav_addr as u64, uav_len as u64));
+        assert_eq!(space.gpu_written_mask(uav_addr as u64, uav_len as u64), Space::GPU_SRC_UAV_VIEW);
+        let unfit_before = buffers.changed.unfit.load(Relaxed);
+        unsafe { buffers.unlocked(lock(uav_addr, at(&uav), [0, 0], 2).as_ptr() as usize) };
+        assert_eq!(on_card(uav_addr), 0xCAFE_0000, "GPU-written buffer must upload full CPU bytes");
+        assert_eq!(buffers.changed.unfit.load(Relaxed), unfit_before + uav_len as u64);
+        assert!(buffers.unfit.top_summary().contains("gpu_written(gw=0x1)"), "{}", buffers.unfit.top_summary());
+        buffers.released(at(&uav));
+
         // An object whose memory cannot be read has some on the card all the same.
         let e = object(AT + (64 << 20), 4, 4, 0, 0);
         unsafe { buffers.created(at(&e)) };

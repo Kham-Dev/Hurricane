@@ -25,11 +25,12 @@ pub(crate) mod bright;
 mod asked;
 pub(crate) mod buffers;
 mod changed;
-mod cached;
+pub(crate) mod cached;
 mod card;
 mod cardawake;
 pub(crate) mod clock;
 pub(crate) mod compiled;
+mod copies;
 pub(crate) mod cpubound;
 mod crash;
 mod driver;
@@ -43,6 +44,7 @@ pub mod pack;
 pub mod pipelines;
 pub mod plan;
 pub(crate) mod pool;
+pub(crate) mod prof;
 pub mod rootsig;
 pub mod values;
 mod waits;
@@ -84,6 +86,7 @@ mod prepare;
 pub(crate) mod programs;
 pub(crate) mod rays;
 pub(crate) mod read_back;
+pub(crate) mod readback_queue;
 pub(crate) mod recorder;
 mod rectangles;
 pub(crate) mod records;
@@ -105,6 +108,7 @@ mod tokens;
 mod trial;
 mod turns;
 pub(crate) mod views;
+mod written;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]
@@ -195,4 +199,9 @@ pub(crate) fn landed(landing: Landing, bytes: usize, ok: bool) {
 /// Streamed memory goes back to its pool, and others get it: nothing of it may be seen any more.
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);
+}
+
+/// Thread IDs of the graphics driver's background shader-compilation threads.
+pub(crate) fn driver_background_thread_ids() -> Vec<u32> {
+    driver::background_thread_ids()
 }

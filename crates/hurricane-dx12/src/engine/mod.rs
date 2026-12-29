@@ -8,19 +8,25 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod aim;
+mod batch_draw;
 mod batches;
 mod beside;
 pub(crate) mod bones;
 pub mod budget;
 mod buffer_deadline;
 pub mod crowds;
+mod driver_threads;
 pub mod effects;
 mod far_objects;
 pub(crate) mod fast_simulation;
 pub(crate) mod finer;
 pub mod first_person;
+pub(crate) mod frame_diag;
+mod full_pool;
 mod futex;
 mod glass;
+mod hair;
+mod hotspots;
 pub(crate) mod jobs;
 mod jobpool;
 mod joinwake;
@@ -30,6 +36,7 @@ mod low_latency;
 mod mapped;
 mod near_far;
 pub(crate) mod object_room;
+mod occlusion;
 pub(crate) mod order;
 mod phase_room;
 mod phone_exposure;
@@ -38,21 +45,26 @@ mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod ray_ahead;
 mod record32;
 mod records;
 pub(crate) mod reflections;
 mod reflection_tiles;
+mod rt_room;
 pub(crate) mod rtultra;
 pub mod scene_queue;
 mod small;
 mod spins;
 mod split;
 pub(crate) mod sun_reach;
+mod sun_shaders;
 mod tables;
 mod textures;
 pub mod threads;
+mod tree_fade;
 mod trees;
 mod unheld;
+mod uploads;
 pub mod view_angle;
 mod watchdog;
 mod water_order;
@@ -118,10 +130,14 @@ pub(crate) fn second_context() -> usize {
 ///
 /// # Safety
 /// As [`install`], and nothing else is put in after it.
-pub unsafe fn finish(base: usize) {
+pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
+    // Must run before `spins::install(base)` which replaces `0x4D9DA60`.
+    hotspots::install_priority_scan(base, info);
     spins::install(base);
+    hotspots::install(base, info);
     // (The thread this runs on is the one the program begins on.)
     placement::first();
+    driver_threads::install();
 }
 
 /// Puts all of them in place.
@@ -166,9 +182,12 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         reflections::install(base)?;
         rtultra::install(base);
         finer::install(base);
+        hair::install(base);
         trees::install(base);
         for (what, done) in [
+            ("batch_4eea9a0", batch_draw::install(base)),
             ("sun shadow reach", sun_reach::install(base)),
+            ("sun shadow shaders", sun_shaders::install(base)),
             ("ripples", water_order::install(base)),
             ("the area of full detail", near_far::install(base)),
             ("glass", glass::install(base)),
@@ -181,11 +200,18 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("buffer deadlines", buffer_deadline::install(base, hooks)),
             ("phone exposure", phone_exposure::install(base)),
             ("RT reflection distance", far_objects::install(base)),
+            ("RT corner room", rt_room::install(base)),
+            ("tree imposter fade", tree_fade::install(crate::title::BUILD, base)),
+            ("upload queue list end", uploads::install(base)),
+            ("full pool guard", full_pool::install(base)),
+            ("ray_ahead", ray_ahead::install(base)),
+            ("frame diagnostics", frame_diag::install(base)),
         ] {
             if let Err(why) = done {
                 tracing::warn!(why, "the engine: {what} is left as it is");
             }
         }
+        occlusion::install(base);
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);

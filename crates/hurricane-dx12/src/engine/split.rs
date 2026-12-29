@@ -33,8 +33,108 @@ fn asked_for(value: Option<&str>) -> bool {
     !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
+static WAVE_BEGIN_US: AtomicU64 = AtomicU64::new(0);
+static WAVE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static WAVE_SUM_US: AtomicU64 = AtomicU64::new(0);
+static WAVE_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// Key phases sampled with `QueryThreadCycleTime` vs wall time to expose core preemption directly:
+/// `0 = A1`, `1 = p78_rt`, `2 = p67`, `3 = p69`, `4 = p25`, `5 = P11A`.
+const CYCLE_SLOTS: usize = 6;
+static PHASE_WALL_US: [AtomicU64; CYCLE_SLOTS] = [const { AtomicU64::new(0) }; CYCLE_SLOTS];
+static PHASE_CYCLES: [AtomicU64; CYCLE_SLOTS] = [const { AtomicU64::new(0) }; CYCLE_SLOTS];
+
+/// Per-draw-list wall time (us) inside `p67` (`0x00fd_2d80`'s 5 `0x04ff_4760` draw-list calls).
+static P67_LIST_INSTALLED: AtomicBool = AtomicBool::new(false);
+static P67_LIST_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static P67_LIST_CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static P67_LIST_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free 1-wave critical-path snapshot (`subrender crit`), armed once per 300-frame window
+/// and dumped on the first wave in `[15ms, 100ms)` so downtown stalls expose exact task timing.
+const WAVE_TRACE_CAP: usize = 128;
+static WAVE_TRACE_ARMED: AtomicBool = AtomicBool::new(true);
+static WAVE_TRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WAVE_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WAVE_TRACE_BASE_US: AtomicU64 = AtomicU64::new(0);
+static WAVE_TRACE_W0: [AtomicU64; WAVE_TRACE_CAP] = [const { AtomicU64::new(0) }; WAVE_TRACE_CAP];
+static WAVE_TRACE_W1: [AtomicU64; WAVE_TRACE_CAP] = [const { AtomicU64::new(0) }; WAVE_TRACE_CAP];
+
+#[inline]
+fn wave_trace_tag(kind: ExecKind) -> u8 {
+    match (kind.light, kind.p11, kind.rt_bvh) {
+        (1, _, _) => 1,  // A1
+        (5, _, _) => 2,  // A2
+        (2, _, _) => 3,  // B
+        (3, _, _) => 4,  // C
+        (_, 1, _) => 5,  // P11A
+        (_, 2, _) => 6,  // P11B
+        (_, _, true) => 7, // RT
+        _ => 0,
+    }
+}
+
+fn wave_trace_tag_name(tag: u8, pid: u32) -> &'static str {
+    match tag {
+        1 => "A1",
+        2 => "A2",
+        3 => "B",
+        4 => "C",
+        5 => "P11A",
+        6 => "P11B",
+        7 => "RT",
+        _ if pid == 67 => "p67",
+        _ if pid == 69 => "p69",
+        _ if pid == 25 => "p25",
+        _ if pid == 24 => "p24",
+        _ if pid == 76 => "p76",
+        _ if pid == 15 => "p15",
+        _ => "p",
+    }
+}
+
+fn wave_trace_record(t0_us: u64, t1_us: u64, pid: u32, fn_rva: usize, tag: u8) {
+    if !WAVE_TRACE_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let dt = t1_us.saturating_sub(t0_us);
+    if dt < 200 {
+        return;
+    }
+    let idx = WAVE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if idx >= WAVE_TRACE_CAP {
+        return;
+    }
+    let base = WAVE_TRACE_BASE_US.load(Ordering::Relaxed);
+    let s = t0_us.saturating_sub(base).min(0xFF_FFFF);
+    let e = t1_us.saturating_sub(base).min(0xFF_FFFF);
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let tid = unsafe { GetCurrentThreadId() } as u64 & 0xFFFF;
+    let w0 = s | (e << 24) | ((u64::from(pid) & 0xFF) << 48) | (u64::from(tag) << 56);
+    let w1 = (fn_rva as u64 & 0xFFFF_FFFF) | (tid << 32);
+    WAVE_TRACE_W0[idx].store(w0, Ordering::Relaxed);
+    WAVE_TRACE_W1[idx].store(w1, Ordering::Relaxed);
+}
+
+fn subrender_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        ["LARP_SUBRENDER_PROF", "LARP_JOB_PROFILE"].into_iter().any(|k| {
+            std::env::var(k).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        })
+    })
+}
+
 /// Before the engine queues a frame's jobs (`list`).
 pub(super) fn begin(list: usize) {
+    let prof = subrender_prof_enabled();
+    let now = if prof { light_prof_now_us() } else { 0 };
+    WAVE_BEGIN_US.store(now, Ordering::Relaxed);
+    if prof && WAVE_TRACE_ARMED.load(Ordering::Relaxed) && !WAVE_TRACE_ACTIVE.load(Ordering::Relaxed) {
+        WAVE_TRACE_BASE_US.store(now, Ordering::Relaxed);
+        WAVE_TRACE_COUNT.store(0, Ordering::Release);
+        WAVE_TRACE_ACTIVE.store(true, Ordering::Release);
+    }
     let base = LPT_BASE.load(Ordering::Acquire);
     let (split, split_3way, split_4way) = if base != 0 && lighting_split_installed() {
         inject_lighting_split(list, base)
@@ -42,10 +142,12 @@ pub(super) fn begin(list: usize) {
         (false, false, false)
     };
     let p11_split = base != 0 && p11_split_installed() && inject_p11_split(list, base, p11_split_enabled());
+    let p67_split = base != 0 && p67_split_installed() && inject_p67_split(list, base, p67_split_enabled());
     SPLIT_ACTIVE_THIS_FRAME.store(split, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(split_3way, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(split_4way, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
+    P67_SPLIT_ACTIVE_THIS_FRAME.store(p67_split, Ordering::Release);
 }
 
 /// After it. A worker whose start was put off until now is woken before the frame's flags go. (What a part is does not hang on them, and the next frame
@@ -53,7 +155,107 @@ pub(super) fn begin(list: usize) {
 pub(super) fn end() {
     lpt_flush_deferred_wakes();
     lpt_flush_pending_wakes();
-    for flag in [&SPLIT_ACTIVE_THIS_FRAME, &SPLIT_3WAY_ACTIVE_THIS_FRAME, &SPLIT_4WAY_ACTIVE_THIS_FRAME, &P11_SPLIT_ACTIVE_THIS_FRAME] {
+    let begun = WAVE_BEGIN_US.load(Ordering::Relaxed);
+    if begun != 0 && subrender_prof_enabled() {
+        let dt = light_prof_now_us().saturating_sub(begun);
+        if WAVE_TRACE_ACTIVE.swap(false, Ordering::AcqRel) && (15_000..100_000).contains(&dt) {
+            WAVE_TRACE_ARMED.store(false, Ordering::Relaxed);
+            let total_seen = WAVE_TRACE_COUNT.load(Ordering::Acquire);
+            let count = total_seen.min(WAVE_TRACE_CAP);
+            let mut rows = Vec::with_capacity(count);
+            for i in 0..count {
+                let w0 = WAVE_TRACE_W0[i].load(Ordering::Relaxed);
+                let w1 = WAVE_TRACE_W1[i].load(Ordering::Relaxed);
+                if w0 == 0 && w1 == 0 {
+                    continue;
+                }
+                let s_us = w0 & 0xFF_FFFF;
+                let e_us = (w0 >> 24) & 0xFF_FFFF;
+                let pid = ((w0 >> 48) & 0xFF) as u32;
+                let tag = ((w0 >> 56) & 0xFF) as u8;
+                let fn_rva = (w1 & 0xFFFF_FFFF) as usize;
+                let tid = (w1 >> 32) & 0xFFFF;
+                rows.push((e_us, s_us, pid, tag, fn_rva, tid));
+            }
+            rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let busy_ms: f64 = rows.iter().map(|&(e, s, ..)| e.saturating_sub(s) as f64 / 1000.0).sum();
+            let top = rows
+                .iter()
+                .take(18)
+                .map(|&(e, s, pid, tag, rva, tid)| {
+                    format!(
+                        "{}({pid},+{rva:#x},t{tid:x}:{:.2}..{:.2}ms)",
+                        wave_trace_tag_name(tag, pid),
+                        s as f64 / 1000.0,
+                        e as f64 / 1000.0,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::info!(
+                "subrender crit: wave={:.2}ms tasks>0.2ms={total_seen} busy={busy_ms:.1}ms | {top}",
+                dt as f64 / 1000.0,
+            );
+        }
+        WAVE_SUM_US.fetch_add(dt, Ordering::Relaxed);
+        WAVE_MAX_US.fetch_max(dt, Ordering::Relaxed);
+        let n = WAVE_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 300 == 0 {
+            WAVE_TRACE_ARMED.store(true, Ordering::Relaxed);
+            let avg_ms = WAVE_SUM_US.swap(0, Ordering::Relaxed) as f64 / 300_000.0;
+            let max_ms = WAVE_MAX_US.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+            let ema_ms = |slot: usize| LPT_EMA_US[slot & 0x1FF].load(Ordering::Relaxed) as f64 / 1000.0;
+            let norm_ms = |pid: u32, rva: usize| ema_ms(lpt_ema_slot(PhaseSeedKind::Normal, rva, pid));
+            tracing::info!(
+                "subrender wave (300fr): avg={avg_ms:.2}ms max={max_ms:.2}ms | A1={:.2} A2={:.2} B={:.2} C={:.2} P11A={:.2} P11B={:.2} P67A={:.2} P67B={:.2} | p76={:.2} p25={:.2} p78_rt={:.2} p24={:.2} p69={:.2} p67={:.2} p15={:.2}",
+                ema_ms(EMA_LIGHT_A),
+                ema_ms(EMA_LIGHT_A2),
+                ema_ms(EMA_LIGHT_B),
+                ema_ms(EMA_LIGHT_C),
+                ema_ms(EMA_P11_A),
+                ema_ms(EMA_P11_B),
+                ema_ms(EMA_P67_A),
+                ema_ms(EMA_P67_B),
+                norm_ms(76, 0x00f0_8d20),
+                norm_ms(25, 0x0111_c540),
+                norm_ms(78, 0x0093_cd10),
+                norm_ms(24, 0x0111_c540),
+                norm_ms(69, 0x00dc_0120),
+                norm_ms(67, 0x00fd_2d80),
+                norm_ms(15, 0x004a_db60),
+            );
+            let eff_ghz = |i: usize| -> f64 {
+                let w = PHASE_WALL_US[i].swap(0, Ordering::Relaxed);
+                let c = PHASE_CYCLES[i].swap(0, Ordering::Relaxed);
+                if w > 0 { c as f64 / (w as f64 * 1000.0) } else { 0.0 }
+            };
+            tracing::info!(
+                "subrender effGHz (300fr): A1={:.2}G p78_rt={:.2}G p67={:.2}G p69={:.2}G p25={:.2}G P11A={:.2}G",
+                eff_ghz(0),
+                eff_ghz(1),
+                eff_ghz(2),
+                eff_ghz(3),
+                eff_ghz(4),
+                eff_ghz(5),
+            );
+            if P67_LIST_INSTALLED.load(Ordering::Relaxed) {
+                let list_ms = |i: usize| -> f64 {
+                    let us = P67_LIST_US[i].swap(0, Ordering::Relaxed);
+                    let calls = P67_LIST_CALLS[i].swap(0, Ordering::Relaxed).max(1);
+                    us as f64 / (calls as f64 * 1000.0)
+                };
+                tracing::info!(
+                    "p67 lists (300fr): L0={:.2}ms L1={:.2}ms L2={:.2}ms L3={:.2}ms L4={:.2}ms",
+                    list_ms(0),
+                    list_ms(1),
+                    list_ms(2),
+                    list_ms(3),
+                    list_ms(4),
+                );
+            }
+        }
+    }
+    for flag in [&SPLIT_ACTIVE_THIS_FRAME, &SPLIT_3WAY_ACTIVE_THIS_FRAME, &SPLIT_4WAY_ACTIVE_THIS_FRAME, &P11_SPLIT_ACTIVE_THIS_FRAME, &P67_SPLIT_ACTIVE_THIS_FRAME] {
         flag.store(false, Ordering::Release);
     }
 }
@@ -84,13 +286,32 @@ struct MemoryBasicInformation {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThread() -> isize;
+    fn GetCurrentThreadId() -> u32;
     fn GetThreadPriority(thread: isize) -> i32;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    fn QueryThreadCycleTime(thread: isize, cycle_time: *mut u64) -> i32;
     fn VirtualQuery(
         address: *const core::ffi::c_void,
         buffer: *mut MemoryBasicInformation,
         length: usize,
     ) -> usize;
+}
+
+#[inline]
+fn current_thread_cycles() -> u64 {
+    #[cfg(windows)]
+    {
+        let mut cycles = 0u64;
+        // SAFETY: `GetCurrentThread()` pseudo-handle + valid out pointer.
+        unsafe {
+            let _ = QueryThreadCycleTime(GetCurrentThread(), &raw mut cycles);
+        }
+        cycles
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// Returns true only for the exact byte-verified retail `1.0.2.1` executable.
@@ -277,6 +498,272 @@ const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva:
 const SITE_LIGHT_62EB: CallSitePatch = CallSitePatch { name: "light_at_62eb", rva: 0x015B_62EB, expected: [0xE8, 0x30, 0x40, 0xFE, 0x01] };
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
+
+// Retail 1.0.2.1 byte-verified draw-list replay calls (`0x04ff_4760`) inside `p67` (`0x00fd_2d80`).
+const P67_LIST_FN_RVA: usize = 0x04FF_4760;
+const SITE_P67_L0: CallSitePatch = CallSitePatch { name: "p67_list_0", rva: 0x00FD_2FB7, expected: [0xE8, 0xA4, 0x17, 0x02, 0x04] };
+const SITE_P67_L1: CallSitePatch = CallSitePatch { name: "p67_list_1", rva: 0x00FD_2FFF, expected: [0xE8, 0x5C, 0x17, 0x02, 0x04] };
+const SITE_P67_L2: CallSitePatch = CallSitePatch { name: "p67_list_2", rva: 0x00FD_303A, expected: [0xE8, 0x21, 0x17, 0x02, 0x04] };
+const SITE_P67_L3: CallSitePatch = CallSitePatch { name: "p67_list_3", rva: 0x00FD_3076, expected: [0xE8, 0xE5, 0x16, 0x02, 0x04] };
+const SITE_P67_L4: CallSitePatch = CallSitePatch { name: "p67_list_4", rva: 0x00FD_30B2, expected: [0xE8, 0xA9, 0x16, 0x02, 0x04] };
+
+// Retail 1.0.2.1 byte-verified `p67` (`0x00fd_2d80`) 2-way split sites:
+// - `P67-A`: runs `L0..L3`, calls `0x38a2df0` at `0x00fd_3083`, then jumps to Epilog `0x00fd_30c4`.
+// - `P67-B`: runs prolog on its own worker TLS/gctx, redirects at `0x00fd_2f6a` to `0x00fd_3088` (`L4` + Epilog).
+const SITE_P67_2F6A: CallSitePatch = CallSitePatch { name: "p67_at_2f6a", rva: 0x00FD_2F6A, expected: [0xE8, 0xB1, 0x9E, 0xED, 0x03] };
+const SITE_P67_3083: CallSitePatch = CallSitePatch { name: "p67_after_l3", rva: 0x00FD_3083, expected: [0xE8, 0x68, 0xFD, 0x8C, 0x02] };
+const P67_SPLIT_CHECKS: [ByteCheck; 4] = [
+    ByteCheck { name: "p67_entry", rva: 0x00FD_2D80, expected: &[0xE9, 0x0B, 0x00, 0x00, 0x00] },
+    ByteCheck { name: "p67_body", rva: 0x00FD_2D90, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
+    ByteCheck { name: "p67_l4_start", rva: 0x00FD_3088, expected: &[0xB9, 0xC0, 0x00, 0x00, 0x00, 0x4A, 0x03, 0x8C, 0xEB, 0x10, 0x02, 0x00, 0x00] },
+    ByteCheck { name: "p67_epilog", rva: 0x00FD_30C4, expected: &[0x8B, 0x05, 0x62, 0x5A, 0xE3, 0x05, 0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58] },
+];
+
+const EMA_P67_A: usize = 506;
+const EMA_P67_B: usize = 507;
+
+static P67_B_PHASE: StaticPhase = StaticPhase::new(0x43);
+static P67_SRC_PHASE: AtomicUsize = AtomicUsize::new(0);
+static P67_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+const P67_PART_A: u32 = 1 << 0;
+const P67_PART_B: u32 = 1 << 1;
+static P67_UNDRAINED_SKIPS: AtomicU64 = AtomicU64::new(0);
+static P67_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+static P67_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static P67_EPOCH: AtomicU64 = AtomicU64::new(0);
+static P67_READY_FAST: AtomicBool = AtomicBool::new(true);
+static P67_SYNC: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, true)), Condvar::new());
+static P67_B_CALLS: AtomicU64 = AtomicU64::new(0);
+static P67_4EACE20_TARGET: AtomicUsize = AtomicUsize::new(0);
+static P67_4FCC530_TARGET: AtomicUsize = AtomicUsize::new(0);
+static P67_38A2DF0_TARGET: AtomicUsize = AtomicUsize::new(0);
+static P67_2F6F_RESUME: AtomicUsize = AtomicUsize::new(0);
+static P67_3088_RESUME: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TLS_P67_ROLE: Cell<u8> = const { Cell::new(0) };
+}
+
+fn p67_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // Disabled by default: concurrent L0..L3 + L4 raced on shared draw-list state (`rdi` at +0x35a90cf).
+    *ON.get_or_init(|| std::env::var("LARP_P67_SPLIT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+}
+
+fn p67_split_installed() -> bool {
+    P67_SPLIT_INSTALLED.load(Ordering::Acquire)
+}
+
+fn p67_sync_reset(already_ready: bool) {
+    let mut g = P67_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = g.0.wrapping_add(1);
+    g.1 = already_ready;
+    P67_EPOCH.store(g.0, Ordering::Release);
+    P67_READY_FAST.store(already_ready, Ordering::Release);
+}
+
+fn p67_signal_ready() {
+    crate::render::cached::flush_thread_wc();
+    if P67_READY_FAST.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = P67_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    P67_READY_FAST.store(true, Ordering::Release);
+    P67_SYNC.1.notify_all();
+}
+
+fn p67_wait_ready() {
+    if P67_READY_FAST.load(Ordering::Acquire) {
+        return;
+    }
+    let epoch = P67_EPOCH.load(Ordering::Acquire);
+    let mut g = P67_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while g.0 == epoch && !g.1 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next, _) = P67_SYNC.1.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner());
+        g = next;
+    }
+}
+
+#[inline(never)]
+extern "system" fn p67_part_b_entry(this_ptr: usize, _arg_u32: u32) -> u64 {
+    P67_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + 0x00fd_2d90` is the byte-verified `p67` body entry (`mov rbx, rcx`).
+    let body: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + 0x00FD_2D90) };
+    body(this_ptr)
+}
+
+extern "C" fn on_p67_at_2f6a() -> usize {
+    if TLS_P67_ROLE.with(Cell::get) != 2 {
+        return 0;
+    }
+    LPT_BASE.load(Ordering::Relaxed) + 0x00FD_3088
+}
+
+extern "C" fn on_p67_after_l3() -> usize {
+    if TLS_P67_ROLE.with(Cell::get) != 1 {
+        return 0;
+    }
+    LPT_BASE.load(Ordering::Relaxed) + 0x00FD_30C4
+}
+
+fn inject_p67_split(list: usize, base: usize, enabled: bool) -> bool {
+    if list == 0 || !enabled {
+        return false;
+    }
+    // SAFETY: called on the single Render thread at entry of `run_phases(list)`.
+    unsafe {
+        let entries = (list + 0x50) as *mut usize;
+        let write_ptr = (list + 0x450) as *mut u32;
+        let read_idx = *((list + 0x454) as *const u32) as usize;
+        let count_ptr = (list + 0x458) as *mut u32;
+        let write_idx = write_ptr.read() as usize;
+        let count = count_ptr.read() as usize;
+
+        if count < 2 || count + 1 > 121 || (read_idx + count) % 128 != write_idx % 128 {
+            return false;
+        }
+        let flags = *((list + 0x530) as *const usize);
+        if flags == 0 || *((flags + 0x43 * 4) as *const u32) == 0x8000_0000 {
+            return false;
+        }
+
+        let target_fn = base + 0x00FD_2D80;
+        let p67_b_addr = P67_B_PHASE.addr();
+        let mut found_j: Option<usize> = None;
+        for j in 0..count {
+            let slot = (read_idx + 1 + j) % 128;
+            let phase = entries.add(slot).read();
+            if phase == 0 || phase == p67_b_addr {
+                continue;
+            }
+            let fn_ptr = ((phase + 0x08) as *const usize).read();
+            let phase_id = ((phase + 0x1C) as *const u32).read();
+            if fn_ptr == target_fn && phase_id == 0x43 {
+                found_j = Some(j);
+                break;
+            }
+        }
+        let Some(pj) = found_j else {
+            return false;
+        };
+        if !claim_split_set(&P67_IN_FLIGHT, P67_PART_A | P67_PART_B) {
+            note_undrained("phase=67", &P67_UNDRAINED_SKIPS, &P67_IN_FLIGHT);
+            return false;
+        }
+
+        let src_phase = entries.add((read_idx + 1 + pj) % 128).read();
+        let src_dep_sem = (src_phase as *const usize).read();
+        let src_this = ((src_phase + 0x10) as *const usize).read();
+        let src_arg = ((src_phase + 0x18) as *const u32).read();
+        let already_ready = if src_dep_sem == 0 {
+            true
+        } else {
+            (*(src_dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0
+        };
+
+        p67_sync_reset(already_ready);
+        P67_SRC_PHASE.store(src_phase, Ordering::Release);
+        P67_B_PHASE.write(p67_part_b_entry as *const () as usize, src_this, src_arg, 0x43);
+
+        for j in (pj + 1..count).rev() {
+            let from = (read_idx + 1 + j) % 128;
+            let to = (read_idx + 1 + j + 1) % 128;
+            entries.add(to).write(entries.add(from).read());
+        }
+        entries.add((read_idx + 1 + pj + 1) % 128).write(p67_b_addr);
+        write_ptr.write(((write_idx + 1) % 128) as u32);
+        count_ptr.write((count + 1) as u32);
+        true
+    }
+}
+
+unsafe extern "C" {
+    fn larp_p67_at_2f6a();
+    fn larp_p67_at_3083();
+}
+
+std::arch::global_asm!(
+    "
+    .globl larp_p67_at_2f6a
+larp_p67_at_2f6a:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    sub rsp, 0x20
+    call {on_p67_2f6a}
+    add rsp, 0x20
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    test rax, rax
+    jnz 1f
+    call qword ptr [rip + {p67_4eace20_target}]
+    jmp qword ptr [rip + {p67_2f6f_resume}]
+1:
+    push rax
+    sub rsp, 0x28
+    call qword ptr [rip + {p67_4fcc530_target}]
+    mov rcx, rax
+    call qword ptr [rip + {p67_38a2df0_target}]
+    add rsp, 0x28
+    pop rax
+    lea r13, [rsi + rsi*2]
+    mov esi, 0xffffffff
+    mov edi, 1
+    xor r12d, r12d
+    jmp rax
+
+    .globl larp_p67_at_3083
+larp_p67_at_3083:
+    call qword ptr [rip + {p67_38a2df0_target}]
+    sub rsp, 0x20
+    call {on_p67_after_l3}
+    add rsp, 0x20
+    test rax, rax
+    jnz 1f
+    jmp qword ptr [rip + {p67_3088_resume}]
+1:
+    jmp rax
+    ",
+    on_p67_2f6a = sym on_p67_at_2f6a,
+    on_p67_after_l3 = sym on_p67_after_l3,
+    p67_4eace20_target = sym P67_4EACE20_TARGET,
+    p67_4fcc530_target = sym P67_4FCC530_TARGET,
+    p67_2f6f_resume = sym P67_2F6F_RESUME,
+    p67_38a2df0_target = sym P67_38A2DF0_TARGET,
+    p67_3088_resume = sym P67_3088_RESUME,
+);
+
+type P67ListFn = unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+
+unsafe extern "system" fn p67_list_call<const IDX: usize>(
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+) -> u64 {
+    let t0 = light_prof_now_us();
+    // SAFETY: `P67_LIST_TARGET` points to the verified 8-arg `0x04ff_4760` function.
+    let f: P67ListFn = unsafe { std::mem::transmute(P67_LIST_TARGET.load(Ordering::Relaxed)) };
+    let res = unsafe { f(a1, a2, a3, a4, a5, a6, a7, a8) };
+    let dt = light_prof_now_us().saturating_sub(t0);
+    P67_LIST_US[IDX].fetch_add(dt, Ordering::Relaxed);
+    P67_LIST_CALLS[IDX].fetch_add(1, Ordering::Relaxed);
+    res
+}
 
 // Both mirror helpers are short wrappers. Check each entire entry, including
 // the final jump, before installing any part of the lighting split. They are
@@ -1147,6 +1634,8 @@ fn lpt_ema_slot(kind: PhaseSeedKind, fn_rva: usize, pid: u32) -> usize {
         PhaseSeedKind::LightC => EMA_LIGHT_C,
         PhaseSeedKind::P11A => EMA_P11_A,
         PhaseSeedKind::P11B => EMA_P11_B,
+        PhaseSeedKind::P67A => EMA_P67_A,
+        PhaseSeedKind::P67B => EMA_P67_B,
         PhaseSeedKind::Normal if lpt_dynamic_pop_enabled() => {
             let h = ((pid as usize).wrapping_mul(0x9E37_79B9) ^ (fn_rva >> 4).wrapping_mul(0x85EB_CA6B)) >> 4;
             h % 499
@@ -1197,6 +1686,9 @@ enum PhaseSeedKind {
     /// The exact `phase=11` instance split this frame (P11 Part A).
     P11A,
     P11B,
+    /// The exact `phase=67` instance split this frame (P67 Part A = L0..L3, Part B = L4).
+    P67A,
+    P67B,
     Normal,
 }
 
@@ -1223,6 +1715,8 @@ fn lpt_resolve_weight(
         PhaseSeedKind::LightC => 5_500,
         PhaseSeedKind::P11A if p11_split => 4_800,
         PhaseSeedKind::P11B => 5_200,
+        PhaseSeedKind::P67A => 3_500,
+        PhaseSeedKind::P67B => 3_000,
         // A duplicate instance of a split phase's function is weighed unsplit.
         PhaseSeedKind::LightA | PhaseSeedKind::P11A | PhaseSeedKind::Normal => {
             u32::from(lpt_phase_weight(pid, fn_rva)) * 100
@@ -1276,10 +1770,14 @@ fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
         PhaseSeedKind::LightC
     } else if phase == P11_B_PHASE.addr() {
         PhaseSeedKind::P11B
+    } else if phase == P67_B_PHASE.addr() {
+        PhaseSeedKind::P67B
     } else if is_split_source(&LIGHT_SRC_PHASE, phase) {
         PhaseSeedKind::LightA
     } else if is_split_source(&P11_SRC_PHASE, phase) {
         PhaseSeedKind::P11A
+    } else if is_split_source(&P67_SRC_PHASE, phase) {
+        PhaseSeedKind::P67A
     } else {
         PhaseSeedKind::Normal
     }
@@ -1625,7 +2123,8 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
             true
         } else {
             (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0
-        }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire));
+        }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire))
+            && (phase != P67_B_PHASE.addr() || P67_READY_FAST.load(Ordering::Acquire));
         let hoistable = dep_hoistable(ready, dep_sem != 0, allow_dep);
         if !ready && !weigh_blocked {
             return (false, false, 0);
@@ -1796,23 +2295,24 @@ fn lighting_split_enabled() -> bool {
     })
 }
 
-fn is_explicit_on(toggle: Option<&str>) -> bool {
-    toggle.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
+fn is_explicit_off(toggle: Option<&str>) -> bool {
+    toggle.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
 fn split_ways_request() -> Option<u8> {
     let raw = std::env::var("LARP_LIGHTING_SPLIT").ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
+        "2" | "2way" => Some(2),
         "3" | "3way" => Some(3),
         "4" | "4way" => Some(4),
         _ => None,
     }
 }
 
-/// Safe default is 2-way split; 3-way requires explicit opt-in (`LARP_LIGHTING_SPLIT_3WAY=1`
-/// or `LARP_LIGHTING_SPLIT=3|4`) and a valid wait sync mode.
+/// 3-way and 4-way lighting splits default ON (matching Classic Core) whenever a valid wait sync
+/// mode is active; `LARP_LIGHTING_SPLIT_3WAY=0` or `LARP_LIGHTING_SPLIT=2` opts back down to 2-way.
 fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
-    sync != ThreeWaySync::None && (is_explicit_on(toggle) || matches!(split_ways_request(), Some(3 | 4)))
+    sync != ThreeWaySync::None && !is_explicit_off(toggle) && !matches!(split_ways_request(), Some(2))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -1827,8 +2327,8 @@ fn lighting_split_4way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         lighting_split_3way_enabled()
-            && (is_explicit_on(std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok().as_deref())
-                || matches!(split_ways_request(), Some(4)))
+            && !is_explicit_off(std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok().as_deref())
+            && !matches!(split_ways_request(), Some(2 | 3))
     })
 }
 
@@ -1844,12 +2344,10 @@ fn rt_phase_boost_enabled() -> bool {
     })
 }
 
-// P11-B can start at A's entry, before A finishes its scene writes.
+/// Phase 11 split (`0x1258ad0` -> P11-A + P11-B with `p11_track_scene_uav` barrier fixup) defaults ON
+/// (matching Classic Core); `LARP_P11_SPLIT=0` disables.
 fn parse_p11_split(value: Option<&str>) -> bool {
-    matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "on" | "yes")
-    )
+    !is_explicit_off(value)
 }
 
 fn p11_split_enabled() -> bool {
@@ -2168,6 +2666,7 @@ fn light_signal(markers: u8) {
     if LIGHT_MARKERS.load(Ordering::Acquire) & markers == markers {
         return;
     }
+    crate::render::cached::flush_thread_wc();
     let mut g = LIGHT_SYNC.lock().unwrap_or_else(|e| e.into_inner());
     if g.epoch != TLS_LIGHT_EPOCH.with(Cell::get) {
         return;
@@ -2352,6 +2851,7 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
         || phase == PART_B_PHASE.addr()
         || phase == PART_C_PHASE.addr()
         || phase == P11_B_PHASE.addr()
+        || phase == P67_B_PHASE.addr()
     {
         // SAFETY: matches byte-verified `0x4ea5b43: mov qword ptr [rax + 0x10e8], 0`.
         unsafe {
@@ -2486,6 +2986,7 @@ fn p11_sync_reset(already_ready: bool) {
 }
 
 fn p11_signal_ready() {
+    crate::render::cached::flush_thread_wc();
     if P11_READY_FAST.load(Ordering::Acquire) {
         return;
     }
@@ -3545,13 +4046,24 @@ fn restore_current_thread_priority(old: Option<i32>) {
     let _ = old;
 }
 
+/// Whether heavy `p67` (`0x00fd_2d80`) dynamically promotes to `ABOVE_NORMAL` when its live EMA
+/// exceeds `P67_BOOST_THRESHOLD_US` (`LARP_P67_BOOST`, default on; `0`/`off` disables).
+const P67_BOOST_THRESHOLD_US: u32 = 5_000;
+
+fn p67_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_P67_BOOST").ok().as_deref()))
+}
+
 /// What a worker is about to run.
 /// `light`: 0 = other, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = lighting unsplit, 5 = Part A2 (4-way).
 /// `p11`:   0 = other, 1 = P11 Part A, 2 = P11 Part B, 3 = P11 unsplit.
+/// `p67`:   0 = other, 1 = P67 Part A (L0..L3), 2 = P67 Part B (L4), 3 = P67 unsplit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ExecKind {
     light: u8,
     p11: u8,
+    p67: u8,
     rt_bvh: bool,
 }
 
@@ -3570,18 +4082,42 @@ fn classify_exec_phase(phase: usize, fn_rva: usize, pid: u32) -> ExecKind {
         kind.light = 3;
     } else if phase == P11_B_PHASE.addr() {
         kind.p11 = 2;
+    } else if phase == P67_B_PHASE.addr() {
+        kind.p67 = 2;
     } else if take_split_source(&LIGHT_SRC_PHASE, phase) {
         kind.light = 1;
     } else if take_split_source(&P11_SRC_PHASE, phase) {
         kind.p11 = 1;
+    } else if take_split_source(&P67_SRC_PHASE, phase) {
+        kind.p67 = 1;
     } else if fn_rva == 0x015B_4AA0 {
         kind.light = 4;
     } else if fn_rva == 0x0125_8AD0 {
         kind.p11 = 3;
     } else if pid == 0x4E && fn_rva == 0x0093_CD10 {
         kind.rt_bvh = true;
+    } else if pid == 0x43 && fn_rva == 0x00FD_2D80 {
+        kind.p67 = 3;
     }
     kind
+}
+
+fn cycle_slot_for(kind: ExecKind, fn_rva: usize, pid: u32) -> Option<usize> {
+    if kind.light == 1 {
+        Some(0)
+    } else if kind.rt_bvh {
+        Some(1)
+    } else if kind.p67 == 1 || kind.p67 == 3 {
+        Some(2)
+    } else if pid == 69 && fn_rva == 0x00DC_0120 {
+        Some(3)
+    } else if pid == 25 && fn_rva == 0x0111_C540 {
+        Some(4)
+    } else if kind.p11 == 1 {
+        Some(5)
+    } else {
+        None
+    }
 }
 
 /// The `LIGHT_IN_FLIGHT` / `P11_IN_FLIGHT` bit of a split part (0 if none).
@@ -3611,6 +4147,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
+    let mut cycle_slot: Option<usize> = None;
+    let mut trace_pid: u32 = 0;
+    let mut trace_rva: usize = 0;
     if task != 0 && base != 0 {
         // SAFETY: `task` is a live record in `[0x9c3be60..]`; `[task]` is the phase object.
         unsafe {
@@ -3619,15 +4158,22 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
                 let fn_rva = fn_ptr.wrapping_sub(base);
+                trace_pid = pid;
+                trace_rva = fn_rva;
                 kind = classify_exec_phase(phase, fn_rva, pid);
+                if subrender_prof_enabled() {
+                    cycle_slot = cycle_slot_for(kind, fn_rva, pid);
+                }
                 if matches!(lpt_mode(), LptMode::Dynamic | LptMode::All) {
-                    let seed = match (kind.light, kind.p11) {
-                        (1, _) => PhaseSeedKind::LightA,
-                        (2, _) => PhaseSeedKind::LightB,
-                        (3, _) => PhaseSeedKind::LightC,
-                        (5, _) => PhaseSeedKind::LightA2,
-                        (_, 1) => PhaseSeedKind::P11A,
-                        (_, 2) => PhaseSeedKind::P11B,
+                    let seed = match (kind.light, kind.p11, kind.p67) {
+                        (1, _, _) => PhaseSeedKind::LightA,
+                        (2, _, _) => PhaseSeedKind::LightB,
+                        (3, _, _) => PhaseSeedKind::LightC,
+                        (5, _, _) => PhaseSeedKind::LightA2,
+                        (_, 1, _) => PhaseSeedKind::P11A,
+                        (_, 2, _) => PhaseSeedKind::P11B,
+                        (_, _, 1) => PhaseSeedKind::P67A,
+                        (_, _, 2) => PhaseSeedKind::P67B,
                         _ => PhaseSeedKind::Normal,
                     };
                     ema_slot = Some(lpt_ema_slot(seed, fn_rva, pid));
@@ -3635,20 +4181,29 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             }
         }
     }
-    let (light_kind, p11_kind, is_rt_bvh) = (kind.light, kind.p11, kind.rt_bvh);
+    let (light_kind, p11_kind, p67_kind, is_rt_bvh) = (kind.light, kind.p11, kind.p67, kind.rt_bvh);
     let (light_part, p11_part) = split_part_bits(kind);
+    let p67_part = match p67_kind {
+        1 => P67_PART_A,
+        2 => P67_PART_B,
+        _ => 0,
+    };
     let is_lighting = light_kind != 0;
     // The tier of the set this part belongs to, fixed when the set was injected.
     let tier = if light_part != 0 { LIGHT_TIER.load(Ordering::Acquire) } else { 0 };
     let is_4way = tier == 4;
-    let wants_boost = (is_rt_bvh || is_lighting)
-        && boost_wanted(
-            kind,
-            tier,
-            is_lighting && lighting_boost_enabled(),
-            is_rt_bvh && rt_phase_boost_enabled(),
-            boost_scope(),
-        );
+    let p67_heavy = p67_kind != 0
+        && p67_boost_enabled()
+        && ema_slot.is_some_and(|s| LPT_EMA_US[s & 0x1FF].load(Ordering::Relaxed) >= P67_BOOST_THRESHOLD_US);
+    let wants_boost = p67_heavy
+        || ((is_rt_bvh || is_lighting)
+            && boost_wanted(
+                kind,
+                tier,
+                is_lighting && lighting_boost_enabled(),
+                is_rt_bvh && rt_phase_boost_enabled(),
+                boost_scope(),
+            ));
     let prev_prio = if wants_boost {
         boost_current_thread_priority()
     } else {
@@ -3678,13 +4233,23 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         }
         let p11_role = if p11_kind == 1 || p11_kind == 2 { p11_kind } else { 0 };
         TLS_P11_ROLE.with(|c| c.set(p11_role));
+    } else if p67_kind != 0 {
+        if p67_kind == 1 {
+            p67_signal_ready();
+        } else if p67_kind == 2 {
+            p67_wait_ready();
+        }
+        let p67_role = if p67_kind == 1 || p67_kind == 2 { p67_kind } else { 0 };
+        TLS_P67_ROLE.with(|c| c.set(p67_role));
     }
 
-    let t0 = if ema_slot.is_some() || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
+    let trace_on = WAVE_TRACE_ACTIVE.load(Ordering::Relaxed);
+    let t0 = if trace_on || ema_slot.is_some() || cycle_slot.is_some() || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
         light_prof_now_us()
     } else {
         0
     };
+    let c0 = if cycle_slot.is_some() { current_thread_cycles() } else { 0 };
 
     if light_kind == 2 {
         TLS_B_BLOCKED_US.with(|wait| wait.set(0));
@@ -3692,11 +4257,49 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     }
 
+    let rprof_slot: Option<usize> = if crate::render::prof::enabled() {
+        match (light_kind, trace_pid) {
+            (_, 78) => Some(0), // p78_rt
+            (2, _) => Some(1),  // B
+            (_, 67) => Some(2), // p67
+            (_, 69) => Some(3), // p69
+            (_, 25) => Some(4), // p25
+            (1, _) => Some(5),  // A1
+            (5, _) => Some(6),  // A2
+            (3, _) => Some(7),  // C
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (rprof_w0, rprof_r0) = if rprof_slot.is_some() {
+        (crate::render::prof::now(), crate::render::prof::thread_render_ticks())
+    } else {
+        (0, 0)
+    };
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
+    crate::render::cached::enter_deferred_wc();
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
     let res = exec(task, gctx, async_ctx);
+    crate::render::cached::exit_deferred_wc();
+    if let Some(pslot) = rprof_slot {
+        let dw = crate::render::prof::now().saturating_sub(rprof_w0);
+        let dr = crate::render::prof::thread_render_ticks().saturating_sub(rprof_r0);
+        crate::render::prof::record_phase(pslot, dw, dr);
+    }
 
-    let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
+    let t1 = if t0 != 0 { light_prof_now_us() } else { 0 };
+    let dt = if t0 != 0 { t1.saturating_sub(t0) } else { 0 };
+    if trace_on && t0 != 0 {
+        wave_trace_record(t0, t1, trace_pid, trace_rva, wave_trace_tag(kind));
+    }
+    if let Some(cslot) = cycle_slot {
+        let dc = current_thread_cycles().saturating_sub(c0);
+        if dt > 0 && dc > 0 {
+            PHASE_WALL_US[cslot].fetch_add(dt, Ordering::Relaxed);
+            PHASE_CYCLES[cslot].fetch_add(dc, Ordering::Relaxed);
+        }
+    }
     if let Some(slot) = ema_slot {
         // Exclude condvar sync wait from LPT's work-duration EMA; otherwise a
         // waiting Part B or Part C looks heavier than Part A2 and gets hoisted
@@ -3767,6 +4370,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                     tracing::info!("P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms p11B={b_ms:.2}ms");
                 }
             }
+        }
+    } else if p67_kind != 0 {
+        TLS_P67_ROLE.with(|c| c.set(0));
+        if p67_part != 0 {
+            release_split_part(&P67_IN_FLIGHT, p67_part);
         }
     }
     restore_current_thread_priority(prev_prio);
@@ -4006,9 +4614,53 @@ pub(super) fn install(blake3_hex: &str, s: &Subrender, base: usize, threads: usi
             }
         }
 
+        // 6. `p67` 5-draw-list timing hooks + 2-way split (`P67-A = L0..L3`, `P67-B = L4`).
+        if exec_ok {
+            P67_LIST_TARGET.store(base + P67_LIST_FN_RVA, Ordering::Release);
+            let p67_sites = [
+                (SITE_P67_L0, call(p67_list_call::<0> as *const () as usize)),
+                (SITE_P67_L1, call(p67_list_call::<1> as *const () as usize)),
+                (SITE_P67_L2, call(p67_list_call::<2> as *const () as usize)),
+                (SITE_P67_L3, call(p67_list_call::<3> as *const () as usize)),
+                (SITE_P67_L4, call(p67_list_call::<4> as *const () as usize)),
+            ];
+            match install_sites(base, &p67_sites) {
+                Ok(()) => {
+                    P67_LIST_INSTALLED.store(true, Ordering::Release);
+                    tracing::info!("subrender p67: 5-draw-list profiler + dynamic heavy-EMA priority boost active (LARP_P67_BOOST=0 disables boost)");
+                }
+                Err(e) => tracing::warn!("subrender p67: 5-draw-list profiler not placed: {e}"),
+            }
+            if free_ok && p67_split_enabled() {
+                P67_4EACE20_TARGET.store(base + 0x04EA_CE20, Ordering::Release);
+                P67_4FCC530_TARGET.store(base + 0x04FC_C530, Ordering::Release);
+                P67_38A2DF0_TARGET.store(base + 0x038A_2DF0, Ordering::Release);
+                P67_2F6F_RESUME.store(base + SITE_P67_2F6A.rva + 5, Ordering::Release);
+                P67_3088_RESUME.store(base + SITE_P67_3083.rva + 5, Ordering::Release);
+                let p67_split = verify_byte_checks(base, &P67_SPLIT_CHECKS).and_then(|()| {
+                    install_sites(
+                        base,
+                        &[
+                            (SITE_P67_2F6A, jump(larp_p67_at_2f6a as *const () as usize)),
+                            (SITE_P67_3083, jump(larp_p67_at_3083 as *const () as usize)),
+                        ],
+                    )
+                });
+                match p67_split {
+                    Ok(()) => {
+                        P67_SPLIT_INSTALLED.store(true, Ordering::Release);
+                        tracing::info!("phase=67 split: installed (Part A=L0..L3, Part B=L4; LARP_P67_SPLIT=0 disables)");
+                    }
+                    Err(e) => tracing::warn!("phase=67 split: not placed, falling back to unsplit: {e}"),
+                }
+            }
+        }
+
         tracing::info!(
-            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} defer_wake={}",
+            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} p67_boost={} p67_split={} defer_wake={}",
             CREDIT_HOOKS_READY.load(Ordering::Relaxed) && lpt_dynamic_pop_enabled(),
+            p67_boost_enabled(),
+            P67_SPLIT_INSTALLED.load(Ordering::Relaxed),
             DEFER_WAKE_READY.load(Ordering::Relaxed),
         );
     }
@@ -5249,8 +5901,8 @@ mod tests {
         assert_eq!(parse_boost_scope(Some(" ALL ")), BoostScope::All);
         assert_eq!(parse_boost_priority(Some("all")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
 
-        let light = |light: u8| ExecKind { light, p11: 0, rt_bvh: false };
-        let rt = ExecKind { light: 0, p11: 0, rt_bvh: true };
+        let light = |light: u8| ExecKind { light, p11: 0, p67: 0, rt_bvh: false };
+        let rt = ExecKind { light: 0, p11: 0, p67: 0, rt_bvh: true };
         let p = BoostScope::Producers;
         // Four-way: A2 boosts, A1 and B stay NORMAL, C never boosts.
         assert!(boost_wanted(light(5), 4, true, false, p));
@@ -5497,7 +6149,7 @@ mod tests {
 
         // The duplicate instance is not Part A: it runs unsplit.
         let kind = classify_exec_phase(at(&dup), 0x015B_4AA0, 1);
-        assert_eq!(kind, ExecKind { light: 4, p11: 0, rt_bvh: false });
+        assert_eq!(kind, ExecKind { light: 4, p11: 0, p67: 0, rt_bvh: false });
         assert_eq!(split_part_bits(kind), (0, 0));
         // The injected instance is Part A exactly once.
         let kind = classify_exec_phase(at(&first), 0x015B_4AA0, 1);
@@ -5922,12 +6574,12 @@ mod tests {
     }
 
     #[test]
-    fn p11_split_requires_explicit_opt_in() {
-        assert!(!parse_p11_split(None));
-        for value in ["", "0", "false", "off", "NO", "auto", "2"] {
+    fn p11_split_defaults_on_and_honors_opt_out() {
+        assert!(parse_p11_split(None));
+        for value in ["0", "false", "off", "NO", " off "] {
             assert!(!parse_p11_split(Some(value)));
         }
-        for value in ["1", "true", " ON ", "Yes"] {
+        for value in ["", "1", "true", " ON ", "Yes"] {
             assert!(parse_p11_split(Some(value)));
         }
     }
@@ -5961,10 +6613,11 @@ mod tests {
     #[test]
     fn unsynchronized_part_c_is_never_injected() {
         for value in ["none", "0", "OFF"] {
+            assert!(!allow_three_way(parse_three_way_sync(Some(value)), None));
             assert!(!allow_three_way(parse_three_way_sync(Some(value)), Some("1")));
         }
         for mode in [ThreeWaySync::Past46, ThreeWaySync::Past47, ThreeWaySync::Full] {
-            assert!(!allow_three_way(mode, None));
+            assert!(allow_three_way(mode, None));
             assert!(!allow_three_way(mode, Some("0")));
             assert!(!allow_three_way(mode, Some(" off ")));
             assert!(allow_three_way(mode, Some("1")));

@@ -23,13 +23,20 @@ const COMPUTE: u32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
 const SHADING: u32 = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
 const INDIRECT: u32 = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
 const COPY: u32 = D3D12_BARRIER_SYNC_COPY.0 as u32;
+const CLEAR_UAV: u32 = D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+const BUILD_RTAS: u32 = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const COPY_RTAS: u32 = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
 /// Any access.
 const COMMON: u32 = 0;
+const CONSTANT: u32 = D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32;
 const WRITTEN: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
 const READ: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
 const NUMBERS: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
 const VERTICES: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0) as u32;
 const COPIES: u32 = (D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
+const COPY_DEST: u32 = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+const RTAS_READ: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+const RTAS_WRITE: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
 const NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
 
 /// The stages and accesses the engine has words for.
@@ -85,6 +92,31 @@ fn valid(sync: u32, access: u32) -> bool {
 impl Wait {
     /// Everything before, for everything after.
     pub(crate) const FULL: Wait = Wait { sync: [ALL; 2], access: [COMMON; 2] };
+
+    /// Scoped direct-queue work barrier: covers shader UAV/SRV/CBV, copy, clear UAV, indirect,
+    /// index/vertex buffers, and RTAS builds/copies without flushing render targets / depth ROPs.
+    pub(crate) const WORK: Wait = Wait {
+        sync: [
+            SHADING | COPY | CLEAR_UAV | BUILD_RTAS | COPY_RTAS,
+            SHADING | INDEX_INPUT | COPY | CLEAR_UAV | INDIRECT | BUILD_RTAS | COPY_RTAS,
+        ],
+        access: [
+            WRITTEN | COPY_DEST | RTAS_WRITE,
+            WRITTEN | READ | COPIES | NUMBERS | CONSTANT | VERTICES | RTAS_READ | RTAS_WRITE,
+        ],
+    };
+
+    /// Scoped compute-queue work barrier (D3D12 spec-compliant: omits graphics-only sync/access bits).
+    pub(crate) const WORK_COMPUTE: Wait = Wait {
+        sync: [
+            COMPUTE | COPY | CLEAR_UAV | BUILD_RTAS | COPY_RTAS,
+            COMPUTE | COPY | CLEAR_UAV | INDIRECT | BUILD_RTAS | COPY_RTAS,
+        ],
+        access: [
+            WRITTEN | COPY_DEST | RTAS_WRITE,
+            WRITTEN | READ | COPIES | NUMBERS | CONSTANT | RTAS_READ | RTAS_WRITE,
+        ],
+    };
 
     /// For the distant windows' lights, whose own barriers do not suffice: the dispatch in front of them wrote which are drawn, and what of them.
     pub(crate) const WINDOWS: Wait = Wait { sync: [COMPUTE, INDIRECT | SHADING], access: [WRITTEN, NUMBERS | READ] };

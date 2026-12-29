@@ -40,6 +40,112 @@ struct SpinFixState {
 
 static SPIN_FIX_STATE: OnceLock<SpinFixState> = OnceLock::new();
 
+const LOCK_PROF_SLOTS: usize = 32;
+
+struct LockProfSlot {
+    key: AtomicU64,
+    ticks: AtomicU64,
+    max_ticks: AtomicU64,
+    contended: AtomicU64,
+    slow_waits: AtomicU64,
+}
+
+impl LockProfSlot {
+    const fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            max_ticks: AtomicU64::new(0),
+            contended: AtomicU64::new(0),
+            slow_waits: AtomicU64::new(0),
+        }
+    }
+}
+
+static LOCK_PROF: [LockProfSlot; LOCK_PROF_SLOTS] = [const { LockProfSlot::new() }; LOCK_PROF_SLOTS];
+
+#[inline]
+fn lock_tsc() -> u64 {
+    // SAFETY: RDTSC has no preconditions on x86_64.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+fn lock_key(lock: usize) -> u64 {
+    let base = SPIN_FIX_STATE.get().map_or(0, |s| s.base);
+    if base != 0 && lock >= base && lock.wrapping_sub(base) < 0x1000_0000 {
+        (lock - base) as u64
+    } else {
+        (lock as u64) | (1u64 << 63)
+    }
+}
+
+fn record_contended_lock(lock: usize, dt: u64, slow: u64) {
+    let key = lock_key(lock).max(1);
+    let start = ((key >> 4) ^ (key >> 12)) as usize & (LOCK_PROF_SLOTS - 1);
+    for probe in 0..LOCK_PROF_SLOTS {
+        let slot = &LOCK_PROF[(start + probe) & (LOCK_PROF_SLOTS - 1)];
+        let cur = slot.key.load(Ordering::Relaxed);
+        if cur == key || (cur == 0 && slot.key.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok()) {
+            slot.ticks.fetch_add(dt, Ordering::Relaxed);
+            slot.contended.fetch_add(1, Ordering::Relaxed);
+            if slow != 0 {
+                slot.slow_waits.fetch_add(slow, Ordering::Relaxed);
+            }
+            let mut prev_max = slot.max_ticks.load(Ordering::Relaxed);
+            while dt > prev_max {
+                match slot.max_ticks.compare_exchange_weak(prev_max, dt, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(v) => prev_max = v,
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// Drains contended `sysCriticalSectionToken` wait statistics for the last `frames` frames.
+/// Returns `None` when total contended wait is negligible (`< 0.15 ms/fr`).
+pub(super) fn drain_hot_locks(frames: u64, ticks_per_ms: f64) -> Option<String> {
+    let frames = frames.max(1) as f64;
+    let tpms = ticks_per_ms.max(1.0);
+    let mut rows: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+    let mut total_ticks = 0u64;
+    for slot in &LOCK_PROF {
+        let key = slot.key.load(Ordering::Relaxed);
+        if key == 0 {
+            continue;
+        }
+        let ticks = slot.ticks.swap(0, Ordering::Relaxed);
+        let max_t = slot.max_ticks.swap(0, Ordering::Relaxed);
+        let contended = slot.contended.swap(0, Ordering::Relaxed);
+        let slow = slot.slow_waits.swap(0, Ordering::Relaxed);
+        if contended != 0 {
+            total_ticks = total_ticks.saturating_add(ticks);
+            rows.push((ticks, max_t, contended, slow, key));
+        }
+    }
+    let total_ms_fr = (total_ticks as f64 / tpms) / frames;
+    if total_ms_fr < 0.15 || rows.is_empty() {
+        return None;
+    }
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(5);
+    let top: Vec<String> = rows
+        .into_iter()
+        .map(|(t, mx, n, slow, k)| {
+            let ms_fr = (t as f64 / tpms) / frames;
+            let mx_ms = mx as f64 / tpms;
+            let tag = if k & (1u64 << 63) == 0 {
+                format!("rva:0x{k:x}")
+            } else {
+                format!("heap:0x{:x}", k & !(1u64 << 63))
+            };
+            format!("{tag}:{ms_fr:.2}ms/fr(max={mx_ms:.2}ms,{:.1}/fr,slow={slow})", n as f64 / frames)
+        })
+        .collect();
+    Some(format!("locks contended ({}fr): total={total_ms_fr:.2}ms/fr | [{}]", frames as u64, top.join(", ")))
+}
+
 /// The calling thread's TLS array (`gs:[0x58]`).
 #[inline]
 fn current_tls_array() -> usize {
@@ -107,6 +213,8 @@ fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMu
         }
     }
     // SAFETY: the live lock's spin count is only needed after contention.
+    let contended_t0 = lock_tsc();
+    let mut slow_count = 0u64;
     let spin_cap = unsafe { *((lock + 0x1C) as *const u32) };
     let mut remaining = spin_cap.min(cs_ttas_spin_cap().unwrap_or(CS_TTAS_SPIN_CAP_DEFAULT));
     let mut backoff = 1u32;
@@ -116,6 +224,7 @@ fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMu
                 Ok(_) => {
                     // SAFETY: taken just now by this thread.
                     unsafe { *recursion = 1 };
+                    record_contended_lock(lock, lock_tsc().saturating_sub(contended_t0), slow_count);
                     return;
                 }
                 Err(current) => observed = current,
@@ -133,7 +242,9 @@ fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMu
     }
     loop {
         while observed != CS_FREE_OWNER {
+            slow_count += 1;
             if slow_wait(lock, tid, observed) as u8 != 0 {
+                record_contended_lock(lock, lock_tsc().saturating_sub(contended_t0), slow_count);
                 return;
             }
             observed = owner_word.load(Ordering::Relaxed);
@@ -142,6 +253,7 @@ fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMu
             Ok(_) => {
                 // SAFETY: taken just now by this thread.
                 unsafe { *recursion = 1 };
+                record_contended_lock(lock, lock_tsc().saturating_sub(contended_t0), slow_count);
                 return;
             }
             Err(current) => observed = current,

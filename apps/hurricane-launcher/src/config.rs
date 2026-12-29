@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.6.0",
+    _ => "Hurricane-v2.6.1",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -239,22 +239,22 @@ impl GraphicsPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Potato => "Potato",
-            Self::Low => "Low (Series S)",
-            Self::Medium => "Medium (Series X)",
+            Self::Potato => "FPS Saver",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
             Self::High => "High",
-            Self::Ultra => "PS5 Pro",
+            Self::Ultra => "Ultra",
             Self::Custom => "Custom (F10)",
         }
     }
 
     pub fn summary_label(self) -> &'static str {
         match self {
-            Self::Potato => "Potato (Max FPS)",
+            Self::Potato => "FPS Saver (Series S)",
             Self::Low => "Low (Series S)",
             Self::Medium => "Medium (Series X)",
-            Self::High => "High (PC Enhanced)",
-            Self::Ultra => "PS5 Pro (Series X)",
+            Self::High => "High (Series X)",
+            Self::Ultra => "Ultra (Series X)",
             Self::Custom => "Custom (F10 Tweaked)",
         }
     }
@@ -275,10 +275,7 @@ impl GraphicsPreset {
     }
 
     pub fn texture_detail(self) -> &'static str {
-        match self {
-            Self::Potato => "1 level down",
-            _ => "full",
-        }
+        "full"
     }
 
     pub fn upscaler_mode(self) -> &'static str {
@@ -290,17 +287,21 @@ impl GraphicsPreset {
     }
 
     pub fn expected_override(self, key: &str) -> Option<&'static str> {
-        // Safe preset tier bindings:
-        // - Max FPS (Potato)   -> low (Series S)
-        // - Performance (Low)  -> medium (Series S; leaves reflection_quality at safe console default)
-        // - Balanced (Medium)  -> None (authentic Xbox Series X standard: full level-4 water/volumetrics,
-        //                         safe low reflections, 1.0x LOD, 5 tex upgrades/frame)
-        // - Quality (High)     -> high PC tier (leaves reflection/volumetrics/water at safe console default)
-        // - PS5 Pro (Ultra)    -> curated 48-key PS5 Pro detail profile on Series X
+        // Clean 5-tier preset ladder grounded in verified Series S / Series X engine defaults:
+        // - FPS Saver (Potato) -> Series S stock baseline + safe distance/density/reflection-res trims
+        //                         (keeps GI, lighting, SSS, POM, particles, directional/soft shadows,
+        //                         mirrors, level-4 water/volumetrics, and full textures untouched)
+        // - Low                -> None (authentic Xbox Series S stock baseline)
+        // - Medium             -> None (authentic Xbox Series X stock baseline)
+        // - High               -> Series X + High PC lighting/shadows/GI/SSS/POM/water-res/LOD
+        //                         (keeps reflection_quality, level-4 water/volumetrics,
+        //                         volumetrics_lighting_quality, and tree_tessellation_enabled at default)
+        // - Ultra              -> Series X + max safe detail (Ultra BVH, Ultra character/vehicle textures,
+        //                         VRS off, High GI/lighting/shadows/POM/water-sim/hair/decals; keeps
+        //                         level-4 water/volumetrics, safe reflections, and experimental flags opt-in)
         if self == Self::Ultra {
             return match key {
                 "bvh_quality"
-                | "reflection_quality"
                 | "ped_max_texture_quality"
                 | "ped_prop_max_texture_quality"
                 | "vehicle_max_texture_quality" => Some("ultra"),
@@ -315,9 +316,6 @@ impl GraphicsPreset {
                 | "particle_quality"
                 | "subsurface_scatter_quality"
                 | "tessellation"
-                | "texture_quality"
-                | "volumetrics_quality"
-                | "water_quality"
                 | "decal_quality"
                 | "deepsurface_quality"
                 | "fur_display_quality"
@@ -331,37 +329,36 @@ impl GraphicsPreset {
                 | "water_simulation_quality"
                 | "water_surface_wave_sim_quality"
                 | "weapon_max_texture_quality" => Some("high"),
-                "rt_lod_light_shadows"
-                | "rt_dynamic_shadows"
-                | "full_reflections"
+                "rt_dynamic_shadows"
                 | "async_compute_enabled"
                 | "damage_models_enabled"
                 | "shadow_alpha_tinted_shadows"
-                | "shadow_long_shadows"
-                | "shadow_particle_shadows"
-                | "volumetrics_raymarch_resolution_unclamped"
-                | "map_msaa" => Some("on"),
+                | "shadow_particle_shadows" => Some("on"),
                 "tree_tessellation_enabled" | "vrs_enabled" => Some("off"),
-                "directional_screen_space_shadow_quality" | "vehicle_hd_count" => Some("2"),
+                "vehicle_hd_count" => Some("2"),
                 "decoration_resolution_shift" => Some("0"),
                 _ => None,
             };
         }
-        let tier = match self {
-            Self::Potato => "low",
-            Self::Low => "medium",
-            Self::High => "high",
-            Self::Medium | Self::Custom | Self::Ultra => return None,
-        };
+        if self == Self::Potato {
+            return match key {
+                "lod_scale" | "grass_lod" => Some("0.5"),
+                "water_reflection_res_x" => Some("256"),
+                "water_reflection_res_y" => Some("128"),
+                "max_tex_upgrades_per_frame" => Some("2"),
+                "shadow_particle_shadows" => Some("off"),
+                _ => None,
+            };
+        }
+        if self != Self::High {
+            return None;
+        }
         match key {
-            // Never override reflection_quality on standard presets (console runs `low`;
-            // forcing high/ultra without RR can cause night-road artifacts).
-            "reflection_quality" => None,
-            // Series X defaults volumetrics & water to level 4 (higher than `ultra = 3`).
-            // Only lower them on Max FPS / Performance; leave at console `default` on Quality.
-            "volumetrics_quality" | "water_quality" => {
-                matches!(self, Self::Potato | Self::Low).then_some(tier)
-            }
+            "reflection_quality"
+            | "volumetrics_quality"
+            | "water_quality"
+            | "volumetrics_lighting_quality"
+            | "tree_tessellation_enabled" => None,
             "directional_shadow_quality"
             | "local_shadow_quality"
             | "shadow_soft_shadows"
@@ -370,46 +367,19 @@ impl GraphicsPreset {
             | "global_illumination_quality"
             | "lighting_quality"
             | "mirror_quality"
-            | "volumetrics_lighting_quality"
             | "particle_quality"
             | "tree_quality"
             | "imposter_quality"
             | "tessellation"
             | "pom_quality"
             | "subsurface_scatter_quality"
-            | "texture_streaming_quality" => Some(tier),
-            "shadow_long_shadows" | "shadow_particle_shadows" | "tree_tessellation_enabled" => {
-                Some(if matches!(self, Self::Potato | Self::Low) { "off" } else { "on" })
-            }
-            "world_height_shadow_quality" => Some(match self {
-                Self::Potato | Self::Low => "0",
-                Self::High => "1",
-                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
-            }),
-            "water_reflection_res_x" => Some(match self {
-                Self::Potato => "256",
-                Self::Low => "512",
-                Self::High => "1024",
-                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
-            }),
-            "water_reflection_res_y" => Some(match self {
-                Self::Potato => "128",
-                Self::Low => "256",
-                Self::High => "512",
-                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
-            }),
-            "lod_scale" | "grass_lod" => Some(match self {
-                Self::Potato => "0.5",
-                Self::Low => "1",
-                Self::High => "1.5",
-                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
-            }),
-            "max_tex_upgrades_per_frame" => Some(match self {
-                Self::Potato => "2",
-                Self::Low => "5",
-                Self::High => "10",
-                Self::Medium | Self::Ultra | Self::Custom => unreachable!(),
-            }),
+            | "texture_streaming_quality" => Some("high"),
+            "shadow_long_shadows" | "shadow_particle_shadows" => Some("on"),
+            "world_height_shadow_quality" => Some("1"),
+            "water_reflection_res_x" => Some("1024"),
+            "water_reflection_res_y" => Some("512"),
+            "lod_scale" | "grass_lod" => Some("1.5"),
+            "max_tex_upgrades_per_frame" => Some("10"),
             _ => None,
         }
     }
@@ -696,6 +666,9 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_HEAP_NONUNIFORM",
     "LARP_SUBMIT_PROF",
     "LARP_SUBRENDER_PHASE_PROF",
+    "LARP_SUBRENDER_PROF",
+    "LARP_RENDER_PROF",
+    "LARP_PC_RENDER_TIMES",
     "LARP_HITCH_MS",
     "LARP_THIN_TRACE_MS",
     "LARP_THIN_TRACE_OPS",
@@ -1789,17 +1762,12 @@ impl LauncherConfig {
             }
         }
 
-        if preset == GraphicsPreset::Potato {
-            self.texture_detail = preset.texture_detail().to_owned();
-            set_text = ini_upsert(&set_text, Some("picture"), "texture_detail", preset.texture_detail());
-        } else {
-            self.texture_detail = "full".to_owned();
-            if ini_get(&set_text, "texture_detail").is_some_and(|v| {
-                let t = v.trim();
-                !t.is_empty() && !t.eq_ignore_ascii_case("full") && !t.eq_ignore_ascii_case("default")
-            }) {
-                set_text = ini_upsert(&set_text, Some("picture"), "texture_detail", "full");
-            }
+        self.texture_detail = "full".to_owned();
+        if ini_get(&set_text, "texture_detail").is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("full") && !t.eq_ignore_ascii_case("default")
+        }) {
+            set_text = ini_upsert(&set_text, Some("picture"), "texture_detail", "full");
         }
 
         for risky_key in [
@@ -1818,7 +1786,7 @@ impl LauncherConfig {
         }
 
         fs::write(&set_path, set_text).map_err(|e| format!("Failed saving settings.ini: {e}"))?;
-        self.full_reflections = preset == GraphicsPreset::Ultra;
+        self.full_reflections = false;
         self.save_all()?;
         self.scan_console_overrides();
         Ok(())
@@ -6066,39 +6034,94 @@ mod tests {
         assert_eq!(custom_cfg.upscaler_mode, "quality");
         assert_eq!(ini_get(&q_ini, "directional_shadow_quality").as_deref(), Some("high"));
         assert_eq!(ini_get(&q_ini, "water_reflection_res_x").as_deref(), Some("1024"));
-        // Safe console locks: never break night roads or downgrade level-4 water/volumetrics.
+        // Safe console locks: never break night roads or downgrade level-4 water/volumetrics,
+        // and never push volumetrics_lighting_quality or tree_tessellation_enabled above PS5 Pro.
         assert!(ini_get(&q_ini, "reflection_quality").is_none_or(|v| v == "default"));
         assert!(ini_get(&q_ini, "volumetrics_quality").is_none_or(|v| v == "default"));
         assert!(ini_get(&q_ini, "water_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&q_ini, "volumetrics_lighting_quality").is_none_or(|v| v == "default"));
+        assert!(ini_get(&q_ini, "tree_tessellation_enabled").is_none_or(|v| v == "default"));
 
-        // Performance (Series S) must bind safe passes to Medium + Performance upscaling;
-        // Balanced (Series X) must restore authentic Xbox Series X defaults + Balanced upscaling.
-        custom_cfg.apply_graphics_mode(GraphicsMode::SeriesS).expect("apply Performance");
+        // FPS Saver keeps real Series S stock lighting, skin, shadows, level-4 water/volumetrics
+        // and full textures while only trimming distance, densities, water reflection res, and streaming speed.
+        custom_cfg.apply_graphics_preset(GraphicsPreset::Potato).expect("apply FPS Saver");
+        assert_eq!(custom_cfg.texture_detail, "full");
+        let fps_ini = fs::read_to_string(&set_path).unwrap();
+        assert!(ini_get(&fps_ini, "texture_detail").is_none_or(|v| v == "full" || v == "default"));
+        assert_eq!(ini_get(&fps_ini, "lod_scale").as_deref(), Some("0.5"));
+        assert_eq!(ini_get(&fps_ini, "water_reflection_res_x").as_deref(), Some("256"));
+        for safe_default_key in [
+            "global_illumination_quality",
+            "lighting_quality",
+            "subsurface_scatter_quality",
+            "volumetrics_quality",
+            "water_quality",
+            "pom_quality",
+            "directional_shadow_quality",
+            "mirror_quality",
+            "shadow_soft_shadows",
+            "reflection_quality",
+        ] {
+            assert!(
+                ini_get(&fps_ini, safe_default_key).is_none_or(|v| v == "default"),
+                "FPS Saver must keep {safe_default_key} at Series S stock default"
+            );
+        }
+
+        // Low (Series S) uses authentic Xbox Series S console defaults (0 untested overrides).
+        custom_cfg.apply_graphics_mode(GraphicsMode::SeriesS).expect("apply Low");
         assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Low);
         assert_eq!(custom_cfg.upscaler_mode, "performance");
         assert_eq!(custom_cfg.custom_f10_overrides, 0);
         let perf_ini = fs::read_to_string(&set_path).unwrap();
         assert_eq!(ini_get(&perf_ini, "upscaler_mode").as_deref(), Some("performance"));
-        assert_eq!(ini_get(&perf_ini, "directional_shadow_quality").as_deref(), Some("medium"));
-        assert!(ini_get(&perf_ini, "reflection_quality").is_none_or(|v| v == "default"));
-        assert_eq!(ini_get(&perf_ini, "water_reflection_res_x").as_deref(), Some("512"));
-        assert_eq!(ini_get(&perf_ini, "lod_scale").as_deref(), Some("1"));
-        assert_eq!(ini_get(&perf_ini, "shadow_long_shadows").as_deref(), Some("off"));
-        assert_eq!(ini_get(&perf_ini, "max_tex_upgrades_per_frame").as_deref(), Some("5"));
+        for stock_key in [
+            "directional_shadow_quality",
+            "reflection_quality",
+            "global_illumination_quality",
+            "lighting_quality",
+            "subsurface_scatter_quality",
+            "volumetrics_quality",
+            "water_quality",
+            "water_reflection_res_x",
+            "lod_scale",
+            "shadow_long_shadows",
+            "max_tex_upgrades_per_frame",
+        ] {
+            assert!(
+                ini_get(&perf_ini, stock_key).is_none_or(|v| v == "default"),
+                "Low (Series S) must keep {stock_key} at console default"
+            );
+        }
 
-        // PS5 Pro preset writes all 48 curated Pro detail keys cleanly with 0 drift & 0 risky warnings,
-        // and switching back to Balanced resets them cleanly to `default`.
+        // Ultra (PS5 Pro) keeps safe High/Ultra detail upgrades (incl. Ultra BVH) while leaving
+        // level-4 water/volumetrics, safe reflections, and experimental flags at console defaults.
         custom_cfg.apply_graphics_preset(GraphicsPreset::Ultra).expect("apply PS5 Pro");
         assert_eq!(custom_cfg.graphics_preset, GraphicsPreset::Ultra);
         assert_eq!(custom_cfg.custom_f10_overrides, 0);
         assert!(custom_cfg.risky_shadow_overrides.is_empty());
+        assert!(!custom_cfg.full_reflections);
         let pro_ini = fs::read_to_string(&set_path).unwrap();
         assert_eq!(ini_get(&pro_ini, "bvh_quality").as_deref(), Some("ultra"));
-        assert_eq!(ini_get(&pro_ini, "reflection_quality").as_deref(), Some("ultra"));
-        assert_eq!(ini_get(&pro_ini, "full_reflections").as_deref(), Some("on"));
         assert_eq!(ini_get(&pro_ini, "vrs_enabled").as_deref(), Some("off"));
         assert_eq!(ini_get(&pro_ini, "ped_max_texture_quality").as_deref(), Some("ultra"));
-        assert_eq!(ini_get(&pro_ini, "directional_screen_space_shadow_quality").as_deref(), Some("2"));
+        for default_key in [
+            "volumetrics_quality",
+            "water_quality",
+            "texture_quality",
+            "reflection_quality",
+            "full_reflections",
+            "directional_screen_space_shadow_quality",
+            "volumetrics_raymarch_resolution_unclamped",
+            "rt_lod_light_shadows",
+            "shadow_long_shadows",
+            "map_msaa",
+        ] {
+            assert!(
+                ini_get(&pro_ini, default_key).is_none_or(|v| v == "default"),
+                "Ultra (PS5 Pro) must keep {default_key} at console default"
+            );
+        }
         assert_eq!(custom_cfg.ped_density, "100%");
         assert_eq!(custom_cfg.vehicle_density, "100%");
 
@@ -6344,7 +6367,7 @@ mod tests {
         let saved_set = read_text_no_bom(&data_dir.join("settings.ini"));
         assert_eq!(ini_get(&saved_set, "frame_generator").as_deref(), Some("fsr"));
         assert_eq!(ini_get(&saved_set, "language"), None);
-        assert_eq!(ini_get(&saved_set, "global_illumination_quality").as_deref(), Some("medium"));
+        assert_eq!(ini_get(&saved_set, "global_illumination_quality").as_deref(), Some("default"));
         assert_eq!(ini_get(&saved_set, "resolution").as_deref(), Some("3440x1440"));
 
         // Subsequent edits (including an explicit optional FPS cap) must survive reload once migrated.

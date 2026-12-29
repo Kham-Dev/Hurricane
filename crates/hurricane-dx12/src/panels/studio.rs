@@ -27,7 +27,7 @@ fn theme() -> Theme {
 fn version_label() -> String {
     let build = option_env!("LARP_BUILD")
         .or(option_env!("HURRICANE_BUILD_ID"))
-        .unwrap_or("Hurricane-v2.6.0");
+        .unwrap_or("Hurricane-v2.6.1");
     format!("{build} · DX12")
 }
 
@@ -169,31 +169,47 @@ impl StudioFit {
     }
 }
 
-/// Converts Hurricane Native DX12's `Menu` state into a Hurricane Studio `SettingsView`.
+/// Converts Hurricane Native DX12's `Menu` state into a Hurricane Studio `SettingsView`
+/// and a parallel map from Studio `rows` index to `menu` item index (`None` for section headings).
 pub(super) fn build_settings_view(
     menu: &Menu,
     scroll: f32,
     hover: Option<Target>,
     fps: Option<f32>,
     vram: Option<[u64; 2]>,
-) -> SettingsView {
+) -> (SettingsView, Vec<Option<usize>>) {
     let leaves = menu.leaves();
     let leaf_idx = menu.leaf_index();
     let sel_idx = menu.selected_index();
     let tabs: Vec<String> = leaves.iter().map(|l| l.name.to_owned()).collect();
     let items = leaves.get(leaf_idx).map_or(&[][..], |l| l.items.as_slice());
 
-    let mut rows = Vec::with_capacity(items.len());
+    let mut rows = Vec::with_capacity(items.len() + 6);
+    let mut row_to_item = Vec::with_capacity(items.len() + 6);
+    let mut selected_row = 0usize;
+    let mut last_section = "";
     for (i, item) in items.iter().enumerate() {
+        if !item.section.is_empty() && item.section != last_section {
+            rows.push(Row::Heading {
+                title: item.section.to_owned(),
+                note: None,
+                major: false,
+            });
+            row_to_item.push(None);
+            last_section = item.section;
+        }
         let is_selected = i == sel_idx;
+        if is_selected {
+            selected_row = rows.len();
+        }
         let (control, changed) = match &item.is {
             Is::One { of, at } => {
                 let value = of.get(*at).cloned().unwrap_or_default();
-                let is_on_off = of.len() == 3
-                    && of[1].eq_ignore_ascii_case("off")
-                    && of[2].eq_ignore_ascii_case("on");
-                if is_on_off && *at != 0 {
-                    (Control::Switch(*at == 2), true)
+                let is_pure_switch = of.len() == 2
+                    && of[0].eq_ignore_ascii_case("off")
+                    && of[1].eq_ignore_ascii_case("on");
+                if is_pure_switch {
+                    (Control::Switch(*at == 1), false)
                 } else {
                     (
                         Control::Stepper {
@@ -235,6 +251,7 @@ pub(super) fn build_settings_view(
             changed,
             tag,
         }));
+        row_to_item.push(Some(i));
     }
 
     let info = items.get(sel_idx).map_or_else(Info::default, |item| {
@@ -285,7 +302,7 @@ pub(super) fn build_settings_view(
     });
 
     let cpu = larp_overlay::cpu_name();
-    SettingsView {
+    let view = SettingsView {
         version: version_label(),
         gpu_name: crate::render::card_name().map(str::to_owned),
         cpu_name: (!cpu.is_empty()).then(|| cpu.to_owned()),
@@ -300,13 +317,14 @@ pub(super) fn build_settings_view(
             pools: Vec::new(),
         }),
         rows,
-        selected: sel_idx.min(items.len().saturating_sub(1)),
+        selected: selected_row,
         scroll,
         info,
         status,
         hints,
         hover,
-    }
+    };
+    (view, row_to_item)
 }
 
 /// Paints the full-screen Hurricane Studio F10 overlay into a compositable `Pane`.

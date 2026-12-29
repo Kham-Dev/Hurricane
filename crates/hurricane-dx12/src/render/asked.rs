@@ -31,6 +31,12 @@ pub(super) fn rows_all() -> bool {
     *ALL.get_or_init(|| std::env::var("LARP_PC_RENDER_ROWS_ALL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
 }
 
+/// Returns CPU backing memory for textures created without a GPU object (e.g. dynamic phone-app
+/// mod textures) so reused allocations trigger fresh uploads instead of stale cached pixels.
+fn without_object(made: bool, memory: u64, object: u64) -> Option<u64> {
+    (made && memory != 0 && object == 0).then_some(memory)
+}
+
 extern "system" fn made(texture: usize, from: usize) -> u64 {
     // SAFETY: original title texture resource creation function and live texture struct.
     unsafe {
@@ -39,6 +45,11 @@ extern "system" fn made(texture: usize, from: usize) -> u64 {
         let done = create(texture, from);
         if done as u8 != 0 && !given && get::<u64>(texture + at::MEMORY) == 0 {
             resources::nobody_has(get(texture + at::OBJECT));
+        }
+        if let Some(address) = without_object(done as u8 != 0, get(texture + at::MEMORY), get(texture + at::OBJECT))
+            && let Some(files) = super::handles::files()
+        {
+            files.memory_written(address);
         }
         done
     }
@@ -72,4 +83,19 @@ unsafe fn place(base: usize) -> Result<(), String> {
             .map_err(|e| format!("call at +{at:#x}: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_without_an_object_is_told() {
+        assert_eq!(without_object(true, 0x8000, 0), Some(0x8000));
+        assert_eq!(
+            [(false, 0x8000, 0), (true, 0, 0), (true, 0x8000, 0x5000)]
+                .map(|(done, memory, object)| without_object(done, memory, object)),
+            [None; 3]
+        );
+    }
 }

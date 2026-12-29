@@ -255,7 +255,14 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
                         c.fill(rule(lx, rect.y, right), t.line);
                     }
                     let heading_col = if *major { t.fg } else { t.pink_ink() };
-                    text(c, lx, y, &fit(title, style, right - lx), style, heading_col);
+                    let fit_title = fit(title, style, right - lx);
+                    text(c, lx, y, &fit_title, style, heading_col);
+                    if !*major {
+                        let tw = measure(&fit_title, style);
+                        if lx + tw + 14.0 < right {
+                            c.fill(rule(lx + tw + 12.0, y, right), t.line);
+                        }
+                    }
                     let mut ny = rect.y + line.note_top;
                     for note in &line.notes {
                         text(c, lx, ny + NOTE_HEIGHT / 2.0, note, NOTE, t.muted);
@@ -275,6 +282,18 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView, f: Frame) {
 fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, raw_rect: Rect, setting: &Setting, f: Frame) {
     let rect = f.rect(raw_rect);
     let selected = view.selected == i;
+    let row_hovered = !selected
+        && matches!(
+            view.hover,
+            Some(
+                Target::Row(n)
+                    | Target::Previous(n)
+                    | Target::Next(n)
+                    | Target::Switch(n)
+                    | Target::Slider(n, _)
+                    | Target::Press(n)
+            ) if n == i
+        );
     if selected {
         let sel_left = t.surface.mix(t.accent, 0.24);
         let sel_right = t.surface.mix(t.panel, 0.25);
@@ -282,6 +301,9 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, raw_rect: Rect,
         c.grad_x_surface(rect, 8.0, sel_left, sel_right);
         c.outline(rect, 8.0, 1.0, sel_rim);
         c.rounded(Rect::new(rect.x + 2.0, rect.y + 7.0, 3.0, rect.height - 14.0), 1.5, t.accent);
+    } else if row_hovered {
+        c.rounded(rect, 8.0, t.surface.mix(t.panel, 0.35));
+        c.outline(rect, 8.0, 1.0, t.line);
     }
     let raw_y = raw_rect.center().y;
     let raw_control = control_rect(&setting.control, raw_y);
@@ -294,7 +316,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, raw_rect: Rect,
         let bounds = f.rect(raw_bounds);
         let (bg, line, ink) = if tag.warn {
             (t.bg.mix(t.warn, 0.14), t.warn, t.warn)
-        } else if tag_txt.contains("NEXT START") {
+        } else if tag_txt.contains("NEXT START") || tag_txt.contains("NEXT LAUNCH") {
             (t.aqua_bg(), t.line_strong.mix(t.ok, 0.45), t.ok)
         } else {
             (t.surface, t.line_strong, t.muted)

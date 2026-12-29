@@ -202,6 +202,8 @@ pub(crate) fn swap_chain_buffers() -> u32 {
     }
 }
 
+static OVERLAY_HOOK_DETECTED: AtomicBool = AtomicBool::new(false);
+
 /// One-time diagnostic check for external overlay injectors known to fight DLSS Frame Generation
 /// pacing or force 1.00x fallback.
 fn warn_conflicting_overlays() {
@@ -214,6 +216,7 @@ fn warn_conflicting_overlays() {
                 windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr())
             };
             if !loaded.is_null() {
+                OVERLAY_HOOK_DETECTED.store(true, Relaxed);
                 tracing::warn!(
                     module = dll,
                     "Streamline: detected external overlay hook that can interfere with DLSS Frame Generation pacing"
@@ -1209,7 +1212,15 @@ impl Now {
             self.rearm_pending = false;
             self.consecutive_1x = 0;
             self.rearm_tries = self.rearm_tries.saturating_add(1);
-            self.rearm_cooldown_until = Some(Instant::now() + Duration::from_secs(8));
+            let cooldown_secs = if self.rearm_tries >= 5 {
+                // Slow recovery backoff so long capture/overlay sessions never permanently disable DLSS-G.
+                30
+            } else if OVERLAY_HOOK_DETECTED.load(Relaxed) {
+                8
+            } else {
+                4
+            };
+            self.rearm_cooldown_until = Some(Instant::now() + Duration::from_secs(cooldown_secs));
             let between = wanted.min(self.most.max(1));
             // SAFETY: single OFF transition this frame; next frame will transition back to ON.
             let code = unsafe { (parts.options)(&VIEW, &self.options(false, between, formats)) };
@@ -1316,22 +1327,22 @@ impl Now {
             self.rearm_pending = false;
             return Some((self.between + 1) * 100);
         }
-        if !on_screen {
-            // Minimized / hidden: do not burn rearms, but still drop the stale 2x HUD badge.
+        if !on_screen || !focused {
+            // Minimized, hidden, or unfocused (e.g. Alt+Tab to Discord/second monitor):
+            // never burn rearm budget or arm cooldown while unfocused, only drop the stale 2x HUD badge.
             self.was_unfocused = true;
             self.consecutive_1x = self.consecutive_1x.saturating_add(1);
             return (self.consecutive_1x >= HUD_DROP_1X_FRAMES).then_some(100);
         }
-        if !focused {
-            self.was_unfocused = true;
-        } else if self.was_unfocused {
-            // Focus just returned from Alt+Tab or a second-monitor app: reset rearm budget and
-            // recover promptly if DLSS-G woke up stuck at 1.00x.
+        if self.was_unfocused {
+            // Focus just returned from Alt+Tab or a second-monitor app: clear any stale cooldown
+            // and rearm budget so DLSS-G recovers promptly if it woke up stuck at 1.00x.
             self.was_unfocused = false;
             self.rearm_tries = 0;
-            self.consecutive_1x = self
-                .consecutive_1x
-                .max(STUCK_1X_FRAMES.saturating_sub(POST_FOCUS_STUCK_FRAMES));
+            self.rearm_cooldown_until = None;
+            // Give Streamline exactly POST_FOCUS_STUCK_FRAMES focused frames to wake up naturally
+            // before forcing a rearm (even if the window was unfocused for many frames).
+            self.consecutive_1x = STUCK_1X_FRAMES.saturating_sub(POST_FOCUS_STUCK_FRAMES);
         }
         if fc_feedback_stall {
             self.consecutive_1x = self
@@ -1340,7 +1351,11 @@ impl Now {
         }
         self.consecutive_1x = self.consecutive_1x.saturating_add(1);
         let cooling = self.rearm_cooldown_until.is_some_and(|until| now < until);
-        if self.consecutive_1x >= STUCK_1X_FRAMES && !cooling && self.rearm_tries < MAX_REARM_TRIES {
+        if self.consecutive_1x >= STUCK_1X_FRAMES && !cooling {
+            if self.rearm_tries >= MAX_REARM_TRIES {
+                // Backoff already elapsed: grant a slow recovery retry instead of stalling at 1.00x forever.
+                self.rearm_tries = MAX_REARM_TRIES.saturating_sub(1);
+            }
             self.rearm_pending = true;
         }
         if self.consecutive_1x >= HUD_DROP_1X_FRAMES { Some(100) } else { None }
@@ -1483,21 +1498,30 @@ pub(crate) mod tests {
         }
         assert!(s.rearm_pending);
 
-        // Unfocused borderless window (`on_screen=true, focused=false`) still drops fake 2x HUD badge
-        // and recovers cleanly when focus returns (resetting exhausted rearm budget within 12 frames).
+        // Unfocused borderless window (`on_screen=true, focused=false`) drops fake 2x HUD badge
+        // without burning rearms even across 50 frames, and returning focus clears any stale
+        // cooldown and arms recovery cleanly within 12 frames.
         s.rearm_pending = false;
         s.rearm_tries = 5;
+        s.rearm_cooldown_until = Some(now + Duration::from_secs(4));
         s.consecutive_1x = 0;
         for _ in 0..14 {
             assert_eq!(s.update_stall_watchdog(1, true, false, false, now), None);
+            assert!(!s.rearm_pending);
         }
-        assert_eq!(s.update_stall_watchdog(1, true, false, false, now), Some(100));
+        for _ in 0..36 {
+            assert_eq!(s.update_stall_watchdog(1, true, false, false, now), Some(100));
+            assert!(!s.rearm_pending);
+        }
         assert!(s.was_unfocused);
+        // Focus returns after 50 unfocused frames while cooldown was still active: cooldown clears
+        // immediately, Streamline gets 11 natural wake frames, and recovery arms on frame 12.
         for _ in 0..11 {
             s.update_stall_watchdog(1, true, true, false, now);
             assert!(!s.rearm_pending);
         }
         assert_eq!(s.rearm_tries, 0);
+        assert!(s.rearm_cooldown_until.is_none());
         s.update_stall_watchdog(1, true, true, false, now);
         assert!(s.rearm_pending);
 
@@ -1508,5 +1532,17 @@ pub(crate) mod tests {
             s.update_stall_watchdog(1, false, false, false, now);
             assert!(!s.rearm_pending);
         }
+
+        // Long capture/overlay session: after MAX_REARM_TRIES=5 and cooldown elapses, slow recovery
+        // still grants another rearm instead of stalling at 1.00x permanently until Alt+Tab.
+        s.was_unfocused = false;
+        s.rearm_tries = 5;
+        s.rearm_cooldown_until = Some(now + Duration::from_secs(30));
+        s.consecutive_1x = 45;
+        assert_eq!(s.update_stall_watchdog(1, true, true, false, now), Some(100));
+        assert!(!s.rearm_pending);
+        assert_eq!(s.update_stall_watchdog(1, true, true, false, now + Duration::from_secs(31)), Some(100));
+        assert!(s.rearm_pending);
+        assert_eq!(s.rearm_tries, 4);
     }
 }

@@ -14,6 +14,7 @@ const AHEAD: usize = 128;
 static WAKE: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 static LOAD: [AtomicU32; AHEAD] = [const { AtomicU32::new(0) }; AHEAD];
 static LAST: AtomicU32 = AtomicU32::new(0);
+static ORIGINAL_SLOWEST: AtomicU32 = AtomicU32::new(0);
 
 const _: () = assert!(LONGEST < AHEAD as u32);
 
@@ -31,9 +32,39 @@ pub(super) unsafe fn begin(manager: *mut Manager, frame: u32) -> bool {
         if !(hertz > 0.0 && hertz <= 60.0) {
             return false;
         }
+        if hertz > SLOWEST_HERTZ && ORIGINAL_SLOWEST.load(Ordering::Relaxed) == 0 {
+            let _ = ORIGINAL_SLOWEST.compare_exchange(
+                0,
+                hertz.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         (*manager).slowest = hertz.min(SLOWEST_HERTZ);
     }
     true
+}
+
+/// Restores the title's original slowest update rate during cutscenes and camera cuts.
+pub(super) unsafe fn restore(manager: *mut Manager) {
+    let bits = ORIGINAL_SLOWEST.load(Ordering::Relaxed);
+    if bits != 0 {
+        unsafe {
+            (*manager).slowest = f32::from_bits(bits);
+        }
+    }
+}
+
+/// Clears and reports whether `asleep::keep` had put this pedestrian to sleep.
+pub(super) fn take_kept(id: u32) -> bool {
+    let slot = &WAKE[id as usize % SLOTS];
+    let held = slot.load(Ordering::Relaxed);
+    if (held >> 32) as u32 == id {
+        slot.store(0, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
 }
 
 fn next(frame: u32, frames: u32) -> u32 {

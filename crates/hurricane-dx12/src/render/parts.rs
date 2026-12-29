@@ -52,35 +52,81 @@ enum For {
 const LAMPS: u32 = 8;
 
 /// The programs whose numbers of groups can be more than [`MOST`], by hash. 
-const OVER: [(u64, For); 28] = [
-    (0x002e_93a6_cc2a_a355, For::Lamps),    // TraceShadowRays_Half
-    (0x07c9_3bfb_77fe_cebb, For::Lamps),    // TraceShadowRays_Full
-    (0x0e64_f14f_ae06_0d04, For::Lamps),    // TraceShadowRays_Quarter
-    (0x0ea6_fac3_8d09_6770, For::Lamps),    // DenoiseShadowMaskLDSPacked
+const OVER: [(u64, For); 74] = [
+    (0x002e_93a6_cc2a_a355, For::Lamps), // TraceShadowRays_Half
+    (0x03e3_e267_83a5_799b, For::Tiles(4)), // RayBudgeting_Cull_RayBinning
+    (0x0687_86c4_b7e0_4851, For::Tiles(4)), // TemporalResolveAlpha
+    (0x07c9_3bfb_77fe_cebb, For::Lamps), // TraceShadowRays_Full
+    (0x0873_f80d_d84a_3c5c, For::Lamps), // RaytraceShadows_Mixed
+    (0x08e5_0a38_1bf0_a55d, For::Rays), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    (0x09a7_3f5b_cb3e_e2e8, For::Tiles(4)), // RayBudgeting_Fill
+    (0x0e64_f14f_ae06_0d04, For::Lamps), // TraceShadowRays_Quarter
+    (0x0ea6_fac3_8d09_6770, For::Lamps), // DenoiseShadowMaskLDSPacked
     (0x0f30_3afc_7d91_c03a, For::Always(256 * 256)), // TrailMapBlitBlurCombineFade: one too many
-    (0x1a90_e862_51be_0059, For::Cells),    // IndirectApplyDiffusionInScattering
+    (0x0fa0_a1fc_b90a_8d21, For::Tiles(8)), // RaytraceVBuffer_ShaderBinning
+    (0x0ffd_3b91_1e35_e7d0, For::Tiles(4)), // TemporalResolve1_Opaque_FrameStatistics
+    (0x1069_ceb5_74bc_92ca, For::Tiles(4)), // TemporalResolveAlpha
+    (0x1a90_e862_51be_0059, For::Cells), // IndirectApplyDiffusionInScattering
     (0x1f1f_bd86_759b_3da2, For::Tiles(4)), // ProjDecalReduceClassification_Scalarized
+    (0x2d16_a9b3_0ad8_b6bb, For::Tiles(4)), // BilateralBlurAndUpdateHistory
     (0x2dc3_64df_5d32_78b8, For::Tiles(8)), // FinalGather_0_1_1_0
-    (0x306e_8053_bb5c_7b83, For::Rays),     // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    (0x306e_8053_bb5c_7b83, For::Rays), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    (0x3257_f01e_42c5_5983, For::Tiles(8)), // ResolveVBuffer_Voxels
     (0x3499_2f2b_65a7_89a5, For::Tiles(4)), // TemporalResolve1_Alpha
-    (0x3adb_6fc8_6da1_1a5b, For::Rays),     // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    (0x381b_0f53_73ee_35d4, For::Tiles(8)), // ResolveVBuffer
+    (0x381e_f164_94cc_782d, For::Tiles(8)), // RaytraceVBuffer_ShaderBinning_WithFar
+    (0x3adb_6fc8_6da1_1a5b, For::Rays), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    (0x3b91_b8b7_fbd3_6f87, For::Tiles(8)), // ResolveGBuffer_Water
+    (0x3c9d_23fa_83d6_3d43, For::Tiles(4)), // TemporalResolveOpaque2
     (0x4031_c6c0_5fa7_ec48, For::Tiles(4)), // TemporalResolve2_Opaque_FrameStatistics (full-size variant)
-    (0x4e81_6e1e_f600_ddcf, For::Lamps),    // TraceShadowRays_Fullres
-    (0x559d_9f01_84e1_5fe3, For::Lamps),    // TraceShadowRays_Checkerboard
+    (0x41d9_4341_5588_0e8a, For::Rays), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    (0x441c_0b39_40dd_fa2d, For::Tiles(4)), // TemporalResolveWater
+    (0x4e81_6e1e_f600_ddcf, For::Lamps), // TraceShadowRays_Fullres
+    (0x51ad_a146_938b_49a2, For::Lamps), // RaytraceShadows_Shared
+    (0x526c_8481_8961_beb6, For::Tiles(8)), // RaytraceVBuffer_Voxels
+    (0x559d_9f01_84e1_5fe3, For::Lamps), // TraceShadowRays_Checkerboard
+    (0x5bd8_c98d_531f_1ffb, For::Tiles(4)), // UpscaleOpaque_Standard
+    (0x6547_aeee_f562_cc81, For::Tiles(4)), // TemporalResolve1_Opaque
+    (0x697f_2629_f7dc_5be0, For::Rays), // RaytraceVBuffer_Voxels_RayBinning
+    (0x6d7f_e774_5ab9_c6d8, For::Rays), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    (0x6fad_2980_c277_4c90, For::Tiles(4)), // UpdateHistory
+    (0x70b2_05a9_bd63_b9f0, For::Tiles(4)), // UpscaleAlpha
+    (0x7168_dd78_1ca7_efb9, For::Tiles(4)), // RayPrePass_Opaque_SSR
     (0x7188_3e40_620a_567a, For::Tiles(4)), // TemporalResolve2_Opaque_FrameStatistics
-    (0x731a_3917_1b56_8298, For::Cells),    // IndirectApplyDiffusionInScattering_HeatHaze
+    (0x731a_3917_1b56_8298, For::Cells), // IndirectApplyDiffusionInScattering_HeatHaze
+    (0x7805_46be_ec57_8f2c, For::Tiles(4)), // TemporalResolveWater
+    (0x81c5_35cf_85fd_9fd5, For::Tiles(4)), // TemporalResolveOpaque
+    (0x8673_2016_6013_5e58, For::Tiles(4)), // DeferredFallbacksWater_SkyProbe
+    (0x88de_f822_f75b_d744, For::Tiles(4)), // RayBudgeting_Cull
+    (0x89ed_0b98_1f99_573c, For::Tiles(4)), // ResolveVolumetrics
+    (0x8e5d_070d_8d47_93ea, For::Rays), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
     (0x940c_2635_dc13_12f4, For::Tiles(8)), // FinalGather_1_1_1_0
-    (0x96cc_b14e_f981_fd85, For::Lamps),    // TraceShadowRays_Eighth
-    (0x9a33_a94e_2820_9a2f, For::Tiles(4)), // TemporalResolve2_Water, where it works at the picture's full size (`water.rs`)
-    (0x9ac4_b1d1_24bf_5473, For::Rays),     // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
-    (0xb1eb_5db3_61c1_0621, For::Lamps),    // the smoothing of lamps' shadows
+    (0x96cc_b14e_f981_fd85, For::Lamps), // TraceShadowRays_Eighth
+    (0x9a33_a94e_2820_9a2f, For::Tiles(4)), // TemporalResolve2_Water
+    (0x9ac4_b1d1_24bf_5473, For::Rays), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    (0xa1e3_9804_6e06_4c21, For::Tiles(4)), // UpscaleWater_Blur
+    (0xa647_8bc7_f371_1c07, For::Tiles(8)), // ResolveGBuffer_Opaque
+    (0xb1eb_5db3_61c1_0621, For::Lamps), // lamp shadow smoothing
+    (0xb1ef_93ea_4cf2_4e66, For::Tiles(4)), // UpscaleOpaque_FrameStatistics_Standard
+    (0xb795_3a05_b189_dfc1, For::Tiles(4)), // DeferredFallbacksAlpha_SkyProbe
     (0xb968_8048_2a17_f632, For::Tiles(4)), // ProjDecalReduceClassification_Vectorized
-    (0xc078_2359_1d4c_66c0, For::Lamps),    // the same, two tiles a group
+    (0xbb85_ae39_b748_72a7, For::Tiles(8)), // ResolveGBuffer_Alpha
+    (0xc078_2359_1d4c_66c0, For::Lamps), // lamp shadow smoothing (two tiles a group)
+    (0xc2e7_9432_ea3a_a5fe, For::Tiles(4)), // UpscaleOpaque
     (0xc418_3d3c_bee2_8e8e, For::Tiles(4)), // ProjDecalResolve_Vectorized
+    (0xc6e2_5bcb_f786_246b, For::Tiles(4)), // UpscaleOpaque_FrameStatistics
     (0xcad2_edef_5ece_a3ba, For::Tiles(4)), // Transmission
-    (0xdbdb_f362_9872_7135, For::Lamps),    // TraceShadowRays_FullAdaptive
+    (0xcdaa_46da_629c_a631, For::Tiles(4)), // TemporalResolve1_Water
+    (0xd2b1_69b8_2f67_ec5b, For::Tiles(4)), // RayPrePass_Alpha
+    (0xdbdb_f362_9872_7135, For::Lamps), // TraceShadowRays_FullAdaptive
+    (0xdce0_85c0_7b94_14b6, For::Tiles(4)), // BilateralBlur
+    (0xdd41_1d22_d78b_3625, For::Tiles(4)), // GenerateRayBins
     (0xe4a9_f58e_3acf_cf7b, For::Tiles(4)), // ProjDecalResolve_Scalarized
-    (0xf22a_76fc_b967_ee59, For::Rays),     // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    (0xedb8_e662_37fc_38e6, For::Tiles(4)), // RayPrePass_Alpha_SSR
+    (0xefa0_8e9c_39dd_660b, For::Tiles(4)), // UpscaleWater
+    (0xf22a_76fc_b967_ee59, For::Rays), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    (0xf41a_fb81_0c1e_29c6, For::Tiles(8)), // GenerateShaderBins_Tiled
+    (0xfd83_93c7_f4e0_e3da, For::Tiles(4)), // RayPrePass_Opaque
 ];
 
 /// In how many parts a compute program runs at the most, with a picture as large as the output (none: one of the engine's own, the largest of which is 3840x2160).

@@ -18,7 +18,7 @@
 //! before the spin fixes (which replace `Job_QueuePop`); at run time the wake goes through
 //! `base + 0x4da4240` and so through the futex wake when that is in place.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -185,9 +185,116 @@ static C: Counters = Counters {
     desc_wake_calls: AtomicU64::new(0),
 };
 
+fn main_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_JOB_PROFILE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+            || crate::engine::frame_diag::enabled()
+    })
+}
+
+const PROFILE_WINDOW_FRAMES: u32 = 300;
+const CALLER_SLOTS: usize = 8;
+
+#[derive(Default)]
+struct MainProfile {
+    last_frame_tsc: u64,
+    frames: u32,
+    frame_ticks: u64,
+    tg_ticks: u64,
+    tg_joins: u32,
+    desc_ticks: u64,
+    desc_waits: u32,
+    callers: [(u64, u64, u32); CALLER_SLOTS],
+}
+
+impl MainProfile {
+    fn record_join(&mut self, ret_off: u64, ticks: u64) {
+        self.tg_ticks = self.tg_ticks.saturating_add(ticks);
+        self.tg_joins = self.tg_joins.saturating_add(1);
+        for slot in &mut self.callers {
+            if slot.0 == ret_off || slot.0 == 0 {
+                slot.0 = ret_off;
+                slot.1 = slot.1.saturating_add(ticks);
+                slot.2 = slot.2.saturating_add(1);
+                return;
+            }
+        }
+    }
+
+    fn record_desc(&mut self, ticks: u64) {
+        self.desc_ticks = self.desc_ticks.saturating_add(ticks);
+        self.desc_waits = self.desc_waits.saturating_add(1);
+    }
+
+    fn on_frame(&mut self, now_tsc: u64, ticks_per_ms: u64) -> Option<String> {
+        let prev = self.last_frame_tsc;
+        self.last_frame_tsc = now_tsc;
+        if prev == 0 {
+            return None;
+        }
+        self.frame_ticks = self.frame_ticks.saturating_add(now_tsc.saturating_sub(prev));
+        self.frames += 1;
+        if self.frames < PROFILE_WINDOW_FRAMES {
+            return None;
+        }
+        let n = f64::from(self.frames);
+        let tpms = ticks_per_ms.max(1) as f64;
+        let frame_ms = (self.frame_ticks as f64 / tpms) / n;
+        let tg_ms = (self.tg_ticks as f64 / tpms) / n;
+        let desc_ms = (self.desc_ticks as f64 / tpms) / n;
+        let main_work_ms = (frame_ms - tg_ms - desc_ms).max(0.0);
+        let mut sorted = self.callers;
+        sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let top = sorted
+            .iter()
+            .filter(|s| s.0 != 0 && s.2 != 0)
+            .take(3)
+            .map(|&(ret, ticks, count)| format!("{ret:#x}:{:.2}ms({:.1}/fr)", (ticks as f64 / tpms) / n, f64::from(count) / n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let line = format!(
+            "main thread ({}fr): frame={frame_ms:.2}ms | taskgraph_wait={tg_ms:.2}ms ({:.1}/fr) | desc_wait={desc_ms:.2}ms ({:.1}/fr) | main_work={main_work_ms:.2}ms | top_joins=[{top}]",
+            self.frames,
+            f64::from(self.tg_joins) / n,
+            f64::from(self.desc_waits) / n,
+        );
+        self.frames = 0;
+        self.frame_ticks = 0;
+        self.tg_ticks = 0;
+        self.tg_joins = 0;
+        self.desc_ticks = 0;
+        self.desc_waits = 0;
+        self.callers = [(0, 0, 0); CALLER_SLOTS];
+        Some(line)
+    }
+}
+
 thread_local! {
-    /// The join this thread is in: graph, start (ticks), 1 if we woke someone.
-    static OPEN: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    /// The join this thread is in: graph, start (ticks), 1 if we woke someone, caller RVA.
+    static OPEN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
+    /// Lock-free rolling 300-frame breakdown on the title's main thread.
+    static MAIN_PROFILE: RefCell<MainProfile> = RefCell::new(MainProfile::default());
+}
+
+#[repr(align(64))]
+struct MainWaitFlag(AtomicBool);
+
+/// `true` while the title's main thread is blocked inside `TaskGraph_WaitAndReset` or `desc_wait`
+/// (`0x5df640`), letting `jobs.rs` widen worker spin slots during critical-path joins without
+/// contending with main-thread work once the join completes.
+static MAIN_WAITING: MainWaitFlag = MainWaitFlag(AtomicBool::new(false));
+
+#[inline]
+pub(super) fn main_waiting() -> bool {
+    MAIN_WAITING.0.load(Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn set_main_waiting_for_test(waiting: bool) {
+    MAIN_WAITING.0.store(waiting, Relaxed);
 }
 
 #[inline]
@@ -316,7 +423,8 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if main != 0 && main != tid {
         return;
     }
-    let start = (MARK_MS.load(Relaxed) != 0).then(tsc);
+    let now = tsc();
+    let measure = MARK_MS.load(Relaxed) != 0;
     // SAFETY: `callhook`'s saved registers.
     let (graph, ret) = unsafe { ((*regs).rcx, (*regs).ret) };
     if graph == 0 {
@@ -329,9 +437,8 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
             ((graph + 0xb0) as *const u32).read_unaligned(),
         )
     };
-    // Only identification needs the return offset.
-    let ret_off = if main == 0 { ret.wrapping_sub(BASE.load(Relaxed) as u64) } else { 0 };
-    entered(graph, ret_off, count, nodes, start, main, tid);
+    let ret_off = ret.wrapping_sub(BASE.load(Relaxed) as u64);
+    entered(graph, ret_off, count, nodes, now, measure, main, tid);
 }
 
 fn main_priority(raw: Option<&str>, before: i32, report_only: bool) -> Option<i32> {
@@ -368,7 +475,7 @@ fn identify_main() {
     }
 }
 
-fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, start: Option<u64>, main: u32, tid: u32) {
+fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, now: u64, measure: bool, main: u32, tid: u32) {
     if main == 0 {
         if ret_off == MAIN_JOIN_RET {
             if MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed).is_err() {
@@ -376,30 +483,38 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, start: Option<u64>,
             }
             identify_main();
         } else {
-            if start.is_some() && count != 0 && nodes != 0 {
+            if measure && count != 0 && nodes != 0 {
                 C.before_main.fetch_add(1, Relaxed);
             }
             return;
         }
+    }
+    if main_prof_enabled() && ret_off == MAIN_JOIN_RET {
+        let _ = MAIN_PROFILE.try_with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut()
+                && let Some(line) = p.on_frame(now, TICKS_PER_MS.load(Relaxed))
+            {
+                tracing::info!("{line}");
+            }
+        });
     }
     if count == 0 || nodes == 0 {
         return;
     }
     let m = mode();
     let plan: [(usize, u32); 3] = std::panic::catch_unwind(|| {
-        if start.is_some() {
+        if measure {
             C.joins.fetch_add(1, Relaxed);
             if OPEN.try_with(|o| o.get().0).unwrap_or(0) != 0 {
                 C.nested.fetch_add(1, Relaxed);
             }
         }
-        pool_plan(m, start.is_some())
+        pool_plan(m, measure)
     })
     .unwrap_or([(0, 0); 3]);
-    let woke = run_plan(m, &plan, start.map(|_| &C.wake_calls));
-    if let Some(t) = start {
-        let _ = OPEN.try_with(|o| o.set((graph, t, u64::from(woke))));
-    }
+    let woke = run_plan(m, &plan, measure.then_some(&C.wake_calls));
+    let _ = OPEN.try_with(|o| o.set((graph, now, u64::from(woke), ret_off)));
+    MAIN_WAITING.0.store(true, Relaxed);
 }
 
 fn pool_plan(m: Mode, measure: bool) -> [(usize, u32); 3] {
@@ -506,19 +621,36 @@ pub(super) fn descriptor_wait_requested() -> bool {
 /// # Safety
 /// The descriptor wait hook is installed and the guest handle is valid.
 pub(super) unsafe extern "system" fn desc_wait(handle: usize) -> u32 {
-    if DESC_ACTIVE.load(Relaxed) {
-        desc_entered();
-    }
-    unsafe {
+    let is_main = if DESC_ACTIVE.load(Relaxed) { desc_entered() } else { false };
+    let nested_in_tg = if is_main { OPEN.try_with(|o| o.get().0 != 0).unwrap_or(false) } else { false };
+    let t0 = if is_main {
+        if !nested_in_tg {
+            MAIN_WAITING.0.store(true, Relaxed);
+        }
+        tsc()
+    } else {
+        0
+    };
+    let result = unsafe {
         let wait = std::mem::transmute::<usize, WaitThunk>(BASE.load(Relaxed) + WAIT_THUNK);
         wait(handle)
+    };
+    if is_main && !nested_in_tg {
+        MAIN_WAITING.0.store(false, Relaxed);
+        let d = tsc().saturating_sub(t0);
+        let _ = MAIN_PROFILE.try_with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut() {
+                p.record_desc(d);
+            }
+        });
     }
+    result
 }
 
-fn desc_entered() {
+fn desc_entered() -> bool {
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     if !acts_on(MAIN_TID.load(Relaxed), tid) {
-        return;
+        return false;
     }
     let m = mode();
     let measure = MARK_MS.load(Relaxed) != 0;
@@ -530,6 +662,7 @@ fn desc_entered() {
     })
     .unwrap_or([(0, 0); 3]);
     run_plan(m, &plan, measure.then_some(&C.desc_wake_calls));
+    true
 }
 
 fn default_on(raw: Option<&str>) -> bool {
@@ -552,28 +685,40 @@ unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
 }
 
 unsafe extern "C" fn ended(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved registers.
-    let graph = unsafe { (*regs).rcx };
     let Ok(open) = OPEN.try_with(Cell::get) else { return };
-    if open.0 == 0 || open.0 != graph {
+    if open.0 == 0 {
         return;
     }
-    let _ = OPEN.try_with(|o| o.set((0, 0, 0)));
+    // SAFETY: `callhook`'s saved registers.
+    let graph = unsafe { (*regs).rcx };
+    if open.0 != graph {
+        return;
+    }
+    let _ = OPEN.try_with(|o| o.set((0, 0, 0, 0)));
+    MAIN_WAITING.0.store(false, Relaxed);
     let t = tsc();
-    let _ = std::panic::catch_unwind(|| {
-        let d = t.saturating_sub(open.1);
-        let over = d >= MARK_MS.load(Relaxed) * TICKS_PER_MS.load(Relaxed).max(1);
-        let c = match (open.2 != 0, over) {
-            (true, false) => &C.under_woke,
-            (true, true) => &C.over_woke,
-            (false, false) => &C.under_not,
-            (false, true) => &C.over_not,
-        };
-        c.fetch_add(1, Relaxed);
-        C.ended.fetch_add(1, Relaxed);
-        C.ticks.fetch_add(d, Relaxed);
-        C.longest.fetch_max(d, Relaxed);
+    let d = t.saturating_sub(open.1);
+    let _ = MAIN_PROFILE.try_with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            p.record_join(open.3, d);
+        }
     });
+    let mark = MARK_MS.load(Relaxed);
+    if mark != 0 {
+        let _ = std::panic::catch_unwind(|| {
+            let over = d >= mark * TICKS_PER_MS.load(Relaxed).max(1);
+            let c = match (open.2 != 0, over) {
+                (true, false) => &C.under_woke,
+                (true, true) => &C.over_woke,
+                (false, false) => &C.under_not,
+                (false, true) => &C.over_not,
+            };
+            c.fetch_add(1, Relaxed);
+            C.ended.fetch_add(1, Relaxed);
+            C.ticks.fetch_add(d, Relaxed);
+            C.longest.fetch_max(d, Relaxed);
+        });
+    }
 }
 
 unsafe fn verify_pools(base: usize) -> bool {
@@ -633,16 +778,14 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
     let mark = timing_mark(mode, std::env::var("LARP_JOIN_WAKE_MS").ok().as_deref());
-    if mark != 0 {
-        let (t0, i0) = (tsc(), Instant::now());
-        std::thread::sleep(Duration::from_millis(20));
-        let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
-        TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
-        // SAFETY: bytes verified above; no title threads running yet.
-        if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
-            tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
-            return;
-        }
+    let (t0, i0) = (tsc(), Instant::now());
+    std::thread::sleep(Duration::from_millis(20));
+    let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
+    TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
+    // SAFETY: bytes verified above; no title threads running yet.
+    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+        tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
+        return;
     }
     MARK_MS.store(mark, Relaxed);
     // SAFETY: bytes verified above; no title threads running yet.
@@ -675,6 +818,29 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_profile_splits_frame_into_taskgraph_desc_and_main_work() {
+        let mut prof = MainProfile::default();
+        let tpms = 1000u64;
+        assert!(prof.on_frame(1_000_000, tpms).is_none());
+        let mut clock = 1_000_000u64;
+        let mut summary = None;
+        for _ in 0..PROFILE_WINDOW_FRAMES {
+            // 20 ms frame = 11 ms TaskGraph wait (8 ms world + 3 ms other) + 4 ms desc_wait + 5 ms main_work
+            prof.record_join(MAIN_JOIN_RET, 8 * tpms);
+            prof.record_join(0x0012_3456, 3 * tpms);
+            prof.record_desc(4 * tpms);
+            clock += 20 * tpms;
+            summary = prof.on_frame(clock, tpms);
+        }
+        let line = summary.expect("emits summary at 300 frames");
+        assert!(line.contains("frame=20.00ms"), "{line}");
+        assert!(line.contains("taskgraph_wait=11.00ms (2.0/fr)"), "{line}");
+        assert!(line.contains("desc_wait=4.00ms (1.0/fr)"), "{line}");
+        assert!(line.contains("main_work=5.00ms"), "{line}");
+        assert!(line.contains("0x67b779:8.00ms(1.0/fr), 0x123456:3.00ms(1.0/fr)"), "{line}");
+    }
 
     #[test]
     fn only_report_or_explicit_timing_needs_the_join_end_hook() {

@@ -24,6 +24,7 @@ mod vq_cache {
     const MEM_IMAGE: u32 = 0x100_0000;
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_MASK: usize = !0xFFF;
     const MAX_USER_VA: usize = 0x0000_7FFF_FFFF_0000;
     const IMAGE_CACHE_SLOTS: usize = 2048;
@@ -56,13 +57,15 @@ mod vq_cache {
         kind: u32,
     }
 
-    /// Lock-free seqlock slot caching committed `MEM_IMAGE` regions (loaded PE modules & mapped images).
+    /// Lock-free seqlock slot caching committed `MEM_IMAGE` regions (loaded PE modules) and
+    /// immutable private `PAGE_EXECUTE_READ` trampoline/hook pages.
     struct ImageCacheSlot {
         seq: std::sync::atomic::AtomicU32,
         start: AtomicUsize,
         end: AtomicUsize,
         alloc_base: AtomicUsize,
         prot_packed: AtomicU64,
+        kind: std::sync::atomic::AtomicU32,
     }
 
     impl ImageCacheSlot {
@@ -72,10 +75,11 @@ mod vq_cache {
             end: AtomicUsize::new(0),
             alloc_base: AtomicUsize::new(0),
             prot_packed: AtomicU64::new(0),
+            kind: std::sync::atomic::AtomicU32::new(0),
         };
 
         #[inline]
-        fn lookup(&self, at: usize) -> Option<(usize, usize, u32, u32)> {
+        fn lookup(&self, at: usize) -> Option<(usize, usize, u32, u32, u32)> {
             use std::sync::atomic::Ordering::Acquire;
             let s1 = self.seq.load(Acquire);
             if s1 == 0 || (s1 & 1) != 0 {
@@ -88,15 +92,16 @@ mod vq_cache {
             }
             let alloc_base = self.alloc_base.load(Relaxed);
             let packed = self.prot_packed.load(Relaxed);
+            let kind = self.kind.load(Relaxed);
             std::sync::atomic::fence(Acquire);
             if self.seq.load(Relaxed) != s1 {
                 return None;
             }
-            Some((end, alloc_base, packed as u32, (packed >> 32) as u32))
+            Some((end, alloc_base, packed as u32, (packed >> 32) as u32, kind))
         }
 
         #[cold]
-        fn store(&self, start: usize, end: usize, alloc_base: usize, alloc_prot: u32, prot: u32) {
+        fn store(&self, start: usize, end: usize, alloc_base: usize, alloc_prot: u32, prot: u32, kind: u32) {
             use std::sync::atomic::Ordering::{AcqRel, Release};
             let s = self.seq.load(Relaxed);
             if (s & 1) != 0 {
@@ -109,6 +114,7 @@ mod vq_cache {
             self.end.store(end, Relaxed);
             self.alloc_base.store(alloc_base, Relaxed);
             self.prot_packed.store(u64::from(alloc_prot) | (u64::from(prot) << 32), Relaxed);
+            self.kind.store(kind, Relaxed);
             self.seq.store(s.wrapping_add(2), Release);
         }
     }
@@ -263,11 +269,14 @@ mod vq_cache {
         // SAFETY: `VirtualQuery` just succeeded and populated `out`.
         let mbi = unsafe { *out };
         let alloc_base = mbi.allocation_base as usize;
-        if mbi.state == MEM_COMMIT && mbi.kind == MEM_IMAGE && mbi.region_size > 0 {
+        let cacheable = mbi.state == MEM_COMMIT
+            && mbi.region_size > 0
+            && (mbi.kind == MEM_IMAGE || (mbi.kind == MEM_PRIVATE && mbi.protect == PAGE_EXECUTE_READ));
+        if cacheable {
             let start = mbi.base_address as usize;
             let end = start.saturating_add(mbi.region_size);
             let slot = &IMAGE_CACHE[(at >> 16) & (IMAGE_CACHE_SLOTS - 1)];
-            slot.store(start, end, alloc_base, mbi.allocation_protect, mbi.protect);
+            slot.store(start, end, alloc_base, mbi.allocation_protect, mbi.protect, mbi.kind);
         }
         let sample_key = if alloc_base != 0 { alloc_base } else { (at & !0xFFFF_FFFF) | 1 };
         let (table, tag) = if m >= 100_000 {
@@ -390,9 +399,9 @@ mod vq_cache {
                     return size_of::<MemoryBasicInformation>();
                 }
             }
-            // 3. Direct-mapped lock-free cache of committed MEM_IMAGE regions (loaded DLLs / mapped images).
+            // 3. Direct-mapped lock-free cache of committed MEM_IMAGE regions and immutable private RX hook pages.
             let slot = &IMAGE_CACHE[(at >> 16) & (IMAGE_CACHE_SLOTS - 1)];
-            if let Some((end, alloc_base, alloc_prot, prot)) = slot.lookup(at)
+            if let Some((end, alloc_base, alloc_prot, prot, kind)) = slot.lookup(at)
                 && page < end
             {
                 // SAFETY: caller passed writable `out` of at least 48 bytes.
@@ -406,7 +415,7 @@ mod vq_cache {
                         region_size: end - page,
                         state: MEM_COMMIT,
                         protect: prot,
-                        kind: MEM_IMAGE,
+                        kind,
                         _pad2: 0,
                     });
                 }
@@ -635,11 +644,26 @@ pub fn patch_vise_image_size_gate(live_size_of_image: u32) -> bool {
             );
             true
         } else {
-            tracing::warn!(
-                live_size = format_args!("{live_size_of_image:#x}"),
-                "mods: vise_core.dll loaded but SizeOfImage gate signatures were not found"
-            );
-            false
+            // Newer vise_core.dll builds already emit unsigned `<` (`jb`, 0x72 / 0x0F 0x82) checks
+            // against 0x0B06D000 instead of exact `==` (`jne`), accepting extended images natively.
+            let size_le = ORIG_SIZE.to_le_bytes();
+            let already_relaxed = slice.windows(6).any(|w| {
+                w[..4] == size_le && (w[4] == 0x72 || (w[4] == 0x0F && w[5] == 0x82))
+            });
+            if already_relaxed {
+                PATCHED.store(true, Relaxed);
+                tracing::info!(
+                    live_size = format_args!("{live_size_of_image:#x}"),
+                    "mods: vise_core.dll already accepts extended SizeOfImage natively"
+                );
+                true
+            } else {
+                tracing::warn!(
+                    live_size = format_args!("{live_size_of_image:#x}"),
+                    "mods: vise_core.dll loaded but SizeOfImage gate signatures were not found"
+                );
+                false
+            }
         }
     }
     #[cfg(not(windows))]
@@ -663,6 +687,53 @@ enum ModEvent {
 }
 
 #[cfg(windows)]
+type DirectModInitFn = unsafe extern "C" fn(usize, u32);
+
+#[cfg(windows)]
+static PENDING_DIRECT_INITS: std::sync::Mutex<Vec<(String, DirectModInitFn)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records any loaded mod exporting `bbc_mod_init(base, tls_index)` so runners that map the
+/// title as the primary executable (without `LoadLibraryExW`) still invoke its entry point once
+/// before the title starts executing.
+#[cfg(windows)]
+fn register_direct_init(handle: *mut std::ffi::c_void, name: &str) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *const std::ffi::c_void;
+    }
+    // SAFETY: `handle` is a live module loaded by `LoadLibraryW`; symbol name is NUL-terminated ASCII.
+    let proc = unsafe { GetProcAddress(handle, b"bbc_mod_init\0".as_ptr()) };
+    if proc.is_null() {
+        return;
+    }
+    // SAFETY: exact exported C ABI `extern "C" fn(base: usize, tls_index: u32)`.
+    let init_fn: DirectModInitFn = unsafe { std::mem::transmute(proc) };
+    let mut list = PENDING_DIRECT_INITS.lock().unwrap_or_else(|e| e.into_inner());
+    list.push((name.to_owned(), init_fn));
+}
+
+/// Runs any deferred `bbc_mod_init(base, tls_index)` exports captured during [`load_mods`].
+/// Must be called on the title main thread before the title executes its first instruction.
+pub fn run_deferred_inits(base: usize, tls_index: u32) {
+    #[cfg(windows)]
+    {
+        if base == 0 {
+            return;
+        }
+        let inits = std::mem::take(&mut *PENDING_DIRECT_INITS.lock().unwrap_or_else(|e| e.into_inner()));
+        for (name, init_fn) in inits {
+            tracing::info!(mod_name = %name, base = format_args!("{base:#x}"), tls_index, "mods: running direct init export");
+            // SAFETY: title image is mapped at `base` with `tls_index`; single-threaded pre-entry.
+            unsafe { init_fn(base, tls_index) };
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, tls_index);
+    }
+}
+
+#[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -679,6 +750,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
     } else {
         let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         vq_cache::patch_module_iat(handle, &name);
+        register_direct_init(handle, &name);
         Ok(())
     }
 }

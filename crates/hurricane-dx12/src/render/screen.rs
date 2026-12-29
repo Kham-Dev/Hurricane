@@ -672,13 +672,22 @@ impl Sheet {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let (mut buffer, mut at): (Option<ID3D12Resource>, _) = (None, std::ptr::null_mut());
+        // Prefer ReBAR GPU_UPLOAD VRAM so the present shader reads overlay texels locally on-card
+        // rather than over PCIe every frame; fall back to system UPLOAD heap if unavailable.
+        let gpu_upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let sys_upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         // SAFETY: a plain creation; it stays mapped as long as it lives.
         unsafe {
-            device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
-                .map_err(err("memory for a panel"))?;
+            let gpu_ok = device
+                .CreateCommittedResource(&gpu_upload, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .is_ok();
+            if !gpu_ok {
+                buffer = None;
+                device
+                    .CreateCommittedResource(&sys_upload, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+                    .map_err(err("memory for a panel"))?;
+            }
             let buffer = buffer.ok_or("no memory for a panel")?;
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
             Ok(Sheet { buffer, at: at.cast(), texels, has, until: 0 })

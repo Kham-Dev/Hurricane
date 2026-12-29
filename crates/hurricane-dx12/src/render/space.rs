@@ -71,6 +71,29 @@ const KEPT: u64 = 300;
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good (48 MiB burst reserve, >= [`LOW`]).
 const SPARE: usize = (48 << 20) / HEAP as usize;
+/// Dedicated VRAM threshold (`12 GiB`) above which buffer heap reserves scale up to absorb
+/// heavy streaming / settings-reset bursts without synchronous `CreateHeap` stalls.
+const HIGH_VRAM_THRESHOLD: u64 = 12 << 30;
+const LOW_HIGH_VRAM: usize = (64 << 20) / GRANULE as usize;
+const SPARE_HIGH_VRAM: usize = (96 << 20) / HEAP as usize;
+/// Maximum heaps the background thread creates per wake batch outside the lock.
+const REFILL_BATCH_MAX: usize = 8;
+
+/// Returns `(low_granules, spare_heaps)` for the given dedicated VRAM size.
+#[inline]
+fn reserve_limits_for(dedicated_vram: u64) -> (usize, usize) {
+    if dedicated_vram >= HIGH_VRAM_THRESHOLD {
+        (LOW_HIGH_VRAM, SPARE_HIGH_VRAM)
+    } else {
+        (LOW, SPARE)
+    }
+}
+
+#[inline]
+fn reserve_limits() -> (usize, usize) {
+    let vram = card::get().map_or(0, |c| c.memory);
+    reserve_limits_for(vram)
+}
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -269,6 +292,9 @@ struct Part {
     shown_at: Box<[AtomicU16]>,
     /// How often each granule was written, or got other memory.
     written: Box<[AtomicU32]>,
+    /// Whether the card has ever bound/targeted this granule for GPU writes (UAV, copy/query dst)
+    /// since its current backing tile was assigned (`0` = CPU-only so far, `1` = GPU-writable).
+    gpu_written: Box<[AtomicU8]>,
     /// The second address of each granule for itself, as [`Second::of`] has it (its number and one; 0: none).
     second: Box<[AtomicU32]>,
 }
@@ -341,6 +367,8 @@ pub(crate) struct Counts {
     pub(crate) no_second: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
+    /// Bumped whenever any granule changes between window and in-place `shown` backing.
+    layout_epoch: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and a mutex.
@@ -482,6 +510,7 @@ impl Space {
                 also_before: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
+                gpu_written: (0..PER).map(|_| AtomicU8::new(0)).collect(),
                 second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
             })
         })
@@ -495,8 +524,88 @@ impl Space {
 
     fn set_granule(&self, g: u64, cpu: usize) {
         let p = self.part_of(g / PER);
-        p.granules[(g % PER) as usize].store(cpu, Release);
-        p.written[(g % PER) as usize].fetch_add(1, Release);
+        let i = (g % PER) as usize;
+        p.granules[i].store(cpu, Release);
+        p.written[i].fetch_add(1, Release);
+        if cpu == 0 {
+            p.gpu_written[i].store(0, Release);
+        }
+    }
+
+    /// GPU-write source bitmask constants stored inside `Part::gpu_written` (`AtomicU8`).
+    pub(crate) const GPU_SRC_UAV_VIEW: u8 = 0x01;
+    pub(crate) const GPU_SRC_ROOT_UAV: u8 = 0x02;
+    pub(crate) const GPU_SRC_RT_STRUCT: u8 = 0x04;
+    pub(crate) const GPU_SRC_TRANSFER: u8 = 0x08;
+
+    /// Marks every granule in `[address, address + len.max(1))` as GPU-writable (UAV view, root UAV,
+    /// copy or query destination) with its source bit so CPU-only dirty-range diffing never skips
+    /// bytes the GPU modified and diagnostics can pinpoint which path marked each granule.
+    #[inline]
+    pub(crate) fn mark_gpu_written(&self, address: u64, len: u64, src: u8) {
+        let bytes = len.max(1);
+        if !Self::holds(address, bytes) || self.in_arena(address) {
+            return;
+        }
+        let bit = src.max(1);
+        let first = address / GRANULE;
+        let last = (address + bytes - 1) / GRANULE;
+        let mut g = first;
+        while g <= last {
+            let step = g / PER;
+            let end = last.min((step + 1) * PER - 1);
+            let p = self.part_of(step);
+            let start = (g % PER) as usize;
+            let stop = (end % PER) as usize;
+            for slot in &p.gpu_written[start..=stop] {
+                if (slot.load(Relaxed) & bit) != bit {
+                    slot.fetch_or(bit, Release);
+                }
+            }
+            g = end + 1;
+        }
+    }
+
+    /// Returns the combined `GPU_SRC_*` bitmask across `[address, address + len)` (0 if untouched).
+    #[inline]
+    pub(crate) fn gpu_written_mask(&self, address: u64, len: u64) -> u8 {
+        if len == 0 || !Self::holds(address, len) {
+            return 0;
+        }
+        let mut mask = 0u8;
+        let first = address / GRANULE;
+        let last = (address + len - 1) / GRANULE;
+        let mut g = first;
+        while g <= last {
+            let step = g / PER;
+            let end = last.min((step + 1) * PER - 1);
+            if let Some(p) = self.part(step) {
+                let start = (g % PER) as usize;
+                let stop = (end % PER) as usize;
+                for slot in &p.gpu_written[start..=stop] {
+                    mask |= slot.load(Acquire);
+                    if mask == (Self::GPU_SRC_UAV_VIEW | Self::GPU_SRC_ROOT_UAV | Self::GPU_SRC_RT_STRUCT | Self::GPU_SRC_TRANSFER) {
+                        return mask;
+                    }
+                }
+            }
+            g = end + 1;
+        }
+        mask
+    }
+
+    /// Whether any granule in `[address, address + len)` has been marked GPU-writable since its
+    /// backing tile was last retired.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn any_gpu_written(&self, address: u64, len: u64) -> bool {
+        self.gpu_written_mask(address, len) != 0
+    }
+
+    /// Monotonic epoch bumped whenever a `shown` block is added or replaced with card memory.
+    #[inline]
+    pub(crate) fn layout_epoch(&self) -> u64 {
+        self.counts.layout_epoch.load(Acquire)
     }
 
     /// A number that changes when somebody has written one of the 64 KiB these bytes lie in ([`Self::write`]). `None`: nobody would see it (the
@@ -505,6 +614,7 @@ impl Space {
         if len == 0 || !Self::holds(address, len) || self.shown(address).is_some() || self.in_arena(address) {
             return None;
         }
+        super::copies::none_left_in(address, len);
         let mut all = 0;
         for g in address / GRANULE..=(address + len - 1) / GRANULE {
             let (p, i) = (self.part(g / PER)?, (g % PER) as usize);
@@ -739,6 +849,17 @@ impl Space {
         if let Some(c) = self.cached() {
             // SAFETY: the caller's.
             unsafe { c.written_back_whole(at, bytes) };
+        }
+    }
+
+    /// Parallel batch variant of [`Self::written_back_whole`] for disjoint frame-data heaps.
+    ///
+    /// # Safety
+    /// See [`Cached::written_back_whole_batch`].
+    pub(crate) unsafe fn written_back_whole_batch(&self, ranges: &[(usize, usize)]) {
+        if let Some(c) = self.cached() {
+            // SAFETY: the caller's.
+            unsafe { c.written_back_whole_batch(ranges) };
         }
     }
 
@@ -981,7 +1102,7 @@ impl Space {
     }
 
     /// The card sees the title's own memory at an address.
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn is_shown(&self, address: u64) -> bool {
         address < SPAN && self.shown(address).is_some()
     }
@@ -1008,14 +1129,24 @@ impl Space {
     /// These bytes are those of block `n` of the title's memory from now on, but for the granules the card has memory of its own for. As far as
     /// this knows nobody needs those to be that were not yet.
     fn lies_in(&self, n: usize, from: u64, to: u64) {
+        let block = n as u16 + 1;
+        let mut changed = false;
         for g in from / GRANULE..to.div_ceil(GRANULE) {
             if self.granule(g) == 0 {
-                let loose = match self.shown_at(g) {
+                let at = &self.part_of(g / PER).shown_at[(g % PER) as usize];
+                let before = at.load(Acquire);
+                let loose = match before {
                     0 => LOOSE,
-                    before => before & !BLOCK,
+                    b => b & !BLOCK,
                 };
-                self.part_of(g / PER).shown_at[(g % PER) as usize].store((n as u16 + 1) | loose, Release);
+                at.store(block | loose, Release);
+                if (before & BLOCK) != block {
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            self.counts.layout_epoch.fetch_add(1, Release);
         }
     }
 
@@ -1148,6 +1279,16 @@ impl Space {
         Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
     }
 
+    /// Whether every granule in `[address, address + len)` is showing the title's own memory in place
+    /// (so `write(address, address as *const u8, len)` is an exact no-op).
+    #[inline]
+    pub(crate) fn all_shown(&self, address: u64, len: u64) -> bool {
+        if len == 0 || !Self::holds(address, len) || self.in_arena(address) {
+            return false;
+        }
+        (address / GRANULE..=(address + len - 1) / GRANULE).all(|g| self.shown_at(g) & BLOCK != 0)
+    }
+
     /// Whether any granule in `[address, address + len)` was populated by [`Self::copy_for_now`].
     pub(crate) fn any_copied(&self, address: u64, len: u64) -> bool {
         if self.copied_granules.load(Acquire) == 0 || !Self::holds(address, len) {
@@ -1269,7 +1410,8 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let (low, _) = reserve_limits();
+            let to_do = b.free.len() < low || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1286,6 +1428,7 @@ impl Space {
     pub(crate) fn work(&self) {
         self.worker.store(true, Release);
         loop {
+            crate::engine::placement::behind(true);
             if let Err(why) = self.round(true) {
                 // (Whoever needs one at once will say the same, and what went wrong for it.)
                 tracing::warn!(why, "PC renderer: no memory of the card's ahead of need");
@@ -1296,12 +1439,22 @@ impl Space {
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
-        let (gone, more) = {
+        let (low, _) = reserve_limits();
+        let per_heap = (HEAP / GRANULE) as usize;
+        let (gone, to_make) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
-                if more || !gone.is_empty() {
-                    break (gone, more);
+                let gone = self.past(&mut b);
+                let deficit = low.saturating_sub(b.free.len());
+                let to_make = if deficit == 0 {
+                    0
+                } else if wait {
+                    deficit.div_ceil(per_heap).min(REFILL_BATCH_MAX)
+                } else {
+                    1
+                };
+                if to_make > 0 || !gone.is_empty() {
+                    break (gone, to_make);
                 }
                 if !wait {
                     return Ok(false);
@@ -1310,10 +1463,28 @@ impl Space {
             }
         };
         self.let_heaps_go(gone);
-        if more {
-            let heap = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
-            self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap);
+        if to_make > 0 {
+            let mut made = Vec::with_capacity(to_make);
+            for _ in 0..to_make {
+                match self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) {
+                    Ok(heap) => made.push(heap),
+                    Err(why) => {
+                        if !made.is_empty() {
+                            self.counts.ahead.fetch_add(made.len() as u64, Relaxed);
+                            let mut b = self.lock();
+                            for h in made {
+                                Self::deal(&mut b, h);
+                            }
+                        }
+                        return Err(why);
+                    }
+                }
+            }
+            self.counts.ahead.fetch_add(made.len() as u64, Relaxed);
+            let mut b = self.lock();
+            for h in made {
+                Self::deal(&mut b, h);
+            }
         }
         Ok(true)
     }
@@ -1355,7 +1526,8 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            let (_, spare) = reserve_limits();
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1398,6 +1570,12 @@ impl Space {
             return Ok(());
         }
         let began = std::time::Instant::now();
+        // Wake the background pre-allocator ahead of large bursts so it can help refill in parallel.
+        let (low_pre, _) = reserve_limits();
+        let need_est = ((len + GRANULE - 1) / GRANULE) as usize;
+        if b.free.len() < low_pre.saturating_add(need_est) && self.worker.load(Acquire) {
+            self.called.notify_one();
+        }
         let (mut fresh, mut over_seam): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
         let mut runs = Runs::default();
         for (g, over) in Self::touched(address, len) {
@@ -1437,11 +1615,13 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        let (low, _) = reserve_limits();
+        if b.free.len() < low && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
         self.counts.over_seams.fetch_add(over_seam.len() as u64, Relaxed);
+        let mut replaced_shown = false;
         for g in fresh {
             let (heap, tile) = b.places[&g];
             let cpu = b.heaps[heap as usize].there().cpu + tile as usize * GRANULE as usize;
@@ -1452,7 +1632,12 @@ impl Space {
                 self.counts.instead.fetch_add(1, Relaxed);
             }
             self.set_granule(g, cpu);
-            self.part_of(g / PER).shown_at[(g % PER) as usize].store(0, Release);
+            if self.part_of(g / PER).shown_at[(g % PER) as usize].swap(0, Release) != 0 {
+                replaced_shown = true;
+            }
+        }
+        if replaced_shown {
+            self.counts.layout_epoch.fetch_add(1, Release);
         }
         for g in over_seam {
             self.set_also_before(g, true);
@@ -1705,6 +1890,7 @@ impl Space {
     /// # Safety
     /// `to` has room for `len` bytes, and nobody writes the bytes meanwhile.
     pub(crate) unsafe fn read(&self, address: u64, to: *mut u8, len: u64) -> bool {
+        super::copies::none_left_in(address, len);
         let mut done = 0;
         while done < len {
             let at = address + done;
@@ -1724,6 +1910,8 @@ impl Space {
     pub(crate) unsafe fn write(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
         self.back(address, len)?;
         let mut done = 0u64;
+        let mut streamed = false;
+        let mut wrote_any = false;
         while done < len {
             let at = address + done;
             let n = (GRANULE - at % GRANULE).min(len - done);
@@ -1740,12 +1928,32 @@ impl Space {
             // (Memory shown in place is its own source.)
             if from != to {
                 // SAFETY: as above; what is not the same place does not overlap.
-                unsafe { std::ptr::copy_nonoverlapping(from, to, n as usize) };
-                if let Some(p) = self.part(at / STEP) {
-                    p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
-                }
+                streamed |= unsafe { copy_to_wc_nofence(from, to, n as usize) };
+                wrote_any = true;
             }
             done += n;
+        }
+        if streamed {
+            // Single write-combining flush after all granules rather than draining WC buffers every 64 KiB.
+            // SAFETY: SFENCE has no preconditions on x86_64.
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
+        if wrote_any && len != 0 {
+            let first = address / GRANULE;
+            let last = (address + len - 1) / GRANULE;
+            let mut g = first;
+            while g <= last {
+                let step = g / PER;
+                let end = last.min((step + 1) * PER - 1);
+                if let Some(p) = self.part(step) {
+                    let start = (g % PER) as usize;
+                    let stop = (end % PER) as usize;
+                    for slot in &p.written[start..=stop] {
+                        slot.fetch_add(1, Release);
+                    }
+                }
+                g = end + 1;
+            }
         }
         self.in_place(address, len);
         self.counts.writes.fetch_add(1, Relaxed);
@@ -1800,6 +2008,93 @@ impl Space {
             })
             + "; "
             + &self.mapper.line()
+    }
+}
+
+/// Minimum write size (bytes) that uses AVX2 non-temporal streaming stores into Write-Combined
+/// (`GPU_UPLOAD` / `UPLOAD`) memory instead of cached `copy_nonoverlapping`.
+const WC_STREAM_MIN: usize = 256;
+
+/// Copies `bytes` from regular CPU memory into Write-Combined (`GPU_UPLOAD` / `UPLOAD`) memory
+/// without emitting a trailing `SFENCE` (returns `true` if non-temporal streaming stores were used).
+///
+/// # Safety
+/// `from` and `to` are valid for `bytes` and do not overlap.
+#[inline]
+unsafe fn copy_to_wc_nofence(from: *const u8, to: *mut u8, bytes: usize) -> bool {
+    if bytes < WC_STREAM_MIN {
+        // SAFETY: caller's guarantee.
+        unsafe { std::ptr::copy_nonoverlapping(from, to, bytes) };
+        return false;
+    }
+    static HEARTBEAT: AtomicBool = AtomicBool::new(false);
+    if !HEARTBEAT.swap(true, Relaxed) {
+        tracing::info!("PC renderer: AVX2 non-temporal WC streaming copies active for GPU_UPLOAD buffer writes");
+    }
+    let head = ((to as usize).wrapping_neg() & 31).min(bytes);
+    let body = (bytes - head) & !31;
+    let tail = bytes - head - body;
+    // SAFETY: `head + body + tail == bytes`; `to.add(head)` is 32-byte aligned; title requires AVX2.
+    unsafe {
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(from, to, head);
+        }
+        if body != 0 {
+            stream_to_wc_avx(from.add(head), to.add(head), body);
+        }
+        if tail != 0 {
+            std::ptr::copy_nonoverlapping(from.add(head + body), to.add(head + body), tail);
+        }
+    }
+    true
+}
+
+/// Copies `bytes` from regular CPU memory into Write-Combined (`GPU_UPLOAD` / `UPLOAD`) memory,
+/// bypassing CPU L2/L3 caches for transfers `>= WC_STREAM_MIN` via aligned AVX2 streaming stores.
+///
+/// # Safety
+/// `from` and `to` are valid for `bytes` and do not overlap.
+#[cfg(test)]
+#[inline]
+unsafe fn copy_to_wc(from: *const u8, to: *mut u8, bytes: usize) {
+    // SAFETY: caller's guarantee.
+    if unsafe { copy_to_wc_nofence(from, to, bytes) } {
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
+}
+
+/// # Safety
+/// `from` and `to` are valid for `bytes`, do not overlap, `to` is 32-byte aligned, and `bytes % 32 == 0`.
+#[target_feature(enable = "avx")]
+unsafe fn stream_to_wc_avx(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut at = 0usize;
+    let unrolled = bytes & !127;
+    while at < unrolled {
+        // SAFETY: `at + 128 <= bytes`; `to.add(at)` is 32-byte aligned.
+        unsafe {
+            if at + 256 < bytes {
+                _mm_prefetch::<_MM_HINT_T0>(from.add(at + 256).cast());
+                _mm_prefetch::<_MM_HINT_T0>(from.add(at + 320).cast());
+            }
+            let v0 = _mm256_loadu_si256(from.add(at).cast());
+            let v1 = _mm256_loadu_si256(from.add(at + 32).cast());
+            let v2 = _mm256_loadu_si256(from.add(at + 64).cast());
+            let v3 = _mm256_loadu_si256(from.add(at + 96).cast());
+            _mm256_stream_si256(to.add(at).cast(), v0);
+            _mm256_stream_si256(to.add(at + 32).cast(), v1);
+            _mm256_stream_si256(to.add(at + 64).cast(), v2);
+            _mm256_stream_si256(to.add(at + 96).cast(), v3);
+        }
+        at += 128;
+    }
+    while at < bytes {
+        // SAFETY: `at + 32 <= bytes`; `to.add(at)` is 32-byte aligned.
+        unsafe {
+            let v = _mm256_loadu_si256(from.add(at).cast());
+            _mm256_stream_si256(to.add(at).cast(), v);
+        }
+        at += 32;
     }
 }
 
@@ -2542,5 +2837,27 @@ mod tests {
             left() < BYTES >> 21
         });
         assert!(gone, "{} MiB of {} stayed behind", left(), BYTES >> 20);
+    }
+
+    #[test]
+    fn copy_to_wc_handles_unaligned_edges_and_large_transfers() {
+        let mut src = vec![0u8; 70_000];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xff) as u8;
+        }
+        for (src_off, dst_off, len) in [
+            (0usize, 0usize, 128usize),
+            (3, 5, 256),
+            (7, 13, 317),
+            (1, 31, 4096),
+            (19, 11, 65_539),
+        ] {
+            let mut dst = vec![0xA5u8; dst_off + len + 64];
+            // SAFETY: distinct buffers sized for offsets + len.
+            unsafe { copy_to_wc(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len) };
+            assert!(dst[..dst_off].iter().all(|&b| b == 0xA5), "head sentinel clobbered for len={len}");
+            assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len], "payload mismatch for len={len}");
+            assert!(dst[dst_off + len..].iter().all(|&b| b == 0xA5), "tail sentinel clobbered for len={len}");
+        }
     }
 }

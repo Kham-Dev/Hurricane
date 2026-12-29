@@ -31,6 +31,9 @@ unsafe fn shared(group: *const u8) -> bool {
 }
 
 unsafe fn unwatched(director: *const u8, rate: *const u8, frame: u32) -> bool {
+    if super::super::full_detail_active() {
+        return false;
+    }
     unsafe {
         let entity: *const u8 = read(director, 0);
         !rate.is_null()

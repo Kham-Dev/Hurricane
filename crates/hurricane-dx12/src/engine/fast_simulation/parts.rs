@@ -47,6 +47,9 @@ static CALLS: OnceLock<Calls> = OnceLock::new();
 static FRAMES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 unsafe fn look(title: &Title) -> Option<Look> {
+    if super::full_detail_active() {
+        return None;
+    }
     unsafe {
         let step = step();
         let view = title.view();

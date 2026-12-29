@@ -180,8 +180,20 @@ fn are_new_in(local: &Path, names: &[String]) -> bool {
     !beside.is_empty() && bytes < NEW
 }
 
+/// Total bytes across all AMD cache files belonging to the same program as `names` (including files created by child processes).
+pub(super) fn has_of_program(names: &[String]) -> Option<u64> {
+    has_in(&local()?, names)
+}
+
+fn has_in(local: &Path, names: &[String]) -> Option<u64> {
+    let program = names.iter().filter(|name| Beside::is_one(name)).find_map(|name| name.strip_prefix(AMD)?.split_once('.'))?.0;
+    let mine = |name: &str| name.ends_with(".parc") && name.split_once('.').is_some_and(|(first, _)| first == program);
+    let files = std::fs::read_dir(local.join(AMD)).ok()?.flatten().filter(|file| mine(&file.file_name().to_string_lossy()));
+    Some(files.filter_map(|file| Some(std::fs::metadata(file.path()).ok()?.len())).sum())
+}
+
 /// Less than this is as good as nothing: a few hundred pipelines are 16 MiB.
-const NEW: u64 = 1 << 20;
+pub(super) const NEW: u64 = 1 << 20;
 /// So long that takes at the most.
 const OPENS: Duration = Duration::from_secs(3);
 
@@ -338,13 +350,24 @@ impl Place {
 
     /// It is there still, with all that was in it.
     pub(super) fn is_there(&self) -> bool {
-        local().is_some_and(|local| self.is_in(&local))
+        self.current_bytes().is_some()
     }
 
+    /// Current byte size on disk if the same file still exists, has not shrunk, and AMD sidecars remain intact.
+    pub(super) fn current_bytes(&self) -> Option<u64> {
+        local().and_then(|local| self.current_bytes_in(&local))
+    }
+
+    fn current_bytes_in(&self, local: &Path) -> Option<u64> {
+        if !number(&self.name) || !self.beside.gone_in(local).is_empty() {
+            return None;
+        }
+        Self::now(local, &self.name).filter(|now| now.made == self.made && now.bytes >= self.bytes).map(|now| now.bytes)
+    }
+
+    #[cfg(test)]
     fn is_in(&self, local: &Path) -> bool {
-        number(&self.name)
-            && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
-            && self.beside.gone_in(local).is_empty()
+        self.current_bytes_in(local).is_some()
     }
 }
 
@@ -363,6 +386,11 @@ pub(super) fn behind() -> Duration {
         }
     };
     larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
+}
+
+/// Thread IDs of the driver's background shader-recompilation threads.
+pub(super) fn background_thread_ids() -> Vec<u32> {
+    larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id()).collect()
 }
 
 /// Waits until those threads have nothing more to do. `look` gets the time they have taken, again and again, and says whether to go on waiting.
@@ -510,6 +538,12 @@ mod tests {
         let place = Place::among_in(&local, &names).unwrap();
         assert_eq!(place.beside.0.iter().map(|(name, _)| name).collect::<Vec<_>>(), [&names[0], &names[1]]);
         assert!(place.is_in(&local));
+        // Count every `.parc` file belonging to this program, including newly created ones, excluding other programs.
+        file(r"AMD\DxcCache\e9bc.ebc6.71ef.14e5.7.parc", 60);
+        file(r"AMD\DxcCache\e9bcd.ebc6.71ef.14e5.0.parc", 5000);
+        let named: u64 = [&names[0], &names[1]].iter().map(|name| std::fs::metadata(local.join(name)).unwrap().len()).sum();
+        assert_eq!(has_in(&local, &names), Some(named + 60));
+        assert_eq!(has_in(&local, &names[2..]), None);
         // One grew, one was made smaller when it was closed, and there is one more.
         (file(&names[0], 900), file(&names[1], 50), file(r"AMD\DxcCache\e9bc.ebc6.71ef.14e5.2.parc", 10));
         assert!(place.is_in(&local));

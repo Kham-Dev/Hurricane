@@ -23,6 +23,9 @@
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
+// `insertq` sites patched into calls to SSE2 thunks, alongside `LARP_PATCH_WAITS` below.
+mod insertq_thunk;
+
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -58,6 +61,11 @@ const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
 /// tells a `clwb` (it reads no further than the page).
 const CALLER_READS: u64 = 15;
+/// How many were emulated so far.
+pub fn done() -> u64 {
+    EMULATED.load(Relaxed)
+}
+
 /// The emulated count from which every power of two is reported.
 const REPORT_FROM: u64 = 1 << 16;
 
@@ -136,7 +144,7 @@ impl Op {
             Op::Clwb { .. } => ("clwb", 1 << 6),
             Op::Extrq { .. } => ("extrq", 1 << 7),
             Op::Insertq { .. } => ("insertq", 1 << 8),
-            Op::Replaced => ("replaced clwb", 1 << 9),
+            Op::Replaced => ("replaced instruction", 1 << 9),
         }
     }
 }
@@ -227,6 +235,11 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         {
             Some(Op::Replaced)
         }
+        // What replaces a `monitorx`/`mwaitx` (`LARP_PATCH_WAITS`, auto on CPUs
+        // lacking hardware `mwaitx`): another thread wrote it after this one
+        // faulted on the old bytes.
+        Code::Pause if waits_patch_live() => Some(Op::Replaced),
+        Code::Nop_rm32 if ins.len() == 3 && waits_patch_live() => Some(Op::Replaced),
         _ => None,
     };
     Decoded { op, next, short }
@@ -433,7 +446,7 @@ impl Regions {
     }
 }
 
-/// How many reads of an `Answers` slot before re-checking Windows (upstream #4362).
+/// How many reads of an `Answers` slot before re-checking Windows.
 const ANSWER_USES: u32 = 4096;
 
 /// Answers Windows gave a thread about the page after an instruction's: the
@@ -490,9 +503,53 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// Serializes `clwb`, `monitorx`/`mwaitx`, and `insertq` patches, including protection changes on shared pages.
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
+/// Whether faulting 3-byte `monitorx`/`mwaitx` sites are patched in-place (`LARP_PATCH_WAITS`).
+static PATCH_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Count of `monitorx`/`mwaitx` sites patched in-place (diagnostics).
+#[cfg(windows)]
+static WAITS_PATCHED: AtomicU64 = AtomicU64::new(0);
+
+fn waits_patch_live() -> bool {
+    PATCH_WAITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const FETCH_BLOCK: u64 = 16;
+const CACHE_LINE: u64 = 64;
+
+fn wait_patch(op: Op) -> Option<[u8; 3]> {
+    match op {
+        Op::Monitorx => Some([0x0f, 0x1f, 0x00]),
+        Op::Mwaitx => Some([0xf3, 0x90, 0x90]),
+        _ => None,
+    }
+}
+
+fn crosses_block(at: u64, len: u64) -> bool {
+    (at & (FETCH_BLOCK - 1)) + len > FETCH_BLOCK
+}
+
+fn word_for(at: u64) -> u64 {
+    at.min((at & !(CACHE_LINE - 1)) + CACHE_LINE - 8)
+}
+
+fn with_bytes(word: u64, offset: usize, new: &[u8]) -> Option<u64> {
+    let mut bytes = word.to_le_bytes();
+    bytes.get_mut(offset..offset + new.len())?.copy_from_slice(new);
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Resolves `LARP_PATCH_WAITS` with CPUID-aware `auto` default: when unset or
+/// `auto`, enables patching only when the host CPU lacks hardware `mwaitx`.
+fn resolve_wait_patch(env_val: Option<&str>, has_mwaitx: bool) -> bool {
+    match env_val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "live") => true,
+        _ => !has_mwaitx,
+    }
+}
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
@@ -517,9 +574,16 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
+    // A different thread may have installed the call while we copied the
+    // instruction window. Check the live opcode before trusting the decode.
+    // SAFETY: the processor fetched the byte at RIP on this page.
+    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+        return -1;
+    }
     let Some(op) = decoded.op else { return 0 };
+    let len = (decoded.next.wrapping_sub(rip) as usize).min(WINDOW);
     // SAFETY: forwarded from the caller.
-    if !unsafe { apply(ctx, op, decoded.next) } {
+    if !unsafe { apply(ctx, op, decoded.next, bytes.get(..len).unwrap_or(&[])) } {
         return 0;
     }
     let (name, bit) = op.kind();
@@ -544,13 +608,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     -1
 }
 
-/// Does `op`'s work on `ctx`, `next` the address after it. False when it
-/// cannot be done (memory that may not be written), `ctx` then unchanged.
+/// Does `op`'s work on `ctx`, `next` the address after it, `code` its bytes.
+/// False when it cannot be done (memory that may not be written), `ctx` then
+/// unchanged.
 ///
 /// # Safety
 /// As [`emulate`].
 #[cfg(windows)]
-unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
     match op {
         Op::Clzero { addr32 } => {
             let address = if addr32 {
@@ -592,8 +657,17 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx | Op::Mwaitx => {
+            // `LARP_PATCH_WAITS`: without a prefix (3 bytes) the instruction
+            // is replaced by NOP/`pause; nop` in-place so it stops faulting.
+            if PATCH_WAITS.load(Relaxed) {
+                // SAFETY: the instruction's bytes, which the processor fetched.
+                unsafe { patch_wait(op, ctx.Rip, code) };
+            }
+            if op == Op::Mwaitx {
+                std::hint::spin_loop();
+            }
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
@@ -626,6 +700,12 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: `ctx.Rip` is the instruction the processor ran,
+                // `next` the address after it. A failed patch leaves the
+                // site emulated, as below.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -839,6 +919,129 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 }
 
 #[cfg(windows)]
+struct Replacing;
+
+#[cfg(windows)]
+impl Replacing {
+    fn take() -> Option<Replacing> {
+        (!REPLACING.swap(true, std::sync::atomic::Ordering::Acquire)).then_some(Replacing)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Replacing {
+    fn drop(&mut self) {
+        REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+const R_BYTES: usize = 0;
+#[cfg(windows)]
+const R_CROSSES: usize = 1;
+#[cfg(windows)]
+const R_BUSY: usize = 4;
+#[cfg(windows)]
+const R_CHANGED: usize = 5;
+
+#[cfg(windows)]
+unsafe fn patch_wait(op: Op, at: u64, code: &[u8]) {
+    let (&[a, b, c], Some(new)) = (code, wait_patch(op)) else {
+        return;
+    };
+    // SAFETY: forwarded from caller; replaces 3-byte monitorx/mwaitx with nop/pause.
+    if unsafe { rewrite(at, &[a, b, c], &new) }.is_ok()
+        && WAITS_PATCHED.fetch_add(1, Relaxed) == 0
+    {
+        tracing::debug!(
+            at = format_args!("{at:#x}"),
+            kind = op.kind().0,
+            "console instruction: patched wait in-place"
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn rewrite(at: u64, was: &[u8], new: &[u8]) -> Result<(), usize> {
+    let Some(_held) = Replacing::take() else {
+        return Err(R_BUSY);
+    };
+    // SAFETY: caller holds `Replacing` via `_held`.
+    unsafe { rewrite_held(at, was, new) }
+}
+
+#[cfg(windows)]
+unsafe fn rewrite_held(at: u64, was: &[u8], new: &[u8]) -> Result<(), usize> {
+    let len = new.len();
+    if len == 0 || len > 8 || was.len() != len {
+        return Err(R_BYTES);
+    }
+    if crosses_block(at, len as u64) {
+        return Err(R_CROSSES);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (at, was);
+        return Err(R_CHANGED);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let word = word_for(at);
+        let here = (at - word) as usize..(at - word) as usize + len;
+        let mut old = 0;
+        // SAFETY: `[word, word + 8)` stays inside one 64-byte cache line (and
+        // therefore one page), is temporarily made writable, updated via an
+        // atomic cache-line-contained `lock cmpxchg`, and restored before return.
+        let done = unsafe {
+            if VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                false
+            } else {
+                let mut now = compare_exchange_8(word, 0, 0);
+                let done = loop {
+                    let bytes = now.to_le_bytes();
+                    let current = &bytes[here.clone()];
+                    if current == new {
+                        break true;
+                    }
+                    let Some(next) = (current == was)
+                        .then(|| with_bytes(now, here.start, new))
+                        .flatten()
+                    else {
+                        break false;
+                    };
+                    let seen = compare_exchange_8(word, now, next);
+                    if seen == now {
+                        break true;
+                    }
+                    now = seen;
+                };
+                VirtualProtect(word as *const _, 8, old, &mut old);
+                FlushInstructionCache(GetCurrentProcess(), word as *const _, 8);
+                done
+            }
+        };
+        if done { Ok(()) } else { Err(R_CHANGED) }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn compare_exchange_8(at: u64, current: u64, new: u64) -> u64 {
+    let seen: u64;
+    // SAFETY: caller ensures `[at, at + 8)` is writable and lies within one
+    // 64-byte cache line so `lock cmpxchg` is atomic across cores.
+    unsafe {
+        std::arch::asm!(
+            "lock cmpxchg qword ptr [{at}], {new}",
+            at = in(reg) at,
+            new = in(reg) new,
+            inout("rax") current => seen,
+            options(nostack),
+        );
+    }
+    seen
+}
+
+#[cfg(windows)]
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 #[cfg(windows)]
 const ZERO_THUNK_SIZE: usize = 128;
@@ -890,6 +1093,42 @@ fn host_has_clzero() -> bool {
     {
         false
     }
+}
+
+/// Whether the host processor natively implements AMD's `MWAITX`/`MONITORX`
+/// instructions (CPUID leaf `0x8000_0001`, ECX bit 29).
+#[cfg(windows)]
+fn host_has_mwaitx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext < 0x8000_0001 {
+            return false;
+        }
+        std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29) != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Configures `LARP_PATCH_WAITS` before title code runs so the VEH path never
+/// touches the environment. Zero-op on CPUs with hardware `mwaitx` unless
+/// explicitly forced on.
+#[cfg(windows)]
+fn configure_waits() {
+    let has_mwaitx = host_has_mwaitx();
+    let enabled = resolve_wait_patch(std::env::var("LARP_PATCH_WAITS").ok().as_deref(), has_mwaitx);
+    PATCH_WAITS.store(enabled, Relaxed);
+    static LOGGED_CFG: std::sync::Once = std::sync::Once::new();
+    LOGGED_CFG.call_once(|| {
+        tracing::info!(
+            has_mwaitx,
+            patch_waits = enabled,
+            "console instruction wait patches configured"
+        );
+    });
 }
 
 /// Whether load-time `clzero` loop patching is enabled (`LARP_PATCH_CLZERO`,
@@ -990,7 +1229,7 @@ fn emit_lock_inc_rip(code: &mut Vec<u8>, thunk_offset: usize, counter_off: usize
 }
 
 /// Builds a leaf native x86-64 zeroing thunk for `Op::ZeroLoop { limit }`
-/// (`upstream#4648`).
+/// on multi-threaded startup.
 #[cfg(windows)]
 fn build_zero_loop_thunk(
     limit: u8,
@@ -1132,6 +1371,11 @@ pub(crate) unsafe fn patch_clzero_loops(
     base: usize,
     info: &larp_pe::ImageInfo,
 ) -> anyhow::Result<usize> {
+    // Reads `LARP_PATCH_INSERTQ` (default on) and `LARP_PATCH_WAITS` (auto: on
+    // when hardware `mwaitx` is absent) before any title code runs, so the
+    // exception path never touches the environment.
+    insertq_thunk::configure();
+    configure_waits();
     if host_has_clzero() {
         return Ok(0);
     }
@@ -1412,6 +1656,290 @@ mod clzero_patch_tests {
                 assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A));
             }
         }
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod wait_patch_tests {
+    use super::*;
+
+    #[test]
+    fn cpuid_auto_skips_when_hardware_supports_mwaitx_and_enables_otherwise() {
+        assert!(!resolve_wait_patch(None, true));
+        assert!(!resolve_wait_patch(Some("auto"), true));
+        assert!(!resolve_wait_patch(Some("0"), true));
+        assert!(!resolve_wait_patch(Some("off"), true));
+        assert!(!resolve_wait_patch(Some("false"), true));
+        assert!(!resolve_wait_patch(Some("no"), true));
+        assert!(resolve_wait_patch(Some("1"), true));
+        assert!(resolve_wait_patch(Some(" ON "), true));
+        assert!(resolve_wait_patch(Some("true"), true));
+        assert!(resolve_wait_patch(Some("live"), true));
+
+        assert!(resolve_wait_patch(None, false));
+        assert!(resolve_wait_patch(Some("auto"), false));
+        assert!(resolve_wait_patch(Some("1"), false));
+        assert!(!resolve_wait_patch(Some("0"), false));
+        assert!(!resolve_wait_patch(Some(" OFF "), false));
+        assert!(!resolve_wait_patch(Some("false"), false));
+        assert!(!resolve_wait_patch(Some("no"), false));
+    }
+
+    #[test]
+    fn rewritten_words_cover_the_bytes_inside_their_fetch_block() {
+        for offset in 0..64u64 {
+            for len in 1..=8u64 {
+                let at = 0x7000 + offset;
+                if crosses_block(at, len) {
+                    assert!(offset % 16 + len > 16);
+                    continue;
+                }
+                let word = word_for(at);
+                assert!(word <= at && at + len <= word + 8, "{offset} {len}");
+                assert_eq!(word & !(CACHE_LINE - 1), at & !(CACHE_LINE - 1));
+                let new = [0xab; 8];
+                let patched = with_bytes(0, (at - word) as usize, &new[..len as usize]).unwrap();
+                for (i, b) in patched.to_le_bytes().iter().enumerate() {
+                    let inside = (word + i as u64) >= at && (word + i as u64) < at + len;
+                    assert_eq!(*b, if inside { 0xab } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wait_patch_bytes_are_exact_three_byte_replacements() {
+        assert_eq!(wait_patch(Op::Monitorx), Some([0x0f, 0x1f, 0x00]));
+        assert_eq!(wait_patch(Op::Mwaitx), Some([0xf3, 0x90, 0x90]));
+        assert_eq!(wait_patch(Op::Rdpru), None);
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod wait_patch_exec_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        VirtualAlloc, VirtualFree,
+    };
+
+    struct PatchWaitsGuard(bool);
+
+    impl PatchWaitsGuard {
+        fn set(on: bool) -> Self {
+            let prev = PATCH_WAITS.swap(on, Relaxed);
+            Self(prev)
+        }
+    }
+
+    impl Drop for PatchWaitsGuard {
+        fn drop(&mut self) {
+            PATCH_WAITS.store(self.0, Relaxed);
+        }
+    }
+
+    /// (One patch at a time: a site that finds another being patched stays emulated for that once.)
+    pub(super) fn waits_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn alloc_code_page() -> *mut u8 {
+        // SAFETY: allocates a private RW page to populate with test code.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!page.is_null());
+        page
+    }
+
+    fn protect_rx(page: *mut u8) {
+        let mut old = 0;
+        // SAFETY: `page` is our 4096-byte test allocation.
+        assert_ne!(unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) }, 0);
+        // SAFETY: flush instructions just written to our page.
+        unsafe { FlushInstructionCache(GetCurrentProcess(), page as _, 4096) };
+    }
+
+    fn read_bytes<const N: usize>(at: u64) -> [u8; N] {
+        // SAFETY: `at` lies within the live test allocation.
+        unsafe { (at as *const [u8; N]).read_unaligned() }
+    }
+
+    fn page_protect(at: u64) -> u32 {
+        // SAFETY: plain data struct filled by VirtualQuery.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(
+            unsafe {
+                VirtualQuery(
+                    at as *const _,
+                    &mut info,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            },
+            0
+        );
+        info.Protect
+    }
+
+    #[test]
+    fn rewrites_land_whole_at_every_offset_and_never_across_a_fetch_block() {
+        let _lock = waits_lock();
+        let page = alloc_code_page();
+        let line = page as u64 + 0x400;
+        let pattern: [u8; 192] = std::array::from_fn(|i| i as u8 ^ 0x5a);
+        for len in [2usize, 3, 5] {
+            for offset in 0..64u64 {
+                // SAFETY: inside our 4096-byte test page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pattern.as_ptr(),
+                        (line - 64) as *mut u8,
+                        pattern.len(),
+                    );
+                }
+                let at = line + offset;
+                let was: Vec<u8> = read_bytes::<8>(at)[..len].to_vec();
+                let new: Vec<u8> = (0..len).map(|i| 0xe0 + i as u8).collect();
+                let wrong: Vec<u8> = was.iter().map(|b| b ^ 1).collect();
+                let refused = unsafe { rewrite(at, &wrong, &new) };
+                let result = unsafe { rewrite(at, &was, &new) };
+                let mut expected = pattern;
+                if offset % 16 + len as u64 > 16 {
+                    assert_eq!(refused, Err(R_CROSSES));
+                    assert_eq!(result, Err(R_CROSSES), "{len} at {offset}");
+                } else {
+                    assert_eq!(refused, Err(R_CHANGED));
+                    assert_eq!(result, Ok(()), "{len} at {offset}");
+                    let start = 64 + offset as usize;
+                    expected[start..start + len].copy_from_slice(&new);
+                }
+                assert_eq!(read_bytes::<192>(line - 64), expected, "{len} at {offset}");
+            }
+        }
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn monitorx_and_mwaitx_patch_in_place_restore_rx_and_execute_cleanly() {
+        let _lock = waits_lock();
+        let _guard = PatchWaitsGuard::set(true);
+        let page = alloc_code_page();
+        let monitorx = [0x0f, 0x01, 0xfa];
+        let mwaitx = [0x0f, 0x01, 0xfb];
+        let prefixed = [0x67, 0x0f, 0x01, 0xfa];
+
+        let mon_at = page as u64 + 0x106; // straddles 8-byte boundary inside 16-byte fetch block
+        let mwait_at = page as u64 + 0x12d; // offset 13 in block: fits exactly (13 + 3 == 16)
+        let cross_at = page as u64 + 0x14e; // offset 14 in block: crosses 16-byte boundary
+        let pref_at = page as u64 + 0x160; // 4-byte prefixed monitorxd: stays emulated
+
+        unsafe {
+            std::ptr::write_bytes(page, 0x90, 4096);
+            std::ptr::copy_nonoverlapping(monitorx.as_ptr(), mon_at as *mut u8, 3);
+            *(mon_at as *mut u8).add(3) = 0xc3;
+            std::ptr::copy_nonoverlapping(mwaitx.as_ptr(), mwait_at as *mut u8, 3);
+            *(mwait_at as *mut u8).add(3) = 0xc3;
+            std::ptr::copy_nonoverlapping(monitorx.as_ptr(), cross_at as *mut u8, 3);
+            std::ptr::copy_nonoverlapping(prefixed.as_ptr(), pref_at as *mut u8, 4);
+        }
+        protect_rx(page);
+
+        // First fault on `monitorx` patches in-place and restores PAGE_EXECUTE_READ.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = mon_at;
+        assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+        assert_eq!(ctx.Rip, mon_at + 3);
+        assert_eq!(read_bytes::<3>(mon_at), [0x0f, 0x1f, 0x00]);
+        assert_eq!(page_protect(mon_at), PAGE_EXECUTE_READ);
+
+        // First fault on `mwaitx` patches in-place and restores PAGE_EXECUTE_READ.
+        ctx.Rip = mwait_at;
+        assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+        assert_eq!(ctx.Rip, mwait_at + 3);
+        assert_eq!(read_bytes::<3>(mwait_at), [0xf3, 0x90, 0x90]);
+        assert_eq!(page_protect(mwait_at), PAGE_EXECUTE_READ);
+
+        // Execute both patched sites directly with RAX = 0 to prove `nop [rax]` never faults.
+        for site in [mon_at, mwait_at] {
+            let mut out_rax: u64 = 0;
+            let mut out_flags: u64 = 0x246;
+            unsafe {
+                std::arch::asm!(
+                    "push {flags}",
+                    "popfq",
+                    "call {site}",
+                    "pushfq",
+                    "pop {flags}",
+                    site = in(reg) site,
+                    inout("rax") 0u64 => out_rax,
+                    flags = inout(reg) out_flags,
+                );
+            }
+            assert_eq!(out_rax, 0);
+            assert_eq!(out_flags & (ARITHMETIC as u64), (ZF | PF) as u64);
+        }
+
+        // Racing thread that sees already-patched NOP / pause resumes at the same RIP.
+        for site in [mon_at, mwait_at] {
+            ctx.Rip = site;
+            assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+            assert_eq!(ctx.Rip, site);
+        }
+
+        // Crossing a 16-byte fetch boundary or having a prefix stays emulated without patching.
+        ctx.Rip = cross_at;
+        assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+        assert_eq!(ctx.Rip, cross_at + 3);
+        assert_eq!(read_bytes::<3>(cross_at), monitorx);
+
+        ctx.Rip = pref_at;
+        assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+        assert_eq!(ctx.Rip, pref_at + 4);
+        assert_eq!(read_bytes::<4>(pref_at), prefixed);
+
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn waits_stay_untouched_when_patch_waits_disabled() {
+        let _lock = waits_lock();
+        let _guard = PatchWaitsGuard::set(false);
+        let page = alloc_code_page();
+        let monitorx = [0x0f, 0x01, 0xfa];
+        let mwaitx = [0x0f, 0x01, 0xfb];
+        let mon_at = page as u64 + 0x100;
+        let mwait_at = page as u64 + 0x120;
+        let nop3_at = page as u64 + 0x140;
+        let pause_at = page as u64 + 0x160;
+        unsafe {
+            std::ptr::write_bytes(page, 0xcc, 4096);
+            std::ptr::copy_nonoverlapping(monitorx.as_ptr(), mon_at as *mut u8, 3);
+            std::ptr::copy_nonoverlapping(mwaitx.as_ptr(), mwait_at as *mut u8, 3);
+            std::ptr::copy_nonoverlapping([0x0f, 0x1f, 0x00].as_ptr(), nop3_at as *mut u8, 3);
+            std::ptr::copy_nonoverlapping([0xf3, 0x90].as_ptr(), pause_at as *mut u8, 2);
+        }
+        protect_rx(page);
+
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = mon_at;
+        assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+        assert_eq!(ctx.Rip, mon_at + 3);
+        assert_eq!(read_bytes::<3>(mon_at), monitorx);
+
+        ctx.Rip = mwait_at;
+        assert_eq!(unsafe { emulate(&mut ctx) }, -1);
+        assert_eq!(ctx.Rip, mwait_at + 3);
+        assert_eq!(read_bytes::<3>(mwait_at), mwaitx);
+
+        // With patching disabled, unrelated 3-byte NOP / pause are not claimed as Replaced.
+        for site in [nop3_at, pause_at] {
+            ctx.Rip = site;
+            assert_eq!(unsafe { emulate(&mut ctx) }, 0);
+            assert_eq!(ctx.Rip, site);
+        }
+
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 }

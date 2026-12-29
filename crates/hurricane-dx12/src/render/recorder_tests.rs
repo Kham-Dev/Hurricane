@@ -66,7 +66,15 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open {
+                list: list.cast().unwrap(),
+                number,
+                name: 0,
+                marks: Vec::new(),
+                crumbs: Vec::new(),
+                readbacks: Vec::new(),
+                rb_uses: None,
+            })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -1319,6 +1327,33 @@ fn exposure_histogram_sum_requests_compute_uav_barrier() {
     assert!(waits_for_exposure_histogram(Some(EXPOSURE_SUMS)));
     assert!(!waits_for_exposure_histogram(Some(0xdead_beef)));
     assert!(!waits_for_exposure_histogram(None));
+}
+
+#[test]
+fn copy_batch_coalesces_adjacent_and_disjoint_runs_into_one_call() {
+    let mut batch = CopyBatch::default();
+    let mut emitted: Vec<(Vec<usize>, Vec<u32>, Vec<usize>, Vec<u32>)> = Vec::new();
+    let seen = |s: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 1_000_000 + s as usize * 32 };
+    let plain = |s: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 2_000_000 + s as usize * 32 };
+    let mut record = |ds: &[D3D12_CPU_DESCRIPTOR_HANDLE], dsz: &[u32], ss: &[D3D12_CPU_DESCRIPTOR_HANDLE], ssz: &[u32]| {
+        emitted.push((ds.iter().map(|h| h.ptr).collect(), dsz.to_vec(), ss.iter().map(|h| h.ptr).collect(), ssz.to_vec()));
+    };
+    // Run 1: dest 100..103 from [10, 11, 20].
+    assert_eq!(batch.push_run_with(100, &[10, 11, 20], seen, plain, &mut record), 0);
+    // Run 2: contiguous dest 103..105 from [21, 50] (both dest and src 20->21 coalesce).
+    assert_eq!(batch.push_run_with(103, &[21, 50], seen, plain, &mut record), 0);
+    // Run 3: non-contiguous dest 106..108 (e.g. transient view at 105) from [5, 6] — stays in the same call.
+    assert_eq!(batch.push_run_with(106, &[5, 6], seen, plain, &mut record), 0);
+    assert_eq!(batch.flush_with(&mut record), 1);
+    assert_eq!(batch.flush_with(&mut record), 0);
+    drop(record);
+    assert_eq!(emitted.len(), 1);
+    let (ds, dsz, ss, ssz) = &emitted[0];
+    assert_eq!(ds, &[seen(100).ptr, seen(106).ptr]);
+    assert_eq!(dsz, &[5, 2]);
+    assert_eq!(ss, &[plain(10).ptr, plain(20).ptr, plain(50).ptr, plain(5).ptr]);
+    assert_eq!(ssz, &[2, 2, 1, 2]);
+    assert_eq!(dsz.iter().sum::<u32>(), ssz.iter().sum::<u32>());
 }
 
 #[path = "device_tests.rs"]

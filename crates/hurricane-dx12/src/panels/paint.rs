@@ -94,8 +94,11 @@ impl Canvas {
     }
 
     fn words(&mut self, from: [f32; 2], to: [f32; 2], text: &str, height: f32, how: &How) {
-        let font = self.font((height.round() as i32).max(1), how.bold);
         let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
+        let font = self.font((height.round() as i32).max(1), how.bold);
         let mut room = RECT { left: from[0].round() as i32, top: from[1].round() as i32, right: to[0].round() as i32, bottom: to[1].round() as i32 };
         let side = match how.side {
             Side::Left => DT_LEFT,

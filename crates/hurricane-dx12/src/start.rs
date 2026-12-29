@@ -207,6 +207,8 @@ fn set_up() -> Result<Option<usize>, String> {
         start_ultrawide(base, &at.program, &at.game);
         hurricane_sound::install(base, hurricane_sound::Host::from_env())?;
         engine::install(base)?;
+        // Invoke direct-init exports after core engine entry checks pass (mods may chain-hook shared locks).
+        mods::run_deferred_inits(base, larp_loader::title_tls_index().unwrap_or(0));
         settings::install(base)?;
         render::install(base, &places)?;
         render::rr::filters_off(base);
@@ -221,7 +223,7 @@ fn set_up() -> Result<Option<usize>, String> {
         let _ = mods::patch_vise_image_size_gate(live_size_of_image);
         // Install last: verifies whole-function hashes so any earlier engine hooks are respected.
         engine::fast_simulation::install(base)?;
-        engine::finish(base);
+        engine::finish(base, image.info());
     }
     // Now that Windows loader, D3D12 Agility SDK, and all internal PE scanners have completed,
     // restore in-memory `OptionalHeader.SizeOfImage` to the stock title's value (`0x0B06D000`)

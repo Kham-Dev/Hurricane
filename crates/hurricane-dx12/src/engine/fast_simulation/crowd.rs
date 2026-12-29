@@ -13,7 +13,7 @@ const VIEWS: u8 = 0xf;
 const DUE: u8 = 0x8;
 const FORCED: u8 = 0x50;
 
-const HIDDEN: u32 = 8;
+const HIDDEN: u32 = 24;
 const RETURNED: u32 = 4;
 const SLOTS: usize = 2048;
 
@@ -50,7 +50,13 @@ unsafe fn settle(title: &Title, manager: *mut Manager, items: &[Item]) {
         let player = player(rates);
         let frame: u32 = title.global(FRAME);
         let step = step().max(title.global::<f32>(STEP).clamp(0.002, 0.1));
-        let sleeping = asleep::begin(manager, frame) && !player.is_null();
+        let full = super::full_detail_active();
+        let sleeping = if full {
+            asleep::restore(manager);
+            false
+        } else {
+            asleep::begin(manager, frame) && !player.is_null()
+        };
         for item in items {
             let entity = item.entity;
             if entity.is_null() || read::<u8>(entity, 0x30) != PED {
@@ -58,6 +64,23 @@ unsafe fn settle(title: &Title, manager: *mut Manager, items: &[Item]) {
             }
             let id: u32 = read(entity, 0x9c);
             let slot = id as usize % SLOTS;
+            if full {
+                SEEN[slot].store(u64::from(id) << 32 | u64::from(frame), Ordering::Relaxed);
+                AGAIN[slot].store(0, Ordering::Relaxed);
+                let woke_ours = asleep::take_kept(id);
+                let director = (title.director)(id);
+                if director.is_null() {
+                    continue;
+                }
+                let rate = rate_of(rates, director);
+                if rate.is_null() || read::<u8>(rate, 0x119) & FORCED != 0 {
+                    continue;
+                }
+                if read::<u8>(rate, 0x116) != 0 && (woke_ours || read::<u8>(rate, 0x11a) & DUE != 0) {
+                    rate.add(0x116).write(0);
+                }
+                continue;
+            }
             let last = last_seen(id);
             let seen = item.seen & VIEWS != 0;
             if seen || last.is_none() {

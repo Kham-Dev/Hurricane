@@ -85,7 +85,13 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
     let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
     let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
     if compiled.is_some() {
-        let off = driver::without_its_own(device);
+        // Keep AMD's implicit driver cache enabled even under Windows Developer Mode:
+        // AMD stores compiled shader binaries there, so disabling it forces full recompiles on every launch.
+        let off = if super::rays::maker(device) == super::rays::AMD {
+            "stays on (required for compiled shader storage)"
+        } else {
+            driver::without_its_own(device)
+        };
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
     match Drawn::open(folder) {

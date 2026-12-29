@@ -245,7 +245,11 @@ unsafe extern "win64" fn look() {
     unsafe {
         let player = player(title);
         let view = title.view();
-        if jumped(title.camera(), view) || player.is_null() || !(1.0..179.0).contains(&view) {
+        if super::full_detail_active()
+            || jumped(title.camera(), view)
+            || player.is_null()
+            || !(1.0..179.0).contains(&view)
+        {
             FRESH.store(frame.wrapping_add(2), Ordering::Release);
         }
         let marks = title.base + VIEWED + VEHICLE as usize * 16;

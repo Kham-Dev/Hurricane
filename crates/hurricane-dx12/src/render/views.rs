@@ -212,61 +212,6 @@ impl Heap {
     }
 }
 
-/// The visible destination is contiguous. Gather adjacent plain descriptors
-/// into ranges, then issue one copy for up to this many ranges at once.
-const COPY_RANGES: usize = 64;
-const SMALL_COPY_RANGES: usize = 16;
-
-#[inline]
-fn copy_batches(
-    from: &[u32],
-    mut handle: impl FnMut(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
-    mut emit: impl FnMut(u32, &[D3D12_CPU_DESCRIPTOR_HANDLE], &[u32]),
-) -> (u32, u32) {
-    // Single-range short bindings need one handle and no gather scratch.
-    if let Some((&first, rest)) = from.split_first()
-        && rest.len() < 6
-        && rest.iter().enumerate().all(|(i, &v)| first.checked_add(i as u32 + 1) == Some(v))
-    {
-        let count = from.len() as u32;
-        emit(count, &[handle(first)], &[count]);
-        return (1, 1);
-    }
-    // Keep the small-run scratch small. One source range per slot is
-    // sufficient even when all adjacent descriptors are unrelated.
-    if from.len() <= SMALL_COPY_RANGES {
-        copy_ranges::<SMALL_COPY_RANGES>(from, handle, emit)
-    } else {
-        copy_ranges::<COPY_RANGES>(from, handle, emit)
-    }
-}
-
-#[inline]
-fn copy_ranges<const N: usize>(
-    from: &[u32],
-    mut handle: impl FnMut(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
-    mut emit: impl FnMut(u32, &[D3D12_CPU_DESCRIPTOR_HANDLE], &[u32]),
-) -> (u32, u32) {
-    let mut starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); N];
-    let mut sizes = [0; N];
-    let (mut spans, mut calls) = (0, 0);
-    let mut remaining = from;
-    while !remaining.is_empty() {
-        let (mut n, mut count) = (0, 0);
-        for span in remaining.chunk_by(|a, b| *b == *a + 1).take(N) {
-            starts[n] = handle(span[0]);
-            sizes[n] = span.len() as u32;
-            count += sizes[n];
-            n += 1;
-        }
-        emit(count, &starts[..n], &sizes[..n]);
-        remaining = &remaining[count as usize..];
-        calls += 1;
-        spans += n as u32;
-    }
-    (calls, spans)
-}
-
 // SAFETY: descriptor heaps are free-threaded; writes to one slot at a time are the caller's to order.
 unsafe impl Send for Heap {}
 // SAFETY: as above.
@@ -467,6 +412,29 @@ pub(crate) enum RawView {
     Other,
 }
 
+/// Cache-line packed per-slot metadata (`va`, `short`, `shift`) replacing 3 separate SoA arrays
+/// so descriptor lookups touch 1 cacheline instead of 3 DRAM pages.
+#[repr(C, align(16))]
+struct SlotMeta {
+    va: AtomicU64,
+    short: AtomicU32,
+    shift: AtomicU8,
+}
+
+impl SlotMeta {
+    #[inline]
+    fn new() -> Self {
+        Self { va: AtomicU64::new(0), short: AtomicU32::new(0), shift: AtomicU8::new(FRESH) }
+    }
+}
+
+/// Persistent cross-frame transient buffer descriptor slots carved from the top of the descriptor heap.
+/// 12 regions x 8,192 slots = 98,304 slots (leaves 1,151 ring blocks vs 4x221 = 884 peak across
+/// `RING_FRAMES` so the transient descriptor ring never overwrites live GPU descriptors).
+pub(crate) const PERSIST_SLOTS_PER_REC: u32 = 8192;
+const PERSIST_SLOTS_TOTAL: u32 = 12 * PERSIST_SLOTS_PER_REC;
+const PERSIST_START: u32 = SLOTS - PERSIST_SLOTS_TOTAL;
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
@@ -479,12 +447,12 @@ pub(crate) struct Views {
     strides: Mapped,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
-    /// The shift of each slot in dwords, for the processor, in the low two bits. The others say what the list of strides has ([`list_update`]).
-    shift_of: Box<[AtomicU8]>,
-    /// The word that stands for the slot's constants by a short address (0: there is none).
-    short_of: Box<[AtomicU32]>,
-    /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
-    va_of: Box<[AtomicU64]>,
+    /// Packed `(va, short, shift)` metadata per descriptor slot.
+    meta: Box<[SlotMeta]>,
+    /// Next free persistent transient SRV region offset (`[PERSIST_START, SLOTS)`).
+    persist_next: AtomicU32,
+    /// Retired persistent regions returned after 6 frames for zero-blackout reuse.
+    persist_free: Mutex<Vec<(u32, u32)>>,
     /// The words tables have for a persistent place, as they were written last: plain, and packed above.
     told: Box<[AtomicU64]>,
     places: Places,
@@ -554,9 +522,9 @@ impl Views {
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
             tables,
-            shift_of: (0..SLOTS).map(|_| AtomicU8::new(FRESH)).collect(),
-            short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
-            va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            meta: (0..SLOTS).map(|_| SlotMeta::new()).collect(),
+            persist_next: AtomicU32::new(PERSIST_START),
+            persist_free: Mutex::new(Vec::new()),
             // (Slot 0 is named by a nought: nothing was told so far is something else.)
             told: (0..TITLE).map(|_| AtomicU64::new(u64::MAX)).collect(),
             places: Places::new(TITLE),
@@ -572,7 +540,7 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
-            blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
+            blocks: Blocks::new(u64::from((PERSIST_START - 1 - RING) / BLOCK)),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
                 memory: copies,
@@ -666,10 +634,9 @@ impl Views {
             _ => w[1] = 4,
         }
         let desc = as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: a view of nothing in our own heap.
-            unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&desc), h.at(slot)) };
-        }
+        // SAFETY: a view of nothing in our own heap, then copied to the shader-visible heap.
+        unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&desc), self.plain.at(slot)) };
+        self.copy(slot, slot, 1);
     }
 
     /// A slot of ours that shows nothing (for programs that only read it).
@@ -684,10 +651,9 @@ impl Views {
             10 => (w[5], w[7]) = (1, 1),
             _ => w[5] = 1,
         }
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: a view of nothing in our own heap.
-            unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), h.at(slot)) };
-        }
+        // SAFETY: a view of nothing in our own heap, then copied to the shader-visible heap.
+        unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), self.plain.at(slot)) };
+        self.copy(slot, slot, 1);
     }
 
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
@@ -699,28 +665,48 @@ impl Views {
                 Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: dwords, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
             },
         };
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: a view of a live buffer in our own heap.
-            unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), h.at(slot)) };
+        // SAFETY: a view of a live buffer in our own heap, then copied to the shader-visible heap.
+        unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), self.plain.at(slot)) };
+        self.copy(slot, slot, 1);
+    }
+
+    /// Reserves a disjoint persistent transient SRV slot range `[start, start + PERSIST_SLOTS_PER_REC)`
+    /// for one recorder, reusing retired regions first, or `None` if all regions are currently in use.
+    pub(crate) fn take_persist_region(&self) -> Option<(u32, u32)> {
+        if let Some(region) = self.persist_free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(region);
         }
+        let mut cur = self.persist_next.load(Relaxed);
+        while cur + PERSIST_SLOTS_PER_REC <= SLOTS {
+            match self.persist_next.compare_exchange_weak(cur, cur + PERSIST_SLOTS_PER_REC, Relaxed, Relaxed) {
+                Ok(_) => return Some((cur, cur + PERSIST_SLOTS_PER_REC)),
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
+
+    /// Returns a retired persistent region after enough frames have passed that no GPU list reads it.
+    pub(crate) fn return_persist_region(&self, region: (u32, u32)) {
+        self.persist_free.lock().unwrap_or_else(|e| e.into_inner()).push(region);
     }
 
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
-        let at = slot as usize;
+        let m = &self.meta[slot as usize];
         // A persistent writer owns the place, and ring slots belong to one recorder.
         // Compare in CPU memory only. Reading the GPU upload heap here would stall.
-        let (tag, write_shift, write_stride) = list_update(self.shift_of[at].load(Relaxed), shift, stride);
+        let (tag, write_shift, write_stride) = list_update(m.shift.load(Relaxed), shift, stride);
         if write_shift {
             self.shifts.put(slot, shift);
         }
         if write_stride {
             self.strides.put(slot, stride);
         }
-        self.va_of[at].store(va, Relaxed);
-        self.short_of[at].store(short, Relaxed);
-        self.shift_of[at].store(tag, Release);
+        m.va.store(va, Relaxed);
+        m.short.store(short, Relaxed);
+        m.shift.store(tag, Release);
         if slot < TITLE {
             self.tell(slot, Some((short, u32::from(tag & 3))));
         }
@@ -730,7 +716,7 @@ impl Views {
     #[inline]
     fn tell(&self, place: u32, own: Option<(u32, u32)>) {
         let (plain, packed) = table_words(place, self.of(place), own, |of| {
-            let short = self.short_of[of as usize].load(Relaxed);
+            let short = self.meta[of as usize].short.load(Relaxed);
             (short, if short == 0 { self.shift(of) } else { 0 })
         });
         let both = u64::from(plain) | u64::from(packed) << 32;
@@ -774,7 +760,7 @@ impl Views {
     /// How many dwords behind a multiple of 16 bytes the bytes of a slot's raw view begin.
     #[inline]
     pub(crate) fn shift(&self, slot: u32) -> u32 {
-        u32::from(self.shift_of[slot as usize].load(Acquire) & 3)
+        u32::from(self.meta[slot as usize].shift.load(Acquire) & 3)
     }
 
     /// The word that names the slot itself; `packed`: the program takes a raw view's shift from it.
@@ -785,7 +771,7 @@ impl Views {
     /// The word a table has for the slot: a short address where its constants have one.
     #[inline]
     pub(crate) fn word(&self, slot: u32, packed: bool) -> u32 {
-        match self.short_of[slot as usize].load(Relaxed) {
+        match self.meta[slot as usize].short.load(Relaxed) {
             0 => self.slot_word(slot, packed),
             short => short,
         }
@@ -793,12 +779,12 @@ impl Views {
     /// Whether the slot's constants are named by a short address in tables.
     #[inline]
     pub(crate) fn is_short(&self, slot: u32) -> bool {
-        self.short_of[slot as usize].load(Relaxed) != 0
+        self.meta[slot as usize].short.load(Relaxed) != 0
     }
     /// The card's address of the first byte the title's view shows (0: it is no view of bytes).
     #[inline]
     pub(crate) fn va(&self, slot: u32) -> u64 {
-        self.va_of[slot as usize].load(Relaxed)
+        self.meta[slot as usize].va.load(Relaxed)
     }
     /// Where the words of a ready table of the engine's that begins at a persistent record lie in the tables' buffer, in bytes.
     #[inline]
@@ -808,71 +794,94 @@ impl Views {
 
     /// Writes a buffer view into a slot of either region. `false`: the card has no such view, the slot holds none.
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
+        self.buffer_ex(slot, v).0
+    }
+
+    /// Like [`Self::buffer`], returning `(ok, permanent, uav_bytes)`.
+    /// `permanent` is `true` for window or shown descriptors (not `on_twelve`), safe to cache across
+    /// frames until `space.layout_epoch()` changes. `uav_bytes > 0` records UAV write-tracking size.
+    fn buffer_ex(&self, slot: u32, v: &BufferView) -> (bool, bool, u64) {
+        let prof_t = super::prof::sub_begin();
+        struct Guard(u64);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                super::prof::sub_end(super::prof::CREATE_VIEW, self.0);
+            }
+        }
+        let _prof_g = Guard(prof_t);
         let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
             self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
             self.nothing(slot, v.unordered, decode::BUFFER);
-            return false;
+            return (false, false, 0);
         };
         let (format, element, raw) = match v.form {
             Form::Raw => (DXGI_FORMAT_R32_TYPELESS, 4, true),
             Form::Typed { format, texel } => (DXGI_FORMAT(format as i32), u64::from(texel), false),
         };
         let mut room = self.space.room(v.address);
+        let mut on_twelve = false;
         if element == 12
             && at % 12 != 0
             && let Some(other) = self.space.on_twelve(v.address, 12 * u64::from(v.count))
         {
             (window, at, room) = other;
+            on_twelve = true;
         }
         if at % element != 0 {
             self.counts.between.fetch_add(1, Relaxed);
             self.why(&format!("a view of format {} that begins {} bytes behind a texel of its window", format.0, at % element));
             self.nothing(slot, v.unordered, decode::BUFFER);
-            return false;
+            return (false, false, 0);
         }
         if !raw && self.texels[usize::from(v.unordered)] >> format.0 & 1 == 0 {
             self.why_of("a buffer in a format the card does not have for them", || format!("slot {slot}: {v:?}"));
             self.nothing(slot, v.unordered, decode::BUFFER);
-            return false;
+            return (false, false, 0);
         }
         let count = u64::from(v.count).min(room / element) as u32;
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: a view inside a live window, in our own heap.
-            unsafe {
-                if v.unordered {
-                    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_UAV {
-                                FirstElement: at / element,
-                                NumElements: count,
-                                Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
-                                ..Default::default()
-                            },
+        let mut uav_bytes = 0;
+        if v.unordered {
+            uav_bytes = u64::from(count).saturating_mul(element).max(1);
+            self.space.mark_gpu_written(v.address, uav_bytes, super::space::Space::GPU_SRC_UAV_VIEW);
+        }
+        let permanent = !on_twelve;
+        let handle = self.plain.at(slot);
+        // SAFETY: a view inside a live window, built once in our CPU heap and copied to the shader-visible heap.
+        unsafe {
+            if v.unordered {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: at / element,
+                            NumElements: count,
+                            Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+                            ..Default::default()
                         },
-                    };
-                    self.device.CreateUnorderedAccessView(window, None, Some(&desc), h.at(slot));
-                } else {
-                    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_SRV {
-                                FirstElement: at / element,
-                                NumElements: count,
-                                StructureByteStride: 0,
-                                Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
-                            },
+                    },
+                };
+                self.device.CreateUnorderedAccessView(window, None, Some(&desc), handle);
+            } else {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: at / element,
+                            NumElements: count,
+                            StructureByteStride: 0,
+                            Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
                         },
-                    };
-                    self.device.CreateShaderResourceView(window, Some(&desc), h.at(slot));
-                }
+                    },
+                };
+                self.device.CreateShaderResourceView(window, Some(&desc), handle);
             }
         }
+        self.copy(slot, slot, 1);
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
-        true
+        (true, permanent, uav_bytes)
     }
 
     fn constants(&self, slot: u32, address: u64, size: u32, says: &Says, last: bool) {
@@ -903,10 +912,9 @@ impl Views {
         } else {
             self.why_of("constants where none can be", || format!("slot {slot}: {size} bytes at {address:#x}"));
         }
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: a view inside a live window (or of nothing), in our own heap.
-            unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
-        }
+        // SAFETY: a view inside a live window (or of nothing), built once in our CPU heap and copied to the shader-visible heap.
+        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.plain.at(slot)) };
+        self.copy(slot, slot, 1);
         self.says(slot, va, short, 0, cbv_stride(super::card::is_amd(), desc.BufferLocation != 0));
     }
 
@@ -984,10 +992,9 @@ impl Views {
                 RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: va },
             },
         };
-        for h in [&self.plain, &self.seen] {
-            // SAFETY: `va` is either a built host TLAS in `Rays` or `rays.nothing` (valid empty TLAS), in our own heap.
-            unsafe { self.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), h.at(slot)) };
-        }
+        // SAFETY: `va` is either a built host TLAS in `Rays` or `rays.nothing` (valid empty TLAS), built once in CPU heap and copied.
+        unsafe { self.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.plain.at(slot)) };
+        self.copy(slot, slot, 1);
         self.says(slot, va, 0, SHIFT_STRUCTURE, 0);
     }
 
@@ -1128,6 +1135,12 @@ impl Views {
     pub(crate) unsafe fn read(&self, record: u64) -> Option<Says> {
         // SAFETY: the caller's.
         records::read(&self.shapes, &unsafe { get::<Words>(record as usize) })
+    }
+
+    /// The address and size of the constants a pre-read 32-byte record describes, if it is of constants.
+    #[inline]
+    pub(crate) fn constants_of_words(words: &[u32; 8]) -> Option<(u64, u32)> {
+        records::constants_of(words)
     }
 
     /// The address and size of the constants the record at `record` is of, if it is of constants.
@@ -1466,9 +1479,8 @@ impl Views {
     ///
     /// # Safety
     /// As [`Self::record`].
-    pub(crate) unsafe fn raw_view(&self, record: u64) -> RawView {
-        // SAFETY: the caller's.
-        let Some(says) = (unsafe { self.read(record) }) else { return RawView::Other };
+    pub(crate) fn raw_view_of_words(&self, raw: &[u32; 8]) -> RawView {
+        let Some(says) = records::read(&self.shapes, raw) else { return RawView::Other };
         let (words, memory, unordered) = match says {
             Says::Shader { resource, desc } => match resource.what() {
                 Some(What::Buffer { address, bytes }) => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address, false),
@@ -1491,8 +1503,14 @@ impl Views {
         }
     }
 
+    pub(crate) unsafe fn raw_view(&self, record: u64) -> RawView {
+        // SAFETY: the caller's.
+        self.raw_view_of_words(&unsafe { get::<Words>(record as usize) })
+    }
+
     /// Writes a decoded buffer view into a slot of the ring with the backing check a transient view needs.
-    pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView) {
+    /// Returns `(permanent, uav_bytes)` when safe to cache across frames (`uav_bytes > 0` for UAVs).
+    pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView) -> (bool, u64) {
         self.counts.buffers.fetch_add(1, Relaxed);
         let len = v.own_bytes();
         if !self.space.backed(v.address, len) {
@@ -1500,7 +1518,8 @@ impl Views {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
             }
         }
-        self.buffer(slot, v);
+        let (_, permanent, uav_bytes) = self.buffer_ex(slot, v);
+        (permanent, uav_bytes)
     }
 
     /// The bytes a view shows, whatever its kind and format: their address and number. None of a texture.
@@ -1833,39 +1852,63 @@ impl Views {
         }
     }
 
-    /// Copy an ordered run, including repeated slots and nulls, into fresh ring space.
-    /// Return the driver calls and the number of source ranges they covered.
-    pub(crate) fn copy_run(&self, mut to: u32, from: &[u32]) -> (u32, u32) {
-        debug_assert!(from.len() <= BLOCK as usize);
-        copy_batches(
-            from,
-            |slot| self.plain.at(slot),
-            |count, starts, sizes| {
-                let dest = self.seen.at(to);
-                // SAFETY: sources are in the plain heap and the single destination
-                // range is in the visible heap. Both sides contain count descriptors.
-                // D3D12 consumes these CPU arrays before returning.
-                unsafe {
-                    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-                    if starts.len() == 1 {
-                        self.device.CopyDescriptorsSimple(count, dest, starts[0], kind);
-                    } else {
-                        self.device.CopyDescriptors(1, &dest, Some(&count), starts.len() as u32, starts.as_ptr(), Some(sizes.as_ptr()), kind);
-                    }
-                }
-                to += count;
-            },
-        )
+    /// CPU descriptor handle for `slot` in the non-shader-visible (`plain`) heap.
+    #[inline]
+    pub(crate) fn plain_at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.plain.at(slot)
+    }
+
+    /// CPU descriptor handle for `slot` in the shader-visible (`seen`) heap.
+    #[inline]
+    pub(crate) fn seen_at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.seen.at(slot)
+    }
+
+    /// Execute a pre-gathered cross-draw descriptor copy batch from `plain` into `seen`.
+    /// Both sides must cover the same total number of descriptors with non-overlapping destinations.
+    pub(crate) fn copy_batch(
+        &self,
+        dest_starts: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+        dest_sizes: &[u32],
+        src_starts: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+        src_sizes: &[u32],
+    ) {
+        let prof_t = super::prof::enter_top();
+        debug_assert!(!dest_starts.is_empty() && dest_starts.len() == dest_sizes.len());
+        debug_assert!(!src_starts.is_empty() && src_starts.len() == src_sizes.len());
+        debug_assert_eq!(dest_sizes.iter().copied().sum::<u32>(), src_sizes.iter().copied().sum::<u32>());
+        // SAFETY: sources are in the plain heap and destinations are in the shader-visible heap;
+        // D3D12 consumes all CPU handle and size arrays synchronously before returning.
+        unsafe {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            if dest_starts.len() == 1 && src_starts.len() == 1 {
+                self.device.CopyDescriptorsSimple(dest_sizes[0], dest_starts[0], src_starts[0], kind);
+            } else {
+                self.device.CopyDescriptors(
+                    dest_starts.len() as u32,
+                    dest_starts.as_ptr(),
+                    Some(dest_sizes.as_ptr()),
+                    src_starts.len() as u32,
+                    src_starts.as_ptr(),
+                    Some(src_sizes.as_ptr()),
+                    kind,
+                );
+            }
+        }
+        super::prof::exit_top(super::prof::COPY_DESC, prof_t);
     }
 
     /// Copies views into a row of the ring that programs see.
     #[inline]
     pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
+        let prof_t = super::prof::enter_top();
         // SAFETY: slots of our own heaps, the source the plain one.
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        super::prof::exit_top(super::prof::COPY_DESC, prof_t);
     }
 
     pub(crate) fn frame(&self) {
+        super::prof::frame();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();
         self.blocks.frame();

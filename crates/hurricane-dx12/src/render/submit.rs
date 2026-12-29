@@ -30,6 +30,7 @@ use super::files::word;
 use super::labels;
 use super::mapper::Mapper;
 use super::objects;
+use super::readback_queue::{Pending, ReadbackBatch, ReadbackQueue, Uses, defer_wait};
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use crate::d3d::err;
@@ -158,14 +159,31 @@ struct Going {
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
+    /// Staged async readbacks recorded in `group`, submitted to the `COPY` queue right after `ExecuteCommandLists`.
+    readbacks: Vec<ReadbackBatch>,
+    /// `in_place` textures referenced by lists in `group` (`unknown == true` if any list was opaque).
+    uses: Uses,
+    /// In-flight async readback fence values and the texture IDs they read.
+    pending: Pending,
+    /// Highest `done` fence value already waited on by this queue.
+    waited: u64,
+    /// Highest async readback `done` fence value required before signalling `Word::reached()`.
+    readback_done: u64,
     signalled: u64,
     /// The mappings that this card's queue waits for already ([`Mapper::before_known`]).
     mapped: u64,
 }
 
+impl Going {
+    fn readback_wait(&mut self, completed: u64, defer: bool) -> Option<u64> {
+        self.pending.required(&self.uses, if defer { completed.max(self.waited) } else { completed })
+    }
+}
+
 /// What happens when a queue has come to signal `n`.
 struct Landing {
     n: u64,
+    readback_done: u64,
     /// The pairs that are free again, and what was in them ([`Open::marks`]).
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
@@ -215,6 +233,7 @@ pub(crate) struct Submission {
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
     signals: Signals,
+    readback: Option<ReadbackQueue>,
     pub(crate) counts: Counts,
 }
 
@@ -231,6 +250,20 @@ impl Submission {
             // SAFETY: a plain creation.
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
+        let readback = if super::readback_queue::enabled() {
+            match ReadbackQueue::new(device) {
+                Ok(rq) => {
+                    tracing::info!("PC renderer: async COPY-queue readback offload active (LARP_ASYNC_READBACK=0 disables)");
+                    Some(rq)
+                }
+                Err(why) => {
+                    tracing::warn!("PC renderer: async readback disabled: {why}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
             device: device.cast().map_err(err("a device that waits for several fences"))?,
@@ -240,6 +273,7 @@ impl Submission {
             ready: Default::default(),
             more: Default::default(),
             signals: Signals::new(device)?,
+            readback,
             counts: Counts::default(),
         })
     }
@@ -266,7 +300,13 @@ impl Submission {
                             super::listing::ran(open.name, which);
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
+                            if which == 0 && self.readback.is_some() {
+                                g.uses.merge(open.rb_uses.as_ref());
+                            }
                             g.ran.push((open.number, open.marks));
+                            if !open.readbacks.is_empty() {
+                                g.readbacks.extend(open.readbacks);
+                            }
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
                         _ => self.lost(open, &self.counts.wrong),
@@ -300,8 +340,48 @@ impl Submission {
         let began = Instant::now();
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before_known(queue, &mut g.mapped);
+        // Queue waits order all later groups too. A miss must leave unrelated pending
+        // reads intact: the first conflicting list may arrive many flushes later.
+        if which == 0 && let Some(rb) = &self.readback && g.pending.latest() != 0 {
+            let had_pending = super::readback_queue::diag_enabled() && g.pending.latest() > rb.completed().max(g.waited);
+            let required = g.readback_wait(rb.completed(), defer_wait());
+            super::readback_queue::diag_record_submit(had_pending, required.is_some());
+            if let Some(required) = required {
+                // SAFETY: only successfully enqueued batches enter pending. Never run a
+                // conflicting list unordered, even if inserting the queue wait fails.
+                unsafe {
+                    if queue.Wait(rb.done_fence(), required).is_err() {
+                        rb.done_fence().SetEventOnCompletion(required, Default::default()).expect("waiting for readback DMA");
+                    }
+                }
+                g.waited = required;
+            }
+        }
+        g.uses.clear();
+        super::copies::all_made();
+        super::cached::flush_thread_wc();
+        let prof_t = super::prof::enter_top();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        super::prof::exit_top(super::prof::SUBMIT, prof_t);
+        if !g.readbacks.is_empty() {
+            let batches = std::mem::take(&mut g.readbacks);
+            if let Some(rb) = &self.readback {
+                debug_assert_eq!(which, 0);
+                let ids = if defer_wait() {
+                    batches.iter().flat_map(|b| b.entries.iter().map(|e| e.tex.id)).collect()
+                } else {
+                    Vec::new()
+                };
+                match rb.enqueue(queue, batches) {
+                    Ok(val) => {
+                        g.readback_done = g.readback_done.max(val);
+                        g.pending.push(val, ids);
+                    }
+                    Err(why) => tracing::warn!("PC renderer: async readback enqueue failed: {why}"),
+                }
+            }
+        }
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
         g.group.clear();
         self.counts.calls[which].fetch_add(1, Relaxed);
@@ -318,7 +398,8 @@ impl Submission {
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        let readback_done = std::mem::take(&mut g.readback_done);
+        lock(&card.landing).push_back(Landing { n, readback_done, ran, notes, word: word.clone(), value });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -327,6 +408,7 @@ impl Submission {
     /// The engine's processor wrote a word that a queue may wait for.
     pub(crate) fn told(&self, address: u64, value: u64) {
         labels::went("told", 0, address, value);
+        super::copies::all_made();
         self.signals.told(address, value);
     }
 
@@ -334,13 +416,14 @@ impl Submission {
     pub(crate) fn land(&self) -> [u64; QUEUES] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
+        let rb_done = self.readback.as_ref().map_or(u64::MAX, |rb| rb.completed());
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
         for (card, &done) in self.cards.iter().zip(&done) {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
+                    if landing.front().is_none_or(|l| l.n > done || l.readback_done > rb_done) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
@@ -369,7 +452,10 @@ impl Submission {
         crate::engine::placement::in_front();
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let mut fences: Vec<Option<ID3D12Fence>> = self.cards.iter().map(|c| Some(c.done.clone())).collect();
+        if let Some(rb) = &self.readback {
+            fences.push(Some(rb.done_fence().clone()));
+        }
         let mut gone = false;
         loop {
             let done = self.land();
@@ -383,13 +469,20 @@ impl Submission {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let next = done.map(|d| d + 1);
+            let mut next = [0u64; QUEUES + 1];
+            for (slot, d) in next.iter_mut().zip(done) {
+                *slot = d + 1;
+            }
+            if let Some(rb) = &self.readback {
+                let rb_done = rb.completed();
+                next[QUEUES] = if rb_done == u64::MAX { u64::MAX } else { rb_done + 1 };
+            }
             // SAFETY: fences and an event that live as long as `self`; as many values as fences. (It is set at once if one is there by now.)
             let asked = unsafe {
                 self.device.SetEventOnMultipleFenceCompletion(
                     fences.as_ptr(),
                     next.as_ptr(),
-                    QUEUES as u32,
+                    fences.len() as u32,
                     D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                     self.signals.wake.0,
                 )
@@ -461,6 +554,11 @@ impl Submission {
 
     /// A list of ours that will not run.
     fn lost(&self, open: Open, how: &AtomicU64) {
+        if let Some(rb) = &self.readback {
+            for batch in open.readbacks {
+                rb.release(batch.slot);
+            }
+        }
         how.fetch_add(1, Relaxed);
         self.give_back(open.number);
     }
@@ -479,12 +577,13 @@ impl Submission {
         let n = |v: &AtomicU64| v.load(Relaxed);
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
+        let rb_str = self.readback.as_ref().map_or_else(String::new, |rb| format!("; {}", rb.line()));
         format!(
             "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
-             (over at once + soon + woken + not woken), {:.0} ms asleep in all",
+             (over at once + soon + woken + not woken), {:.0} ms asleep in all{rb_str}",
             all(&c.ran),
             all(&c.calls),
             n(&c.microseconds) as f64 / 1000.0,
@@ -509,6 +608,10 @@ impl Lists for Submission {
         Submission::through(self, when)
     }
 
+    fn readback_queue(&self) -> Option<&ReadbackQueue> {
+        self.readback.as_ref()
+    }
+
     fn open(&self, compute: bool) -> Result<Open, String> {
         let kind = usize::from(compute);
         let ready = lock(&self.ready[kind]).pop();
@@ -528,7 +631,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), readbacks: Vec::new(), rb_uses: None });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -539,7 +642,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), readbacks: Vec::new(), rb_uses: None })
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -551,6 +654,11 @@ impl Lists for Submission {
     }
 
     fn waste(&self, open: Open) {
+        if let Some(rb) = &self.readback {
+            for batch in open.readbacks {
+                rb.release(batch.slot);
+            }
+        }
         self.give_back(open.number);
     }
 

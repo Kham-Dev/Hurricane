@@ -13,7 +13,8 @@ unsafe extern "win64" fn update(effects: *const u8) {
     unsafe {
         let turn = ((title.base + TURN) as *const u32).read_volatile();
         let entity = (read::<usize>(effects, 8) & !15) as *const u8;
-        let waits = !entity.is_null()
+        let waits = !super::full_detail_active()
+            && !entity.is_null()
             && !turn.wrapping_add(read(entity, 0xf8)).is_multiple_of(TURNS)
             && !viewed(title, entity, CAMERA);
         if !waits {

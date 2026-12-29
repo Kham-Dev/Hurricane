@@ -13,7 +13,9 @@ extern "system" fn tick(state: usize) -> usize {
     // SAFETY: the function whose place this took.
     let engine: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICK.load(Acquire)) };
     streamline::ticks();
+    let t0 = super::frame_diag::main_tick_begin();
     let done = engine(state);
+    super::frame_diag::main_tick_end(t0);
     streamline::ticked();
     done
 }

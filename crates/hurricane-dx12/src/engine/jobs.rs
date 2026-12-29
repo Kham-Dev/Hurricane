@@ -86,14 +86,75 @@ impl Pool {
 }
 
 /// How long a worker looks on, and how many may at the same time.
+///
+/// Uses a phase-aware two-tier look-ahead:
+/// - While `title-main` is actively running, up to `hot_at_once` workers spin `hot_micros` and
+///   surplus workers fall back to `micros` so `title-main` keeps uncontended P-core boost.
+/// - While `title-main` is blocked in a `TaskGraph` join or `desc_wait` (`joinwake::main_waiting`),
+///   the hot pool widens to `join_hot_at_once` (up to 1 worker per physical P-core) at
+///   `join_hot_micros` (`join_spill_micros` for spill) to catch sub-wave gaps in `< 1 us` instead
+///   of taking 50+ us kernel sleep/wake round-trips, yielding immediately once the join completes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
     micros: u32,
     at_once: u32,
+    hot_micros: u32,
+    hot_at_once: u32,
+    join_hot_micros: u32,
+    join_hot_at_once: u32,
+    join_spill_micros: u32,
 }
 
-const USUAL: Look = Look { micros: 30, at_once: ALL };
+impl Look {
+    const fn flat(micros: u32, at_once: u32) -> Self {
+        Self {
+            micros,
+            at_once,
+            hot_micros: 0,
+            hot_at_once: 0,
+            join_hot_micros: 0,
+            join_hot_at_once: 0,
+            join_spill_micros: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+const USUAL: Look = Look {
+    micros: 5,
+    at_once: ALL,
+    hot_micros: 18,
+    hot_at_once: 4,
+    join_hot_micros: 30,
+    join_hot_at_once: 4,
+    join_spill_micros: 10,
+};
 const ALL: u32 = 64;
+
+fn default_hot_workers(p_phys_cores: usize) -> u32 {
+    (p_phys_cores / 2).clamp(3, 4) as u32
+}
+
+/// Caps long spin-slots during `TaskGraph` joins so spinning workers do not steal P-core
+/// bandwidth from in-flight simulation jobs or the boosted critical-path `RECORDS` producers.
+fn default_join_hot_workers(p_phys_cores: usize) -> u32 {
+    (p_phys_cores / 2).clamp(3, 4) as u32
+}
+
+fn default_look() -> Look {
+    let p_cores = larp_core::topology::host_topology()
+        .map(|t| if t.p_phys_cores > 0 { t.p_phys_cores } else { t.total_phys_cores })
+        .unwrap_or(8);
+    Look {
+        micros: 5,
+        at_once: ALL,
+        hot_micros: 18,
+        hot_at_once: default_hot_workers(p_cores),
+        join_hot_micros: 30,
+        join_hot_at_once: default_join_hot_workers(p_cores),
+        join_spill_micros: 10,
+    }
+}
 
 /// So many of them can take turns, and each has so long.
 const MOST: usize = 4;
@@ -105,7 +166,7 @@ const LOADING: usize = MOST;
 fn looks(text: &str) -> Option<Vec<Look>> {
     let one = |text: &str| {
         let (micros, at_once) = text.trim().split_once('x').map_or((text.trim(), None), |(m, n)| (m, Some(n)));
-        Some(Look { micros: micros.parse().ok().filter(|&m| m <= 1000)?, at_once: at_once.map_or(Some(ALL), |n| n.parse().ok())? })
+        Some(Look::flat(micros.parse().ok().filter(|&m| m <= 1000)?, at_once.map_or(Some(ALL), |n| n.parse().ok())?))
     };
     text.split(',').map(one).collect::<Option<Vec<_>>>().filter(|all| all.len() <= MOST)
 }
@@ -195,6 +256,8 @@ struct State {
     since: Mutex<(Instant, Vec<u32>)>,
     /// How many look on just now.
     looking: Alone,
+    /// How many hold a longer hot-tier look-ahead slot just now.
+    hot_looking: Alone,
 }
 
 /// (On a line of its own: all of the workers write it.)
@@ -228,7 +291,15 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State {
+            looks,
+            ticks: ticks.max(1.0) as u64,
+            base,
+            now: AtomicUsize::new(LOADING),
+            since: Mutex::new((at, Vec::new())),
+            looking: Alone(AtomicU32::new(0)),
+            hot_looking: Alone(AtomicU32::new(0)),
+        }
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -279,11 +350,21 @@ impl State {
         let each = |n: u64| n as f64 / frames as f64;
         let micros = |all: u64, n: u64| all as f64 / self.ticks as f64 / n.max(1) as f64;
         (frames > 0 && of(What::Slept) + of(What::Found) > 0).then(|| {
+            let desc = if look.join_hot_at_once > 0 && look.join_hot_micros > look.join_spill_micros {
+                format!(
+                    "{}x{}/{}x{}us+spill {}/{}us",
+                    look.hot_at_once, look.hot_micros, look.join_hot_at_once, look.join_hot_micros, look.micros, look.join_spill_micros
+                )
+            } else if look.hot_at_once > 0 && look.hot_micros > look.micros {
+                format!("{}x{}us+spill {}us", look.hot_at_once, look.hot_micros, look.micros)
+            } else if look.at_once >= ALL {
+                format!("all look on for {} us", look.micros)
+            } else {
+                format!("{} look on for {} us", look.at_once, look.micros)
+            };
             format!(
-                "jobs: {} look on for {} us: {}each with {:.0} jobs; {:.0} found so, {:.0} looks for nothing, {:.2} ms of looking; {:.0} times asleep, up {:.1} us after \
+                "jobs: {desc}: {}each with {:.0} jobs; {:.0} found so, {:.0} looks for nothing, {:.2} ms of looking; {:.0} times asleep, up {:.1} us after \
                  the call; {:.0} calls of {:.1} us, {:.2} ms",
-                if look.at_once >= ALL { "all".to_string() } else { look.at_once.to_string() },
-                look.micros,
                 if turn == LOADING {
                     "until the world was there, all of it as one frame, ".to_string()
                 } else {
@@ -309,6 +390,255 @@ pub(crate) fn frame(took: Duration) {
     LAST_SHOWN.store(now_millis(), Relaxed);
     if let Some(state) = STATE.get() {
         state.frame(took);
+        maybe_report_profiles(state);
+    }
+}
+
+/// Retail SysDependency worker callback site (`mov rcx, rbx; call qword ptr [rbx]`).
+const JOB_DISPATCH_SITE: usize = 0x0221_C297;
+const JOB_DISPATCH_BYTES: [u8; 5] = [0x48, 0x89, 0xD9, 0xFF, 0x13];
+const JOB_PROF_SLOTS: usize = 2048;
+const PROF_WINDOW_FRAMES: u64 = 300;
+
+struct JobProfSlot {
+    key: AtomicU64,
+    ticks: AtomicU64,
+    max_ticks: AtomicU64,
+    calls: AtomicU64,
+}
+
+impl JobProfSlot {
+    const fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            max_ticks: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Per-worker table written solely by its owning worker thread (plain loads/stores, zero LOCK ops)
+/// and sampled every 300 frames by the present thread.
+#[repr(align(128))]
+struct JobProf {
+    slots: [JobProfSlot; JOB_PROF_SLOTS],
+}
+
+impl JobProf {
+    fn new() -> Self {
+        Self { slots: std::array::from_fn(|_| JobProfSlot::new()) }
+    }
+
+    #[inline]
+    fn record(&self, rva: u64, dt: u64) {
+        let key = rva.max(1);
+        let start = ((key >> 4) ^ (key >> 11)) as usize & (JOB_PROF_SLOTS - 1);
+        for probe in 0..JOB_PROF_SLOTS {
+            let slot = &self.slots[(start + probe) & (JOB_PROF_SLOTS - 1)];
+            let cur = slot.key.load(Relaxed);
+            if cur == key {
+                slot.ticks.store(slot.ticks.load(Relaxed).wrapping_add(dt), Relaxed);
+                slot.calls.store(slot.calls.load(Relaxed).wrapping_add(1), Relaxed);
+                if dt > slot.max_ticks.load(Relaxed) {
+                    slot.max_ticks.store(dt, Relaxed);
+                }
+                return;
+            }
+            if cur == 0 {
+                slot.key.store(key, Release);
+                slot.ticks.store(dt, Relaxed);
+                slot.calls.store(1, Relaxed);
+                slot.max_ticks.store(dt, Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+static JOB_BASE: AtomicUsize = AtomicUsize::new(0);
+static JOB_PROFS: Mutex<Vec<&'static JobProf>> = Mutex::new(Vec::new());
+static PROF_PREV: OnceLock<Mutex<std::collections::HashMap<u64, (u64, u64)>>> = OnceLock::new();
+static PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static MY_JOB_PROF: &'static JobProf = {
+        let mine: &'static JobProf = Box::leak(Box::new(JobProf::new()));
+        JOB_PROFS.lock().unwrap_or_else(PoisonError::into_inner).push(mine);
+        mine
+    };
+}
+
+fn job_dispatch_stub(target: usize) -> [u8; 15] {
+    let mut stub = [0u8; 15];
+    // mov rcx, rbx
+    stub[0..3].copy_from_slice(&[0x48, 0x89, 0xD9]);
+    // mov rax, imm64
+    stub[3..5].copy_from_slice(&[0x48, 0xB8]);
+    stub[5..13].copy_from_slice(&(target as u64).to_le_bytes());
+    // jmp rax
+    stub[13..15].copy_from_slice(&[0xFF, 0xE0]);
+    stub
+}
+
+fn resolve_profile_rva(base: usize, job: *const usize, fptr: usize) -> u64 {
+    let rva = if base != 0 && fptr >= base { (fptr - base) as u64 } else { fptr as u64 };
+    let ok = |p: usize| (0x10000..0x0000_7FFF_FFFF_0000).contains(&p) && (p & 7) == 0;
+    let in_title = |p: usize| base != 0 && p >= base && p.wrapping_sub(base) < 0x0600_0000;
+    // Unwrap generic SysDependency task trampolines before executing the callback so `jobs top`
+    // identifies the actual inner game subsystem functions instead of wrappers:
+    // - `0x4eaa040` -> calls `0x63cd0(rcx = job - 0x68)` which calls `[rbx + 0x50] = [job - 0x18]`.
+    // - `0x2570310` -> calls `[rsi + 0x30]` with `rcx = (rsi + 0xf) & !0xf`; if that target is
+    //   `0x5129810` (`mov rax, [rcx + 8]; jmp rax`), unwrap one level further to `[rcx + 8]`.
+    // - `0x256fa70` -> calls `[rsi + 0xb0]`.
+    if rva == 0x04EA_A040 {
+        let slot = job.addr().wrapping_sub(0x18);
+        if ok(slot) {
+            // SAFETY: `0x4eaa040` unconditionally indexes `[job - 0x68 + 0x50]` (`[job - 0x18]`).
+            let inner = unsafe { *(slot as *const usize) };
+            if in_title(inner) {
+                return (inner - base) as u64;
+            }
+        }
+        return rva;
+    }
+    if rva == 0x0512_9810 {
+        let slot = job.addr().wrapping_add(8);
+        if ok(slot) {
+            let inner = unsafe { *(slot as *const usize) };
+            if in_title(inner) {
+                return (inner - base) as u64;
+            }
+        }
+        return rva;
+    }
+    let inner_off: usize = match rva {
+        0x0257_0310 => 0x30,
+        0x0256_FA70 => 0xB0,
+        _ => return rva,
+    };
+    // SAFETY: `job` is live before callback execution; user-space alignment checked before deref.
+    let rsi = unsafe { *job.byte_add(0x18) };
+    if ok(rsi) {
+        let inner = unsafe { *((rsi + inner_off) as *const usize) };
+        if in_title(inner) {
+            let inner_rva = (inner - base) as u64;
+            if rva == 0x0257_0310 && inner_rva == 0x0512_9810 {
+                let aligned = (rsi + 0x0F) & !0x0F;
+                if ok(aligned) {
+                    let leaf = unsafe { *((aligned + 8) as *const usize) };
+                    if in_title(leaf) {
+                        return (leaf - base) as u64;
+                    }
+                }
+            }
+            return inner_rva;
+        }
+    }
+    rva
+}
+
+extern "system" fn run_job_profiled(job: *const usize) -> u8 {
+    // SAFETY: `job` is a live SysDependency job node whose first qword is the callback function pointer.
+    let fptr = unsafe { *job };
+    let base = JOB_BASE.load(Relaxed);
+    let rva = resolve_profile_rva(base, job, fptr);
+    let cb: unsafe extern "system" fn(*const usize) -> u8 = unsafe { std::mem::transmute(fptr) };
+    let t0 = ticks();
+    // SAFETY: invokes the exact engine job callback with its original `rcx = job` argument.
+    let ret = unsafe { cb(job) };
+    let dt = ticks().saturating_sub(t0);
+    let _ = MY_JOB_PROF.try_with(|p| p.record(rva, dt));
+    ret
+}
+
+fn format_job_profile(
+    profs: &[&JobProf],
+    prev: &mut std::collections::HashMap<u64, (u64, u64)>,
+    frames: u64,
+    ticks_per_ms: f64,
+) -> Option<String> {
+    let mut cur: std::collections::HashMap<u64, (u64, u64, u64)> = std::collections::HashMap::new();
+    for p in profs {
+        for slot in &p.slots {
+            let key = slot.key.load(Acquire);
+            if key == 0 {
+                continue;
+            }
+            let t = slot.ticks.load(Relaxed);
+            let c = slot.calls.load(Relaxed);
+            let m = slot.max_ticks.swap(0, Relaxed);
+            let e = cur.entry(key).or_insert((0, 0, 0));
+            e.0 = e.0.wrapping_add(t);
+            e.1 = e.1.wrapping_add(c);
+            e.2 = e.2.max(m);
+        }
+    }
+    let mut deltas: Vec<(u64, u64, u64, u64)> = Vec::new();
+    let mut sum_ticks = 0u64;
+    for (key, (t, c, m)) in cur {
+        let (pt, pc) = prev.insert(key, (t, c)).unwrap_or((0, 0));
+        let dt = t.wrapping_sub(pt);
+        let dc = c.wrapping_sub(pc);
+        if dc != 0 {
+            sum_ticks = sum_ticks.saturating_add(dt);
+            deltas.push((dt, m, dc, key));
+        }
+    }
+    if deltas.is_empty() {
+        return None;
+    }
+    let nf = frames.max(1) as f64;
+    let tpms = ticks_per_ms.max(1.0);
+    let total_cpu_ms = (sum_ticks as f64 / tpms) / nf;
+    deltas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let by_total: Vec<String> = deltas
+        .iter()
+        .take(6)
+        .map(|&(dt, mx, dc, k)| {
+            format!(
+                "0x{k:x}:{:.2}ms/fr(max={:.2}ms,{:.1}/fr)",
+                (dt as f64 / tpms) / nf,
+                mx as f64 / tpms,
+                dc as f64 / nf
+            )
+        })
+        .collect();
+    deltas.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let stragglers: Vec<String> = deltas
+        .iter()
+        .take(4)
+        .map(|&(dt, mx, dc, k)| {
+            format!(
+                "0x{k:x}:max={:.2}ms(avg={:.2}ms,{:.1}/fr)",
+                mx as f64 / tpms,
+                (dt as f64 / tpms) / dc.max(1) as f64,
+                dc as f64 / nf
+            )
+        })
+        .collect();
+    Some(format!(
+        "jobs top ({frames}fr): cpu={total_cpu_ms:.2}ms/fr | total=[{}] | stragglers=[{}]",
+        by_total.join(", "),
+        stragglers.join(", ")
+    ))
+}
+
+fn maybe_report_profiles(state: &State) {
+    let n = PROF_FRAMES.fetch_add(1, Relaxed) + 1;
+    if n % PROF_WINDOW_FRAMES != 0 {
+        return;
+    }
+    let tpms = (state.ticks.max(1) as f64) * 1000.0;
+    let profs = JOB_PROFS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut prev = PROF_PREV.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(line) = format_job_profile(&profs, &mut prev, PROF_WINDOW_FRAMES, tpms) {
+        tracing::info!("{line}");
+    }
+    drop(prev);
+    drop(profs);
+    if let Some(locks) = super::spins::drain_hot_locks(PROF_WINDOW_FRAMES, tpms) {
+        tracing::info!("{locks}");
     }
 }
 
@@ -320,21 +650,58 @@ pub(crate) fn lines() -> Vec<String> {
     (0..state.looks.len()).chain([LOADING]).filter_map(|turn| state.line(turn, &counts)).collect()
 }
 
+thread_local! {
+    /// `0` = uninitialized, `1` = P-core worker (Pool 0 or uniform CPU), `2` = E-core overflow worker (Pool 1 on hybrid Intel).
+    static WORKER_TIER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn worker_is_ecore_overflow(state: &State, pool: *const Pool) -> bool {
+    let tier = WORKER_TIER.with(|t| t.get());
+    if tier != 0 {
+        return tier == 2;
+    }
+    let is_pool1 = state.base != 0 && (pool as usize) == state.base + POOLS + size_of::<Pool>();
+    let pinned_ecore = is_pool1 && super::placement::pin_overflow_pool();
+    WORKER_TIER.with(|t| t.set(if pinned_ecore { 2 } else { 1 }));
+    pinned_ecore
+}
+
 /// In place of the engine's function where a worker asks its own pool.
 unsafe extern "system" fn next(pool: *const Pool) -> usize {
     // SAFETY: the function this stands in for, and the pool it was called with.
-    let (take, pool) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
+    let (take, pool_ref) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
+    if let Some(state) = STATE.get() && pool_ref.count > 1 {
+        let _ = worker_is_ecore_overflow(state, pool);
+    }
     // SAFETY: as above.
-    let job = unsafe { take(pool) };
+    let job = unsafe { take(pool_ref) };
     match STATE.get() {
         // (A pool with one worker has work now and then: that one sleeps.)
-        Some(state) if job == 0 && pool.count > 1 => {
+        Some(state) if job == 0 && pool_ref.count > 1 => {
             let turn = state.now.load(Relaxed);
+            let look = if worker_is_ecore_overflow(state, pool) {
+                Look::flat(20, ALL)
+            } else {
+                state.look(turn)
+            };
             // SAFETY: as above.
-            MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
+            MINE.with(|mine| unsafe { look_on(state, look, pool_ref, take, |what, n| mine.add(turn, what, n)) })
         }
         _ => job,
     }
+}
+
+#[inline]
+fn try_claim_hot(counter: &AtomicU32, limit: u32) -> bool {
+    let mut cur = counter.load(Relaxed);
+    while cur < limit {
+        match counter.compare_exchange_weak(cur, cur + 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
 }
 
 /// There was nothing in `pool`: looks there and in its second one until there is something or the time is over (nought).
@@ -344,14 +711,30 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
 unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
     /// Between two looks: about a tenth of a microsecond, in which the processor is the neighbour's.
     const PAUSES: u32 = 8;
-    if look.micros == 0 {
+    let waiting = look.join_hot_at_once > 0 && super::joinwake::main_waiting();
+    let (hot_limit, hot_us, spill_us) = if waiting {
+        (look.join_hot_at_once, look.join_hot_micros, look.join_spill_micros)
+    } else {
+        (look.hot_at_once, look.hot_micros, look.micros)
+    };
+    if spill_us == 0 && (hot_us == 0 || hot_limit == 0) {
         return 0;
     }
+    let hot = hot_limit > 0 && hot_us > spill_us && try_claim_hot(&state.hot_looking.0, hot_limit);
+    let micros = if hot { hot_us } else { spill_us };
+    if micros == 0 {
+        if hot {
+            state.hot_looking.0.fetch_sub(1, Relaxed);
+        }
+        return 0;
+    }
+    let fallback_most = u64::from(if hot { look.hot_micros } else { look.micros }) * state.ticks;
+    let capped = look.at_once < ALL;
     let mut found = 0;
-    if state.looking.0.fetch_add(1, Relaxed) < look.at_once {
+    if !capped || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
-        let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
+        let (begun, most) = (ticks(), u64::from(micros) * state.ticks);
         let gone = loop {
             for from in [Some(pool), second].into_iter().flatten() {
                 if from.has_some() {
@@ -363,7 +746,11 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                 }
             }
             let gone = ticks().saturating_sub(begun);
-            if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
+            if found != 0
+                || gone >= most
+                || (waiting && gone >= fallback_most && !super::joinwake::main_waiting())
+                || pool.runs.load(Relaxed) == 0
+            {
                 break gone;
             }
             for _ in 0..PAUSES {
@@ -373,7 +760,12 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
-    state.looking.0.fetch_sub(1, Relaxed);
+    if capped {
+        state.looking.0.fetch_sub(1, Relaxed);
+    }
+    if hot {
+        state.hot_looking.0.fetch_sub(1, Relaxed);
+    }
     found
 }
 
@@ -428,7 +820,17 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: LARP_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![USUAL]
+        let d = default_look();
+        tracing::info!(
+            hot_workers = d.hot_at_once,
+            hot_us = d.hot_micros,
+            spill_us = d.micros,
+            join_hot_workers = d.join_hot_at_once,
+            join_hot_us = d.join_hot_micros,
+            join_spill_us = d.join_spill_micros,
+            "the engine: phase-aware two-tier worker look-ahead active (LARP_PC_JOB_LOOK overrides)"
+        );
+        vec![d]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State::new(base, looks));
@@ -444,6 +846,20 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         engines.store(base + call.to, Release);
         // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
         unsafe { larp_loader::call_site(base + call.at, &call.is, ours) }.map_err(|e| format!("the engine: its workers at +{:#x}: {e}", call.at))?;
+    }
+    let prof_on = match std::env::var("LARP_JOB_PROFILE").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true") => true,
+        _ => crate::engine::frame_diag::wanted(),
+    };
+    if prof_on {
+        JOB_BASE.store(base, Release);
+        let stub = job_dispatch_stub(run_job_profiled as *const () as usize);
+        // SAFETY: verified 5-byte `mov rcx, rbx; call qword ptr [rbx]` at +0x221c297 before workers start.
+        match unsafe { larp_loader::call_stub(base + JOB_DISPATCH_SITE, &JOB_DISPATCH_BYTES, &stub) } {
+            Ok(()) => tracing::info!("the engine: SysDependency job callback X-ray active (LARP_JOB_PROFILE=1)"),
+            Err(e) => tracing::warn!("the engine: SysDependency job callback X-ray unavailable: {e}"),
+        }
     }
     Ok(())
 }
@@ -462,12 +878,32 @@ mod tests {
 
     #[test]
     fn how_long_and_how_many() {
-        let look = |micros, at_once| Look { micros, at_once };
+        let look = |micros, at_once| Look::flat(micros, at_once);
         assert_eq!(looks("30"), Some(vec![look(30, ALL)]));
         assert_eq!(looks("50x4, 0,20x13"), Some(vec![look(50, 4), look(0, ALL), look(20, 13)]));
         for not in ["", "x4", "30x", "a", "30,", "1001", "1,2,3,4,5"] {
             assert_eq!(looks(not), None, "{not}");
         }
+        assert_eq!([4, 6, 8, 12, 16].map(default_hot_workers), [3, 3, 4, 4, 4]);
+        assert_eq!([4, 6, 8, 12, 16].map(default_join_hot_workers), [3, 3, 4, 4, 4]);
+    }
+
+    #[test]
+    fn job_dispatch_stub_and_profiler_aggregate_stragglers() {
+        let stub = job_dispatch_stub(0x1122_3344_5566_7788);
+        assert_eq!(&stub[0..5], &[0x48, 0x89, 0xD9, 0x48, 0xB8]);
+        assert_eq!(u64::from_le_bytes(stub[5..13].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(&stub[13..15], &[0xFF, 0xE0]);
+
+        let p = JobProf::new();
+        p.record(0x0012_3400, 10_000);
+        p.record(0x0012_3400, 40_000);
+        p.record(0x0099_8800, 90_000);
+        let mut prev = std::collections::HashMap::new();
+        let line = format_job_profile(&[&p], &mut prev, 10, 1_000.0).unwrap();
+        assert!(line.contains("0x998800:9.00ms/fr(max=90.00ms,0.1/fr)"), "{line}");
+        assert!(line.contains("0x123400:5.00ms/fr(max=40.00ms,0.2/fr)"), "{line}");
+        assert!(line.contains("stragglers=[0x998800:max=90.00ms"), "{line}");
     }
 
     /// Two pools as the engine has them, each the other's second.
@@ -512,7 +948,7 @@ mod tests {
     #[test]
     fn what_comes_while_it_looks_is_found_in_either_pool() {
         let state = State::new(0, vec![USUAL]);
-        let long = Look { micros: 2_000_000, at_once: 1 };
+        let long = Look::flat(2_000_000, 1);
         for from in [0, 1] {
             let pools = pools([8, 5]);
             let (job, counted) = std::thread::scope(|s| {
@@ -535,13 +971,13 @@ mod tests {
     fn it_ends_when_its_time_is_over_or_the_engine_ends() {
         let (state, pools) = (State::new(0, vec![USUAL]), pools([8, 5]));
         let begun = Instant::now();
-        let (job, counted) = look_for(&state, Look { micros: 3000, at_once: 1 }, &pools[1]);
+        let (job, counted) = look_for(&state, Look::flat(3000, 1), &pools[1]);
         assert_eq!((job, counted[0], counted[1]), (0, 0, 1));
         assert!(begun.elapsed() >= Duration::from_micros(2900) && counted[2] >= 3000 * state.ticks);
 
         pools[1].runs.store(0, Relaxed);
         let begun = Instant::now();
-        assert_eq!(look_for(&state, Look { micros: 60_000_000, at_once: 1 }, &pools[1]).0, 0);
+        assert_eq!(look_for(&state, Look::flat(60_000_000, 1), &pools[1]).0, 0);
         assert!(begun.elapsed() < Duration::from_secs(20));
     }
 
@@ -550,10 +986,41 @@ mod tests {
         let (state, pools) = (State::new(0, vec![USUAL]), pools([8, 5]));
         pools[0].queues()[2].put.store(1, Relaxed);
         state.looking.0.store(4, Relaxed);
-        assert_eq!(look_for(&state, Look { micros: 100, at_once: 4 }, &pools[0]), (0, [0; 3]));
-        assert_eq!(look_for(&state, Look { micros: 0, at_once: ALL }, &pools[0]), (0, [0; 3]));
+        assert_eq!(look_for(&state, Look::flat(100, 4), &pools[0]), (0, [0; 3]));
+        assert_eq!(look_for(&state, Look::flat(0, ALL), &pools[0]), (0, [0; 3]));
         assert_eq!(state.looking.0.load(Relaxed), 4);
-        assert_eq!(look_for(&state, Look { micros: 100, at_once: 5 }, &pools[0]).0, 3000);
+        assert_eq!(look_for(&state, Look::flat(100, 5), &pools[0]).0, 3000);
+    }
+
+    #[test]
+    fn two_tier_hot_slots_cap_long_spin_and_release_cleanly() {
+        let (state, pools) = (State::new(0, vec![USUAL]), pools([8, 5]));
+        let two_tier = Look {
+            micros: 500,
+            at_once: ALL,
+            hot_micros: 3000,
+            hot_at_once: 1,
+            join_hot_micros: 6000,
+            join_hot_at_once: 2,
+            join_spill_micros: 1000,
+        };
+        super::super::joinwake::set_main_waiting_for_test(false);
+        // With hot tier full, caller falls back to short spill window (`500 us`), not `3000 us`.
+        state.hot_looking.0.store(1, Relaxed);
+        let (_, counted_spill) = look_for(&state, two_tier, &pools[1]);
+        assert!(counted_spill[2] < 2500 * state.ticks, "spill ran too long: {}", counted_spill[2]);
+        assert_eq!(state.hot_looking.0.load(Relaxed), 1);
+        // While main is waiting in a join, hot capacity widens to 2 (`6000 us`), so slot 1 -> 2 succeeds!
+        super::super::joinwake::set_main_waiting_for_test(true);
+        let (_, counted_join) = look_for(&state, two_tier, &pools[1]);
+        assert!(counted_join[2] >= 5000 * state.ticks, "join hot tier ended early: {}", counted_join[2]);
+        assert_eq!(state.hot_looking.0.load(Relaxed), 1);
+        // Reset main_waiting and test normal hot slot (`3000 us`).
+        super::super::joinwake::set_main_waiting_for_test(false);
+        state.hot_looking.0.store(0, Relaxed);
+        let (_, counted_hot) = look_for(&state, two_tier, &pools[1]);
+        assert!(counted_hot[2] >= 2500 * state.ticks, "hot tier ended early: {}", counted_hot[2]);
+        assert_eq!(state.hot_looking.0.load(Relaxed), 0);
     }
 
     #[test]
@@ -567,7 +1034,7 @@ mod tests {
 
     #[test]
     fn several_take_turns_once_the_world_is_there() {
-        let state = State::new(0, vec![USUAL, Look { micros: 0, at_once: ALL }]);
+        let state = State::new(0, vec![USUAL, Look::flat(0, ALL)]);
         assert_eq!((state.now.load(Relaxed), state.look(LOADING)), (LOADING, USUAL));
         state.frame(Duration::from_millis(16));
         assert_eq!(state.now.load(Relaxed), 0);

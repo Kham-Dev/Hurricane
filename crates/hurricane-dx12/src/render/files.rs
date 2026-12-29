@@ -59,26 +59,35 @@ fn kept_limit(budget: u64, used: u64, kept: u64, reclaimable: u64) -> u64 {
 }
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
-/// Default ceiling for unused world textures: 1/8 of the card's DXGI budget, or evicted after 3 minutes.
+/// Default ceiling for unused world textures on <= 12 GB cards: 1/8 of DXGI budget, or 3 minutes idle.
 const KEPT_PART: u64 = 8;
 const KEPT_LONG_SECS: u64 = 180;
+
+/// Adaptive unused-texture byte cap and idle expiry scaled to VRAM budget while respecting `kept_limit`.
+fn default_kept_budget(budget: u64) -> (u64, Duration) {
+    if budget >= 20 << 30 {
+        (budget / 4, Duration::from_secs(600))
+    } else if budget >= 15 << 30 {
+        (budget / 5, Duration::from_secs(300))
+    } else {
+        (budget / KEPT_PART, Duration::from_secs(KEPT_LONG_SECS))
+    }
+}
 
 /// Retention policy for unused world textures (`LARP_PC_RENDER_KEPT_MIB`, `LARP_PC_RENDER_KEPT_SECONDS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Keep {
-    /// Hard byte cap (None = `budget / KEPT_PART`).
+    /// Hard byte cap override (None = adaptive `default_kept_budget(budget)`).
     most: Option<u64>,
-    /// Maximum idle age before eviction (None = no age expiry).
-    long: Option<Duration>,
+    /// Idle age override: `None` = adaptive default, `Some(None)` = no age expiry (`0`), `Some(Some(d))` = explicit.
+    long: Option<Option<Duration>>,
 }
 
 impl Keep {
     fn told(mib: Option<&str>, seconds: Option<&str>) -> Self {
         let number = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok());
         let most = number(mib).map(|n| if n == 0 { u64::MAX } else { n.saturating_mul(1 << 20) });
-        let long = Some(number(seconds).unwrap_or(KEPT_LONG_SECS))
-            .filter(|&n| n > 0)
-            .map(Duration::from_secs);
+        let long = number(seconds).map(|n| (n > 0).then(|| Duration::from_secs(n)));
         Self { most, long }
     }
 
@@ -101,7 +110,16 @@ impl Keep {
             return self.most.unwrap_or(UNTOLD);
         };
         let room = kept_limit(budget, used, kept, reclaimable);
-        room.min(self.most.unwrap_or(budget / KEPT_PART))
+        room.min(self.most.unwrap_or_else(|| default_kept_budget(budget).0))
+    }
+
+    fn expiry(self, card: Option<(u64, u64)>) -> Option<Duration> {
+        match self.long {
+            Some(explicit) => explicit,
+            None => Some(card.map_or(Duration::from_secs(KEPT_LONG_SECS), |(budget, _)| {
+                default_kept_budget(budget).1
+            })),
+        }
     }
 }
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
@@ -1279,8 +1297,14 @@ impl Files {
                 }
             };
             match load {
-                Some(l) => self.lay(&l),
-                None => self.look_over(),
+                Some(l) => {
+                    crate::engine::placement::behind(true);
+                    self.lay(&l);
+                }
+                None => {
+                    crate::engine::placement::behind(true);
+                    self.look_over();
+                }
             }
         }
     }
@@ -1296,7 +1320,7 @@ impl Files {
         let mut books = self.books();
         let kept = books.store.kept_bytes;
         let most = keep.bytes(budget, kept, reclaimable);
-        let gone = books.store.trim(most, keep.long);
+        let gone = books.store.trim(most, keep.expiry(budget));
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
 

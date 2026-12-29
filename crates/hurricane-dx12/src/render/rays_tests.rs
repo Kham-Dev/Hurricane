@@ -254,3 +254,58 @@ fn amd_rt_update_and_rdna2_batch_policy() {
     assert!(!drop_unbuilt_on_card(true, Some(" off ")));
     assert!(drop_unbuilt_on_card(false, Some("1")));
 }
+
+#[test]
+fn adaptive_as_flag_mode_protects_16gb_and_accelerates_24gb() {
+    assert_eq!(resolve_as_flag_mode(None, 8 << 30, true), AsFlagMode::Default);
+    assert_eq!(resolve_as_flag_mode(None, 16 << 30, true), AsFlagMode::Default);
+    assert_eq!(resolve_as_flag_mode(None, 24 << 30, true), AsFlagMode::Trace);
+    assert_eq!(resolve_as_flag_mode(None, 16 << 30, false), AsFlagMode::Trace);
+    assert_eq!(resolve_as_flag_mode(Some("trace"), 8 << 30, true), AsFlagMode::Trace);
+    assert_eq!(resolve_as_flag_mode(Some("hybrid"), 24 << 30, true), AsFlagMode::Hybrid);
+    assert_eq!(wanted_for(BOTTOM, FAST_BUILD, AsFlagMode::Trace), FAST_TRACE);
+    assert_eq!(wanted_for(BOTTOM, FAST_BUILD, AsFlagMode::Default), FAST_BUILD);
+    assert_eq!(wanted_for(BOTTOM, ALLOW_UPDATE | FAST_BUILD, AsFlagMode::Trace), ALLOW_UPDATE | FAST_BUILD);
+    assert_eq!(wanted_for(TOP, FAST_BUILD, AsFlagMode::Default), FAST_TRACE);
+    assert_eq!(wanted_for(TOP, FAST_BUILD, AsFlagMode::Trace), FAST_TRACE);
+}
+
+#[test]
+fn prebuild_cache_distinguishes_inputs_and_reuses_identical_queries() {
+    let g1 = triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 12);
+    let mut g_diff_addr = g1;
+    g_diff_addr.0[4] = 0x9000;
+    g_diff_addr.0[5] = 0xA000;
+    assert_eq!(g1.prebuild_sig(), g_diff_addr.prebuild_sig(), "pointer values must not split cache");
+
+    let mut g_with_xform = g1;
+    g_with_xform.0[1] = 0x1000;
+    assert_ne!(g1.prebuild_sig(), g_with_xform.prebuild_sig(), "transform presence must change key");
+
+    let mut g_diff_flags = g1;
+    g_diff_flags.0[0] = 3 << 32;
+    assert_ne!(g1.prebuild_sig(), g_diff_flags.prebuild_sig(), "geometry flags must change key");
+
+    let g_diff_count = triangles([NUMBERS_16, FLOATS_3], [303, 200], 0x10, 0x20, 12);
+    assert_ne!(g1.prebuild_sig(), g_diff_count.prebuild_sig(), "index count must change key");
+
+    let g_packed = triangles([PACKED, SMALL], [300, 200], 0x10, 0x20, 0x8008);
+    assert_eq!(g1.prebuild_sig(), g_packed.prebuild_sig(), "unpacked PC layout matches plain");
+
+    let Some((gpu, r)) = rays() else { return };
+    let of1 = Inputs::new(BOTTOM, FAST_TRACE, 1, &raw const g1 as u64);
+    let of2 = Inputs::new(BOTTOM, FAST_TRACE, 1, &raw const g_diff_addr as u64);
+    // SAFETY: local inputs/geometries live for the call.
+    let s1 = unsafe { r.sizes_of(std::ptr::from_ref(&of1) as usize) };
+    let hits_before = r.counts.prebuild_hits.load(Relaxed);
+    let s2 = unsafe { r.sizes_of(std::ptr::from_ref(&of2) as usize) };
+    assert_eq!(s1, s2);
+    assert_eq!(r.counts.prebuild_hits.load(Relaxed), hits_before + 1);
+    let top = Inputs::new(TOP, FAST_BUILD, 256, 0x1000);
+    let t1 = r.sizes(&top, &[]);
+    let t2 = r.sizes(&top, &[]);
+    assert_eq!(t1, t2);
+    assert_eq!(r.counts.prebuild_hits.load(Relaxed), hits_before + 2);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}

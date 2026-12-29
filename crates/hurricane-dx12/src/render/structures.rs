@@ -151,7 +151,7 @@ impl Recorder {
             let r = self.shared();
             let list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
-            self.tracker.memory();
+            self.tracker.memory_work();
             self.tracker.emit(&list);
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
@@ -169,7 +169,7 @@ impl Recorder {
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
             rays::barrier(&list);
-            self.tracker.memory();
+            self.tracker.memory_work();
             self.worked = true;
             slow::spent(slow::On::Structures, began.elapsed());
         }
@@ -241,9 +241,11 @@ impl Recorder {
                 return;
             }
             let began = Instant::now();
+            let prof_top = super::super::prof::enter_top();
             self.barriers();
             let r = self.shared();
             let mut batch = Batch::default();
+            let t_prep = super::super::prof::sub_begin();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
                     if r.rays.at(job.to).is_none() {
@@ -260,7 +262,11 @@ impl Recorder {
                     }
                 }
             }
+            super::super::prof::sub_end(super::super::prof::STRUCT_PREP, t_prep);
+            let t_fin = super::super::prof::sub_begin();
             self.finish(&mut batch);
+            super::super::prof::sub_end(super::super::prof::STRUCT_FIN, t_fin);
+            super::super::prof::exit_top(super::super::prof::STRUCT_TOP, prof_top);
             slow::spent(slow::On::Structures, began.elapsed());
             if listing::rays() {
                 for job in jobs.iter().filter(|j| j.of.kind == TOP) {
@@ -540,7 +546,7 @@ impl Recorder {
         let r = self.shared();
         let list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
-        self.tracker.memory();
+        self.tracker.memory_work();
         self.tracker.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
@@ -619,6 +625,7 @@ impl Recorder {
             let mut copied = false;
             for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
+                r.space.mark_gpu_written(address, 8, crate::render::space::Space::GPU_SRC_RT_STRUCT);
                 self.reach("a ray structure's size", address, 8);
                 if let Some(p) = r.space.pointer(address) {
                     p.cast::<u64>().write_unaligned(0);
@@ -634,7 +641,7 @@ impl Recorder {
                 rays::barrier(&list);
             }
         }
-        self.tracker.memory();
+        self.tracker.memory_work();
         self.worked = true;
     }
 }

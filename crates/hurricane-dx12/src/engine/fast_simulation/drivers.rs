@@ -46,6 +46,10 @@ unsafe fn period(driver: *const u8, player: *const u8, every: [u8; 2], now: u32)
 unsafe extern "win64" fn choose() {
     let title = TITLE.get().unwrap();
     let pass = PASS.get().unwrap();
+    if super::full_detail_active() {
+        unsafe { pass() };
+        return;
+    }
     let frame = FRAME.fetch_add(1, Ordering::Relaxed);
     let mut held = [const { std::mem::MaybeUninit::<Held>::uninit() }; MOST];
     let mut count = 0;

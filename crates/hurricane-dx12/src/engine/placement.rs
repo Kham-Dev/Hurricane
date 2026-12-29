@@ -100,6 +100,8 @@ struct Placement {
     ours: Option<usize>,
     /// Where nothing is bound: what all of them had better use.
     better: Option<usize>,
+    /// One logical processor per fast physical core for ideal-processor hints (0 disables hints).
+    ideals: usize,
 }
 
 /// `cores`: of each its class (the higher the faster) and its processors; `caches`: of each of the third level its size and its processors.
@@ -148,7 +150,30 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     // Slow ones beside the large cache, and slower ones away from it.
     let near = shared & allowed;
     let away = matches!(mode, Mode::Auto | Mode::NoLpe) && bound.is_none() && slow != 0 && near != allowed && enough(near);
-    Placement { bound, recording, behind, slower, ours: None, better: away.then_some(near as usize) }
+    Placement { bound, recording, behind, slower, ours: None, better: away.then_some(near as usize), ideals: 0 }
+}
+
+/// Draw and recording threads can share an SMT core even at highest priority. Spread their starting
+/// processors across physical P-cores within the existing fast pool while keeping both siblings
+/// available to Windows. `LARP_PC_PLACEMENT_OPT=0` disables these hints.
+fn frame_ideals(at: Placement, cores: &[(u8, u64)], mode: Mode, maker: &[u8], opt: Option<&str>) -> usize {
+    if mode != Mode::Auto || maker != b"GenuineIntel" || !at.slower || off(opt) {
+        return 0;
+    }
+    let fast = at.bound.or(at.recording).unwrap_or(0);
+    let ones = cores.iter().map(|c| c.1 as usize & fast).fold(0, |all, c| all | c & c.wrapping_neg());
+    if ones != fast { ones } else { 0 }
+}
+
+/// First core for drawing, then one per recording worker; extra workers receive no individual hint.
+fn ideal(mut mask: usize, index: u32) -> Option<u32> {
+    if index >= mask.count_ones() {
+        return None;
+    }
+    for _ in 0..index {
+        mask &= mask - 1;
+    }
+    Some(mask.trailing_zeros())
 }
 
 /// For each of the console's processors a core of the PC's faster kind, in the PC's order. `None`: it has fewer.
@@ -260,15 +285,18 @@ fn placement() -> Placement {
             return Placement::default();
         }
         let (cores, caches) = topology();
-        let chosen = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
+        let mut chosen = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
+        chosen.ideals = frame_ideals(chosen, &cores, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
         tracing::info!(
             ?mode,
             game = listed(chosen.bound.or(chosen.better)),
             renderer = listed(chosen.ours.or(chosen.bound).or(chosen.better)),
             "threads that draw" = listed(chosen.recording),
             "work ahead" = listed(chosen.behind),
+            "draw and record ideals" = listed((chosen.ideals != 0).then_some(chosen.ideals)),
+            "main and queue preference" = listed(chosen.frame_preference()),
             of = allowed.count_ones(),
-            "threads: the processors each kind is held on (-: any)"
+            "threads: the processors each kind is held on (-: any); ideals and preferences are hints"
         );
         chosen
     })
@@ -318,28 +346,47 @@ fn full_speed(thread: HANDLE) {
     unsafe { SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32) };
 }
 
-/// A thread of the game's, before it runs. `what`: where the engine's own threads begin, as an offset in the program.
-pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
-    let at = placement();
-    if let Some(mask) = at.bound {
+impl Placement {
+    /// On 6-P-core hybrids where the full game pool cannot fit, prefer the recording pool for the
+    /// main and queue threads while general workers stay free to spill onto E-cores.
+    fn frame_preference(self) -> Option<usize> {
+        self.recording.filter(|_| self.ideals != 0)
+    }
+}
+
+fn start(thread: HANDLE, bound: Option<usize>, preferred: Option<usize>) {
+    if let Some(mask) = bound {
         hold(thread, mask);
-    } else if let Some(mask) = at.recording.filter(|_| draws(what)).or(at.better) {
+    } else if let Some(mask) = preferred {
         prefer(thread, mask);
     }
     full_speed(thread);
 }
 
+/// A thread of the game's, before it runs. `what`: where the engine's own threads begin, as an offset in the program.
+pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
+    let at = placement();
+    start(thread, at.bound, at.recording.filter(|_| draws(what)).or(at.better));
+    if at.ideals != 0 && draws(what) {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static NEXT_RECORDING: AtomicU32 = AtomicU32::new(1);
+        let index = if what == Some(DRAWS) { 0 } else { NEXT_RECORDING.fetch_add(1, Relaxed) };
+        if let Some(cpu) = ideal(at.ideals, index) {
+            // SAFETY: valid thread handle of this process and allowed group-zero processor; failure leaves affinity unchanged.
+            if unsafe { SetThreadIdealProcessor(thread, cpu) } == u32::MAX {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                let why = std::io::Error::last_os_error();
+                SAID.call_once(|| tracing::warn!(cpu, %why, "threads: Windows refused the ideal processor hint"));
+            }
+        }
+    }
+}
+
 /// The calling thread is one of the renderer's that a frame waits for.
 pub(crate) fn in_front() {
+    let at = placement();
     // SAFETY: the calling thread.
-    let me = unsafe { GetCurrentThread() };
-    match placement().ours {
-        Some(mask) => {
-            hold(me, mask);
-            full_speed(me);
-        }
-        None => begins(me, None),
-    }
+    start(unsafe { GetCurrentThread() }, at.ours.or(at.bound), at.frame_preference().or(at.better));
 }
 
 /// The processors for the threads that decode the sound, of those the renderer's have; `None`: any. (Every one of them where the renderer's are not bound,
@@ -370,31 +417,44 @@ pub(crate) fn sounds() {
 
 /// The calling thread is the program's first one.
 pub(crate) fn first() {
+    let at = placement();
     // SAFETY: the calling thread.
-    begins(unsafe { GetCurrentThread() }, None);
+    start(unsafe { GetCurrentThread() }, at.bound, at.frame_preference().or(at.better));
 }
 
-// What a thread had before it went [`behind`], while it is there.
-thread_local! { static BEFORE: Cell<usize> = const { Cell::new(0) } }
+// What a thread had before it went [`behind`]: `(affinity_mask, thread_priority)`.
+thread_local! { static BEFORE: Cell<(usize, i32)> = const { Cell::new((0, THREAD_PRIORITY_NORMAL)) } }
 
-/// Whether the calling thread's work can wait. While one plays it goes to the processors the game's threads leave free, and back for the rest: when a
-/// world is loaded everything waits for it.
+/// Whether the calling thread's work can wait. While one plays it goes to the processors the game's
+/// threads leave free at `THREAD_PRIORITY_BELOW_NORMAL` — keeping `dwm.exe`, Windows Graphics Capture,
+/// and streaming/voice capture responsive — and returns to its prior mask and priority when waited on.
 pub(crate) fn behind(can_wait: bool) {
     let Some(mask) = placement().behind else { return };
-    let (before, there) = (BEFORE.get(), can_wait && super::jobs::plays());
-    if there == (before != 0) {
+    let (before_mask, before_prio) = BEFORE.get();
+    let there = can_wait && super::jobs::plays();
+    if there == (before_mask != 0) {
         return;
     }
     // SAFETY: the calling thread.
-    let was = hold(unsafe { GetCurrentThread() }, if there { mask } else { before });
+    let me = unsafe { GetCurrentThread() };
+    let old_prio = if there { unsafe { GetThreadPriority(me) } } else { before_prio };
+    let was = hold(me, if there { mask } else { before_mask });
     if was != 0 {
-        BEFORE.set(if there { was } else { 0 });
+        if there {
+            // SAFETY: lower only background threads (`can_wait = true`) so DWM/capture never starve.
+            unsafe { SetThreadPriority(me, THREAD_PRIORITY_BELOW_NORMAL) };
+            BEFORE.set((was, if old_prio == i32::MAX { THREAD_PRIORITY_NORMAL } else { old_prio }));
+        } else {
+            // SAFETY: restore original thread priority when leaving background E-cores.
+            unsafe { SetThreadPriority(me, before_prio) };
+            BEFORE.set((0, THREAD_PRIORITY_NORMAL));
+        }
     }
 }
 
 /// The processors the calling thread had before it went [`behind`]; 0: it is not there.
 pub(crate) fn before() -> usize {
-    BEFORE.get()
+    BEFORE.get().0
 }
 
 /// Another thread of ours is waited for now: back it goes to these ([`before`]). (It has to say itself that it is no longer [`behind`].)
@@ -413,34 +473,161 @@ pub(crate) fn has_a_rank(what: usize) -> bool {
     matches!(what, DRAWS | RECORDS | WORKS)
 }
 
-/// The priority such a thread gets when the engine wishes for this one. (The highest of all is the sound's, and stays.)
-pub(crate) fn rank(what: Option<usize>, wish: i32) -> i32 {
+/// Priority targets `(DRAWS, RECORDS)` for the render and recording threads.
+///
+/// When `split::active()` is enabled (default), `RECORDS` runs at `NORMAL (0)` on equal footing
+/// with `WORKS (0)` so `split.rs`'s `BoostScope::Producers` dynamically boosts only the 2 critical-
+/// path producers (`LightA2` + `p78_rt`) to `ABOVE_NORMAL (+1)` instead of letting all 8 recording
+/// threads preempt the 13 simulation workers during `TaskGraph` joins. `DRAWS` (1 thread) stays at
+/// `ABOVE_NORMAL (+1)`. Set `LARP_RECORD_SIDE=above` or `highest` to override.
+fn priority_policy(asked: Option<&str>, split_active: bool) -> (i32, i32) {
+    match asked.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("highest") => (THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST),
+        Some(v) if v.eq_ignore_ascii_case("above") => (THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL),
+        _ => (
+            THREAD_PRIORITY_ABOVE_NORMAL,
+            if split_active { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL },
+        ),
+    }
+}
+
+fn draw_rank_targets() -> (i32, i32) {
+    static TARGETS: OnceLock<(i32, i32)> = OnceLock::new();
+    *TARGETS.get_or_init(|| {
+        let split_on = super::split::active();
+        let (draw_prio, rec_prio) = priority_policy(std::env::var("LARP_RECORD_SIDE").ok().as_deref(), split_on);
+        tracing::info!(
+            draw_priority = draw_prio,
+            record_priority = rec_prio,
+            split_active = split_on,
+            "threads: priority policy active (split critical-path boost owns RECORDS; prevents simulation worker preemption)"
+        );
+        (draw_prio, rec_prio)
+    })
+}
+
+fn rank_with(what: Option<usize>, wish: i32, draw_target: i32, record_target: i32) -> i32 {
     match what {
-        _ if draws(what) && wish < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
+        Some(DRAWS) if wish < THREAD_PRIORITY_TIME_CRITICAL => draw_target,
+        Some(RECORDS) if wish < THREAD_PRIORITY_TIME_CRITICAL => record_target,
         Some(WORKS) if wish == THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_NORMAL,
         _ => wish,
     }
 }
 
-/// The slower processors too for a worker of the engine's (`LARP_JOB_CORES=all`), which is known by what it wishes for.
+/// The priority such a thread gets when the engine wishes for this one. (The highest of all is the sound's, and stays.)
+pub(crate) fn rank(what: Option<usize>, wish: i32) -> i32 {
+    let (draw_target, record_target) = draw_rank_targets();
+    rank_with(what, wish, draw_target, record_target)
+}
+
+/// Widens engine simulation workers (`WORKS`) onto shared-L3 E-cores on hybrid Intel CPUs
+/// only when explicitly requested (`LARP_JOB_CORES=all`). By default on `>= 8P` shared-L3 hybrid
+/// CPUs, Pool 0 (`8` primary workers) stays pinned to fast P-cores while Pool 1 (`5` overflow
+/// helper workers) runs on the shared-L3 E-cores via [`pin_overflow_pool`], adding physical core
+/// throughput in heavy downtown areas without exposing primary waves to E-core stragglers.
+/// Dual-CCD AMD X3D (`slower == false`) is never widened across CCDs.
 pub(crate) fn widen(thread: HANDLE, what: Option<usize>, wish: i32) {
     static MASK: OnceLock<Option<usize>> = OnceLock::new();
     if what == Some(WORKS)
         && wish == THREAD_PRIORITY_HIGHEST
-        && let Some(mask) = *MASK.get_or_init(|| wider(placement(), std::env::var("LARP_JOB_CORES").ok().as_deref()))
+        && let Some(mask) = *MASK.get_or_init(|| {
+            let at = placement();
+            let chosen = wider(at, std::env::var("LARP_JOB_CORES").ok().as_deref());
+            if let Some(m) = chosen {
+                tracing::info!(
+                    workers = listed(Some(m)),
+                    "threads: engine job workers widened across shared-L3 P+E cores (LARP_JOB_CORES=all)"
+                );
+            } else if at.slower && at.bound.is_some() {
+                tracing::info!(
+                    workers = listed(at.bound),
+                    overflow = listed(overflow_ecore_mask(at, std::env::var("LARP_JOB_CORES").ok().as_deref())),
+                    "threads: Pool 0 simulation workers pinned to fast P-cores (LARP_JOB_CORES=fast|tiered|all)"
+                );
+            }
+            chosen
+        })
     {
         hold(thread, mask);
     }
 }
 
+fn overflow_ecore_mask(at: Placement, asked: Option<&str>) -> Option<usize> {
+    if !at.slower {
+        return None;
+    }
+    let behind = at.behind?;
+    if behind.count_ones() < 2 {
+        return None;
+    }
+    let trimmed = asked.map(str::trim);
+    let enabled = match trimmed {
+        None | Some("") => true,
+        Some(v) if v.eq_ignore_ascii_case("tiered") || v.eq_ignore_ascii_case("auto") => true,
+        Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => false,
+        Some(v) if v.eq_ignore_ascii_case("fast") || v.eq_ignore_ascii_case("pcore") || off(Some(v)) => false,
+        _ => true,
+    };
+    enabled.then_some(behind)
+}
+
+/// Pins a `SysDependency` Pool 1 overflow worker onto shared-L3 E-cores on hybrid Intel CPUs
+/// (`LARP_JOB_CORES=tiered`, default on). Returns `true` if the calling thread was placed on E-cores.
+/// No-op (`false`) on uniform AMD/Intel CPUs and dual-CCD AMD X3D (`slower == false`).
+pub(crate) fn pin_overflow_pool() -> bool {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(mask) = *MASK.get_or_init(|| {
+        let at = placement();
+        let chosen = overflow_ecore_mask(at, std::env::var("LARP_JOB_CORES").ok().as_deref());
+        if let Some(m) = chosen {
+            tracing::info!(
+                overflow_ecores = listed(Some(m)),
+                pcores = listed(at.bound),
+                "threads: Pool 1 overflow workers pinned to shared-L3 E-cores; Pool 0 stays on fast P-cores (LARP_JOB_CORES=fast disables)"
+            );
+        }
+        chosen
+    }) else {
+        return false;
+    };
+    // SAFETY: the calling worker thread.
+    let me = unsafe { GetCurrentThread() };
+    hold(me, mask);
+    full_speed(me);
+    true
+}
+
 fn wider(at: Placement, asked: Option<&str>) -> Option<usize> {
-    let all = asked.is_some_and(|v| v.trim().eq_ignore_ascii_case("all"));
-    if all && at.slower { Some(at.bound? | at.behind?) } else { None }
+    if !at.slower {
+        return None;
+    }
+    let trimmed = asked.map(str::trim);
+    let enabled = match trimmed {
+        None | Some("") => false,
+        Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => true,
+        Some(v) if v.eq_ignore_ascii_case("fast") || v.eq_ignore_ascii_case("pcore") || v.eq_ignore_ascii_case("auto") || off(Some(v)) => false,
+        _ => false,
+    };
+    if enabled { Some(at.bound? | at.behind?) } else { None }
 }
 
 /// How many processors the engine's threads have.
 pub(crate) fn frame_threads() -> usize {
     placement().bound.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |mask| mask.count_ones() as usize)
+}
+
+/// True on hybrid CPUs whose faster cores cannot hold all game threads alone, so background readers
+/// share E-cores with engine workers (e.g. 6P+4E / 6P+8E).
+pub(crate) fn shared_behind() -> bool {
+    let at = placement();
+    at.bound.is_none() && at.slower
+}
+
+/// Logical-processor affinity mask for overflow/background cores on hybrid CPUs (e.g. Intel E-cores).
+pub(crate) fn overflow_affinity_mask() -> Option<usize> {
+    let at = placement();
+    at.behind.filter(|&m| m != 0 && at.slower)
 }
 
 /// How high a thread may stand. Where there are few processors, the engine's many far above the rest would leave the driver's none.
@@ -489,7 +676,7 @@ mod tests {
     fn a_12900k_keeps_the_game_on_its_fast_cores() {
         let at = placed(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)], &[(30, 0xFF_FFFF)]);
         assert_eq!(at, Placement { bound: Some(0xFFFF), recording: None, behind: Some(0xFF_0000), slower: true, ..Default::default() });
-        assert_eq!((wider(at, None), wider(at, Some(" ALL "))), (None, Some(0xFF_FFFF)));
+        assert_eq!((wider(at, None), wider(at, Some(" ALL ")), wider(at, Some("fast"))), (None, Some(0xFF_FFFF), None));
         // (With its slower ones turned off there is nothing to choose.)
         assert_eq!(placed(&[cores(0, 0, 8, 2)], &[(30, 0xFFFF)]), Placement::default());
         // Restricted from outside to four slow ones and all fast ones.
@@ -614,12 +801,58 @@ mod tests {
 
     #[test]
     fn those_that_draw_go_before_the_workers() {
-        let (high, critical) = (THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL);
-        for drawing in [DRAWS, RECORDS] {
-            assert_eq!([0, 1, high, critical].map(|wish| rank(Some(drawing), wish)), [high, high, high, critical]);
+        let (normal, above, high, critical) = (THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL);
+        assert_eq!(priority_policy(None, true), (above, normal));
+        assert_eq!(priority_policy(None, false), (above, above));
+        assert_eq!(priority_policy(Some("above"), true), (above, above));
+        assert_eq!(priority_policy(Some("highest"), true), (high, high));
+        assert_eq!([0, 1, high, critical].map(|wish| rank_with(Some(DRAWS), wish, above, normal)), [above, above, above, critical]);
+        assert_eq!([0, 1, high, critical].map(|wish| rank_with(Some(RECORDS), wish, above, normal)), [normal, normal, normal, critical]);
+        assert_eq!([0, 1, high, critical].map(|wish| rank_with(Some(RECORDS), wish, high, high)), [high, high, high, critical]);
+        assert_eq!([-1, 1, high, critical].map(|wish| rank_with(Some(WORKS), wish, above, normal)), [-1, 1, 0, critical]);
+        assert_eq!([-1, 0, high].map(|wish| rank_with(None, wish, above, normal)), [-1, 0, high]);
+    }
+
+    #[test]
+    fn intel_auto_spreads_recorders_without_narrowing_affinity() {
+        for (p, e) in [(8, 8), (8, 16), (6, 8)] {
+            let list = [cores(1, 0, p, 2), cores(0, 2 * p, e, 1)].concat();
+            let all = (1u64 << (2 * p + e)) - 1;
+            let at = select(&list, &[(24, all)], all, Mode::Auto);
+            let ideals = frame_ideals(at, &list, Mode::Auto, b"GenuineIntel", None);
+            let with = Placement { ideals, ..at };
+            assert_eq!(with.frame_preference(), (p == 6).then_some(0xFFF));
+            assert_eq!(with.bound, (p == 8).then_some(0xFFFF));
+            assert_eq!(ideals & at.behind.unwrap(), 0);
+            for i in 0..p {
+                assert_eq!(ideal(ideals, i), Some(i * 2));
+            }
+            assert_eq!(ideal(ideals, p), None);
+            assert_eq!(ideal(ideals, u32::MAX), None);
         }
-        assert_eq!([-1, 1, high, critical].map(|wish| rank(Some(WORKS), wish)), [-1, 1, 0, critical]);
-        assert_eq!([-1, 0, high].map(|wish| rank(None, wish)), [-1, 0, high]);
+        let parts = [cores(1, 0, 6, 2), cores(0, 12, 8, 1)].concat();
+        let at = select(&parts, &[(24, 0xF_FFFF)], 0xF_FFFF, Mode::Auto);
+        assert_eq!(frame_ideals(at, &parts, Mode::Auto, b"GenuineIntel", Some("0")), 0);
+        assert_eq!(frame_ideals(at, &parts, Mode::Auto, b"AuthenticAMD", None), 0);
+        assert_eq!(frame_ideals(at, &parts, Mode::Fast, b"GenuineIntel", None), 0);
+    }
+
+    #[test]
+    fn job_workers_stay_on_fast_cores_by_default_and_widen_only_when_asked() {
+        let hybrid = Placement { bound: Some(0xFFFF), behind: Some(0xF_0000), slower: true, ..Placement::default() };
+        assert_eq!(wider(hybrid, None), None);
+        assert_eq!(wider(hybrid, Some("")), None);
+        assert_eq!(wider(hybrid, Some("auto")), None);
+        assert_eq!(wider(hybrid, Some("fast")), None);
+        assert_eq!(wider(hybrid, Some("all")), Some(0xF_FFFF));
+        assert_eq!(wider(hybrid, Some("1")), Some(0xF_FFFF));
+        let dual_ccd = Placement { bound: Some(0xFFFF), behind: Some(0xFFFF_0000), slower: false, ..Placement::default() };
+        assert_eq!(wider(dual_ccd, Some("all")), None);
+        assert_eq!(overflow_ecore_mask(hybrid, None), Some(0xF_0000));
+        assert_eq!(overflow_ecore_mask(hybrid, Some("tiered")), Some(0xF_0000));
+        assert_eq!(overflow_ecore_mask(hybrid, Some("fast")), None);
+        assert_eq!(overflow_ecore_mask(hybrid, Some("all")), None);
+        assert_eq!(overflow_ecore_mask(dual_ccd, None), None);
     }
 
     #[test]

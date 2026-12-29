@@ -21,7 +21,20 @@ struct Control {
 }
 
 fn switch(on: bool) -> (Vec<String>, usize) {
-    (vec!["off".into(), "on".into()], usize::from(on))
+    (vec!["Off".into(), "On".into()], usize::from(on))
+}
+
+fn title_case_mode(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The one of them that is nearest to what is set.
@@ -37,80 +50,80 @@ fn done<T>(written: Result<T, String>) -> Result<(), String> {
 const CONTROLS: [Control; 10] = [
     Control {
         key: "AimSensitivity",
-        label: "Mouse speed",
+        label: "Mouse Speed",
         about: "How far the camera turns with the mouse. The keys [ and ] change it while you play.",
         now: || (AIM.map(|v| format!("{v:.4}")).to_vec(), nearest(&AIM, mnk::aim_sensitivity())),
         set: |to| done(mnk::set_aim_sensitivity(AIM[to])),
     },
     Control {
         key: "StickSensitivity",
-        label: "Mouse speed as a stick",
+        label: "Mouse Stick Speed",
         about: "Where the mouse stands for the right stick: on the weapon wheel, and while the key for that is held.",
         now: || (STICK.map(|v| format!("{v:.3}")).to_vec(), nearest(&STICK, mnk::stick_sensitivity())),
         set: |to| done(mnk::set_stick_sensitivity(STICK[to])),
     },
     Control {
         key: "InvertY",
-        label: "Up and down swapped",
+        label: "Invert Y Axis",
         about: "The camera looks down when the mouse goes up.",
         now: || switch(mnk::invert_y()),
         set: |to| done(mnk::set_invert_y(to == 1)),
     },
     Control {
         key: "SprintMode",
-        label: "Sprint key",
+        label: "Sprint Mode",
         about: "What the sprint key does for you: tap A again and again, hold A, click the left stick, or hold it.",
         now: || {
             let at = SprintMode::ALL.iter().position(|&m| m == mnk::sprint_mode()).unwrap_or(0);
-            (SprintMode::ALL.map(|m| m.as_str().to_owned()).to_vec(), at)
+            (SprintMode::ALL.map(|m| title_case_mode(m.as_str())).to_vec(), at)
         },
         set: |to| done(mnk::set_sprint_mode(SprintMode::ALL[to])),
     },
     Control {
         key: "KeyboardDriving",
-        label: "Driving with the keyboard",
+        label: "Keyboard Driving",
         about: "W and S for gas and brake, Shift and Ctrl to lean, Space for the handbrake. F5 changes it while you play.",
         now: || switch(mnk::keyboard_driving_setting()),
         set: |to| done(mnk::set_keyboard_driving(to == 1)),
     },
     Control {
         key: "VehicleAutoCenter",
-        label: "Camera behind the car",
+        label: "Vehicle Camera Auto-Center",
         about: "Whether it goes back there by itself: never, a moment after the mouse was moved, or as on the console. F8 goes through them.",
         now: || {
             let at = CENTRE.iter().position(|&m| m == mnk::vehicle_auto_center_mode()).unwrap_or(1);
-            (vec!["never".into(), "after 1.5 s".into(), "always".into()], at)
+            (vec!["Never".into(), "After 1.5 s".into(), "Always".into()], at)
         },
         set: |to| done(mnk::set_vehicle_auto_center_mode(CENTRE[to])),
     },
     Control {
         key: "NativeActions",
-        label: "Actions of their own keys",
+        label: "Dedicated PC Actions",
         about: "Keys for what no pad has a button for: headlights, a quick throw, the other shoulder, a dive, aiming from a car.",
         now: || switch(mnk::native_actions_enabled()),
         set: |to| done(mnk::set_native_actions_enabled(to == 1)),
     },
     Control {
         key: "WheelWeaponSwitch",
-        label: "Weapons by the mouse wheel",
+        label: "Mouse Wheel Weapon Switch",
         about: "The wheel goes through the weapons on foot, and through what is on the weapon wheel.",
         now: || switch(mnk::wheel_weapon_switch_enabled()),
         set: |to| done(mnk::set_wheel_weapon_switch_enabled(to == 1)),
     },
     Control {
         key: "AutoPadLayout",
-        label: "Follow the game's pad layout",
+        label: "Follow Pad Layout",
         about: "Keys do what they are called whatever layout the game has for pads. Off: each sends the button it is set to.",
         now: || switch(mnk::auto_pad_layout_enabled()),
         set: |to| done(mnk::set_auto_pad_layout(to == 1)),
     },
     Control {
         key: "Prompts",
-        label: "Pictures of buttons",
+        label: "Button Prompt Icons",
         about: "What the game shows for a button: by itself what you use, keys, or those of an Xbox or a PlayStation pad.",
         now: || {
             let at = PromptMode::ALL.iter().position(|&m| m == mnk::prompt_mode()).unwrap_or(0);
-            (PromptMode::ALL.map(|m| m.as_str().to_owned()).to_vec(), at)
+            (PromptMode::ALL.map(|m| title_case_mode(m.as_str())).to_vec(), at)
         },
         set: |to| done(mnk::set_prompt_mode(PromptMode::ALL[to])),
     },
@@ -122,17 +135,17 @@ pub(super) fn leaf() -> Leaf {
     if mnk::enabled() {
         items.extend(CONTROLS.iter().map(|c| {
             let (of, at) = (c.now)();
-            let when = (c.key == "Prompts").then_some("From the next start on.");
-            Item { key: c.key, label: c.label, about: c.about.into(), when, is: Is::One { of, at } }
+            let when = (c.key == "Prompts").then_some("Next Launch");
+            Item { key: c.key, label: c.label, section: "Mouse & Input", about: c.about.into(), when, is: Is::One { of, at } }
         }));
         items.extend(mnk::CONTROLS.iter().map(|m| {
             let about = format!("{} (Usually: {}.)", m.about, m.default_text);
-            Item { key: m.key, label: m.label, about, when: None, is: Is::Key(mnk::format_binding(m.key)) }
+            Item { key: m.key, label: m.label, section: "Key Bindings", about, when: None, is: Is::Key(mnk::format_binding(m.key)) }
         }));
         let about = "Every key and all of the above as they were in the beginning.".into();
-        items.push(Item { key: RESET, label: "All as it was in the beginning", about, when: None, is: Is::Does });
+        items.push(Item { key: RESET, label: "Reset All Controls to Default", section: "Defaults", about, when: None, is: Is::Does });
     }
-    Leaf { name: "Keys and mouse", items }
+    Leaf { name: "Controls", items }
 }
 
 /// Whether `key` is one of these.

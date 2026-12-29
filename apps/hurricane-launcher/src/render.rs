@@ -1109,24 +1109,24 @@ pub fn picker_meta(id: RowId, cfg: &LauncherConfig, hw: &HardwareInfo) -> Option
                 .map(|(i, &p)| {
                     let (sub, badge) = match p {
                         GraphicsPreset::Potato => (
-                            "Series S pool · Low shadows/effects · 0.5× distance · 1-level-down textures · 50% traffic",
+                            "Series S stock lighting & full textures · 0.5× distance · 50% traffic · 256×128 water reflections",
                             None,
                         ),
                         GraphicsPreset::Low => (
-                            "Authentic Xbox Series S console standard · lighter VRAM & shader load (8 GB GPUs)",
+                            "Authentic Xbox Series S baseline · untouched lighting, skin, level-4 water & volumetrics",
                             Some("SERIES S".to_owned()),
                         ),
                         GraphicsPreset::Medium => (
-                            "Authentic Xbox Series X console standard · full 6236 MB stream pool (default)",
+                            "Authentic Xbox Series X baseline · balanced shadows, level-4 water & volumetrics (default)",
                             Some("SERIES X".to_owned()),
                         ),
                         GraphicsPreset::High => (
-                            "Series X + High world/shadows · 1024×512 water · 1.5× draw & grass · 125% traffic",
+                            "Series X + High GI/lighting/shadows · 1024×512 water · 1.5× draw & grass · 125% traffic",
                             None,
                         ),
                         GraphicsPreset::Ultra => (
-                            "PS5 Pro detail profile on Series X · Ultra RT BVH & full reflections · RT shadows · Ultra textures · VRS off",
-                            Some("PS5 PRO".to_owned()),
+                            "Series X + Ultra BVH & character/vehicle textures · VRS off · safe reflections & level-4 water/volumetrics",
+                            Some("ULTRA".to_owned()),
                         ),
                         GraphicsPreset::Custom => unreachable!(),
                     };

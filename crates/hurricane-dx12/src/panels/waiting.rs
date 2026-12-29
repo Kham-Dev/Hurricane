@@ -33,6 +33,17 @@ pub(crate) enum Wish {
     End,
 }
 
+/// Status headline shown in the shader preparation window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Says {
+    #[default]
+    Prepares,
+    /// Compilation finished; verifying the graphics driver retained the shaders.
+    Checks,
+    /// Driver is not persisting compiled shaders to disk.
+    NotKept,
+}
+
 /// What stands in the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Now {
@@ -41,6 +52,7 @@ struct Now {
     left: Option<Duration>,
     /// It is over, and the game is starting.
     begins: bool,
+    says: Says,
 }
 
 /// What the pointer can be over.
@@ -55,7 +67,7 @@ enum Spot {
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static WISH: AtomicU8 = AtomicU8::new(Wish::Wait as u8);
 /// What stands there, and since when it says how long it takes.
-static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false }, None));
+static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false, says: Says::Prepares }, None));
 static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
 /// It is to be painted anew, and has been told so.
@@ -127,6 +139,17 @@ pub(crate) fn at(part: f32, left: Option<Duration>) {
     }
 }
 
+/// Updates the preparation headline; once `Says::NotKept` is shown it stays visible.
+pub(crate) fn says(what: Says) {
+    let mut n = now();
+    if n.0.says != what && n.0.says != Says::NotKept {
+        n.0.says = what;
+        n.0.left = None;
+        drop(n);
+        anew();
+    }
+}
+
 pub(crate) fn wish() -> Wish {
     match WISH.load(Acquire) {
         1 => Wish::GoOn,
@@ -180,8 +203,21 @@ fn page(now: &Now, over: Spot) -> Page {
     page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "HURRICANE", How::of(ACCENT).em(0.8).bold());
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
-    page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
-    let why = "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.";
+    let (title, why) = match now.says {
+        Says::Prepares => (
+            "Preparing graphics programs",
+            "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.",
+        ),
+        Says::Checks => (
+            "Checking graphics programs",
+            "All programs are compiled. Verifying that the graphics driver saved them and rebuilding any missing entries.",
+        ),
+        Says::NotKept => (
+            "The driver is not saving",
+            "Your graphics driver is not saving compiled shaders, so waiting will not finish faster. Close this window and check logs\\play.log.",
+        ),
+    };
+    page.words([MARGIN, 2.7], [ROOM, 2.4], title, How::of(TEXT).em(1.6).bold());
     page.words([MARGIN, 5.3], [ROOM, 2.9], why, How::of(QUIET).wrap());
     let part = if now.begins { 1.0 } else { now.part };
     page.fill([MARGIN, 8.8], [ROOM, 0.5], LINE);
@@ -366,13 +402,15 @@ mod tests {
 
     #[test]
     fn it_says_how_far_it_is_and_how_long_it_takes() {
-        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false };
+        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false, says: Says::Prepares };
         let text = page(&is, Spot::None).text().join("|");
         for part in ["43 %", "about 6 minutes left", "Play now"] {
             assert!(text.contains(part), "{part}: {text}");
         }
         let long = |s| how_long(Some(Duration::from_secs(s)));
         assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
+        let says = |says| page(&Now { says, ..is }, Spot::None).text().join("|");
+        assert!(says(Says::Checks).contains("Checking graphics programs") && says(Says::NotKept).contains("The driver is not saving"));
         // Nothing to press when the game starts, and everything is done.
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");

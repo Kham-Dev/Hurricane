@@ -111,6 +111,19 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
     3u32.saturating_sub(passed as u32).saturating_sub(COARSER.load(Relaxed))
 }
 
+/// Fast-path exit for objects closer than the first mip threshold previously returned the finest
+/// level directly without calling [`level`], bypassing the player's texture-detail choice.
+/// Redirect it to the shared call tail (`vmovss xmm3, [rbx+0xc3c]` ... `jmp stream_band`).
+mod nearest {
+    pub(super) const AT: usize = 0x04F5_0211;
+    // mov al, 3; add rsp, 0x1c8
+    pub(super) const HAS: [u8; 9] = [0xB0, 0x03, 0x48, 0x81, 0xC4, 0xC8, 0x01, 0x00, 0x00];
+    // vmovaps xmm0, xmm1 (distance); jmp ASKS
+    pub(super) const GETS: [u8; 9] = [0xC5, 0xF8, 0x28, 0xC1, 0xE9, 0xD3, 0x00, 0x00, 0x00];
+    #[cfg(test)]
+    pub(super) const ASKS: usize = 0x04F5_02ED;
+}
+
 /// How far each of three kinds of reflected light reaches, for each quality of it: four numbers a kind, of which the engine divides by the difference
 /// of the first two. For the finest quality, which neither console has, all of them are 1. It gets the middle one's.
 /// (Found by aqu1nex, Nerr and sov87: larp-rt-ultra; GPL-3.0.)
@@ -183,6 +196,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         super::before(base, &mode.pick, upscaler as *const () as usize, &UPSCALER, "the choice of the upscaler")?;
         larp_loader::replace(base + band.rva, band.entry, level as *const () as usize)
             .map_err(|e| format!("the engine: the textures' levels at +{:#x}: {e}", band.rva))?;
+        super::change(base, nearest::AT, &nearest::HAS, &nearest::GETS, "the nearest textures' levels")?;
         // It holds the camera's turn between two frames down to a few degrees, so what it says of where things moved is far too little in a fast
         // turn. (Found by SASKOMANDO: SAS CNF LARP LAUNCHER 1.4.2, GPL-3.0.)
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;

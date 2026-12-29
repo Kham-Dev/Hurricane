@@ -37,8 +37,25 @@ fn the_game_starts_once_more_only_where_that_helps_and_somebody_does_it() {
     const AMD: u32 = super::super::rays::AMD;
     assert!(starts_again(AMD, 111_419, Some("1")) && starts_again(AMD, WORTH, Some("1")));
     assert!(!starts_again(AMD, WORTH - 1, Some("1")) && !starts_again(0x10de, 111_419, Some("1")));
+    let (many, long) = KEEPS;
+    assert!(keeps_nothing(many, long, || Some(52 << 10)));
+    assert!(!keeps_nothing(many, long, || Some(16 << 20)) && !keeps_nothing(many, long, || None));
+    assert!(!keeps_nothing(many - 1, long, || Some(0)) && !keeps_nothing(many, long / 2, || Some(0)));
     // Nobody would start it, or this is that start.
     assert!(!starts_again(AMD, 111_419, None) && !starts_again(AMD, 111_419, Some("0")));
+}
+
+#[test]
+fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
+    const MIB: u64 = 1 << 20;
+    assert!(windows_cache_healthy(0, 0));
+    assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
+    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    let code = 4000 * MIB;
+    assert!(windows_cache_healthy(code / 4, code));
+    assert!(!windows_cache_healthy(code / 4 - 1, code));
+    assert_eq!(own_log(Path::new(r"C:\logs\play.log")), Some(PathBuf::from(r"C:\logs\play-prepare.log")));
 }
 
 /// The other process of [`another_process_compiles_what_is_missing`]: its folder.

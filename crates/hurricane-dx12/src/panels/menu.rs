@@ -25,6 +25,7 @@ pub(super) enum Is {
 pub(super) struct Item {
     pub(super) key: &'static str,
     pub(super) label: &'static str,
+    pub(super) section: &'static str,
     pub(super) about: String,
     /// What there is to say of when a change counts; nothing: at once.
     pub(super) when: Option<&'static str>,
@@ -344,7 +345,7 @@ mod tests {
     use super::*;
 
     fn item(key: &'static str, is: Is) -> Item {
-        Item { key, label: key, about: format!("about {key}"), when: None, is }
+        Item { key, label: key, section: "", about: format!("about {key}"), when: None, is }
     }
 
     fn one(key: &'static str, n: usize) -> Item {

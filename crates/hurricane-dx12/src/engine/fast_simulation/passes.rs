@@ -32,7 +32,7 @@ impl Turn {
         let waited = self.waited.load(Ordering::Relaxed) + 1;
         let frame = unsafe { at::<u32>(FRAME) };
         let moved = self.seen.swap(frame, Ordering::Relaxed) != frame;
-        let due = blacked || step <= 0.0 || {
+        let due = blacked || super::full_detail_active() || step <= 0.0 || {
             let period = u32::from(periods(step)[0]);
             waited >= period || moved && frame.wrapping_add(self.phase) % period == 0
         };

@@ -174,23 +174,23 @@ fn opt_index(val: &str, list: &[&str]) -> usize {
 pub fn recommended_preset_for_hw(hw: &HardwareInfo) -> (&'static str, GraphicsPreset) {
     let vram = hw.vram_gb();
     if vram >= 20.0 {
-        ("PS5 Pro", GraphicsPreset::Ultra)
+        ("Ultra", GraphicsPreset::Ultra)
     } else if vram >= 14.0 {
-        ("Quality", GraphicsPreset::High)
+        ("High", GraphicsPreset::High)
     } else if vram >= 11.0 {
-        ("Balanced", GraphicsPreset::Medium)
+        ("Medium", GraphicsPreset::Medium)
     } else {
-        ("Performance", GraphicsPreset::Low)
+        ("Low", GraphicsPreset::Low)
     }
 }
 
 fn preset_subtitle(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "8 GB+ · Fastest",
-        GraphicsPreset::Low => "High Framerate",
-        GraphicsPreset::Medium => "Console Standard",
-        GraphicsPreset::High => "High Detail",
-        GraphicsPreset::Ultra => "Full-Res RT",
+        GraphicsPreset::Potato => "Fastest · 0.5× LOD",
+        GraphicsPreset::Low => "Series S Stock",
+        GraphicsPreset::Medium => "Series X Stock",
+        GraphicsPreset::High => "Enhanced Detail",
+        GraphicsPreset::Ultra => "Max Safe Detail",
         GraphicsPreset::Custom => "F10 Tweaked",
     }
 }
@@ -267,33 +267,33 @@ fn vendor_badge_style(hw: &HardwareInfo) -> (&'static str, &'static str, Rgb, Rg
 
 fn preset_short_name(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "Max FPS",
-        GraphicsPreset::Low => "Performance",
-        GraphicsPreset::Medium => "Balanced",
-        GraphicsPreset::High => "Quality",
-        GraphicsPreset::Ultra => "PS5 Pro",
+        GraphicsPreset::Potato => "FPS Saver",
+        GraphicsPreset::Low => "Low",
+        GraphicsPreset::Medium => "Medium",
+        GraphicsPreset::High => "High",
+        GraphicsPreset::Ultra => "Ultra",
         GraphicsPreset::Custom => "Custom",
     }
 }
 
 fn preset_description(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "Low graphics tier on Series S baseline — maximum headroom on 8 GB GPUs & handhelds while keeping safe console reflections & RT.",
-        GraphicsPreset::Low => "Medium graphics tier on Series S baseline — drops heavy shadow/mirror/tessellation passes to Medium with 1.0× LOD and safe console reflections.",
-        GraphicsPreset::Medium => "Authentic Xbox Series X console standard — full level-4 water & volumetrics, safe console reflections, 1.0× LOD, and fast streaming.",
-        GraphicsPreset::High => "Enhanced High PC tier on Series X — 1.5× draw/grass LOD and 1024×512 water reflections while keeping level-4 water/volumetrics & safe reflections.",
-        GraphicsPreset::Ultra => "PS5 Pro detail profile on Series X — Ultra RT BVH, full-detail reflections, RT moving/distant shadows, Ultra character/vehicle textures, and VRS off at 100% density.",
-        GraphicsPreset::Custom => "Custom mix of in-game F10 and launcher settings. Pick any preset card above to return to a curated tier.",
+        GraphicsPreset::Potato => "Maximum FPS on 8 GB GPUs — 0.5× draw distance, 50% traffic & 256×128 water reflections, keeping clean Series S lighting & full textures.",
+        GraphicsPreset::Low => "Authentic Xbox Series S baseline — lighter shadows & VRAM with full textures and untouched console lighting, skin & level-4 water/volumetrics.",
+        GraphicsPreset::Medium => "Authentic Xbox Series X baseline — balanced shadows, level-4 water & volumetrics, safe console reflections, and 1.0× draw distance.",
+        GraphicsPreset::High => "Enhanced PC detail on Series X — 1.5× draw & grass distance, High GI/lighting/shadows, 1024×512 water reflections & 125% traffic.",
+        GraphicsPreset::Ultra => "Max safe detail on Series X — Ultra BVH & character/vehicle textures, VRS off, High GI/lighting/shadows & level-4 water/volumetrics.",
+        GraphicsPreset::Custom => "Custom mix of in-game F10 and launcher settings. Pick any preset above to return to a clean tier.",
     }
 }
 
 fn preset_tier_label(p: GraphicsPreset) -> &'static str {
     match p {
-        GraphicsPreset::Potato => "Low (Series S)",
-        GraphicsPreset::Low => "Medium (Series S)",
-        GraphicsPreset::Medium => "Xbox Series X Standard",
-        GraphicsPreset::High => "High PC (Series X)",
-        GraphicsPreset::Ultra => "PS5 Pro (Series X)",
+        GraphicsPreset::Potato => "FPS Saver (Series S)",
+        GraphicsPreset::Low => "Low (Series S)",
+        GraphicsPreset::Medium => "Medium (Series X)",
+        GraphicsPreset::High => "High (Series X)",
+        GraphicsPreset::Ultra => "Ultra (Series X)",
         GraphicsPreset::Custom => "Custom F10",
     }
 }
@@ -2293,7 +2293,7 @@ impl Canvas {
         self.text_right(x0 + w, tr_y0 + tr_h + s(10.0), &f_fit, foot_f, foot_col);
     }
 
-    /// Reusable 5-tile Quality Preset grid (`Max FPS` .. `PS5 Pro`) with `REC` badge & sunset bar.
+    /// Reusable 5-tile Quality Preset grid (`FPS Saver` .. `Ultra`) with `REC` badge & sunset bar.
     #[allow(clippy::too_many_arguments)]
     fn draw_preset_grid(
         &mut self,
@@ -2357,6 +2357,15 @@ impl Canvas {
                 hits.push(HitRect { x0: tx0, y0, x1: tx1, y1: y0 + h, action: act, row_idx: None });
             }
         }
+        // Clean single-line description directly beneath the 5 preset tiles (previews hovered tile).
+        let desc_preset = match ui.hover_action {
+            Some(Action::SetCustomTier(p)) => p,
+            _ => cfg.graphics_preset,
+        };
+        let cap_f = (BODY_FACE, px(10.0), 400);
+        let cap_txt = format!("{}: {}", preset_short_name(desc_preset), preset_description(desc_preset));
+        let cap_fit = self.fitted(&cap_txt, cap_f, w.max(s(120.0)));
+        self.text(x0 + s(2.0), y0 + h + s(13.0), &cap_fit, cap_f, H_TEXT_MUTED);
     }
 
     /// Unified `MODS & SYSTEM` sub-nav bar (`MODS` | `SAVES & BUILDS` | `PC SETUP & RUNTIMES`).
@@ -2641,11 +2650,11 @@ impl Canvas {
         self.text(rx0 + s(10.0), body_y0 + s(20.0), "NAVIGATION", (BODY_FACE, px(9.4), 700), (0x65, 0x54, 0x7E));
 
         let tier_badge = match cfg.graphics_preset {
-            GraphicsPreset::Potato => "MAX FPS",
-            GraphicsPreset::Low => "PERF",
-            GraphicsPreset::Medium => "BALANCED",
-            GraphicsPreset::High => "QUALITY",
-            GraphicsPreset::Ultra => "PS5 PRO",
+            GraphicsPreset::Potato => "FPS SAVER",
+            GraphicsPreset::Low => "LOW",
+            GraphicsPreset::Medium => "MEDIUM",
+            GraphicsPreset::High => "HIGH",
+            GraphicsPreset::Ultra => "ULTRA",
             GraphicsPreset::Custom => "CUSTOM",
         };
         let enabled_mods = cfg.mods.iter().filter(|m| m.enabled).count();
@@ -2999,7 +3008,7 @@ impl Canvas {
         let deck_y1 = y1 - pad_y;
         let deck_y0 = deck_y1 - deck_h;
 
-        let preset_card_h = s(108.0);
+        let preset_card_h = s(126.0);
         let preset_y1 = deck_y0 - s(14.0);
         let preset_y0 = preset_y1 - preset_card_h;
 
@@ -3228,10 +3237,10 @@ impl Canvas {
 
         // ---- 2. 5-TILE QUALITY PRESET STRIP (on Graphics tab) ----
         if !is_advanced && !searching {
-            let strip_h = s(58.0);
+            let strip_h = s(76.0);
             self.fill(x0, cy, x1, cy + strip_h, (0x10, 0x08, 0x1B), 0.72);
             self.fill(x0, cy + strip_h - one, x1, cy + strip_h, H_TOPBAR_BDR, 1.0);
-            self.draw_preset_grid(mx, cy + s(6.0), mw, strip_h - s(12.0), cfg, hw, ui, k, blocked, hits);
+            self.draw_preset_grid(mx, cy + s(6.0), mw, s(46.0), cfg, hw, ui, k, blocked, hits);
             cy += strip_h;
         }
 

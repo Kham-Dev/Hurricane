@@ -487,6 +487,12 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
     if READS.set(Reads::new(store)).is_err() {
         return Err("the threads that read are there already".into());
     }
+    let shared_behind = crate::engine::placement::shared_behind();
+    let threads = if shared_behind && std::env::var_os("LARP_PC_READ_WORKERS").is_none() {
+        threads.min(2)
+    } else {
+        threads
+    };
     for i in 0..threads.max(1) {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))

@@ -441,6 +441,32 @@ pub(crate) struct Counts {
     pub(crate) handed: u64,
 }
 
+/// Pass 33A: skip `enter()`'s redundant `(SYNC_ALL, ACCESS_COMMON)` global fence by default
+/// (every preceding list already ended with `leave()` + `emit()` and cross-queue waits use
+/// D3D12 fences). Set `LARP_PC_NO_ENTER_FENCE=0` to restore the legacy entry fence.
+fn skip_enter_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PC_NO_ENTER_FENCE").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// `LARP_SCOPED_GLOBAL` (default on; `0`/`off`/`false`/`no` opts out): replace
+/// `(SYNC_ALL, ACCESS_COMMON)` global barriers on list-end, copy, and RTAS memory hazards
+/// with scoped shading+copy+RTAS+indirect(+IA on direct queues) barriers to avoid full ROP drains.
+pub(super) fn scoped_global() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SCOPED_GLOBAL").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// See the module. One for each context.
 #[derive(Default)]
 pub(crate) struct Tracker {
@@ -453,6 +479,8 @@ pub(crate) struct Tracker {
     pending: Pending,
     /// What was written before must be seen by what comes: these waits.
     waits: Waits,
+    /// True when recording on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (omits graphics-only sync/access bits).
+    compute_queue: bool,
     /// Scratch lists of barriers, kept between emits.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -460,6 +488,10 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
+    /// Creates a tracker configured for a direct (`false`) or compute (`true`) command queue.
+    pub(crate) fn new(compute_queue: bool) -> Self {
+        Self { compute_queue, ..Self::default() }
+    }
     /// Changes the layout of a part: fast path for single-subresource ranges (common RT/depth case),
     /// one barrier where all subresources share a layout, else per-subresource.
     fn turn(pending: &mut Disjoint<'_>, waits: &mut Waits, state: &mut State, range: Range, fixed: Option<Layout>) {
@@ -573,6 +605,16 @@ impl Tracker {
         self.waits.all();
     }
 
+    /// Scoped work barrier (shader/copy/RTAS/indirect + IB/VB on direct queues, avoiding ROP drains).
+    /// Preserves any already-pending full `Wait::FULL` barrier, and falls back to `memory()` if `LARP_SCOPED_GLOBAL=0`.
+    pub(crate) fn memory_work(&mut self) {
+        if scoped_global() {
+            self.waits.add(if self.compute_queue { Wait::WORK_COMPUTE } else { Wait::WORK });
+        } else {
+            self.waits.all();
+        }
+    }
+
     /// What was written before is seen by what comes (exact stage/access barrier).
     pub(crate) fn wait(&mut self, w: Wait) {
         self.waits.add(w);
@@ -651,7 +693,9 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        self.waits.all();
+        if !skip_enter_fence() {
+            self.waits.all();
+        }
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
@@ -670,7 +714,7 @@ impl Tracker {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.waits.all();
+        self.memory_work();
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
@@ -783,6 +827,27 @@ mod tests {
 
     fn texture(textures: &Textures, mips: u32, slices: u32, format: u32, flags: u32) -> Arc<Tex> {
         Arc::new(textures.make(Shape { dimension: 3, width: 64, height: 64, depth: slices, mips, format, samples: 1, flags }).expect("a texture"))
+    }
+
+    #[test]
+    fn scoped_work_barriers_pass_debug_layer_on_direct_and_compute_queues() {
+        let Some(gpu) = Gpu::get() else { return };
+        for (kind, compute_queue) in [(D3D12_COMMAND_LIST_TYPE_DIRECT, false), (D3D12_COMMAND_LIST_TYPE_COMPUTE, true)] {
+            // SAFETY: valid test command allocator and list of matching queue type.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                let mut t = Tracker::new(compute_queue);
+                t.enter();
+                assert_eq!(t.waits.is_empty(), skip_enter_fence());
+                t.memory_work();
+                t.emit(&list);
+                t.leave();
+                t.emit(&list);
+                list.Close().expect("scoped work barrier accepted by D3D12");
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
@@ -919,7 +984,7 @@ mod tests {
         assert_eq!(t.counts.entered, 1);
         t.segment();
         t.enter();
-        assert!(t.pending.changes.is_empty() && !t.waits.is_empty());
+        assert!(t.pending.changes.is_empty() && t.waits.is_empty() == skip_enter_fence());
         // Without a list only the wish is noted.
         t.state(&colour, level(3), true, false);
         assert!(t.pending.changes.is_empty());
@@ -1044,13 +1109,13 @@ mod tests {
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).expect("a queue");
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("an allocator");
             let l: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("a list");
-            t.segment();
-            t.enter();
-            t.state(&tex, slice(0), true, true);
-            t.emit(&l);
+            let mut ct = Tracker::new(true);
+            ct.enter();
+            ct.state(&tex, slice(0), true, true);
+            ct.emit(&l);
             write(&l, 0, 0x777);
-            t.leave();
-            t.emit(&l);
+            ct.leave();
+            ct.emit(&l);
             l.Close().expect("closed");
             queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).expect("a list"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");

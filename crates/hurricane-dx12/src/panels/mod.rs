@@ -267,7 +267,7 @@ fn is_nvidia_only_key(key: &str) -> bool {
 }
 
 /// Maps setting keys into Hurricane's 4 AAA F10 categories (`Graphics`, `Display`, `Advanced Graphics`, `Controls`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum F10Tab {
     Graphics,
     Display,
@@ -275,86 +275,155 @@ enum F10Tab {
     Controls,
 }
 
-fn classify_f10_tab(key: &str, page: larp_game::settings::Page) -> F10Tab {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum F10Section {
+    // Graphics
+    Upscaling,
+    RayTracing,
+    ShadowsWorld,
+    // Display
+    WindowPacing,
+    Hdr,
+    HudOverlay,
+    // Advanced Graphics
+    Environment,
+    PostProcess,
+    EngineAz,
+    // Controls
+    Camera,
+}
+
+impl F10Section {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Upscaling => "Upscaling & Frame Generation",
+            Self::RayTracing => "Ray Tracing & Lighting",
+            Self::ShadowsWorld => "Shadows, Textures & World",
+            Self::WindowPacing => "Window & Pacing",
+            Self::Hdr => "HDR Calibration",
+            Self::HudOverlay => "HUD & Overlay",
+            Self::Environment => "Environment & Population",
+            Self::PostProcess => "Post-Processing & Effects",
+            Self::EngineAz => "Engine Settings (A–Z)",
+            Self::Camera => "Camera",
+        }
+    }
+
+    const fn sort_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::RayTracing
+                | Self::ShadowsWorld
+                | Self::Environment
+                | Self::PostProcess
+                | Self::EngineAz
+        )
+    }
+}
+
+fn is_unused_console_field(key: &str) -> bool {
+    matches!(key, "desired_fps" | "graphics_quality_preset" | "texture_quality" | "sharpen_intensity")
+}
+
+fn classify_f10_tab_and_section(key: &str) -> (F10Tab, F10Section) {
     match key {
-        // Core Graphics + RT (includes RT Reflection Tuning & Ultra Global Illumination on main Graphics tab)
+        // Graphics -> Upscaling & Frame Generation
         "upscaler"
         | "upscaler_mode"
+        | "dlss_preset"
+        | "upscaler_sharpening"
         | "frame_generation"
         | "frame_generator"
         | "reflex"
-        | "ray_reconstruction"
+        | "ray_reconstruction" => (F10Tab::Graphics, F10Section::Upscaling),
+        // Graphics -> Ray Tracing & Lighting
+        "global_illumination_quality"
+        | "lighting_quality"
         | "full_reflections"
+        | "reflection_quality"
         | "rt_ultra"
-        | "ultra_gi"
-        | "texture_detail"
+        | "ultra_gi" => (F10Tab::Graphics, F10Section::RayTracing),
+        // Graphics -> Shadows, Textures & World
+        "directional_shadow_quality"
+        | "shadow_smoothing"
         | "sharper_textures"
-        | "upscaler_sharpening"
-        | "dlss_preset" => F10Tab::Graphics,
-        // Display, Resolution, Frame Cap, HDR & Overlay
+        | "sun_shadow_distance"
+        | "texture_detail"
+        | "volumetrics_quality"
+        | "water_quality" => (F10Tab::Graphics, F10Section::ShadowsWorld),
+        // Display -> Window & Pacing
         "resolution"
         | "display_mode"
         | "frame_rate"
         | "frame_pacing"
-        | "hdr"
-        | "hdr_paper_white"
         | "gamma"
-        | "exposure"
-        | "panel_scale"
+        | "exposure" => (F10Tab::Display, F10Section::WindowPacing),
+        // Display -> HDR Calibration
+        "hdr"
+        | "hdr_peak_brightness"
+        | "hdr_brightness"
+        | "hdr_black_level"
+        | "hdr_paper_white" => (F10Tab::Display, F10Section::Hdr),
+        // Display -> HUD & Overlay
+        "panel_scale"
         | "panel_position"
         | "menu_scale"
-        | "overlay_opacity" => F10Tab::Display,
-        // Camera controls belong with Controls
-        "first_person" | "first_person_fov" => F10Tab::Controls,
-        // Post-processing, World, Shadows & Engine tuning
-        _ => {
-            let _ = page;
-            F10Tab::Advanced
-        }
+        | "overlay_opacity" => (F10Tab::Display, F10Section::HudOverlay),
+        // Advanced Graphics -> Environment & Population
+        "crowd_density"
+        | "fast_simulation"
+        | "rain_fix"
+        | "traffic_density"
+        | "tree_lod_scale"
+        | "draw_scale" => (F10Tab::Advanced, F10Section::Environment),
+        // Advanced Graphics -> Post-Processing & Effects
+        "aim_vignette"
+        | "dark_edges"
+        | "depth_of_field"
+        | "heat_haze"
+        | "lens_flares_screen_res_div_exponent"
+        | "motion_blur"
+        | "motion_blur_limit"
+        | "motion_blur_scale"
+        | "taa"
+        | "vignette" => (F10Tab::Advanced, F10Section::PostProcess),
+        // Controls -> Camera
+        "first_person" | "first_person_fov" => (F10Tab::Controls, F10Section::Camera),
+        // Advanced Graphics -> Engine Settings (A–Z)
+        _ => (F10Tab::Advanced, F10Section::EngineAz),
     }
 }
 
-fn f10_sort_rank(key: &str) -> usize {
+fn f10_manual_rank(key: &str) -> usize {
     const ORDER: &[&str] = &[
-        // Graphics
+        // Graphics -> Upscaling & Frame Generation
         "upscaler",
         "upscaler_mode",
+        "dlss_preset",
+        "upscaler_sharpening",
         "frame_generation",
         "frame_generator",
         "reflex",
         "ray_reconstruction",
-        "full_reflections",
-        "rt_ultra",
-        "ultra_gi",
-        "texture_detail",
-        "sharper_textures",
-        "upscaler_sharpening",
-        "dlss_preset",
-        // Display
+        // Display -> Window & Pacing
         "resolution",
         "display_mode",
         "frame_rate",
         "frame_pacing",
-        "hdr",
-        "hdr_paper_white",
         "gamma",
         "exposure",
+        // Display -> HDR Calibration
+        "hdr",
+        "hdr_peak_brightness",
+        "hdr_brightness",
+        "hdr_black_level",
+        "hdr_paper_white",
+        // Display -> HUD & Overlay
         "panel_scale",
         "panel_position",
         "menu_scale",
         "overlay_opacity",
-        // Advanced Graphics
-        "depth_of_field",
-        "motion_blur",
-        "sun_shadow_distance",
-        "shadow_smoothing",
-        "crowd_density",
-        "traffic_density",
-        "tree_lod_scale",
-        "draw_scale",
-        "fast_simulation",
-        "rain_fix",
-        // Controls additions
+        // Controls -> Camera
         "first_person",
         "first_person_fov",
     ];
@@ -363,40 +432,134 @@ fn f10_sort_rank(key: &str) -> usize {
 
 fn friendly_label(key: &str, fallback: &'static str) -> &'static str {
     match key {
+        // Graphics
         "upscaler" => "Upscaling",
         "upscaler_mode" => "Upscaling Quality",
+        "dlss_preset" => "DLSS Model Preset",
+        "upscaler_sharpening" => "Image Sharpness",
         "frame_generation" => "Frame Generation",
         "frame_generator" => "Frame Generator",
         "reflex" => "NVIDIA Reflex",
         "ray_reconstruction" => "Ray Reconstruction",
-        "full_reflections" => "Ray-Traced Reflections",
+        "full_reflections" => "Full-Detail RT Reflections",
+        "global_illumination_quality" => "Global Illumination Quality",
+        "lighting_quality" => "Lighting Quality",
+        "reflection_quality" => "Reflection Quality",
         "rt_ultra" => "RT Reflection Tuning",
         "ultra_gi" => "Ultra Global Illumination",
-        "texture_detail" => "Texture Detail",
+        "directional_shadow_quality" => "Sun Shadow Quality",
+        "shadow_smoothing" => "Soft Lamp Shadows",
         "sharper_textures" => "Sharper Textures",
-        "upscaler_sharpening" => "Image Sharpness",
-        "dlss_preset" => "DLSS Model Preset",
+        "sun_shadow_distance" => "Sun Shadow Distance",
+        "texture_detail" => "Texture Detail",
+        "volumetrics_quality" => "Volumetrics Quality",
+        "water_quality" => "Water Quality",
+        // Display
         "resolution" => "Resolution",
         "display_mode" => "Display Mode",
         "frame_rate" => "Frame Rate Cap",
         "frame_pacing" => "Adaptive Frame Pacing",
-        "hdr" => "HDR Output",
-        "hdr_paper_white" => "HDR UI Brightness",
         "gamma" => "Brightness / Gamma",
         "exposure" => "Exposure Offset",
+        "hdr" => "HDR Output",
+        "hdr_peak_brightness" => "HDR Peak Brightness",
+        "hdr_brightness" => "HDR Brightness",
+        "hdr_black_level" => "HDR Black Level",
+        "hdr_paper_white" => "HDR UI Brightness",
         "panel_scale" => "Performance HUD Size (F9)",
         "panel_position" => "Performance HUD Corner",
         "menu_scale" => "Menu Size (F10)",
         "overlay_opacity" => "Overlay Opacity",
-        "depth_of_field" => "Depth of Field",
-        "motion_blur" => "Motion Blur",
-        "sun_shadow_distance" => "Sun Shadow Distance",
-        "shadow_smoothing" => "Soft Lamp Shadows",
+        // Advanced -> Environment & Population
         "crowd_density" => "Crowd Density",
-        "traffic_density" => "Traffic Density",
-        "tree_lod_scale" => "Tree Draw Distance",
         "draw_scale" => "World Draw Scale",
         "fast_simulation" => "Fast Background Simulation",
+        "rain_fix" => "Rain Fix Override",
+        "traffic_density" => "Traffic Density",
+        "tree_lod_scale" => "Tree Draw Distance",
+        // Advanced -> Post-Processing & Effects
+        "aim_vignette" => "Aim & Speed Vignette",
+        "dark_edges" => "Dark Screen Edges",
+        "depth_of_field" => "Depth of Field",
+        "heat_haze" => "Heat Haze",
+        "lens_flares_screen_res_div_exponent" => "Lens Flare Resolution Shift",
+        "motion_blur" => "Motion Blur",
+        "motion_blur_limit" => "Motion Blur Limit",
+        "motion_blur_scale" => "Motion Blur Scale",
+        "taa" => "Temporal Anti-Aliasing",
+        "vignette" => "Vignette",
+        // Advanced -> Engine Settings (A–Z)
+        "alpha_transmission" => "Alpha Transmission",
+        "async_compute_enabled" => "Async Compute",
+        "bvh_quality" => "BVH Ray-Tracing Structure Quality",
+        "damage_models_enabled" => "Damage Models",
+        "decal_quality" => "Decal Quality",
+        "decoration_resolution_shift" => "Decoration Texture Shift",
+        "deepsurface_quality" => "Deep Surface Quality",
+        "directional_screen_space_shadow_quality" => "Sun Screen-Space Shadows",
+        "fur_display_quality" => "Fur Display Quality",
+        "grass_lod" => "Grass Detail Distance",
+        "hair_gpu_memory_budget" => "Hair Memory Budget",
+        "hair_simulation_quality" => "Hair Simulation Quality",
+        "imposter_quality" => "Imposter Quality",
+        "local_shadow_quality" => "Local Shadow Quality",
+        "lod_scale" => "Object Detail Distance",
+        "manual_mip_bias" => "Texture Level Bias",
+        "map_msaa" => "Map Multisampling",
+        "max_tex_upgrades_per_frame" => "Texture Upgrades Per Frame",
+        "mirror_quality" => "Mirror Quality",
+        "particle_quality" => "Particle Quality",
+        "ped_max_texture_quality" => "Character Texture Limit",
+        "ped_prop_max_texture_quality" => "Character Props Texture Limit",
+        "pom_quality" => "Parallax Occlusion Quality",
+        "rt_directional_shadows" => "Ray-Traced Sun Shadows",
+        "rt_dynamic_shadows" => "Ray-Traced Moving Shadows",
+        "rt_local_shadows" => "Ray-Traced Local Shadows",
+        "rt_lod_light_shadows" => "Ray-Traced Distant Lights",
+        "shadow_alpha_shadow_quality" => "See-Through Shadow Quality",
+        "shadow_alpha_tinted_shadows" => "Tinted See-Through Shadows",
+        "shadow_grass_shadows" => "Grass Shadows",
+        "shadow_long_shadows" => "Long Shadows",
+        "shadow_particle_shadows" => "Particle Shadows",
+        "shadow_soft_shadows" => "Soft Shadows",
+        "small_cull_threshold" => "Small Object Cull Size",
+        "ssro_sample_count" => "Screen-Space Reflection Samples",
+        "subsurface_scatter_quality" => "Subsurface Scattering",
+        "tessellation" => "Tessellation",
+        "tex_lod_scale_buildings" => "Texture Distance: Buildings",
+        "tex_lod_scale_global" => "Texture Distance: All",
+        "tex_lod_scale_hd" => "Texture Distance: HD Models",
+        "tex_lod_scale_lod" => "Texture Distance: Distant",
+        "tex_lod_scale_mat_high" => "Texture Distance: High Materials",
+        "tex_lod_scale_mat_low" => "Texture Distance: Low Materials",
+        "tex_lod_scale_mat_med" => "Texture Distance: Medium Materials",
+        "tex_lod_scale_objects" => "Texture Distance: Objects",
+        "tex_lod_scale_orphan_hd" => "Texture Distance: Lone HD",
+        "tex_lod_scale_slod1" => "Texture Distance: Far 1",
+        "tex_lod_scale_slod2" => "Texture Distance: Far 2",
+        "tex_lod_scale_slod3" => "Texture Distance: Far 3",
+        "tex_lod_scale_slod4" => "Texture Distance: Far 4",
+        "texture_streaming_quality" => "Texture Streaming Quality",
+        "timecycle_quality" => "Time-of-Day Quality",
+        "transfer_queues_enabled" => "Transfer Queues",
+        "tree_quality" => "Tree Quality",
+        "tree_tessellation_enabled" => "Tree Tessellation",
+        "vehicle_hd_count" => "High-Detail Vehicles",
+        "vehicle_lod_bias" => "Vehicle Detail Bias",
+        "vehicle_max_texture_quality" => "Vehicle Texture Limit",
+        "volumetrics_lighting_quality" => "Volumetric Lighting Quality",
+        "volumetrics_raymarch_resolution_unclamped" => "Volumetric Full Resolution",
+        "vrs_enabled" => "Variable-Rate Shading",
+        "water_lighting_quality" => "Water Lighting Quality",
+        "water_reflection_res_x" => "Water Reflection Width",
+        "water_reflection_res_y" => "Water Reflection Height",
+        "water_reflection_ssr" => "Water Screen-Space Reflections",
+        "water_simulation_quality" => "Water Simulation Quality",
+        "water_surface_wave_sim_quality" => "Water Wave Simulation",
+        "water_tessellation_quality" => "Water Tessellation",
+        "weapon_max_texture_quality" => "Weapon Texture Limit",
+        "world_height_shadow_quality" => "Height-Map Shadow Quality",
+        // Controls
         "first_person" => "First-Person Camera (F7)",
         "first_person_fov" => "First-Person FOV",
         _ => fallback,
@@ -409,14 +572,29 @@ fn leaves() -> Vec<Leaf> {
     let all: Vec<_> = settings::shown()
         .into_iter()
         .filter(|o| !(hide_nv && is_nvidia_only_key(o.def.key)))
+        .filter(|o| !(is_unused_console_field(o.def.key) && o.pick.is_none() && o.fixed.is_none()))
         .collect();
     let collect_tab = |tab: F10Tab| -> Vec<Item> {
         let mut subset: Vec<_> = all
             .iter()
-            .filter(|o| classify_f10_tab(o.def.key, o.def.page) == tab)
+            .filter(|o| classify_f10_tab_and_section(o.def.key).0 == tab)
+            .map(|o| (classify_f10_tab_and_section(o.def.key).1, o))
             .collect();
-        subset.sort_by_key(|o| f10_sort_rank(o.def.key));
-        subset.into_iter().map(item).collect()
+        subset.sort_by(|&(sec_a, a), &(sec_b, b)| {
+            sec_a.cmp(&sec_b).then_with(|| {
+                if sec_a.sort_alpha() {
+                    let la = friendly_label(a.def.key, a.def.label).to_ascii_lowercase();
+                    let lb = friendly_label(b.def.key, b.def.label).to_ascii_lowercase();
+                    la.cmp(&lb)
+                } else {
+                    f10_manual_rank(a.def.key).cmp(&f10_manual_rank(b.def.key))
+                }
+            })
+        });
+        subset
+            .into_iter()
+            .map(|(sec, o)| item(o, sec.title()))
+            .collect()
     };
     let mut ctrl = controls::leaf();
     let mut ctrl_items = collect_tab(F10Tab::Controls);
@@ -440,20 +618,40 @@ fn format_choice(key: &str, text: &str) -> String {
         ("dlss_preset", "m") => "Preset M".into(),
         ("resolution", _) => text.replace('x', "×"),
         ("frame_rate", "unlimited") => "Unlimited".into(),
-        ("hdr_paper_white", _) => format!("{text} nits"),
+        ("hdr_paper_white", _) | ("hdr_peak_brightness", _) => format!("{text} nits"),
         ("first_person_fov", _) => format!("{text}°"),
         (_, "dlss") => "DLSS".into(),
         (_, "fsr") => "FSR".into(),
         (_, "xess") => "XeSS".into(),
+        (_, "mvfg") => "MVFG".into(),
         (_, "off") => "Off".into(),
         (_, "on") => "On".into(),
         (_, "boost") => "Boost".into(),
+        (_, "auto") => "Auto".into(),
+        (_, "low") => "Low".into(),
+        (_, "medium") => "Medium".into(),
+        (_, "high") => "High".into(),
+        (_, "ultra") => "Ultra".into(),
+        (_, "ultra+") => "Ultra+".into(),
+        (_, "borderless") => "Borderless".into(),
+        (_, "windowed") => "Windowed".into(),
+        (_, "crisp") => "Crisp".into(),
+        (_, "max") => "Max".into(),
+        (_, "sharp") => "Sharp".into(),
+        (_, "soft") => "Soft".into(),
+        (_, "linear") => "Linear".into(),
+        (_, "quadratic") => "Quadratic".into(),
+        (_, "launcher") => "Launcher".into(),
+        (_, "game") => "Game".into(),
+        (_, "full") => "Full".into(),
+        (_, "1 level down") => "1 Level Down".into(),
+        (_, "2 levels down") => "2 Levels Down".into(),
         (_, "native") => "Native (DLAA)".into(),
-        (_, "ultra quality") => "Ultra quality".into(),
+        (_, "ultra quality") => "Ultra Quality".into(),
         (_, "quality") => "Quality".into(),
         (_, "balanced") => "Balanced".into(),
         (_, "performance") => "Performance".into(),
-        (_, "ultra performance") => "Ultra performance".into(),
+        (_, "ultra performance") => "Ultra Performance".into(),
         _ => text.to_owned(),
     }
 }
@@ -491,7 +689,7 @@ fn visible_choice_indices(def: &larp_game::settings::Setting, current: Option<us
     if indices.is_empty() { (0..def.choices.len()).collect() } else { indices }
 }
 
-fn item(o: &settings::Shown) -> Item {
+fn item(o: &settings::Shown, section: &'static str) -> Item {
     use larp_game::settings::When;
     let is = match &o.fixed {
         Some((value, by)) => Is::Fixed { value: format_choice(o.def.key, value), by },
@@ -519,7 +717,7 @@ fn item(o: &settings::Shown) -> Item {
         (_, When::Reset) => Some("Quick Refresh"),
         (_, When::Start(_)) => Some("Next Launch"),
     };
-    Item { key: o.def.key, label: friendly_label(o.def.key, o.def.label), about: o.def.about.into(), when, is }
+    Item { key: o.def.key, label: friendly_label(o.def.key, o.def.label), section, about: o.def.about.into(), when, is }
 }
 
 /// What the thread has.
@@ -532,6 +730,7 @@ struct Panels {
     hover: Option<Target>,
     dragging_scroll: bool,
     last_view: Option<SettingsView>,
+    row_to_item: Vec<Option<usize>>,
     last_fit: Option<StudioFit>,
     /// The figures: how much of them is painted, and when they are painted anew.
     figures: u8,
@@ -646,31 +845,39 @@ impl Panels {
                                 menu_changed = true;
                             }
                             Some(Target::Row(idx)) => {
-                                if let Some(a) = menu.select_item(idx) {
-                                    acts.push(a);
+                                if let Some(item_idx) = self.row_to_item.get(idx).copied().flatten() {
+                                    if let Some(a) = menu.select_item(item_idx) {
+                                        acts.push(a);
+                                    }
+                                    menu_changed = true;
                                 }
-                                menu_changed = true;
                             }
                             Some(Target::Previous(idx)) => {
-                                if let Some(a) = menu.select_item(idx) {
-                                    acts.push(a);
+                                if let Some(item_idx) = self.row_to_item.get(idx).copied().flatten() {
+                                    if let Some(a) = menu.select_item(item_idx) {
+                                        acts.push(a);
+                                    }
+                                    acts.extend(menu.act(Do::Left, now));
+                                    menu_changed = true;
                                 }
-                                acts.extend(menu.act(Do::Left, now));
-                                menu_changed = true;
                             }
                             Some(Target::Next(idx) | Target::Switch(idx)) => {
-                                if let Some(a) = menu.select_item(idx) {
-                                    acts.push(a);
+                                if let Some(item_idx) = self.row_to_item.get(idx).copied().flatten() {
+                                    if let Some(a) = menu.select_item(item_idx) {
+                                        acts.push(a);
+                                    }
+                                    acts.extend(menu.act(Do::Right, now));
+                                    menu_changed = true;
                                 }
-                                acts.extend(menu.act(Do::Right, now));
-                                menu_changed = true;
                             }
                             Some(Target::Press(idx)) => {
-                                if let Some(a) = menu.select_item(idx) {
-                                    acts.push(a);
+                                if let Some(item_idx) = self.row_to_item.get(idx).copied().flatten() {
+                                    if let Some(a) = menu.select_item(item_idx) {
+                                        acts.push(a);
+                                    }
+                                    acts.extend(menu.act(Do::Enter, now));
+                                    menu_changed = true;
                                 }
-                                acts.extend(menu.act(Do::Enter, now));
-                                menu_changed = true;
                             }
                             Some(Target::Reset) => {
                                 acts.extend(menu.reset_selected());
@@ -682,11 +889,13 @@ impl Panels {
                                 menu_changed = true;
                             }
                             Some(Target::Slider(idx, _)) => {
-                                if let Some(a) = menu.select_item(idx) {
-                                    acts.push(a);
+                                if let Some(item_idx) = self.row_to_item.get(idx).copied().flatten() {
+                                    if let Some(a) = menu.select_item(item_idx) {
+                                        acts.push(a);
+                                    }
+                                    acts.extend(menu.act(Do::Right, now));
+                                    menu_changed = true;
                                 }
-                                acts.extend(menu.act(Do::Right, now));
-                                menu_changed = true;
                             }
                             None => {}
                         }
@@ -729,6 +938,7 @@ impl Panels {
                 OPEN.store(false, Relaxed);
                 self.menu = None;
                 self.last_view = None;
+                self.row_to_item.clear();
                 self.last_fit = None;
                 self.hover = None;
                 self.dragging_scroll = false;
@@ -750,7 +960,7 @@ impl Panels {
                     .filter(|&ms| ms > 0.01)
                     .map(|ms| 1000.0 / ms);
                 let vram = render::card_memory_used();
-                let mut view = studio::build_settings_view(menu, self.scroll, self.hover, fps, vram);
+                let (mut view, row_to_item) = studio::build_settings_view(menu, self.scroll, self.hover, fps, vram);
                 if keep_selected_visible {
                     self.scroll = view.scroll_to(view.selected).clamp(0.0, view.scroll_most());
                     view.scroll = self.scroll;
@@ -759,6 +969,7 @@ impl Panels {
                     self.painted[0] = Some(pane);
                     self.last_fit = Some(fit);
                     self.last_view = Some(view);
+                    self.row_to_item = row_to_item;
                 }
             } else {
                 self.painted[0] = None;
@@ -859,5 +1070,41 @@ mod tests {
             let idx = def.choices.iter().position(|c| c.text == want).unwrap();
             assert!(vis.contains(&idx), "expected {want} in Native DX12 F10 choices");
         }
+    }
+
+    #[test]
+    fn advanced_sections_are_strictly_alphabetical_and_choices_are_title_case() {
+        for raw in ["low", "medium", "high", "ultra", "ultra+", "off", "on", "borderless", "windowed", "crisp", "max"] {
+            let formatted = format_choice("test", raw);
+            let first = formatted.chars().next().unwrap();
+            assert!(first.is_ascii_uppercase(), "expected Title Case for {raw}, got {formatted}");
+        }
+        let adv = leaves()
+            .into_iter()
+            .find(|l| l.name == "Advanced Graphics")
+            .expect("Advanced Graphics leaf");
+        let mut last_section = "";
+        let mut prev_label = String::new();
+        for it in &adv.items {
+            assert!(!it.section.is_empty(), "empty section for {}", it.key);
+            let cur = it.label.to_ascii_lowercase();
+            if it.section == last_section {
+                assert!(prev_label <= cur, "out of order in {}: {prev_label} > {cur}", it.section);
+            } else {
+                last_section = it.section;
+            }
+            prev_label = cur;
+        }
+        // Also verify static table coverage even when `settings::shown()` is empty before `settings::load`.
+        for def in larp_game::settings::SETTINGS {
+            if def.ini_only() || is_unused_console_field(def.key) {
+                continue;
+            }
+            let (_tab, sec) = classify_f10_tab_and_section(def.key);
+            assert!(!sec.title().is_empty(), "empty section for {}", def.key);
+        }
+        assert!(F10Section::Environment.sort_alpha());
+        assert!(F10Section::PostProcess.sort_alpha());
+        assert!(F10Section::EngineAz.sort_alpha());
     }
 }

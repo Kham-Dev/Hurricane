@@ -51,7 +51,9 @@ impl<const N: usize> Recent<N> {
     }
 
     fn slot(&self, at: *const u8, salt: usize) -> Slot<'_> {
-        let mixed = ((at.addr() ^ salt.rotate_left(24)) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let epoch = usize::try_from(super::cut_epoch()).unwrap_or(0);
+        let mixed = ((at.addr() ^ salt.rotate_left(24) ^ epoch.rotate_left(11)) as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mixed = (mixed ^ mixed >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93);
         Slot {
             held: &self.0[at.addr() >> 7 & (N - 1)],
@@ -70,6 +72,9 @@ struct Turn {
 
 impl Turn {
     unsafe fn begin(title: &Title) -> Option<Self> {
+        if super::full_detail_active() {
+            return None;
+        }
         unsafe {
             let step = ((title.base + 0xa94_3774) as *const f32).read();
             let view = title.view();
