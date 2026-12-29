@@ -41,9 +41,13 @@ pub(crate) enum On {
     Structures,
     /// Upscaler / Ray Reconstruction / Streamline frame description recording.
     Upscaler,
+    /// Waiting on the streamed-texture books mutex.
+    TextureBooks,
+    /// Waiting on the card-memory space books mutex.
+    SpaceBooks,
 }
 
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 17] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -59,6 +63,8 @@ const NAMES: [&str; 15] = [
     "waiting for Reflex",
     "ray-tracing structures",
     "upscaling / Ray Reconstruction",
+    "waiting for the textures' books",
+    "waiting for the memory's books",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -73,6 +79,21 @@ pub(crate) fn spent(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+}
+
+/// Locks `books` and records contention under `on` if another thread currently holds it.
+#[inline]
+pub(super) fn locked<T>(books: &std::sync::Mutex<T>, on: On) -> std::sync::MutexGuard<'_, T> {
+    match books.try_lock() {
+        Ok(books) => books,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = Instant::now();
+            let books = books.lock().unwrap_or_else(|e| e.into_inner());
+            spent(on, began.elapsed());
+            books
+        }
+    }
 }
 
 /// Whether the calls into the driver are timed.

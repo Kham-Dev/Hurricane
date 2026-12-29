@@ -145,6 +145,7 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{host_is_rdna3, set_host_rdna3};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
@@ -876,9 +877,18 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), by_hash::hash(c))
             && !structure::live_quad_sources(p).is_empty()
         {
+            let at_entry = helper_at_entry_enabled()
+                && (HELPER_AT_ENTRY_PROGRAMS.contains(&by_hash::hash(c)) || asks_in_rounds(p));
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            let run = || {
+                if at_entry {
+                    lower::with_helper_at_entry(|| translate_structured(c, native, p))
+                } else {
+                    translate_structured(c, native, p)
+                }
+            };
+            return match lower::with_kills_going_on(run) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -895,6 +905,55 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         }
         r => r,
     }
+}
+
+/// Known RX 7000 pixel programs that hang `amdxc64.dll` if `IsHelperLane` is evaluated inside
+/// waterfall loops instead of once at entry.
+const HELPER_AT_ENTRY_PROGRAMS: [u64; 6] = [
+    0x1af4_a50c_7fb4_0c97,
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Whether pixel programs with kills-go-on and waterfall `v_readfirstlane_b32` loops hoist
+/// `IsHelperLane` once to entry (`LARP_HELPER_AT_ENTRY`, default ON on AMD RX 7000 / RDNA 3).
+pub fn helper_at_entry_enabled() -> bool {
+    match std::env::var("LARP_HELPER_AT_ENTRY").ok().as_deref().map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => lower::host_is_amd() && lower::host_is_rdna3(),
+    }
+}
+
+/// Returns `true` when `p` executes `v_readfirstlane_b32` inside a CFG loop and never after an
+/// `exp*` instruction (where a lane could have become a helper after entry), so hoisting
+/// `IsHelperLane` once to the entry block is semantically equivalent and avoids RDNA 3 driver hangs.
+pub(crate) fn asks_in_rounds(p: &ir::Program) -> bool {
+    let reach = |from: usize| {
+        let (mut seen, mut todo) = (vec![false; p.blocks.len()], p.blocks[from].exit.successors().to_vec());
+        while let Some(b) = todo.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                todo.extend(p.blocks[b].exit.successors().iter());
+            }
+        }
+        seen
+    };
+    let asks = |i: &ir::Inst| i.name() == "v_readfirstlane_b32";
+    let within = |insts: &[ir::Inst]| insts.iter().any(asks);
+    let mut round = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        round |= within(&block.insts) && reach(b)[b];
+        if let Some(at) = block.insts.iter().position(|i| i.name().starts_with("exp")) {
+            let after = reach(b);
+            if within(&block.insts[at..]) || (0..after.len()).any(|o| after[o] && within(&p.blocks[o].insts)) {
+                return false;
+            }
+        }
+    }
+    round
 }
 
 /// Whether killed pixels leave at the kill rather than go on with their quad: on AMD hosts,
@@ -2377,6 +2436,36 @@ mod kills_go_on_tests {
         for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(other), "{other:#06x}");
         }
+    }
+
+    #[test]
+    fn asks_in_rounds_detects_loops_and_excludes_post_export() {
+        let build = |behind: bool| {
+            let mut words: Vec<u32> = vec![0xBE84_037E]; // s_mov_b32 s4, exec_lo
+            let done = [0xF800_100F_u32, 0x0000_0000]; // exp mrt0 v0, v0, v0, v0 done
+            if behind {
+                words.extend(done);
+            }
+            words.extend([
+                0x7E04_0504_u32, // v_readfirstlane_b32 s2, v4
+                0x7D04_0802_u32, // v_cmpx_eq_u32 s2, v4
+                0x8A04_7E04_u32, // s_andn2_b32 s4, s4, exec_lo
+                0xBEFE_0304_u32, // s_mov_b32 exec_lo, s4
+                0xBF85_FFFB_u32, // s_cbranch_scc1 -5
+            ]);
+            if !behind {
+                words.extend(done);
+            }
+            words.push(0xBF81_0000); // s_endpgm
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            crate::ir::build(&code, false, 12).expect("ir::build")
+        };
+        assert!(super::asks_in_rounds(&build(false)));
+        assert!(!super::asks_in_rounds(&build(true)));
+        // Straight-line v_readfirstlane_b32 without a loop must not trigger asks_in_rounds.
+        let straight: Vec<u8> = [0x7E04_0504_u32, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let straight = crate::ir::build(&straight, false, 12).expect("ir::build");
+        assert!(!super::asks_in_rounds(&straight));
     }
 }
 

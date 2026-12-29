@@ -444,6 +444,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
     emit::set_host_nvidia(policy.vendor == Vendor::Nvidia);
     emit::set_host_amd(policy.vendor == Vendor::Amd);
     emit::set_host_rdna2(policy.family == GpuFamily::Rdna2);
+    emit::set_host_rdna3(policy.family == GpuFamily::Rdna3);
     let rx_9000 = emit::set_host_rx_9000(policy.vendor.id(), policy.device_id);
     debug_assert_eq!(rx_9000, policy.family == GpuFamily::Rdna4);
     if let Some(max) = wave {

@@ -173,9 +173,11 @@ pub(super) fn enabled() -> bool {
 
 /// Configures `larp-shader` global host state for the active AMD GPU before any shader translation.
 pub(super) fn configure_host(vendor_id: u32, device_id: u32, rdna2: bool, wave64: bool) {
+    let rdna3 = super::card::is_rdna3_device(vendor_id, device_id);
     emit::set_host_nvidia(false);
     emit::set_host_amd(true);
     emit::set_host_rdna2(rdna2);
+    emit::set_host_rdna3(rdna3);
     let rx9000 = emit::set_host_rx_9000(vendor_id, device_id);
     emit::set_host_max_wave(if wave64 { 64 } else { 32 });
     emit::set_view_heap_limit(views::SLOTS - 1);
@@ -197,9 +199,11 @@ pub(super) fn configure_host(vendor_id: u32, device_id: u32, rdna2: bool, wave64
     tracing::info!(
         device_id = format_args!("{device_id:#06x}"),
         rdna2,
+        rdna3,
         rx9000,
         wave64,
         join_edges,
+        helper_at_entry = emit::helper_at_entry_enabled(),
         heap_first_lane = emit::heap_first_lane_enabled(),
         coherent_views = emit::coherent_views_enabled(),
         bvh_fences = emit::bvh_fences_enabled(),

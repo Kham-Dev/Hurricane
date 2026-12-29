@@ -68,6 +68,9 @@ const PER: u64 = STEP / GRANULE;
 const HEAP: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
+/// Pacing interval between individual empty-heap releases on the background worker so burst
+/// WDDM teardowns after heavy streaming do not stall allocations across all threads.
+const BETWEEN: std::time::Duration = std::time::Duration::from_millis(4);
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good (48 MiB burst reserve, >= [`LOW`]).
@@ -946,7 +949,7 @@ impl Space {
     }
 
     fn lock(&self) -> MutexGuard<'_, Backing> {
-        self.backing.lock().unwrap_or_else(|e| e.into_inner())
+        slow::locked(&self.backing, On::SpaceBooks)
     }
 
     /// The window of a step, made at its first use (under the backing's lock).
@@ -1478,7 +1481,7 @@ impl Space {
                 self.called.notify_one();
             }
         } else {
-            let gone = self.past(&mut b);
+            let gone = self.past(&mut b, usize::MAX);
             drop(b);
             self.let_heaps_go(gone);
         }
@@ -1505,7 +1508,7 @@ impl Space {
         let (gone, to_make) = {
             let mut b = self.lock();
             loop {
-                let gone = self.past(&mut b);
+                let gone = self.past(&mut b, 1);
                 let deficit = low.saturating_sub(b.free.len());
                 let to_make = if deficit == 0 {
                     0
@@ -1523,7 +1526,11 @@ impl Space {
                 b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let rests = wait && to_make == 0 && !gone.is_empty();
         self.let_heaps_go(gone);
+        if rests {
+            std::thread::sleep(BETWEEN);
+        }
         if to_make > 0 {
             let mut made = Vec::with_capacity(to_make);
             for _ in 0..to_make {
@@ -1550,13 +1557,13 @@ impl Space {
         Ok(true)
     }
 
-    /// Heaps nothing leads to any more, out of the books.
-    fn past(&self, b: &mut Backing) -> Vec<Heap> {
+    /// Heaps nothing leads to any more, out of the books: at most `most` of them.
+    fn past(&self, b: &mut Backing, most: usize) -> Vec<Heap> {
         if b.gone.is_empty() {
             return Vec::new();
         }
         let done = self.mapper.done();
-        let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
+        let count = b.gone.iter().take(most).take_while(|(sent, _)| *sent <= done).count();
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
@@ -1758,7 +1765,16 @@ impl Space {
         let cpu = heaps[0].1.cpu;
         let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
-        // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
+        if let Some(c) = &copy {
+            // Memory of a newly allocated heap is not guaranteed zeroed across driver reallocations;
+            // zero both the CPU-side arena slice and its GPU-side mirror before Cached tracks partial writes.
+            // SAFETY: both mappings are live for `own * GRANULE` bytes and not yet visible to other threads.
+            unsafe {
+                std::ptr::write_bytes((cpu + (card * GRANULE) as usize) as *mut u8, 0, (own * GRANULE) as usize);
+                std::ptr::write_bytes(c.cpu as *mut u8, 0, (own * GRANULE) as usize);
+            }
+        }
+        // SAFETY: two mappings that stay (below), on 64 KiB each, both zero-initialized.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));

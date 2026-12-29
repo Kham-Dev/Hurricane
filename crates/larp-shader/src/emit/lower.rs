@@ -1434,6 +1434,8 @@ struct Lower<'a> {
     submerged_pixel_uv: Option<(Value, Value)>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Hoisted `isHelperLane.i1` computed once in the entry block when `HELPER_AT_ENTRY` is active.
+    helper_at_entry_val: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -3205,6 +3207,20 @@ pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is an RX 7000 / RDNA 3 card
+/// (enables entry-block `IsHelperLane` hoisting for waterfall pixel loops).
+pub fn set_host_rdna3(on: bool) {
+    HOST_RDNA3.store(on, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
+}
+
+/// Whether [`set_host_rdna3`] said the host GPU is an RDNA 3 card.
+pub fn host_is_rdna3() -> bool {
+    HOST_RDNA3.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A switch that is on for AMD hosts and off for others unless `name` says `0` or `1`.
 fn amd_switch(name: &str) -> bool {
     match std::env::var(name).ok().as_deref().map(str::trim) {
@@ -3443,6 +3459,14 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with pixel-shader `isHelperLane.i1` queries in waterfall `v_readfirstlane_b32`
+/// loops hoisted once to the entry block instead of re-evaluated inside each loop round.
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&HELPER_AT_ENTRY, true, f)
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -4261,6 +4285,7 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            helper_at_entry_val: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -8617,7 +8642,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper = if HELPER_AT_ENTRY.get() {
+            match self.helper_at_entry_val {
+                Some(v) => v,
+                None => {
+                    let e = self.s.entry;
+                    let v = self.s.op(e, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    self.helper_at_entry_val = Some(v);
+                    v
+                }
+            }
+        } else {
+            self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
+        };
         self.s.m.select(c, helper, own, first)
     }
 

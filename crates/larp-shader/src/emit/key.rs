@@ -90,6 +90,7 @@ pub struct EffectiveSettings {
     pub wave32: bool,
     pub amd: bool,
     pub rdna2: bool,
+    pub rdna3: bool,
     pub rx9000: bool,
     pub nvidia: bool,
     pub float_bits: u32,
@@ -107,6 +108,7 @@ pub struct EffectiveSettings {
     pub promote_bindings: bool,
     pub root_budget_guard: bool,
     pub no_live_quads: bool,
+    pub helper_at_entry: bool,
     pub kills: Option<String>,
     pub switches: Vec<(&'static str, Option<OsString>)>,
     pub later: Vec<(&'static str, OsString)>,
@@ -123,6 +125,7 @@ pub fn effective_settings() -> EffectiveSettings {
             wave32: max_wave == 32,
             amd: host_is_amd(),
             rdna2: host_is_rdna2(),
+            rdna3: host_is_rdna3(),
             rx9000: host_rx_9000(),
             nvidia: host_nvidia(),
             float_bits: host_float_bits(),
@@ -140,6 +143,7 @@ pub fn effective_settings() -> EffectiveSettings {
             promote_bindings: lower::global_promote_bindings_enabled(),
             root_budget_guard: root_budget_guard(),
             no_live_quads: no_live_quads(),
+            helper_at_entry: helper_at_entry_enabled(),
             kills: kills_go_on_key(),
             switches: crate::SWITCHES
                 .iter()
@@ -175,6 +179,7 @@ impl EffectiveSettings {
             wave32,
             amd,
             rdna2,
+            rdna3,
             rx9000,
             nvidia,
             float_bits,
@@ -192,6 +197,7 @@ impl EffectiveSettings {
             promote_bindings,
             root_budget_guard,
             no_live_quads,
+            helper_at_entry,
             kills,
             switches,
             later,
@@ -208,7 +214,7 @@ impl EffectiveSettings {
         let mut out = 1u32.to_le_bytes().to_vec();
         out.push(u8::from(*diagnostics));
         out.extend(max_wave.to_le_bytes());
-        out.extend([wave32, amd, rdna2, rx9000, nvidia].map(|v| u8::from(*v)));
+        out.extend([wave32, amd, rdna2, rdna3, rx9000, nvidia].map(|v| u8::from(*v)));
         for n in [float_bits, view_heap, view_title] {
             out.extend(n.to_le_bytes())
         }
@@ -234,6 +240,7 @@ impl EffectiveSettings {
                 promote_bindings,
                 root_budget_guard,
                 no_live_quads,
+                helper_at_entry,
             ]
             .map(|v| u8::from(*v)),
         );

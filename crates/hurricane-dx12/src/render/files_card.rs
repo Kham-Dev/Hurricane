@@ -37,6 +37,8 @@ const STEP: [u64; 2] = [4 << 10, 64 << 10];
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
+/// Maximum empty texture heaps returned to Windows per tidy pass (avoids multi-hundred-ms WDDM stalls on 8 GB GPUs).
+const GONE_AT_ONCE: usize = 2;
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
 const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (256, 48 << 20)];
 /// A heap that is not empty after so long is used again, and left alone for a while.
@@ -1672,9 +1674,12 @@ impl Worker {
         let mut gone = Vec::new();
         let short = card.is_short();
         let one_stays = card.moving().is_none() && !card.is_full() && !super::unseen::is_in_the_way();
-        for (kind, heaps) in lock(&card.heaps).iter_mut().enumerate() {
+        'heaps: for (kind, heaps) in lock(&card.heaps).iter_mut().enumerate() {
             let mut spare = one_stays;
             for h in heaps {
+                if gone.len() >= GONE_AT_ONCE {
+                    break 'heaps;
+                }
                 let Some(is) = h.as_mut().filter(|h| h.empty.is_some()) else { continue };
                 let mut one = spare && is.bytes == HEAP[kind];
                 let had = one;

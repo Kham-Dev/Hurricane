@@ -395,3 +395,88 @@ fn a_thread_follows_the_queues() {
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
     b.quiet();
 }
+
+#[test]
+fn redundant_waits_elide_without_splitting_batches_and_writes_avoid_polling() {
+    let Some(b) = Bench::new() else { return };
+    let words = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    b.put(&[9, 0, 0, 0]);
+    let done: [Arc<Word>; 3] = Default::default();
+
+    // 1. GPU Write + Wait on the same queue: self-wait elides and coalesces surrounding Run orders.
+    let calls0 = b.s.counts.calls[0].load(Relaxed);
+    let waits_before = b.s.signals.waits.load(Relaxed);
+    b.s.go(0, vec![
+        b.copy(false, 0, 1),
+        Order::Write { address: at[0], value: 1 },
+        b.copy(false, 1, 2),
+        Order::Wait { address: at[0], value: 1 },
+        b.copy(false, 2, 3),
+    ]);
+    b.s.sent(0);
+    assert!(!b.s.signals.any_late(), "GPU Order::Write must not arm 1 ms late polling");
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls0 + 2, "self-wait must not split the post-write batch");
+    assert_eq!(b.s.signals.waits.load(Relaxed), waits_before, "self-wait must not issue queue.Wait");
+    b.s.signal(0, &done[0], 1);
+    b.until("self-write batch", || done[0].now() == 1);
+    assert_eq!(words[0].load(Relaxed), 1);
+    assert_eq!(b.has(4), [9; 4]);
+
+    // 2. Completed CPU-told fence elides without splitting `ExecuteCommandLists`.
+    words[2].store(5, Release);
+    b.s.told(at[2], 5);
+    let calls0 = b.s.counts.calls[0].load(Relaxed);
+    let waits_before = b.s.signals.waits.load(Relaxed);
+    b.s.go(0, vec![
+        b.copy(false, 0, 1),
+        Order::Wait { address: at[2], value: 5 },
+        b.copy(false, 1, 2),
+        Order::Wait { address: at[2], value: 4 },
+        b.copy(false, 2, 3),
+    ]);
+    b.s.sent(0);
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls0 + 1, "completed + duplicate waits must coalesce into 1 call");
+    assert_eq!(b.s.signals.waits.load(Relaxed), waits_before, "completed + duplicate waits must not issue queue.Wait");
+    b.s.signal(0, &done[0], 2);
+    b.until("completed-wait batch", || done[0].now() == 2);
+
+    // 3. Transitive vector-clock elision: Q1 writes A=2 -> Q2 waits A=2 & writes B=2 -> Q0 waits B=2,
+    //    then Q0 waits A=2 (already causally ordered via Q2 -> Q1) without flushing or issuing queue.Wait.
+    b.put(&[42, 0, 0, 0]);
+    b.s.go(1, vec![b.copy(true, 0, 1), Order::Write { address: at[0], value: 2 }]);
+    b.s.signal(1, &done[1], 1);
+    b.s.go(2, vec![Order::Wait { address: at[0], value: 2 }, b.copy(true, 1, 2), Order::Write { address: at[1], value: 2 }]);
+    b.s.signal(2, &done[2], 1);
+
+    let calls0 = b.s.counts.calls[0].load(Relaxed);
+    let waits_before = b.s.signals.waits.load(Relaxed);
+    b.s.go(0, vec![
+        Order::Wait { address: at[1], value: 2 },
+        b.copy(false, 2, 3),
+        Order::Wait { address: at[0], value: 2 },
+        b.copy(false, 3, 2),
+    ]);
+    b.s.sent(0);
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls0 + 1, "transitive wait on A=2 must coalesce with B=2's batch");
+    assert!(b.s.signals.waits.load(Relaxed) <= waits_before + 1);
+    b.s.signal(0, &done[0], 3);
+    b.until("transitive chain", || done[0].now() == 3 && done[1].now() == 1 && done[2].now() == 1);
+    assert_eq!(b.has(4), [42; 4]);
+    assert_eq!(words[0].load(Relaxed), 2);
+    assert_eq!(words[1].load(Relaxed), 2);
+
+    // 4. Higher future value on the same word MUST NOT be falsely elided.
+    let waits_before = b.s.signals.waits.load(Relaxed);
+    b.s.go(0, vec![Order::Wait { address: at[1], value: 3 }, b.copy(false, 0, 1)]);
+    b.s.signal(0, &done[0], 4);
+    assert_eq!(b.s.signals.waits.load(Relaxed), waits_before + 1, "unreached value 3 must still issue queue.Wait");
+    std::thread::sleep(Duration::from_millis(15));
+    b.s.land();
+    assert_ne!(done[0].now(), 4, "queue 0 must wait until value 3 is written");
+    b.s.go(2, vec![Order::Write { address: at[1], value: 3 }]);
+    b.s.signal(2, &done[2], 2);
+    b.until("future value 3", || done[0].now() == 4 && done[2].now() == 2);
+    assert_eq!(words[1].load(Relaxed), 3);
+    b.quiet();
+}
