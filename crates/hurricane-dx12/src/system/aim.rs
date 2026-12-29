@@ -23,6 +23,11 @@ const FIXED: usize = 2;
 const STEPS: u64 = 16;
 /// Minimum free VRAM headroom required before stepping budgets upward.
 const ROOM: i64 = 128 << 20;
+/// Deficit beyond `short_margin()` that unlocks the emergency floor on < 10 GiB cards
+/// (e.g. when Discord/OBS or Frame Generation shrinks live DXGI budget to ~5.5-6.0 GB).
+const SEVERE_DEFICIT: i64 = 256 << 20;
+/// Minimum textures budget even under emergency step-down (stays safely above engine's 250 MiB floor).
+const TEXTURES_EMERGENCY_MIN: u64 = 320 << 20;
 /// Large-card fallback floor (in eighths) and debounce windows (seconds).
 const LEAST: u64 = 5;
 const FULL: u32 = 3;
@@ -37,6 +42,7 @@ pub(super) fn lowered(share: u64, target: u64, pool: u64) -> u64 {
 #[derive(Clone, Debug)]
 pub(super) struct Aim {
     least: [u64; KINDS],
+    emergency: [u64; KINDS],
     most: [u64; KINDS],
     pub(super) now: [u64; KINDS],
     /// Consecutive seconds a large card was over budget (`Some` only for `Aim::falling`).
@@ -47,14 +53,21 @@ pub(super) struct Aim {
 
 impl Aim {
     /// Small-card (< 10 GiB) adaptive budget starting at `target` and growing up to `most`.
+    /// Under severe DXGI over-budget pressure (`left < -SEVERE_DEFICIT`), steps below `least`
+    /// down to `emergency` (~55% of `least`, textures >= 320 MiB) to stop VRAM-limit flicker.
     pub(super) fn new(most: [u64; KINDS], target: u64, pool: u64) -> Aim {
         let least = most.map(|share| lowered(share, target.min(pool), pool));
-        Aim { least, most, now: least, full: None, roomy: 0 }
+        let tight = ((target as u128 * 55 / 100) as u64).max(1280 << 20).min(target).min(pool);
+        let mut emergency = most.map(|share| lowered(share, tight, pool));
+        emergency[TEXTURES] = emergency[TEXTURES].max(TEXTURES_EMERGENCY_MIN.min(least[TEXTURES]));
+        emergency[FIXED] = least[FIXED];
+        Aim { least, emergency, most, now: least, full: None, roomy: 0 }
     }
 
     /// Large-card (>= 10 GiB) budget starting at `most` and stepping down only under sustained pressure.
     pub(super) fn falling(most: [u64; KINDS]) -> Aim {
-        Aim { least: most.map(|share| lowered(share, LEAST, 8)), most, now: most, full: Some(0), roomy: 0 }
+        let least = most.map(|share| lowered(share, LEAST, 8));
+        Aim { least, emergency: least, most, now: most, full: Some(0), roomy: 0 }
     }
 
     pub(super) fn falls(&self) -> bool {
@@ -72,13 +85,21 @@ impl Aim {
                 return false;
             }
         }
+        let severe = self.full.is_none() && left.is_some_and(|l| l < -SEVERE_DEFICIT);
         for (i, now) in self.now.iter_mut().enumerate().filter(|&(i, _)| i != FIXED) {
-            let (least, most) = (self.least[i], self.most[i]);
-            let step = ((most - least) / STEPS).next_multiple_of(PAGE as u64);
+            let (least, emergency, most) = (self.least[i], self.emergency[i], self.most[i]);
+            let floor = if severe { emergency } else { least };
+            let step = ((most - least) / STEPS).next_multiple_of(PAGE as u64).max(PAGE as u64);
             let near = if i == TEXTURES { TEXTURES_LEFT } else { *now / 8 };
             match left {
-                Some(l) if l < 0 => *now = now.saturating_sub(2 * step).max(least),
-                Some(l) if l >= ROOM && spare && used[i] + near >= *now => *now = (*now + step).min(most),
+                Some(l) if l < 0 => {
+                    if *now > floor {
+                        *now = now.saturating_sub(2 * step).max(floor);
+                    }
+                }
+                Some(l) if l >= ROOM && spare && (*now < least || used[i] + near >= *now) => {
+                    *now = (*now + step).min(most);
+                }
                 _ => {}
             }
         }
@@ -88,7 +109,7 @@ impl Aim {
     /// Returns `Some(false)` when at floor, `Some(true)` when at ceiling, `None` in between.
     pub(super) fn end(&self) -> Option<bool> {
         let at = |of: &[u64; KINDS]| (0..KINDS).filter(|&i| i != FIXED).all(|i| self.now[i] == of[i]);
-        if at(&self.least) { Some(false) } else { at(&self.most).then_some(true) }
+        if at(&self.least) || at(&self.emergency) { Some(false) } else { at(&self.most).then_some(true) }
     }
 }
 
@@ -178,6 +199,16 @@ mod tests {
             aim.step(OWN, Some(-1), true);
         }
         assert_eq!(aim.now, begin);
+        assert!(!aim.step(OWN, Some(-1), true));
+        // Severe over-budget deficit (e.g. Discord/FG shrinking 8 GB DXGI budget to 5.7 GB)
+        // steps below `least` down to `emergency` and recovers cleanly once headroom returns.
+        for _ in 0..STEPS {
+            aim.step(OWN, Some(-SEVERE_DEFICIT - 1), true);
+        }
+        assert!(aim.now[TEXTURES] < begin[TEXTURES] && aim.now[TEXTURES] >= TEXTURES_EMERGENCY_MIN);
+        assert_eq!(aim.now[FIXED], begin[FIXED]);
         assert!(!aim.step(OWN, Some(i64::MIN), true));
+        while aim.step([0; KINDS], Some(ROOM), true) && aim.now[TEXTURES] < begin[TEXTURES] {}
+        assert!(aim.now[TEXTURES] >= begin[TEXTURES]);
     }
 }

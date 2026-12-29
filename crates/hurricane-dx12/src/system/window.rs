@@ -278,6 +278,7 @@ extern "system" fn create(
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);
         WINDOW.store(window as isize, Release);
+        super::access_keys::came(window);
         tracing::info!("window: \"Hurricane\" {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }
     window
@@ -289,6 +290,7 @@ extern "system" fn show(window: HWND, _how: i32) -> i32 {
     unsafe {
         let was = ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
+        super::access_keys::came(window);
         crate::panels::waiting::over();
         was
     }
@@ -342,6 +344,7 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
 }
 
 fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    super::access_keys::message(window, message, wparam);
     match wish(message, wparam, lparam) {
         Some(Wish::End) => {
             super::ending::end("the window was closed");

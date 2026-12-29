@@ -965,6 +965,7 @@ extern "system" fn frame_ends() -> u64 {
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        super::ngx_memory::frame();
         crate::system::frame();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         s.r.views.settle();
@@ -1236,6 +1237,9 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         on256::install(base)?;
+        if let Some(s) = STATE.get() {
+            super::panes::install(&s.r.device);
+        }
         if let Err(why) = super::written::install(base) {
             tracing::warn!(why, "PC renderer: exact unlock bounds skipped");
         }

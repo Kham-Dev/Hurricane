@@ -212,6 +212,9 @@ fn row_impact(id: RowId) -> (&'static str, &'static str, &'static str) {
         RowId::UltraGi => ("High", "+0.8 GB", "None"),
         RowId::RayReconstruction => ("Medium", "+0.5 GB", "None"),
         RowId::RtFarObjects => ("Medium", "Low", "High"),
+        RowId::AmdAntiLag2 => ("None", "None", "Lower Lag"),
+        RowId::SharpShadows => ("Medium", "+0.3 GB", "Low"),
+        RowId::RamTrim => ("None", "Saves RAM", "None"),
         RowId::TextureDetail => ("None", "High", "None"),
         RowId::SharperTextures => ("Minimal", "+0.3 GB", "None"),
         RowId::FastSimulation => ("None", "None", "Major +FPS"),
@@ -1332,6 +1335,44 @@ fn build_subtab_items(sub: SettingsSubTab, cfg: &LauncherConfig, hw: &HardwareIn
                 storage: "hurricane.ini",
                 applies: "Next Launch",
                 default_label: "Off".into(),
+            }));
+            if is_amd {
+                items.push(SettingItem::Row(SettingRowSpec {
+                    id: RowId::AmdAntiLag2,
+                    title: "AMD Anti-Lag 2".into(),
+                    badge: Some(("Auto on AMD".into(), H_AMD_BG, H_AMD_TXT)),
+                    modified: !cfg.amd_antilag2,
+                    widget: ControlWidget::Toggle(cfg.amd_antilag2),
+                    insp_desc: "Automatically cuts input latency on AMD Radeon GPUs via the built-in driver Anti-Lag 2 interface. Turn off only if troubleshooting AMD driver pacing.".into(),
+                    sync_badge: "Next Launch",
+                    storage: "hurricane.ini",
+                    applies: "Next Launch",
+                    default_label: "On (Auto AMD)".into(),
+                }));
+            }
+            items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::SharpShadows,
+                title: "Sharp Sun & Night Shadows".into(),
+                badge: Some(("DX12".into(), H_SKY_BG, H_SKY)),
+                modified: cfg.sharp_shadows,
+                widget: ControlWidget::Toggle(cfg.sharp_shadows),
+                insp_desc: "Upgrades sun shadows to 3072x12288 full-frustum cascades and boosts nighttime local-light shadow sharpness for zero pop-in. Costs extra VRAM and GPU load (the blocky 1024 half-res shadow fallback is already fixed by default even with this Off).".into(),
+                sync_badge: "Next Launch",
+                storage: "hurricane.ini",
+                applies: "Next Launch",
+                default_label: "Off".into(),
+            }));
+            items.push(SettingItem::Row(SettingRowSpec {
+                id: RowId::RamTrim,
+                title: "Idle Shader Cache RAM Trim".into(),
+                badge: Some(("DX12".into(), H_SKY_BG, H_SKY)),
+                modified: !cfg.ram_trim,
+                widget: ControlWidget::Toggle(cfg.ram_trim),
+                insp_desc: "Gently trims idle graphics-driver shader cache pages from system RAM when free memory runs low. Never touches active game data and pauses automatically while shaders compile.".into(),
+                sync_badge: "Next Launch",
+                storage: "hurricane.ini",
+                applies: "Next Launch",
+                default_label: "On".into(),
             }));
             items.push(SettingItem::Row(SettingRowSpec {
                 id: RowId::PreloadThreads,

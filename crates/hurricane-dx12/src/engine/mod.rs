@@ -8,13 +8,16 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod aim;
+mod bare_vehicle;
 mod batch_draw;
 mod batches;
 mod beside;
 pub(crate) mod bones;
 pub mod budget;
 mod buffer_deadline;
+mod console_only;
 pub mod crowds;
+mod csm_tuning;
 mod cutscene_question;
 mod driver_threads;
 pub mod effects;
@@ -49,16 +52,21 @@ mod rain_range;
 mod ranges;
 mod ray_ahead;
 mod record32;
+mod record_guard;
 mod records;
 pub(crate) mod reflections;
 mod reflection_tiles;
+mod requests;
 mod rt_room;
 pub(crate) mod rtultra;
+mod save_wait;
 pub mod scene_queue;
 mod script_rate;
+mod shared_shader;
 mod small;
 mod spins;
 mod split;
+mod stale_job;
 pub(crate) mod sun_reach;
 mod sun_shaders;
 mod tables;
@@ -69,6 +77,7 @@ mod trees;
 mod unheld;
 mod uploads;
 pub mod view_angle;
+mod wait_events;
 mod watchdog;
 mod water_order;
 mod weather;
@@ -106,6 +115,26 @@ unsafe fn before(base: usize, f: &Function, ours: usize, original: &AtomicUsize,
 unsafe fn change(base: usize, rva: usize, old: &[u8], new: &[u8], what: &str) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
     unsafe { larp_loader::patch(base + rva, old, new) }.map_err(|e| format!("the engine: {what} at +{rva:#x}: {e}"))
+}
+
+/// Patches `old` to `new` unless a mod already placed a `0xE9` jump at `rva` (which is left untouched).
+///
+/// # Safety
+/// `rva` is in the program mapped at `base`, and nobody runs that code now.
+unsafe fn mend(base: usize, rva: usize, old: &[u8], new: &[u8], what: &str) -> Result<(), String> {
+    // SAFETY: mapped code byte check.
+    if unsafe { *((base + rva) as *const u8) } == 0xE9 && old.first() != Some(&0xE9) {
+        tracing::info!("the engine: {what} at +{rva:#x} left to an existing mod hook");
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { change(base, rva, old, new, what) }
+}
+
+fn switch_off(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// The calling thread's block of the program's thread-local data (nought: it has none).
@@ -187,6 +216,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         finer::install(base);
         hair::install(base);
         trees::install(base);
+        csm_tuning::install(crate::title::BUILD, base);
         for (what, done) in [
             ("batch_4eea9a0", batch_draw::install(base)),
             ("sun shadow reach", sun_reach::install(base)),
@@ -210,6 +240,14 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("cutscene query guard", cutscene_question::install(base)),
             ("script frame-rate clamp", script_rate::install(base)),
             ("first-frame motion clamp", first_move::install(base)),
+            ("shared shader lifetime guard", shared_shader::install(base)),
+            ("stale job worker guard", stale_job::install(base)),
+            ("wait events and table lock pools", wait_events::install(base)),
+            ("emptied request null guard", requests::install(base)),
+            ("console-only CPU instructions", console_only::install(base)),
+            ("16-bit record-set overflow guard", record_guard::install(base)),
+            ("unfinished vehicle script guard", bare_vehicle::install(base)),
+            ("real-time save wait timeout", save_wait::install(base)),
             ("ray_ahead", ray_ahead::install(base)),
             ("frame diagnostics", frame_diag::install(base)),
         ] {

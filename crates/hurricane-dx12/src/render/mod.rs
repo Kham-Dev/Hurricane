@@ -18,6 +18,7 @@
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 mod ahead;
 mod amd_shaders;
+pub(crate) mod antilag;
 pub(crate) mod between_car;
 pub(crate) mod between_passes;
 pub mod bindings;
@@ -33,6 +34,7 @@ pub(crate) mod compiled;
 mod copies;
 pub(crate) mod cpubound;
 mod crash;
+mod drain;
 mod driver;
 mod driver_profile;
 pub(crate) mod created;
@@ -69,10 +71,12 @@ pub(crate) mod libraries;
 pub(crate) mod mapper;
 mod meshtrim;
 mod met;
+pub(crate) mod ngx_memory;
 mod objects;
 mod on256;
 mod own;
 mod pace;
+mod panes;
 mod parts;
 mod passes;
 pub mod pictures;
@@ -84,6 +88,7 @@ mod sheet;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod programs;
+pub(crate) mod promise;
 pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod readback_queue;
@@ -240,4 +245,29 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 /// Thread IDs of the graphics driver's background shader-compilation threads.
 pub(crate) fn driver_background_thread_ids() -> Vec<u32> {
     driver::background_thread_ids()
+}
+
+/// Whether pipelines are waiting to compile or driver background compiler threads are active.
+pub(crate) fn compiles() -> bool {
+    const ACTIVE_MS_PER_SEC: f64 = 20.0;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>> = std::sync::Mutex::new(None);
+    if hooks::pipelines_waiting() > 0 {
+        return true;
+    }
+    let now = (std::time::Instant::now(), driver::behind());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = last.is_some_and(|(at, before)| {
+        let elapsed = now.0.duration_since(at).as_secs_f64();
+        let cpu_ms = now.1.saturating_sub(before).as_secs_f64() * 1000.0;
+        elapsed >= 0.25 && cpu_ms / elapsed >= ACTIVE_MS_PER_SEC
+    });
+    if last.is_none_or(|(at, _)| now.0.duration_since(at) >= std::time::Duration::from_millis(500)) {
+        *last = Some(now);
+    }
+    busy
+}
+
+/// Current host physical + commit memory snapshot for background working-set trimming.
+pub(crate) fn ram_now() -> Option<(u64, u64)> {
+    promise::ram_now().map(|r| (r.total_phys, r.free_phys))
 }

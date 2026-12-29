@@ -478,6 +478,8 @@ pub(crate) struct Views {
     went: AtomicU64,
     pub(crate) blocks: Blocks,
     copies: Mutex<Copies>,
+    /// Secondary-address granules seen referenced in live views during the prior sweep.
+    named_before: Mutex<Vec<bool>>,
     /// The card's address of their memory, and the short one.
     copies_at: (u64, u64),
     pub(crate) space: Arc<Space>,
@@ -550,6 +552,7 @@ impl Views {
                 old: VecDeque::new(),
                 look: Vec::new(),
             }),
+            named_before: Mutex::default(),
             space,
             textures,
             files,
@@ -1912,6 +1915,7 @@ impl Views {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();
         self.blocks.frame();
+        self.seconds_go(now);
         {
             let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
             c.frame(now);
@@ -1945,6 +1949,51 @@ impl Views {
             }
         }
         self.files.frame();
+    }
+
+    /// Scans live persistent slots for secondary-address references so active views are never reclaimed.
+    fn named(&self) -> (usize, Vec<bool>) {
+        let (mut slots, mut granules) = (0, vec![false; 1 << 15]);
+        for meta in &self.meta[..TITLE as usize] {
+            let word = meta.short.load(Relaxed);
+            if word & BYTES != 0 {
+                slots += 1;
+                if let Some(there) = self.space.second_at(u64::from(word & !BYTES) * 16).and_then(|n| granules.get_mut(n)) {
+                    *there = true;
+                }
+            }
+        }
+        (slots, granules)
+    }
+
+    /// Periodically reclaims unreferenced secondary-address rows when free space runs low.
+    fn seconds_go(&self, now: u64) {
+        const OFTEN: u64 = 128;
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| {
+            !std::env::var("LARP_PC_SECONDS_BACK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        });
+        if now % OFTEN != 0 || !enabled {
+            return;
+        }
+        let mut before = self.named_before.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.space.seconds_low() {
+            before.clear();
+            return;
+        }
+        let began = Instant::now();
+        let (_, named) = self.named();
+        if before.len() == named.len() {
+            before.iter_mut().zip(&named).for_each(|(b, &n)| *b |= n);
+            let reclaimed = self.space.seconds_go(&before);
+            if reclaimed > 0 {
+                tracing::debug!(reclaimed, "PC renderer: reclaimed unused secondary-address granules");
+            }
+        }
+        *before = named;
+        self.space.counts.second_longest.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     }
 
     /// Counts why something shows nothing, and says the first few whole.

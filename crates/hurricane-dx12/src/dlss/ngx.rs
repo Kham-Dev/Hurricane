@@ -350,6 +350,10 @@ impl Ngx {
         map.set_i32(c"DLSS.Feature.Create.Flags", flags.iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum());
         map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
         map.set_i32(c"FreeMemOnReleaseFeature", 1);
+        if let Some((make_cb, free_cb)) = crate::render::ngx_memory::callbacks() {
+            map.set_pointer(c"ResourceAllocCallback", make_cb);
+            map.set_pointer(c"ResourceReleaseCallback", free_cb);
+        }
         for name in [
             c"DLSS.Hint.Render.Preset.DLAA",
             c"DLSS.Hint.Render.Preset.Quality",
@@ -399,6 +403,10 @@ impl Ngx {
         map.set_i32(c"DLSS.Feature.Create.Flags", flags.iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum());
         map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
         map.set_i32(c"FreeMemOnReleaseFeature", 1);
+        if let Some((make_cb, free_cb)) = crate::render::ngx_memory::callbacks() {
+            map.set_pointer(c"ResourceAllocCallback", make_cb);
+            map.set_pointer(c"ResourceReleaseCallback", free_cb);
+        }
         // One model for all of it, roughness packed into normals alpha, hardware depth buffer.
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);

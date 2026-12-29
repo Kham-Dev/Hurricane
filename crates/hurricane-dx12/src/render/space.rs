@@ -36,7 +36,7 @@
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -48,6 +48,7 @@ use windows::core::{HSTRING, Interface};
 use super::cached::Cached;
 use super::card;
 use super::files;
+use super::files_card::Stretches;
 use super::mapper::{Mapper, Row};
 use super::slow::{self, On};
 use super::views::Mapped;
@@ -112,6 +113,21 @@ pub(crate) const SHORT: u64 = 0x7fff_0000;
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// How much of them we ask for, the first that is to be had.
 const SECOND: [u64; 5] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20];
+/// Granules at the end of the secondary-address reservation kept aside for permanent allocations (`near()`).
+const ASIDE: u32 = (64 << 20) / GRANULE as u32;
+/// Maximum secondary-address rows reclaimed per periodic sweep (`Views::seconds_go`).
+const AT_ONCE: usize = 512;
+/// Frames a secondary address must go unreferenced before becoming eligible for reclamation.
+const UNASKED: u32 = 600;
+
+const fn asked_in(n: u32, now: u32) -> u64 {
+    (n + 1) as u64 | (now as u64) << 32
+}
+
+fn few_seconds() -> Option<u64> {
+    static FEW: OnceLock<Option<u64>> = OnceLock::new();
+    *FEW.get_or_init(|| std::env::var("LARP_PC_SECONDS_LOW").ok().and_then(|v| v.trim().parse().ok()))
+}
 
 /// Memory of the card that the processor writes in place.
 const UPLOAD: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -171,18 +187,23 @@ struct Arena {
     cached: Option<Cached>,
 }
 
-/// Second addresses, below [`SHORT`].
+/// Second addresses, below [`SHORT`], with coalescing free ranges and long-session reclamation.
 struct Second {
-    /// Our stretch of addresses: its beginning and its granules, and how many were ever used.
+    /// Our stretch of addresses: its beginning and total granules.
     from: u64,
     granules: u32,
-    used: u32,
-    /// The first of them for some granules in a row (the first one's number and how many).
-    of: HashMap<(u64, u32), u32>,
-    /// All of them that show a granule.
-    at: HashMap<u64, Vec<u32>>,
-    /// Free again, by how many in a row.
-    free: HashMap<u32, Vec<u32>>,
+    /// Shared granules available to dynamic mappings (the tail `[shared, granules)` is reserved `aside`).
+    shared: u32,
+    /// `(first_granule, count) -> (second_slot, last_used_frame)`.
+    of: HashMap<(u64, u32), (u32, u32)>,
+    /// Rows pinned permanently (e.g. engine frame arena) that must never be reclaimed.
+    lasting: Vec<(u64, u32)>,
+    /// All secondary slots currently aliasing a granule, tagged with their owning `(first, count)` row.
+    at: HashMap<u64, Vec<(u32, (u64, u32))>>,
+    /// Coalescing free stretches for shared secondary addresses.
+    free: Stretches,
+    /// Coalescing free stretches reserved for permanent host buffers (`near()`).
+    aside: Stretches,
 }
 
 struct Backing {
@@ -295,8 +316,8 @@ struct Part {
     /// Whether the card has ever bound/targeted this granule for GPU writes (UAV, copy/query dst)
     /// since its current backing tile was assigned (`0` = CPU-only so far, `1` = GPU-writable).
     gpu_written: Box<[AtomicU8]>,
-    /// The second address of each granule for itself, as [`Second::of`] has it (its number and one; 0: none).
-    second: Box<[AtomicU32]>,
+    /// Packed `(slot + 1) | (last_used_frame << 32)` for single-granule secondary addresses (`0`: none).
+    second: Box<[AtomicU64]>,
 }
 
 /// A buffer over a block of the title's own memory.
@@ -362,9 +383,11 @@ pub(crate) struct Counts {
     in_two: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
-    /// Granules with a second address now, and constants that got none.
+    /// Granules with a second address now, constants that got none, and reclaimed counts.
     pub(crate) second: AtomicU64,
     pub(crate) no_second: AtomicU64,
+    pub(crate) second_back: AtomicU64,
+    pub(crate) second_longest: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
     /// Bumped whenever any granule changes between window and in-place `shown` backing.
@@ -404,7 +427,8 @@ fn second() -> Option<Second> {
         if at != 0 {
             // (Reservations begin on granules.)
             let granules = (bytes / GRANULE) as u32;
-            return Some(Second { from: at, granules, used: 0, of: HashMap::new(), at: HashMap::new(), free: HashMap::new() });
+            let aside = ASIDE.min(granules / 4);
+            return Some(Second::new(at, granules, aside));
         }
     }
     None
@@ -424,29 +448,53 @@ impl Drop for Second {
 }
 
 impl Second {
-    /// The memory behind a granule is gone: so are the second addresses with it. How many granules of them.
+    fn new(from: u64, granules: u32, aside: u32) -> Second {
+        let shared = granules.saturating_sub(aside);
+        let (free, aside) = (Stretches::of(shared.into()), Stretches::between(shared.into(), aside.into()));
+        Second { from, granules, shared, of: HashMap::new(), lasting: Vec::new(), at: HashMap::new(), free, aside }
+    }
+
+    fn for_ours(&mut self, count: u64) -> Option<u64> {
+        self.free.take(count).or_else(|| self.aside.take(count))
+    }
+
+    fn not_for_ours(&mut self, n: u64, count: u64) {
+        if n < u64::from(self.shared) {
+            self.free.give(n, count);
+        } else {
+            self.aside.give(n, count);
+        }
+    }
+
+    /// The memory behind a granule is gone: so are all secondary addresses aliasing it.
     fn forget(&mut self, granule: u64) -> u64 {
         let mut gone = 0;
-        while let Some(&n) = self.at.get(&granule).and_then(|all| all.last()) {
-            let Some((&(first, count), &from)) = self.of.iter().find(|((first, count), from)| {
-                (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
-            }) else {
-                self.at.remove(&granule);
-                break;
-            };
-            self.of.remove(&(first, count));
-            self.free.entry(count).or_default().push(from);
-            for (k, g) in (first..first + u64::from(count)).enumerate() {
-                if let Some(all) = self.at.get_mut(&g) {
-                    all.retain(|&m| m != from + k as u32);
-                    if all.is_empty() {
-                        self.at.remove(&g);
-                    }
+        while let Some(&(_, row)) = self.at.get(&granule).and_then(|all| all.last()) {
+            match self.without(row) {
+                0 => {
+                    self.at.remove(&granule);
+                    break;
                 }
+                n => gone += n,
             }
-            gone += u64::from(count);
         }
         gone
+    }
+
+    /// Releases a secondary-address row back to the coalescing `free` allocator.
+    fn without(&mut self, row: (u64, u32)) -> u64 {
+        let Some((from, _)) = self.of.remove(&row) else { return 0 };
+        let (first, count) = row;
+        self.free.give(from.into(), count.into());
+        for g in first..first + u64::from(count) {
+            if let Some(all) = self.at.get_mut(&g) {
+                all.retain(|&(_, other)| other != row);
+                if all.is_empty() {
+                    self.at.remove(&g);
+                }
+            }
+        }
+        count.into()
     }
 }
 
@@ -511,7 +559,7 @@ impl Space {
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
                 gpu_written: (0..PER).map(|_| AtomicU8::new(0)).collect(),
-                second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
+                second: (0..PER).map(|_| AtomicU64::new(0)).collect(),
             })
         })
     }
@@ -765,8 +813,21 @@ impl Space {
         } else {
             let last_g = (address + len.max(1) - 1) / GRANULE;
             let fast = if last_g == g0 {
-                let sn = p.second[(g0 % PER) as usize].load(Acquire);
-                (sn != 0).then(|| self.second_from + u64::from(sn - 1) * GRANULE + address % GRANULE)
+                let a = &p.second[(g0 % PER) as usize];
+                let now = self.frame.load(Relaxed) as u32;
+                let mut has = a.load(Acquire);
+                let mut hit = None;
+                while has != 0 {
+                    if (has >> 32) as u32 != now
+                        && let Err(is) = a.compare_exchange_weak(has, (has & u64::from(u32::MAX)) | (u64::from(now) << 32), AcqRel, Acquire)
+                    {
+                        has = is;
+                        continue;
+                    }
+                    hit = Some(self.second_from + u64::from(has as u32 - 1) * GRANULE + address % GRANULE);
+                    break;
+                }
+                hit
             } else {
                 None
             };
@@ -1599,7 +1660,7 @@ impl Space {
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
                 if let Some(second) = &b.second {
-                    for &n in second.at.get(&g).into_iter().flatten() {
+                    for &(n, _) in second.at.get(&g).into_iter().flatten() {
                         runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + n, b.places[&g]);
                     }
                 }
@@ -1719,6 +1780,11 @@ impl Space {
         }
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
+        if short != 0 {
+            if let Some(second) = self.lock().second.as_mut() {
+                second.lasting.push(Self::row(address, named));
+            }
+        }
         let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
         Ok(cpu)
     }
@@ -1730,17 +1796,92 @@ impl Space {
         let (resource, cpu) = (h._whole.clone(), h.cpu);
         let mut b = self.lock();
         let n = b.heaps.len() as u32;
-        let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
-        if u64::from(second.used) + count > u64::from(second.granules) {
-            return Err(format!("{} MiB of low addresses are too few", u64::from(second.granules) * GRANULE >> 20));
-        }
-        let short = second.from + u64::from(second.used) * GRANULE;
-        second.used += count as u32;
+        let (at, short) = {
+            let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
+            self.window(second.from / STEP)?;
+            let mib = u64::from(second.granules) * GRANULE >> 20;
+            let at = second.for_ours(count).ok_or_else(|| format!("{mib} MiB of low addresses are too few"))?;
+            (at, second.from + at * GRANULE)
+        };
         b.heaps.push(Tiles::whole(h));
-        self.window(short / STEP)?;
-        self.map(&mut b, vec![Run { window: short / STEP, earlier: 0, to: (short % STEP / GRANULE) as u32, heap: n, from: 0, tiles: count as u32 }])?;
+        if let Err(e) = self.map(&mut b, vec![Run { window: short / STEP, earlier: 0, to: (short % STEP / GRANULE) as u32, heap: n, from: 0, tiles: count as u32 }]) {
+            if let Some(second) = b.second.as_mut() {
+                second.not_for_ours(at, count);
+            }
+            return Err(e);
+        }
         // SAFETY: a plain question.
         Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes: count * GRANULE, short })
+    }
+
+    fn row(address: u64, len: u64) -> (u64, u32) {
+        let first = address / GRANULE;
+        (first, ((address + len.max(1) - 1) / GRANULE - first + 1) as u32)
+    }
+
+    /// Maps an address below [`SHORT`] inside the secondary-address reservation to its granule offset.
+    pub(crate) fn second_at(&self, short: u64) -> Option<usize> {
+        (self.second_from != 0 && (self.second_from..SHORT).contains(&short)).then(|| ((short - self.second_from) / GRANULE) as usize)
+    }
+
+    /// `(taken_granules, total_shared_granules)` for the secondary-address reservation.
+    pub(crate) fn seconds(&self) -> (u64, u64) {
+        self.lock().second.as_ref().map_or((0, 0), |s| (u64::from(s.shared) - s.free.left(), s.shared.into()))
+    }
+
+    /// True when fewer than 25% of shared secondary-address granules remain free.
+    pub(crate) fn seconds_low(&self) -> bool {
+        let (taken, all) = self.seconds();
+        all > 0 && all.saturating_sub(taken) < few_seconds().unwrap_or(all / 4)
+    }
+
+    fn asked_last(&self, (g, count): (u64, u32), asked: u32) -> u32 {
+        let alone = if count == 1 { self.part(g / PER).map(|p| p.second[(g % PER) as usize].load(Acquire)) } else { None };
+        alone.filter(|&has| has != 0).map_or(asked, |has| (has >> 32) as u32)
+    }
+
+    /// Reclaims up to `AT_ONCE` secondary-address rows unreferenced by any live view (`named`) and
+    /// unasked for at least `UNASKED` frames, preventing long-session secondary-address exhaustion.
+    pub(crate) fn seconds_go(&self, named: &[bool]) -> u64 {
+        let now = self.frame.load(Relaxed) as u32;
+        let alone_for = |asked: u32| (now.wrapping_sub(asked) as i32).max(0) as u32;
+        let mut b = self.lock();
+        let Some(second) = &mut b.second else { return 0 };
+        let shows = |n: u32, count: u32| (n..n + count).any(|n| named.get(n as usize).is_none_or(|&named| named));
+        let mut rows: Vec<(u32, (u64, u32))> = Vec::new();
+        for (&row, &(n, asked)) in &second.of {
+            let long = alone_for(self.asked_last(row, asked));
+            if long >= UNASKED && !shows(n, row.1) && !second.lasting.contains(&row) {
+                rows.push((long, row));
+            }
+        }
+        if rows.len() > AT_ONCE {
+            rows.select_nth_unstable_by_key(AT_ONCE - 1, |&(long, _)| std::cmp::Reverse(long));
+            rows.truncate(AT_ONCE);
+        }
+        let mut gone = 0;
+        for (_, (g, count)) in rows {
+            if count == 1
+                && let Some(p) = self.part(g / PER)
+            {
+                let a = &p.second[(g % PER) as usize];
+                let has = a.load(Acquire);
+                let asked = (has >> 32) as u32;
+                if has != 0 && alone_for(asked) < UNASKED {
+                    if let Some(row) = second.of.get_mut(&(g, count)) {
+                        row.1 = asked;
+                    }
+                    continue;
+                }
+                if has != 0 && a.compare_exchange(has, 0, AcqRel, Relaxed).is_err() {
+                    continue;
+                }
+            }
+            gone += second.without((g, count));
+        }
+        self.counts.second.fetch_sub(gone, Relaxed);
+        self.counts.second_back.fetch_add(gone, Relaxed);
+        gone
     }
 
     /// An address below [`SHORT`] that means the same bytes: the address itself where it is one. `None`: they have none (the title's own
@@ -1768,12 +1909,21 @@ impl Space {
         if !Self::holds(address, len) || self.shown(address).is_some() {
             return None;
         }
-        let first = address / GRANULE;
-        let count = ((address + len.max(1) - 1) / GRANULE - first + 1) as u32;
+        let (first, count) = Self::row(address, len);
         // Constants of a draw, nearly always: inside one granule that has its second address already.
         let alone = if count == 1 { self.part(first / PER).map(|p| &p.second[(first % PER) as usize]) } else { None };
-        if let Some(n) = alone.map(|a| a.load(Acquire)).filter(|&n| n != 0) {
-            return Some(self.second_from + u64::from(n - 1) * GRANULE + address % GRANULE);
+        let now = self.frame.load(Relaxed) as u32;
+        if let Some(a) = alone {
+            let mut has = a.load(Acquire);
+            while has != 0 {
+                if (has >> 32) as u32 != now
+                    && let Err(is) = a.compare_exchange_weak(has, (has & u64::from(u32::MAX)) | (u64::from(now) << 32), AcqRel, Acquire)
+                {
+                    has = is;
+                    continue;
+                }
+                return Some(self.second_from + u64::from(has as u32 - 1) * GRANULE + address % GRANULE);
+            }
         }
         let mut b = self.lock();
         let b = &mut *b;
@@ -1782,34 +1932,35 @@ impl Space {
         let place = |n: u32| Some(from + u64::from(n) * GRANULE + address % GRANULE);
         let known = |n: u32| {
             if let Some(a) = alone {
-                a.store(n + 1, Release);
+                a.store(asked_in(n, now), Release);
             }
         };
-        if let Some(&n) = second.of.get(&(first, count)) {
-            known(n);
-            return place(n);
+        if let Some((n, asked)) = second.of.get_mut(&(first, count)) {
+            *asked = now;
+            known(*n);
+            return place(*n);
         }
-        let n = match second.free.get_mut(&count).and_then(Vec::pop) {
-            Some(n) => n,
-            None if second.used + count <= second.granules => {
-                second.used += count;
-                second.used - count
-            }
-            None => return None,
-        };
-        let mut runs = Vec::new();
-        for (k, g) in (first..first + u64::from(count)).enumerate() {
-            second.at.entry(g).or_default().push(n + k as u32);
-            // (Without memory yet: it is shown here too as soon as it has some.)
-            if let Some(&(heap, tile)) = b.places.get(&g) {
-                runs.push(Run { window, earlier: 0, to: ((from % STEP) / GRANULE) as u32 + n + k as u32, heap, from: tile, tiles: 1 });
-            }
-        }
-        second.of.insert((first, count), n);
-        self.counts.second.fetch_add(u64::from(count), Relaxed);
         self.window(window).ok()?;
-        if !runs.is_empty() {
-            self.map(b, runs).ok()?;
+        let n = second.free.take(count.into())? as u32;
+        let (mut runs, mut stale) = (Vec::new(), Vec::new());
+        for (k, g) in (first..first + u64::from(count)).enumerate() {
+            second.at.entry(g).or_default().push((n + k as u32, (first, count)));
+            let to = ((from % STEP) / GRANULE) as u32 + n + k as u32;
+            if let Some(&(heap, tile)) = b.places.get(&g) {
+                runs.push(Run { window, earlier: 0, to, heap, from: tile, tiles: 1 });
+            } else if b.shown.remove(&(window as u32, 0, to)).is_some() {
+                stale.push(Row { to, from: 0, tiles: 1 });
+            }
+        }
+        second.of.insert((first, count), (n, now));
+        self.counts.second.fetch_add(u64::from(count), Relaxed);
+        if !stale.is_empty() {
+            self.mapper.map(&self.window(window).ok()?.resource, None, &stale);
+        }
+        if self.map(b, runs).is_err() {
+            let gone = b.second.as_mut().map_or(0, |second| second.without((first, count)));
+            self.counts.second.fetch_sub(gone, Relaxed);
+            return None;
         }
         known(n);
         place(n)

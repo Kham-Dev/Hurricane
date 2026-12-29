@@ -176,6 +176,31 @@ mod probes {
     pub(super) const GETS: [u8; 7] = [0x41, 0xBF, 32, 0, 0, 0, 0x90];
 }
 
+/// Optional 4th sun shadow cascade (160 m vs 40 m) strictly behind `LARP_SUN_4_CASCADES=1`.
+/// Off by default because Native DX12 requires DXR 1.1 ray tracing; enabling the 4th raster
+/// cascade while RT is active adds ~2,000-3,000 CPU shadow draw calls/frame and drags base FPS
+/// down into sluggish FG latency territory.
+mod sun_layers {
+    pub(super) const JUMP_RVA: usize = 0x0098_0666;
+    // `cmp byte ptr [rcx+18Dh], 1` stands immediately before: `jne +1Eh` -> `jmp +1Eh`.
+    pub(super) const OLD: [u8; 2] = [0x75, 0x1E];
+    pub(super) const NEW: [u8; 2] = [0xEB, 0x1E];
+
+    pub(super) fn wanted() -> bool {
+        std::env::var("LARP_SUN_4_CASCADES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    }
+
+    pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+        if !wanted() {
+            return Ok(());
+        }
+        // SAFETY: verified 2-byte conditional jump; `mend` preserves any mod hook.
+        unsafe { super::super::mend(base, JUMP_RVA, &OLD, &NEW, "all four sun shadow cascades") }
+    }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
@@ -202,6 +227,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
         reflections(base)?;
         super::change(base, probes::LIMIT_READ, &probes::HAS, &probes::GETS, "how far apart the light's probes are")?;
+        sun_layers::install(base)?;
     }
     if !crate::settings::screen_effect_kept(ScreenEffect::AimVignette) {
         // The dark edges when the player aims or moves fast: both jumps around them are always taken.

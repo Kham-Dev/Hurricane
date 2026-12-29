@@ -10,7 +10,7 @@
 //! every change of the pictures the title draws in memory of its own. So one that nobody has any more stays for a while where it is, and serves as the
 //! next one that would be made by the same description ([`Spares`]).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -120,51 +120,73 @@ impl Sizes {
     }
 }
 
-/// What nobody has of a heap, in stretches that do not touch.
+/// What nobody has of a heap (or of a stretch of addresses), in non-touching coalesced ranges.
 #[derive(Clone, Default)]
-struct Stretches {
+pub(super) struct Stretches {
     free: BTreeMap<u64, u64>,
-    longest: u64,
+    /// Same ranges indexed by `(len, at)` for `O(log N)` best-fit allocation.
+    by_length: BTreeSet<(u64, u64)>,
 }
 
 impl Stretches {
-    fn of(bytes: u64) -> Stretches {
-        Stretches { free: BTreeMap::from([(0, bytes)]), longest: bytes }
+    pub(super) fn of(bytes: u64) -> Stretches {
+        Stretches::between(0, bytes)
     }
 
-    fn longest(&self) -> u64 {
-        self.longest
-    }
-
-    /// The shortest one that is long enough, or its beginning.
-    fn take(&mut self, bytes: u64) -> Option<u64> {
-        if self.longest < bytes {
-            return None;
+    pub(super) fn between(at: u64, bytes: u64) -> Stretches {
+        if bytes == 0 {
+            return Stretches::default();
         }
-        let (&at, &len) = self.free.iter().filter(|(_, len)| **len >= bytes).min_by_key(|(at, len)| (**len, **at))?;
-        self.free.remove(&at);
+        Stretches {
+            free: BTreeMap::from([(at, bytes)]),
+            by_length: BTreeSet::from([(bytes, at)]),
+        }
+    }
+
+    pub(super) fn longest(&self) -> u64 {
+        self.by_length.last().map_or(0, |&(len, _)| len)
+    }
+
+    pub(super) fn left(&self) -> u64 {
+        self.free.values().sum()
+    }
+
+    fn with(&mut self, at: u64, len: u64) {
+        self.free.insert(at, len);
+        self.by_length.insert((len, at));
+    }
+
+    fn without(&mut self, at: u64) -> Option<u64> {
+        let len = self.free.remove(&at)?;
+        self.by_length.remove(&(len, at));
+        Some(len)
+    }
+
+    /// The shortest free range that is at least `bytes` long, or its beginning.
+    pub(super) fn take(&mut self, bytes: u64) -> Option<u64> {
+        let &(len, at) = self.by_length.range((bytes, 0)..).next()?;
+        self.without(at);
         if len > bytes {
-            self.free.insert(at + bytes, len - bytes);
-        }
-        if len == self.longest {
-            self.longest = self.free.values().copied().max().unwrap_or(0);
+            self.with(at + bytes, len - bytes);
         }
         Some(at)
     }
 
-    fn give(&mut self, at: u64, bytes: u64) {
+    pub(super) fn give(&mut self, at: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         let (mut at, mut len) = (at, bytes);
         if let Some((&before, &its)) = self.free.range(..at).next_back()
             && before + its == at
         {
-            self.free.remove(&before);
+            self.without(before);
             (at, len) = (before, its + len);
         }
-        if let Some(its) = self.free.remove(&(at + len)) {
+        if let Some(its) = self.without(at + len) {
             len += its;
         }
-        self.free.insert(at, len);
-        self.longest = self.longest.max(len);
+        self.with(at, len);
     }
 }
 
@@ -1717,14 +1739,14 @@ mod tests {
         s.give(0, 30);
         s.give(40, 40);
         // 0..30, 40..100: the shortest that is long enough.
-        assert_eq!((s.longest, s.take(25), s.take(5)), (60, Some(0), Some(25)));
+        assert_eq!((s.longest(), s.take(25), s.take(5)), (60, Some(0), Some(25)));
         s.give(30, 10);
-        assert_eq!((s.longest, s.free.clone()), (70, BTreeMap::from([(30, 70)])));
+        assert_eq!((s.longest(), s.free.clone()), (70, BTreeMap::from([(30, 70)])));
         s.give(25, 5);
         s.give(0, 25);
-        assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
+        assert_eq!((s.longest(), s.free.clone()), (100, BTreeMap::from([(0, 100)])));
         assert_eq!(s.take(100), Some(0));
-        assert_eq!((s.longest, s.take(1)), (0, None));
+        assert_eq!((s.longest(), s.take(1)), (0, None));
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {

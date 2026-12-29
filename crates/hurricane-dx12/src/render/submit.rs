@@ -506,8 +506,10 @@ impl Submission {
             pair.kind
         };
         lock(&self.free[kind]).push(pair);
-        *lock(&self.more.0) = true;
-        self.more.1.notify_one();
+        // Only wake the reset worker on false -> true transition to avoid redundant kernel wakes.
+        if !std::mem::replace(&mut *lock(&self.more.0), true) {
+            self.more.1.notify_one();
+        }
     }
 
     /// Begins a pair anew that nobody uses.

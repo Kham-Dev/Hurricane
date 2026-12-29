@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.6.2",
+    _ => "Hurricane-v2.6.3",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -515,6 +515,9 @@ pub struct LauncherConfig {
     pub rt_ultra: String,            // Native DX12 Ultra RT reflections ("off" | "crisp" | "max", default "off")
     pub ultra_gi: bool,              // Native DX12 Ultra GI probe budget (settings.ini [picture] ultra_gi; OFF by default)
     pub rt_far_objects: bool,        // Opt-in distant RT reflections (hurricane.ini -> LARP_RT_FAR_OBJECTS=1; OFF by default to avoid zoom/exterior BLAS churn)
+    pub amd_antilag2: bool,          // AMD Anti-Lag 2 low-latency frame-tick hold (auto-ON on AMD GPUs; hurricane.ini -> LARP_ANTILAG2=0 when off)
+    pub sharp_shadows: bool,         // Sharp sun + night shadows preset (hurricane.ini -> LARP_SHADOW_FIX=1; OFF by default, half-res fix always ON)
+    pub ram_trim: bool,              // Gentle idle driver shader-cache RAM trim under low memory (hurricane.ini -> LARP_RAM_TRIM=off when off; ON by default)
     pub sun_shadow_distance: String, // Native DX12 sun shadow cascade distance ("1x" | "1.5x" | "2x" | "2.5x" | "3x", default "1x")
     pub sharper_textures: bool,      // Native DX12 sharper streamed texture mip bias (settings.ini [picture] sharper_textures; OFF by default)
     pub independent_flip: bool, // Borderless Independent Flip topmost Z-order (hurricane.ini; ON by default)
@@ -765,6 +768,14 @@ const UPSCALER_AB_ENV_ALLOWLIST: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_ANISO_ALL",
     "LARP_RT_FAR_OBJECTS",
+    "LARP_ANTILAG2",
+    "LARP_SHADOW_FIX",
+    "LARP_RAM_TRIM",
+    "LARP_NGX_PRIORITY",
+    "LARP_GLASS_PANES",
+    "LARP_TREES_STAY",
+    "LARP_RDNA2_NIGHT_SHADOWS",
+    "LARP_RDNA2_BENT_CONES",
     "LARP_PC_RENDER_REUSE",
     "LARP_PC_RENDER_WRITTEN_PARTS",
     "LARP_PC_RENDER_EXACT_WAITS",
@@ -1343,6 +1354,9 @@ impl LauncherConfig {
         let discord_rpc = ini_bool(&kham_text, "discord_rpc", true);
         let fg_driving_pause = ini_bool(&kham_text, "fg_driving_pause", false);
         let rt_far_objects = ini_bool(&kham_text, "rt_far_objects", false);
+        let amd_antilag2 = ini_bool(&kham_text, "amd_antilag2", true);
+        let sharp_shadows = ini_bool(&kham_text, "sharp_shadows", false);
+        let ram_trim = ini_bool(&kham_text, "ram_trim", true);
         let weather_mode = pick_one(
             ini_get(&kham_text, "weather_mode"),
             &["varied", "fix", "off"],
@@ -1381,6 +1395,9 @@ impl LauncherConfig {
             rt_ultra,
             ultra_gi,
             rt_far_objects,
+            amd_antilag2,
+            sharp_shadows,
+            ram_trim,
             sun_shadow_distance,
             sharper_textures,
             scope_precision,
@@ -2436,6 +2453,9 @@ impl LauncherConfig {
         if self.kept_mips_override != "auto" { n += 1; }
         if self.fg_driving_pause { n += 1; }
         if self.rt_far_objects { n += 1; }
+        if !self.amd_antilag2 { n += 1; }
+        if self.sharp_shadows { n += 1; }
+        if !self.ram_trim { n += 1; }
         if !self.rt_ultra.eq_ignore_ascii_case("off") { n += 1; }
         if self.ultra_gi { n += 1; }
         if self.full_reflections { n += 1; }
@@ -3430,6 +3450,9 @@ impl LauncherConfig {
              discord_rpc = {}\r\n\
              fg_driving_pause = {}\r\n\
              rt_far_objects = {}\r\n\
+             amd_antilag2 = {}\r\n\
+             sharp_shadows = {}\r\n\
+             ram_trim = {}\r\n\
              weather_mode = {}\r\n\
              weather_variance = {}\r\n\
              diagnostics_mode = {}\r\n\
@@ -3468,6 +3491,9 @@ impl LauncherConfig {
             b01(self.discord_rpc),
             b01(self.fg_driving_pause),
             b01(self.rt_far_objects),
+            b01(self.amd_antilag2),
+            b01(self.sharp_shadows),
+            b01(self.ram_trim),
             self.weather_mode,
             self.weather_variance,
             b01(self.diagnostics_mode),
@@ -3850,6 +3876,15 @@ impl LauncherConfig {
             }
             if self.rt_far_objects && std::env::var_os("LARP_RT_FAR_OBJECTS").is_none() {
                 cmd.env("LARP_RT_FAR_OBJECTS", "1");
+            }
+            if !self.amd_antilag2 && std::env::var_os("LARP_ANTILAG2").is_none() {
+                cmd.env("LARP_ANTILAG2", "0");
+            }
+            if self.sharp_shadows && std::env::var_os("LARP_SHADOW_FIX").is_none() {
+                cmd.env("LARP_SHADOW_FIX", "1");
+            }
+            if !self.ram_trim && std::env::var_os("LARP_RAM_TRIM").is_none() {
+                cmd.env("LARP_RAM_TRIM", "off");
             }
             let xess_dir = bin_dir.join("xess");
             if xess_dir.join("libxess.dll").is_file() {

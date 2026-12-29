@@ -33,6 +33,7 @@ use super::crash;
 use super::created;
 use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
+use super::panes;
 use super::parts::{self, Parts};
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, TableWords, WordsAt};
@@ -401,6 +402,26 @@ impl Renderer {
             text.push_str(&format!("  {:4x}: {} | {}\n", 16 * i, hex.join(" "), numbers.join(" ")));
         }
         text
+    }
+
+    /// Resolves a title view record to its backing texture resource if present.
+    ///
+    /// # Safety
+    /// `record` is a live title view descriptor address or 0.
+    pub(crate) unsafe fn texture_shown(&self, record: u64) -> Option<Arc<Tex>> {
+        if record == 0 {
+            return None;
+        }
+        // SAFETY: caller guarantees `record` is readable.
+        match unsafe { self.views.read(record)? } {
+            Says::Shader { resource, .. } | Says::Unordered { resource, .. } => self.textures.get(resource.object),
+            Says::Placed { resource, desc, .. } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let object = self.textures.target_at(address).or_else(|| self.textures.copied_at(address))?;
+                self.textures.get(object)
+            }
+            _ => None,
+        }
     }
 
     /// What a view's record says, for people.
@@ -1099,6 +1120,8 @@ pub(crate) struct Recorder {
     last_view: Option<(u64, BufferView)>,
     /// Deferred cross-draw `CopyDescriptors` batch flushed when full or at list end.
     copy_batch: CopyBatch,
+    /// In-flight mesh-draw counter for `LARP_PC_RENDER_DRAIN` barrier serialization.
+    mesh_drain: u32,
     /// Opt-in (`LARP_SUBRENDER_PROF=1`) previous table entries for `#1` identical-rebuild kill test.
     probe_prev: [[Vec<(u64, [u32; 8])>; 4]; 2],
 }
@@ -1304,6 +1327,7 @@ impl Recorder {
             said: Vec::new(),
             last_view: None,
             copy_batch: CopyBatch::default(),
+            mesh_drain: super::drain::UNKNOWN,
             probe_prev: Default::default(),
         })
     }
@@ -1437,6 +1461,7 @@ impl Recorder {
                     open.rb_uses = Some(Default::default());
                 }
                 self.open = Some(open);
+                self.mesh_drain = super::drain::UNKNOWN;
             }
             Err(why) => {
                 r.why(&why);
@@ -1836,7 +1861,11 @@ impl Recorder {
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
-                Work::Groups { count } => list.DispatchMesh(count, 1, 1),
+                Work::Groups { count } => {
+                    let hashes = self.program.as_ref().map_or([None; 3], |(_, p)| [None, p.mesh(), p.pixel()]);
+                    super::drain::before(list, &mut self.mesh_drain, hashes);
+                    list.DispatchMesh(count, 1, 1);
+                }
                 Work::Indirect { kind, address } => drawn = self.indirect(kind, address),
             }
             super::prof::sub_end(super::prof::DRAW_D3D, t_d3d);
@@ -1997,6 +2026,15 @@ impl Recorder {
                 parts = 1;
             }
             let t_args = super::prof::sub_begin();
+            if let Some(panes) = panes::panes()
+                && self.program.as_ref().and_then(|(_, p)| p.compute()) == Some(panes::RAYS)
+            {
+                self.one_picture_in_double_glass(panes, pipe);
+                if !self.begin() {
+                    super::prof::sub_end(super::prof::DISP_ARGS, t_args);
+                    return;
+                }
+            }
             if !self.arguments(pipe, made, 0) {
                 super::prof::sub_end(super::prof::DISP_ARGS, t_args);
                 r.counts.left_out.fetch_add(1, Relaxed);
@@ -2058,6 +2096,24 @@ impl Recorder {
             self.tally.dispatches += 1;
             if rr::on() {
                 self.tell_of_rays(pipe);
+            }
+        }
+    }
+
+    /// Runs the double-glass normal-unification compute pass right before `CS_RayPrePass_Alpha`.
+    unsafe fn one_picture_in_double_glass(&mut self, panes: &panes::Panes, pipe: Pipe) {
+        let r = self.shared();
+        // SAFETY: reads active compute root table for the upcoming dispatch; texture stays alive until list runs.
+        unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return };
+            let Some(at) = roots.table_at(0) else { return };
+            self.table(pipe, 1, at, &roots);
+            let record = self.cell(1, at, 117).record;
+            match r.texture_shown(record).filter(|t| panes::known(t)) {
+                Some(glass) => {
+                    self.aside(std::slice::from_ref(&glass), |list| panes.record(list, &glass));
+                }
+                None => r.why_of("double glass: not the surfaces we know", || r.of_record(record)),
             }
         }
     }

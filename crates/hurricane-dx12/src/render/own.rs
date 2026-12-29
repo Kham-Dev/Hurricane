@@ -4,7 +4,7 @@
 //! The pack goes before: what it has is taken from there.
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU32, Ordering::Relaxed},
+    atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use super::bindings::{Bindings, Constants, RawBuffer, StaticSampler};
@@ -58,17 +58,26 @@ fn ray_bin_opt_enabled() -> bool {
     *ENABLED.get_or_init(|| ray_bin_opt_for(std::env::var("LARP_RAY_BIN_OPT").ok().as_deref()))
 }
 
+fn rdna2_bent_cones_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| ray_bin_opt_for(std::env::var("LARP_RDNA2_BENT_CONES").ok().as_deref()))
+}
+
+fn rdna2_night_shadows_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| ray_bin_opt_for(std::env::var("LARP_RDNA2_NIGHT_SHADOWS").ok().as_deref()))
+}
+
 pub(super) fn has_amd_override_for(hash: u64, stage: Stage, is_amd: bool, is_rdna2: bool, _supports_wave64: bool) -> bool {
-    if stage != Stage::Compute {
-        return false;
-    }
     // Keep `be6c` and `922e` on `amd_shaders` (runtime `larp-shader` with `with_wide_tiles_disabled`)
     // so AMD gets native Wave64 0-barrier AND strict 8-bit tile decoding (`& 255` / `Ubfe(8, 8)`).
     // The static `shadow_{be6c,922e}_amd.dxil` blobs were built with 9-bit WIDE_TILES (`& 511` / `Ubfe(8, 9)`),
     // which leaves 16x16 bright unshadowed squares on odd tile rows when paired with `render.pack`'s 8-bit writer.
-    match hash {
-        0xbad0_1f53_f532_48e5 => amd_own_override(is_amd),
-        0x3e28_ebd6_128b_d351 => amd_own_override(is_rdna2),
+    match (stage, hash) {
+        (Stage::Compute, 0xbad0_1f53_f532_48e5) => amd_own_override(is_amd),
+        (Stage::Compute, 0x3e28_ebd6_128b_d351) => amd_own_override(is_rdna2),
+        (Stage::Compute, 0x1171_43a2_78e9_a631) => is_rdna2 && rdna2_bent_cones_enabled(),
+        (Stage::Pixel, 0x7c64_9c42_2f62_08e4) => is_rdna2 && rdna2_night_shadows_enabled(),
         _ => false,
     }
 }
@@ -115,6 +124,29 @@ pub(super) fn has_amd_override(hash: u64, stage: Stage) -> bool {
 /// Overrides that share the pack's binding table validate `PSV0` resource declarations
 /// against `pack_code` before substituting so mismatched pack variants stay safe.
 pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Option<(&'static [u8], Option<Arc<Bindings>>)> {
+    const RDNA2_NIGHT_7C64: &[u8] = include_bytes!("../../shaders/rdna2_night_7c64.dxil");
+    let match_psv = |forms: &[&'static [u8]]| -> Option<&'static [u8]> {
+        let pack_psv = declared_bindings(pack_code)?;
+        forms.iter().copied().find(|cand| declared_bindings(cand).as_ref() == Some(&pack_psv))
+    };
+    if stage == Stage::Pixel {
+        if hash == 0x7c64_9c42_2f62_08e4 && super::card::is_rdna2() && rdna2_night_shadows_enabled() {
+            let code = match_psv(&[RDNA2_NIGHT_7C64])?;
+            static LOGGED_NIGHT: AtomicU64 = AtomicU64::new(0);
+            if LOGGED_NIGHT.swap(1, Relaxed) == 0 {
+                tracing::info!(
+                    hash = format_args!("{hash:016x}"),
+                    pass = "Rdna2NightShadows",
+                    kind = "AMD RDNA 2 dark night shadow exposure compensation",
+                    bytes = code.len(),
+                    custom_bindings = false,
+                    "PC renderer: built-in shader override active"
+                );
+            }
+            return Some((code, None));
+        }
+        return None;
+    }
     if stage != Stage::Compute {
         return None;
     }
@@ -161,6 +193,7 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const RT_VBUF_41D9: &[u8] = include_bytes!("../../shaders/rt_41d9.dxil");
     const RT_VBUF_6D7F: &[u8] = include_bytes!("../../shaders/rt_6d7f.dxil");
     const RT_VBUF_8E5D: &[u8] = include_bytes!("../../shaders/rt_8e5d.dxil");
+    const RDNA2_CONES_1171: &[u8] = include_bytes!("../../shaders/rdna2_cones_1171.dxil");
     static SUN_TILE_DEPTH_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SUN_TILE_CLASSIFY_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static SHADOW_CASCADES_ALPHA_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
@@ -173,12 +206,7 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     static AMD_BAD0_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
     static AMD_3E28_PARSED: OnceLock<Arc<Bindings>> = OnceLock::new();
 
-    let match_psv = |forms: &[&'static [u8]]| -> Option<&'static [u8]> {
-        let pack_psv = declared_bindings(pack_code)?;
-        forms.iter().copied().find(|cand| declared_bindings(cand).as_ref() == Some(&pack_psv))
-    };
-
-    let (bit, name, kind, code, bindings): (u32, &'static str, &'static str, &'static [u8], Option<Arc<Bindings>>) = match hash {
+    let (bit, name, kind, code, bindings): (u64, &'static str, &'static str, &'static [u8], Option<Arc<Bindings>>) = match hash {
         0x002e_93a6_cc2a_a355 => (1 << 0, "Half", "Wave32 shadow-ray + atlas-byte fix", HALF, None),
         0x0e64_f14f_ae06_0d04 => (1 << 1, "Quarter", "Wave32 shadow-ray + atlas-byte fix", QUARTER, None),
         0x96cc_b14e_f981_fd85 => (1 << 2, "Eighth", "Wave32 shadow-ray + atlas-byte fix", EIGHTH, None),
@@ -343,9 +371,16 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             match_psv(&[RT_VBUF_8E5D])?,
             None,
         ),
+        0x1171_43a2_78e9_a631 if super::card::is_rdna2() && rdna2_bent_cones_enabled() => (
+            1 << 29,
+            "Rdna2BentCones",
+            "AMD RDNA 2 branchless facing sign fix for bent cones",
+            match_psv(&[RDNA2_CONES_1171])?,
+            None,
+        ),
         _ => return None,
     };
-    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::info!(
             hash = format_args!("{hash:016x}"),
@@ -570,18 +605,32 @@ mod tests {
         }
         let live_pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).ok();
         if let Some(ref pack) = live_pack {
-            for (name, hash, amd_dxil) in [
-                ("be6c_amd", 0xbe6c_e5d8_49d5_1127, include_bytes!("../../shaders/shadow_be6c_amd.dxil").as_slice()),
-                ("922e_amd", 0x922e_1d0e_e1e1_9a85, include_bytes!("../../shaders/shadow_922e_amd.dxil").as_slice()),
+            for (name, hash, stage, dxil) in [
+                ("be6c_amd", 0xbe6c_e5d8_49d5_1127, Stage::Compute, include_bytes!("../../shaders/shadow_be6c_amd.dxil").as_slice()),
+                ("922e_amd", 0x922e_1d0e_e1e1_9a85, Stage::Compute, include_bytes!("../../shaders/shadow_922e_amd.dxil").as_slice()),
+                ("rdna2_cones_1171", 0x1171_43a2_78e9_a631, Stage::Compute, include_bytes!("../../shaders/rdna2_cones_1171.dxil").as_slice()),
+                ("rdna2_night_7c64", 0x7c64_9c42_2f62_08e4, Stage::Pixel, include_bytes!("../../shaders/rdna2_night_7c64.dxil").as_slice()),
             ] {
-                let len = u32::from_le_bytes(amd_dxil[24..28].try_into().unwrap()) as usize;
-                assert_eq!(len, amd_dxil.len(), "{name} DXBC length mismatch");
-                let prog = pack.program(hash, Stage::Compute).expect("pack program for AMD PSV check");
+                let len = u32::from_le_bytes(dxil[24..28].try_into().unwrap()) as usize;
+                assert_eq!(len, dxil.len(), "{name} DXBC length mismatch");
+                let prog = pack.program(hash, stage).expect("pack program for PSV check");
                 assert_eq!(
-                    declared_bindings(amd_dxil),
+                    declared_bindings(dxil),
                     declared_bindings(&prog.code),
                     "{name} PSV0 bindings must match render.pack"
                 );
+                if stage == Stage::Compute && !name.ends_with("_amd") {
+                    let sig = super::super::rootsig::build(&[(Stage::Compute, &prog.bindings)], false).expect("rootsig");
+                    let rs: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &sig.bytes) }.expect("CreateRootSignature");
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                        ..Default::default()
+                    };
+                    let pso: Result<ID3D12PipelineState, _> = unsafe { gpu.device.CreateComputePipelineState(&desc) };
+                    let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+                    pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {name}: {e}"));
+                }
             }
             for hash in [
                 0x002e_93a6_cc2a_a355,
@@ -635,8 +684,12 @@ mod tests {
         assert!(!has_amd_override_for(0x3e28_ebd6_128b_d351, Stage::Compute, true, false, true));
         assert!(!has_amd_override_for(0xbe6c_e5d8_49d5_1127, Stage::Compute, true, false, true));
         assert!(!has_amd_override_for(0x922e_1d0e_e1e1_9a85, Stage::Compute, true, false, true));
-        // RDNA 2: 3e28 also routes to own.rs.
+        // RDNA 2: 3e28, bent cones (1171), and night shadows (7c64 pixel) also route to own.rs.
         assert!(has_amd_override_for(0x3e28_ebd6_128b_d351, Stage::Compute, true, true, true));
+        assert!(has_amd_override_for(0x1171_43a2_78e9_a631, Stage::Compute, true, true, true));
+        assert!(has_amd_override_for(0x7c64_9c42_2f62_08e4, Stage::Pixel, true, true, true));
+        assert!(!has_amd_override_for(0x1171_43a2_78e9_a631, Stage::Compute, true, false, true));
+        assert!(!has_amd_override_for(0x7c64_9c42_2f62_08e4, Stage::Pixel, true, false, true));
         // Non-compute stage or unrelated compute shader must stay on larp-shader on AMD.
         assert!(!has_amd_override_for(0xbad0_1f53_f532_48e5, Stage::Pixel, true, true, true));
         assert!(!has_amd_override_for(0x9991_e29f_eaa2_6e3e, Stage::Compute, true, true, true));

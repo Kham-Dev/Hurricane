@@ -58,9 +58,29 @@ struct Settings {
     unit: f32,
     zone: f32,
     zoom: f32,
+    follow_share: f32,
+    foot_share: f32,
 }
 const WORDS: u32 = (size_of::<Settings>() / 4) as u32;
-const _: () = assert!(WORDS == 14);
+const _: () = assert!(WORDS == 16);
+
+/// Max share of road motion a chase-camera vehicle may have to be identified without history
+/// (`LARP_FG_CAR_FOLLOW=0` disables).
+const FOLLOWED: f32 = 0.25;
+
+fn followed() -> f32 {
+    static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| if std::env::var("LARP_FG_CAR_FOLLOW").is_ok_and(|v| v.trim() == "0") { 0.0 } else { FOLLOWED })
+}
+
+/// Max share of ground motion the on-foot player may have for shadow-zone masking
+/// (`LARP_FG_FOOT_FIX=0` disables).
+const ON_FOOT: f32 = 0.25;
+
+fn on_foot() -> f32 {
+    static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| if std::env::var("LARP_FG_FOOT_FIX").is_ok_and(|v| v.trim() == "0") { 0.0 } else { ON_FOOT })
+}
 
 /// Per-frame inputs for vehicle detection. Both `depth` and `motion` must already be in
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
@@ -268,6 +288,8 @@ impl Car {
             unit: unit(of.render),
             zone: 1.0 / of.render[0].max(of.render[1]) as f32,
             zoom: zoom(self.angle, of.angle),
+            follow_share: followed(),
+            foot_share: on_foot(),
         };
         (self.before, self.angle) = (true, sound(of.angle).then_some(of.angle));
         let t = self.textures.as_ref().ok_or("no textures")?;

@@ -12,11 +12,17 @@ static POST: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn tick(state: usize) -> usize {
     // SAFETY: the function whose place this took.
     let engine: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICK.load(Acquire)) };
-    streamline::ticks();
+    if streamline::there() {
+        streamline::ticks();
+    } else {
+        crate::render::antilag::tick();
+    }
     let t0 = super::frame_diag::main_tick_begin();
     let done = engine(state);
     super::frame_diag::main_tick_end(t0);
-    streamline::ticked();
+    if streamline::there() {
+        streamline::ticked();
+    }
     done
 }
 
@@ -41,7 +47,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     // live resolution resets work even when Streamline is inactive (AMD/Intel/TAA).
     unsafe {
         super::before(base, &posts, post as *const () as usize, &POST, "the beginning of a frame")?;
-        if streamline::there() {
+        if streamline::there() || crate::render::antilag::wanted() {
             let ticks = super::known(hooks.ingame_tick, "the game's update")?;
             super::before(base, &ticks, tick as *const () as usize, &TICK, "the game's update")?;
         }

@@ -69,12 +69,20 @@ pub(crate) type Describe = Box<dyn Fn(usize) -> Option<Arc<[u8]>> + Send + Sync>
 
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
+/// Shard fallback `by_object` index 8 ways so concurrent recorders never contend on one `RwLock`.
+const OBJECT_SHARDS: usize = 8;
+
+#[inline]
+fn object_shard(object: usize) -> usize {
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - 3)) & (OBJECT_SHARDS - 1)
+}
+
 pub(crate) struct Programs {
     pub(crate) pipelines: Arc<Pipelines>,
     describe: Describe,
     /// True when `describe` is [`super::device::described`] so `object` is a live `Described*` carrying an inline `OnceLock<Program>`.
     use_described_cache: bool,
-    by_object: RwLock<Map<usize, Known>>,
+    by_object: [RwLock<Map<usize, Known>>; OBJECT_SHARDS],
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
     /// Per-frame graphics compile wait tracker (active on AMD so cold world loads never freeze the window).
@@ -157,7 +165,7 @@ impl Programs {
             pipelines,
             describe,
             use_described_cache: false,
-            by_object: RwLock::default(),
+            by_object: std::array::from_fn(|_| RwLock::default()),
             wait,
             gfx_wait_frame: AtomicU64::new(u64::MAX),
             gfx_wait_us: AtomicU64::new(0),
@@ -255,13 +263,14 @@ impl Programs {
             return cached;
         }
         let words = (self.describe)(object)?;
-        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
+        let shard = &self.by_object[object_shard(object)];
+        if let Some((w, p)) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&object)
             && Arc::ptr_eq(w, &words)
         {
             return p.clone();
         }
         let program = self.build(&words);
-        self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
+        shard.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
     }
 

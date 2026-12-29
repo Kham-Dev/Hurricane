@@ -1,5 +1,6 @@
 //! The game's side of the system: what it asked of the console, asked of Windows (docs/PC_SYSTEM.md).
 mod absent;
+mod access_keys;
 mod aim;
 mod alone;
 pub mod census;
@@ -24,6 +25,7 @@ mod streams;
 mod tasks;
 mod threads;
 mod title;
+pub(crate) mod trim;
 mod user;
 pub(crate) mod window;
 
@@ -152,6 +154,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
     reads::install(reading_threads(), store)?;
+    trim::install();
     let _ = SAYS.set(game.says);
     window::tell(game.messages);
     ending::stops(game.stop);
@@ -182,9 +185,17 @@ fn reading_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
-/// How much of the world the game should aim for with a card of so many bytes: for one with less than 10 GiB, a third of them.
+/// Initial streaming target for < 10 GiB GPUs: one third of the live DXGI budget (capped by
+/// physical VRAM) so background GPU consumers like Discord/OBS don't pin an 8 GB card over budget.
 fn small_card(bytes: u64) -> Option<u64> {
-    (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+    if bytes == 0 || bytes >= 10 << 30 {
+        return None;
+    }
+    let effective = crate::render::card_memory_used()
+        .map(|[_, room]| room.min(bytes))
+        .filter(|&r| r >= 2 << 30)
+        .unwrap_or(bytes);
+    Some(effective / 3)
 }
 
 /// Called once per frame so adaptive streaming budgets follow live VRAM headroom.

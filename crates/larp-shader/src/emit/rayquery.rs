@@ -77,6 +77,40 @@ pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
     s.m.select(c, non_positive, zero_bits, bits)
 }
 
+/// Whether AMD Radeon ray finiteness & non-zero-direction validation is enabled
+/// (`LARP_RAY_SOUND=0` disables; active on AMD GPUs by default).
+fn ray_sound_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RAY_SOUND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Returns `i1` true iff `origin` and `direction` are all finite and at least one
+/// component of `direction` has magnitude >= `f32::MIN_POSITIVE` (avoiding Radeon
+/// RT traversal hangs on infinite or degenerate zero/subnormal rays).
+fn emit_ray_sound(s: &mut Shader, c: usize, origin: [V; 3], direction: [V; 3]) -> V {
+    let magnitude = s.m.i32(0x7fff_ffff);
+    let infinity = s.m.i32(f32::INFINITY.to_bits());
+    let least = s.m.i32(f32::MIN_POSITIVE.to_bits());
+    let i32t = s.t.i32;
+    let mut finite = s.m.bool(true);
+    let mut moves = s.m.bool(false);
+    for (k, &v) in origin.iter().chain(&direction).enumerate() {
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let bits = s.m.bin(c, Bin::And, bits, magnitude);
+        let below = s.m.cmp(c, pred::IULT, bits, infinity);
+        finite = if k == 0 { below } else { s.m.bin(c, Bin::And, finite, below) };
+        if k >= 3 {
+            let some = s.m.cmp(c, pred::IUGE, bits, least);
+            moves = if k == 3 { some } else { s.m.bin(c, Bin::Or, moves, some) };
+        }
+    }
+    s.m.bin(c, Bin::And, finite, moves)
+}
+
 impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
@@ -210,7 +244,9 @@ impl<'a> Lower<'a> {
     /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
     /// t min <= t max is compared on the endpoints' bits (as ordered integers, -0 taken as +0),
     /// so the guard agrees with the range the host traces even where the GPU's float compare
-    /// flushes subnormals to zero (SousaTrashBin/larp 188da6b, larp #4550).
+    /// flushes subnormals to zero. On AMD GPUs (`host_is_amd()`), also rejects infinite
+    /// origins/directions and zero/subnormal directions that can hang Radeon RT traversal
+    /// (`LARP_RAY_SOUND=0` disables the AMD finiteness/direction guard).
     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
         let lo = self.order_key(tmin);
@@ -221,6 +257,10 @@ impl<'a> Lower<'a> {
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
+        }
+        if super::host_is_amd() && ray_sound_enabled() {
+            let sound = emit_ray_sound(&mut self.s, c, origin, direction);
+            valid = self.s.m.bin(c, Bin::And, valid, sound);
         }
         valid
     }

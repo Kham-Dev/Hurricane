@@ -1762,5 +1762,28 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // Subsurface skin scattering tile mask lookup (5 programs): compute tile coordinates
+    // from exact float viewport size * (1/16) rather than rounded-up integer tile counts,
+    // fixing 16-pixel skin-edge seam steps at non-multiple-of-16 heights (e.g. 1080p).
+    // e070816c3b889df0 (pixel)
+    Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x15c8, to: 0x15d0, words: &[0x7E52_02FF, 0x3D80_0000] },
+    Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x1604, to: 0x1608, words: &[0x1056_5221] },
+    Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x166c, to: 0x1670, words: &[0x104C_5220] },
+    // 3fda18401a281695 (pixel)
+    Code { len: 6848, fnv: 0x3bbb_6549_5896_407a, every_host: true, from: 0x15c8, to: 0x15d0, words: &[0x7E52_02FF, 0x3D80_0000] },
+    Code { len: 6848, fnv: 0x3bbb_6549_5896_407a, every_host: true, from: 0x1604, to: 0x1608, words: &[0x1056_5221] },
+    Code { len: 6848, fnv: 0x3bbb_6549_5896_407a, every_host: true, from: 0x166c, to: 0x1670, words: &[0x104C_5220] },
+    // 71467c35bb721a24 (compute)
+    Code { len: 6848, fnv: 0x9dd2_9952_fc07_0b5d, every_host: true, from: 0x1448, to: 0x1450, words: &[0x7E58_02FF, 0x3D80_0000] },
+    Code { len: 6848, fnv: 0x9dd2_9952_fc07_0b5d, every_host: true, from: 0x14c0, to: 0x14c4, words: &[0x1056_5840] },
+    Code { len: 6848, fnv: 0x9dd2_9952_fc07_0b5d, every_host: true, from: 0x14e4, to: 0x14e8, words: &[0x1058_5841] },
+    // 0606143b82b98517 (compute)
+    Code { len: 6848, fnv: 0xe473_eb23_b40f_8710, every_host: true, from: 0x1448, to: 0x1450, words: &[0x7E58_02FF, 0x3D80_0000] },
+    Code { len: 6848, fnv: 0xe473_eb23_b40f_8710, every_host: true, from: 0x14c0, to: 0x14c4, words: &[0x1056_5840] },
+    Code { len: 6848, fnv: 0xe473_eb23_b40f_8710, every_host: true, from: 0x14e4, to: 0x14e8, words: &[0x1058_5841] },
+    // eb0509de8210a2ee (compute)
+    Code { len: 6912, fnv: 0x9896_7a3b_3b7e_6eea, every_host: true, from: 0x1460, to: 0x1468, words: &[0x7E58_02FF, 0x3D80_0000] },
+    Code { len: 6912, fnv: 0x9896_7a3b_3b7e_6eea, every_host: true, from: 0x14d8, to: 0x14dc, words: &[0x1056_5840] },
+    Code { len: 6912, fnv: 0x9896_7a3b_3b7e_6eea, every_host: true, from: 0x14fc, to: 0x1500, words: &[0x1058_5841] },
 ]
 }
