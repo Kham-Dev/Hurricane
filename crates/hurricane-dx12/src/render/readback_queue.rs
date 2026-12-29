@@ -578,6 +578,7 @@ mod tests {
             bytes: total,
             in_place: None,
             laid: 0,
+            used: super::super::stale::Used::now(),
         });
 
         let fp = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: pitch };

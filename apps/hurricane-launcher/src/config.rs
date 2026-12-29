@@ -14,7 +14,7 @@ use crate::hw::{GpuVendor, HardwareInfo, ProfileChoice, compute_tuning};
 
 pub const BUILD_TAG: &str = match option_env!("LARP_BUILD") {
     Some(s) if !s.is_empty() => s,
-    _ => "Hurricane-v2.6.1",
+    _ => "Hurricane-v2.6.2",
 };
 
 /// Stable ABI stamp embedded into `bin\hurricane-native.exe` by `hurricane-builder`.
@@ -3885,13 +3885,11 @@ impl LauncherConfig {
             if let Some((k, v)) = self.resolution_launch_env(hw) {
                 cmd.env(k, v);
             }
-            let budget = if self.stream_budget != "default" {
-                Some(self.stream_budget.clone())
-            } else {
-                plan.stream_budget_hint_mb.map(|m| m.to_string())
-            };
-            if let Some(mb) = budget {
-                cmd.env("LARP_STREAM_BUDGET_MB", &mb);
+            // For Native DX12, leave `LARP_STREAM_BUDGET_MB` unset when set to "default" so the
+            // engine automatically detects <10 GB GPUs (starting at VRAM/3) and adapts per-second
+            // to live DXGI VRAM headroom instead of pinning 8 GB cards to a static 3000 MiB target.
+            if self.stream_budget != "default" {
+                cmd.env("LARP_STREAM_BUDGET_MB", &self.stream_budget);
             }
             if std::env::var_os("LARP_WEATHER").is_none() {
                 cmd.env("LARP_WEATHER", &self.weather_mode);

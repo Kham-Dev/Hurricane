@@ -566,6 +566,7 @@ impl Tracker {
 
     fn state_of<'a>(states: &'a mut Map<u32, State>, tex: &Arc<Tex>) -> &'a mut State {
         states.entry(tex.id).or_insert_with(|| {
+            tex.touch();
             let n = shape(tex).iter().product::<u32>() as usize;
             State { tex: tex.clone(), layouts: Layouts::new(n), wrote: false }
         })
@@ -663,6 +664,7 @@ impl Tracker {
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+        tex.touch();
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending.disjoint(), &mut self.waits, state, range, Some(Layout::Home));
         }

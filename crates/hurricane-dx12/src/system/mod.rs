@@ -1,5 +1,6 @@
 //! The game's side of the system: what it asked of the console, asked of Windows (docs/PC_SYSTEM.md).
 mod absent;
+mod aim;
 mod alone;
 pub mod census;
 mod ending;
@@ -140,7 +141,12 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
-    let asked = streamed::Asked { target: game.stream_budget.or_else(|| small_card(crate::render::card_memory())), awaited: reads::into };
+    let asked = streamed::Asked {
+        target: game.stream_budget.or_else(|| small_card(crate::render::card_memory())),
+        follows: game.stream_budget.is_none(),
+        falls: game.stream_budget.is_none(),
+        awaited: reads::into,
+    };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes);
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
@@ -179,6 +185,11 @@ fn reading_threads() -> usize {
 /// How much of the world the game should aim for with a card of so many bytes: for one with less than 10 GiB, a third of them.
 fn small_card(bytes: u64) -> Option<u64> {
     (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+}
+
+/// Called once per frame so adaptive streaming budgets follow live VRAM headroom.
+pub(crate) fn frame() {
+    streamed::follow();
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.

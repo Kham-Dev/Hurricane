@@ -9,8 +9,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::aim::{Aim, KINDS, TEXTURES};
+#[cfg(test)]
+use super::aim::lowered;
 use super::memory::{self, PAGE};
 
 const SLOT: usize = 4 << 10;
@@ -538,13 +541,18 @@ mod place {
     pub const MOST: usize = 0x75D_DB98;
     pub const BUDGET: usize = 0x9C3_E060;
     pub const STARVED: usize = 0x98D_26D0;
-    /// The budgets of ten kinds of things.
+    /// The budgets of ten kinds of things, and how much of each kind is currently in use.
     pub const SHARES: usize = 0x98D_26E0;
+    pub const OF_KINDS: usize = 0x9C3_E120;
+    /// Current streamed texture resolution scale factor (1.0 = full, 0.5 = half).
+    pub const SIZE: usize = 0x712_9328;
 }
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
+/// Adaptive budgets following live VRAM headroom, plus timestamp of last adjustment.
+static AIM: Mutex<Option<(Aim, Instant)>> = Mutex::new(None);
 
 /// Lock-free committed-page bitmap (1 bit per 64 KiB page) covering the entire
 /// streamed world pool so mod `VirtualQuery` probes bypass kernel transitions.
@@ -662,8 +670,12 @@ mod committed_map_tests {
 
 /// What the pool has to know from others.
 pub struct Asked {
-    /// How much the engine should aim to have streamed in; nothing: as much as it wants to. (See [`lowered`].)
+    /// How much the engine should aim to have streamed in; nothing: as much as it wants to. (See [`super::aim`].)
     pub target: Option<u64>,
+    /// Start at `target` and dynamically step up/down with live VRAM headroom.
+    pub follows: bool,
+    /// On 10+ GiB GPUs, start at full console stock and step down only under sustained VRAM exhaustion.
+    pub falls: bool,
     /// Whether something is being read into these bytes.
     pub awaited: fn(usize, usize) -> bool,
 }
@@ -672,9 +684,10 @@ fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// A budget of the engine's for one kind of thing, when it is to aim for `target` instead of the `pool` it has.
-fn lowered(share: u64, target: u64, pool: u64) -> u64 {
-    ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
+/// Ten contiguous per-kind `AtomicU64` words in the engine's `.data`.
+fn of_kinds(rva: usize) -> [&'static AtomicU64; KINDS] {
+    // SAFETY: ten adjacent 64-bit engine globals read/written atomically for process lifetime.
+    std::array::from_fn(|i| unsafe { AtomicU64::from_ptr((super::base() + rva + 8 * i) as *mut u64) })
 }
 
 /// Sets the pool up, after the engine has set its budgets.
@@ -703,17 +716,52 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let budget = figures.budget.load(Relaxed);
         // The engine shows less detail of what matters least of a kind that is over its budget. The pool itself stays as large as it is: what has to
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
-        if let Some(target) = asked.and_then(|asked| asked.target).filter(|&target| target < budget) {
-            for i in 0..10 {
-                let share = figure(place::SHARES + 8 * i);
-                share.store(lowered(share.load(Relaxed), target, budget), Relaxed);
+        if let Some((asked, target)) = asked.and_then(|asked| Some((asked, asked.target?))).filter(|&(_, target)| target < budget) {
+            let shares = of_kinds(place::SHARES);
+            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget);
+            shares.iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
+            tracing::info!(
+                "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}",
+                target >> 20,
+                budget >> 20,
+                if asked.follows { ", and adapts to live VRAM headroom" } else { "" }
+            );
+            if asked.follows {
+                *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some((aim, Instant::now()));
             }
-            tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
+        } else if asked.is_some_and(|asked| asked.falls && asked.target.is_none()) {
+            let aim = Aim::falling(of_kinds(place::SHARES).map(|share| share.load(Relaxed)));
+            *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some((aim, Instant::now()));
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         let _ = COMMITTED_MAP.set(CommittedMap::new(at, bytes / PAGE));
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
     }
+}
+
+/// Adjusts per-kind streaming budgets once per second to track live DXGI VRAM headroom.
+pub(super) fn follow() {
+    let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((aim, last)) = aim.as_mut().filter(|(_, last)| last.elapsed() >= Duration::from_secs(1)) else { return };
+    *last = Instant::now();
+    let left = if aim.falls() { crate::render::large_card_left() } else { crate::render::card_memory_left() };
+    let (left, spare) = left.map_or((None, false), |(left, spare)| (Some(left), spare));
+    let before = aim.end();
+    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, spare) {
+        of_kinds(place::SHARES).iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
+        if let Some(most) = aim.end().filter(|_| before != aim.end()) {
+            let what = if most { "the card has room: streaming budgets back at console stock" } else { "VRAM is tight: streaming budgets stepped down to prevent texture churn" };
+            tracing::info!("streamed memory: {what}");
+        }
+    }
+}
+
+/// Current texture streaming share/usage and resolution scale, plus any other kind over budget.
+fn kinds_line(used: [u64; KINDS], shares: [u64; KINDS], size: f32) -> String {
+    let over = (0..KINDS).filter(|&i| i != TEXTURES && used[i] > shares[i]);
+    let over: Vec<_> = over.map(|i| format!("kind {i} has {} of {} MiB", used[i] >> 20, shares[i] >> 20)).collect();
+    let over = if over.is_empty() { String::new() } else { format!(", over their budget: {}", over.join(", ")) };
+    format!("; textures have {} of {} MiB and {:.0}% of their size{over}", used[TEXTURES] >> 20, shares[TEXTURES] >> 20, size * 100.0)
 }
 
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
@@ -762,9 +810,18 @@ pub(super) fn line() -> String {
     let Some(mut pool) = pool() else { return "streamed memory: none yet".into() };
     let counts = std::mem::take(&mut pool.counts);
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
+    let kinds = if super::base() != 0 {
+        let used = of_kinds(place::OF_KINDS).map(|u| u.load(Relaxed));
+        let shares = of_kinds(place::SHARES).map(|s| s.load(Relaxed));
+        // SAFETY: live engine f32 global for texture resolution scale.
+        let size = unsafe { ((super::base() + place::SIZE) as *const f32).read_volatile() };
+        kinds_line(used, shares, if size.is_finite() { size } else { 1.0 })
+    } else {
+        String::new()
+    };
     format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
-         of room, {} blocks came back before their data had arrived",
+         of room, {} blocks came back before their data had arrived{kinds}",
         mb(pool.figures.used),
         mb(pool.figures.budget),
         mb(pool.figures.most),

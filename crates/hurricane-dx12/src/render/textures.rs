@@ -21,7 +21,9 @@ use windows::core::{HSTRING, Interface};
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, What};
+use super::sizes;
 use super::space::{Space, Wants};
+use super::stale;
 use crate::d3d::err;
 
 pub(crate) const TARGET: u32 = 1;
@@ -169,6 +171,7 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    pub(super) used: stale::Used,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -188,6 +191,19 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 impl Tex {
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
+    }
+
+    /// Underlying D3D12 resources (primary plus any shader-writable depth twins).
+    fn memory(&self) -> Vec<&ID3D12Resource> {
+        std::iter::once(&self.resource).chain(self.twins.iter().flatten()).collect()
+    }
+
+    /// Records that this target was actively used this frame and restores residency priority if previously demoted.
+    #[inline]
+    pub(super) fn touch(&self) {
+        if self.used.again() {
+            stale::count(&self.memory(), false);
+        }
     }
 
     /// Shaders may write it.
@@ -513,6 +529,8 @@ pub(crate) struct Counts {
     given_up: AtomicU64,
     /// Bytes made and given up until the frame before.
     before: [AtomicU64; 2],
+    /// Bytes reclaimed from stale, unreferenced render targets under VRAM pressure.
+    old: AtomicU64,
 }
 
 impl Textures {
@@ -668,7 +686,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now() })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -927,6 +945,74 @@ impl Textures {
         self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
         // Offload D3D12 COM / readback buffer destruction off the render thread.
         reap_gone_async(done);
+        if let Some(now) = stale::frame() {
+            self.put_behind(now);
+        }
+    }
+
+    /// Demotes forgotten render targets so Windows puts them out before live textures, and
+    /// frees unreferenced stale targets when VRAM is short (`LARP_FREE_OLD_TARGETS=0` keeps them).
+    fn put_behind(&self, now: u32) {
+        let all = self.all();
+        let over = stale::over_with(&lies(&all), now);
+        let these: Vec<&Arc<Tex>> = all.iter().zip(&over).filter(|((_, t), over)| **over && t.used.goes_first()).map(|((_, t), _)| t).collect();
+        stale::count(&these.iter().flat_map(|t| t.memory()).collect::<Vec<_>>(), true);
+        these.iter().filter(|t| now.saturating_sub(t.used.last()) < stale::OLD_PICTURE).for_each(|t| t.touch());
+        if !frees_the_old() || !super::card::short() {
+            return;
+        }
+        let old: Vec<(usize, u32)> = all
+            .iter()
+            .zip(&over)
+            .filter(|((object, t), over)| **over && *object >= 0x1_0000 && t.used.is_least() && stale::is_old(t.used.last(), now) && t.in_place.is_none())
+            .map(|((object, t), _)| (*object, t.id))
+            .collect();
+        drop(all);
+        let bytes: u64 = old.into_iter().filter_map(|(object, id)| self.goes_if_nobody_has_it(object, id)).sum();
+        if bytes > 0 {
+            self.counts.old.fetch_add(bytes, Relaxed);
+            tracing::info!("PC renderer: reclaimed {} MiB of stale unreferenced render targets under VRAM pressure", bytes >> 20);
+        }
+    }
+
+    /// Releases stale target `id` if no view or command list still references it.
+    fn goes_if_nobody_has_it(&self, object: usize, id: u32) -> Option<u64> {
+        let gone = {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            let alone = all.get(&object).is_some_and(|t| t.id == id && Arc::strong_count(t) == 1);
+            if alone { all.remove(&object) } else { None }
+        }?;
+        self.release_epoch.fetch_add(1, Release);
+        let bytes = gone.bytes;
+        self.retire(gone);
+        Some(bytes)
+    }
+
+    fn old_ones(&self) -> String {
+        let all = self.all();
+        let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
+        let over_with = stale::over_with(&lies(&all), now);
+        let (mut old, mut over, mut least) = ([0u64; 2], [0u64; 2], 0u64);
+        for ((_, t), over_with) in all.iter().zip(over_with) {
+            if over_with {
+                over = [over[0] + 1, over[1] + t.bytes];
+            }
+            if t.used.is_least() {
+                least += t.bytes;
+            }
+            if stale::is_old(t.used.last(), now) {
+                old = [old[0] + 1, old[1] + t.bytes];
+            }
+        }
+        format!(
+            "; {} with {} MiB stale ({} with {} MiB over, {} MiB demoted, {} MiB reclaimed)",
+            old[0],
+            old[1] >> 20,
+            over[0],
+            over[1] >> 20,
+            least >> 20,
+            self.counts.old.load(Relaxed) >> 20
+        )
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
@@ -950,9 +1036,10 @@ impl Textures {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
+        let stale_summary = self.old_ones();
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads, for which {} copies carried {} MiB",
+             reads, for which {} copies carried {} MiB{stale_summary}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -966,6 +1053,23 @@ impl Textures {
             c.row_bytes.load(Relaxed) >> 20
         )
     }
+}
+
+fn frees_the_old() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FREE_OLD_TARGETS").ok().is_none_or(|v| v.trim() != "0"))
+}
+
+fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
+    all.iter()
+        .map(|(object, t)| {
+            let (at, bytes) = match (*object >= 0x1_0000).then(|| resources::what(*object)).flatten() {
+                Some(What::Texture { desc, address }) => (address, sizes::of(&desc).map_or(0, |s| s.bytes)),
+                _ => (0, 0),
+            };
+            stale::Lies { at, bytes, size: [t.title.width, t.title.height.into()], last: t.used.last() }
+        })
+        .collect()
 }
 
 /// A view description from its words.

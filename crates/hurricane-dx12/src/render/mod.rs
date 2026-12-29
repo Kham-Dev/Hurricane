@@ -97,6 +97,7 @@ mod sampler_places;
 mod samplers;
 mod sizes;
 pub(crate) mod slow;
+mod stale;
 pub(crate) mod space;
 mod start;
 mod stock;
@@ -105,6 +106,7 @@ pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
 mod tokens;
+mod unseen;
 mod trial;
 mod turns;
 pub(crate) mod views;
@@ -177,6 +179,40 @@ pub(crate) fn card_memory() -> u64 {
 /// What the game has of the card's memory, and what Windows gives it.
 pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
+}
+
+/// Whether host RAM and Windows commit have at least 2 GiB spare before stepping streaming budgets up.
+fn host_memory_spare() -> bool {
+    const FLOOR: u64 = 2 << 30;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain zero-initialized `MEMORYSTATUSEX` with `dwLength` populated.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 {
+        return true;
+    }
+    mem.ullAvailPhys >= FLOOR && mem.ullAvailPageFile >= FLOOR
+}
+
+/// Headroom left on a <10 GiB card before hitting `card::short_margin()` (negative when over margin),
+/// discounting unused textures kept for later that yield automatically. Also returns whether host RAM has spare room.
+pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
+    let [used, room] = card::memory_used()?;
+    let later = handles::files().map_or(0, |files| files.kept_for_later());
+    let effective = used.saturating_sub(later);
+    let margin = card::short_margin();
+    let left = (room as i64).saturating_sub(effective as i64).saturating_sub(margin as i64);
+    Some((left, host_memory_spare()))
+}
+
+/// Headroom left on a 10+ GiB card before hitting the 256 MiB eviction floor (negative when over).
+pub(crate) fn large_card_left() -> Option<(i64, bool)> {
+    const LARGE_MARGIN: u64 = 256 << 20;
+    let [used, room] = card::memory_used()?;
+    let later = handles::files().map_or(0, |files| files.kept_for_later());
+    let effective = used.saturating_sub(later);
+    let left = (room as i64).saturating_sub(effective as i64).saturating_sub(LARGE_MARGIN as i64);
+    Some((left, host_memory_spare()))
 }
 
 /// How busy the card is, in percent, if its driver says so.

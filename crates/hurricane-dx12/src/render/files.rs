@@ -1316,10 +1316,15 @@ impl Files {
         if let Some((room, used)) = budget {
             self.card.fetch_back(super::strayed::bytes(), used, room);
         }
+        let (heaps, spare) = self.card.memory();
         let reclaimable = self.card.reclaimable();
         let mut books = self.books();
         let kept = books.store.kept_bytes;
-        let most = keep.bytes(budget, kept, reclaimable);
+        let extra = budget.map_or(0, |(room, used)| {
+            let card = super::unseen::Card { room, free: room.saturating_sub(used), usual: reserve(room), kept };
+            super::unseen::left_free(card, heaps, spare)
+        });
+        let most = keep.bytes(budget, kept, reclaimable).saturating_sub(extra);
         let gone = books.store.trim(most, keep.expiry(budget));
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
@@ -1409,6 +1414,11 @@ impl Files {
             }
             done = self.done.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    /// Bytes of unused textures currently kept in `Store` that yield automatically under VRAM pressure.
+    pub(crate) fn kept_for_later(&self) -> u64 {
+        self.books().store.kept_bytes
     }
 
     pub(crate) fn frame(&self) {

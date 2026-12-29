@@ -16,6 +16,11 @@ pub(super) mod place {
     /// Where the engine copies the bytes of a file's structure into memory of its own, to bring them up to date from then on.
     pub(crate) const BYTES_COPIED: usize = 0x4EE_17BD;
     pub(crate) const BYTES_COPIED_CALL: [u8; 5] = [0xE8, 0x9E, 0xED, 0x05, 0x01];
+    /// Material-capacity return for Low-tier (smaller console) ray tracing: 8,192 -> 16,384 so excess
+    /// objects are not dropped and rebuilt frame-to-frame in RT lighting/shadows on Low preset.
+    pub(crate) const MATERIALS_FIT: usize = 0x4EE_01C7;
+    pub(crate) const MATERIALS_FIT_SMALL: [u8; 5] = [0xB8, 0x00, 0x20, 0x00, 0x00];
+    pub(crate) const MATERIALS_FIT_LARGE: [u8; 5] = [0xB8, 0x00, 0x40, 0x00, 0x00];
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -229,10 +234,12 @@ pub(super) fn hooks() -> Vec<Hook> {
 /// # Safety
 /// As [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    // SAFETY: the caller's: the image's table of imports, and a call in its code.
+    // SAFETY: the caller's: the image's table of imports, material capacity, and a call in its code.
     unsafe {
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
+        larp_loader::patch(base + place::MATERIALS_FIT, &place::MATERIALS_FIT_SMALL, &place::MATERIALS_FIT_LARGE)
+            .map_err(|e| format!("how many materials rays may hit: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
             .map_err(|e| format!("the copy of a file's structure: {e}"))
     }

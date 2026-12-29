@@ -15,11 +15,13 @@ pub(crate) mod bones;
 pub mod budget;
 mod buffer_deadline;
 pub mod crowds;
+mod cutscene_question;
 mod driver_threads;
 pub mod effects;
 mod far_objects;
 pub(crate) mod fast_simulation;
 pub(crate) mod finer;
+mod first_move;
 pub mod first_person;
 pub(crate) mod frame_diag;
 mod full_pool;
@@ -53,6 +55,7 @@ mod reflection_tiles;
 mod rt_room;
 pub(crate) mod rtultra;
 pub mod scene_queue;
+mod script_rate;
 mod small;
 mod spins;
 mod split;
@@ -204,6 +207,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("tree imposter fade", tree_fade::install(crate::title::BUILD, base)),
             ("upload queue list end", uploads::install(base)),
             ("full pool guard", full_pool::install(base)),
+            ("cutscene query guard", cutscene_question::install(base)),
+            ("script frame-rate clamp", script_rate::install(base)),
+            ("first-frame motion clamp", first_move::install(base)),
             ("ray_ahead", ray_ahead::install(base)),
             ("frame diagnostics", frame_diag::install(base)),
         ] {

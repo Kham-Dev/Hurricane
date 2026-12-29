@@ -55,48 +55,90 @@ fn mip_bias_mode() -> MipBiasMode {
     })
 }
 
-/// Computes the extra MipLODBias offset for a sampler given `mode`, upscaler `scale`, and the
-/// engine's secondary upscaler-bias word (`second`, negative when the title already biased this sampler).
-fn mip_bias_offset(mode: MipBiasMode, scale: Option<f32>, second: f32) -> f32 {
-    let title_biased = second.is_finite() && second < 0.0;
+/// Computes the effective MipLODBias offset for a sampler given `mode`, upscaler `scale`, and the
+/// engine's secondary upscaler-bias word (`second`, `described[12]`).
+///
+/// The engine sets `described[12]` to `log2(drawn / output) - 1` (clamped to `[-2.0, 31/16]`)
+/// ONLY on material samplers that need upscaler sharpening/ray-hit alpha accuracy, and `0.0` on
+/// non-material, decal, effect, and lookup samplers.
+///
+/// - `MipBiasMode::Auto` (default): honours the engine's `described[12]` flag—tracks live upscaler
+///   scale changes on engine-flagged material samplers (`second < 0.0`), preserves any positive
+///   engine bias, and leaves `second == 0.0` samplers completely untouched (preventing decal/effect
+///   shimmer and coarse material sampling).
+/// - `MipBiasMode::Off`: disables both the engine's upscaler bias and any override.
+/// - `MipBiasMode::AutoSoft` / `MipBiasMode::Offset`: explicit user override on all filtered
+///   surface samplers (`looks(&d) && !point`), standing in place of `described[12]`.
+fn apply_mip_bias(mut d: D3D12_SAMPLER_DESC, mode: MipBiasMode, scale: Option<f32>, second: f32) -> D3D12_SAMPLER_DESC {
     let upscaled = scale.filter(|s| s.is_finite() && *s > 0.0 && *s < 0.99);
     match mode {
-        MipBiasMode::Off => 0.0,
-        MipBiasMode::Auto if title_biased => 0.0,
-        MipBiasMode::Auto => upscaled.map_or(0.0, |s| s.log2() - 1.0),
-        MipBiasMode::AutoSoft if title_biased => 0.0,
-        MipBiasMode::AutoSoft => upscaled.map_or(0.0, f32::log2),
-        MipBiasMode::Offset(v) => v,
+        MipBiasMode::Off => d,
+        MipBiasMode::Auto => {
+            if !second.is_finite() || second == 0.0 {
+                return d;
+            }
+            let delta = if second < 0.0 {
+                // Engine flagged this material sampler for its upscaler. If an active live
+                // upscaler scale is known, track it dynamically (e.g. live F10 quality switch,
+                // or 0.0 when switched to Native AA); otherwise keep the engine's exact word.
+                match scale.filter(|s| s.is_finite() && *s > 0.0) {
+                    Some(s) if s >= 0.99 => 0.0,
+                    Some(s) => (s.log2() - 1.0).clamp(-2.0, 31.0 / 16.0),
+                    None => second.clamp(-2.0, 31.0 / 16.0),
+                }
+            } else {
+                second.clamp(-2.0, 31.0 / 16.0)
+            };
+            if delta != 0.0 {
+                d.MipLODBias = (d.MipLODBias + delta).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+            }
+            d
+        }
+        MipBiasMode::AutoSoft => biased(d, upscaled.map_or(0.0, f32::log2)),
+        MipBiasMode::Offset(v) => biased(d, v),
     }
 }
 
 /// Active sampler-bias key: whenever this changes (e.g. live F10 upscaler scale switch),
 /// `Views::frame()` refreshes live slots in the sampler heap.
 pub(super) fn goes_by() -> u32 {
-    mip_bias_offset(mip_bias_mode(), crate::dlss::active_scale(), 0.0).to_bits()
+    let mode = mip_bias_mode();
+    let scale = crate::dlss::active_scale().filter(|s| s.is_finite() && *s > 0.0);
+    match mode {
+        MipBiasMode::Off => 0.0f32.to_bits(),
+        MipBiasMode::Auto => scale.map_or(f32::NAN, |s| if s >= 0.99 { 0.0 } else { (s.log2() - 1.0).clamp(-2.0, 31.0 / 16.0) }).to_bits(),
+        MipBiasMode::AutoSoft => scale.filter(|&s| s < 0.99).map_or(0.0, f32::log2).to_bits(),
+        MipBiasMode::Offset(v) => v.to_bits(),
+    }
 }
 
-fn active_bias(second: f32) -> f32 {
+fn active_bias(d: D3D12_SAMPLER_DESC, second: f32) -> D3D12_SAMPLER_DESC {
     let mode = mip_bias_mode();
     let scale = crate::dlss::active_scale();
-    let base = mip_bias_offset(mode, scale, 0.0);
+    let key = goes_by();
     static LOGGED: AtomicU32 = AtomicU32::new(u32::MAX);
-    if LOGGED.swap(base.to_bits(), Relaxed) != base.to_bits() {
+    if LOGGED.swap(key, Relaxed) != key {
+        let material_delta = match mode {
+            MipBiasMode::Off => 0.0,
+            MipBiasMode::Auto => scale.filter(|s| s.is_finite() && *s > 0.0).map_or(0.0, |s| if s >= 0.99 { 0.0 } else { (s.log2() - 1.0).clamp(-2.0, 31.0 / 16.0) }),
+            MipBiasMode::AutoSoft => scale.filter(|s| s.is_finite() && *s > 0.0 && *s < 0.99).map_or(0.0, f32::log2),
+            MipBiasMode::Offset(v) => v,
+        };
         tracing::info!(
             mode = ?mode,
             scale = ?scale,
-            offset = format_args!("{base:+.3}"),
+            material_offset = format_args!("{material_delta:+.3}"),
             "PC renderer: texture mip-bias active"
         );
     }
-    mip_bias_offset(mode, scale, second)
+    apply_mip_bias(d, mode, scale, second)
 }
 
 pub(super) struct Samplers {
     numbers: Numbers<Said>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
-    bias: fn(f32) -> f32,
+    bias: fn(D3D12_SAMPLER_DESC, f32) -> D3D12_SAMPLER_DESC,
 }
 
 impl Samplers {
@@ -114,12 +156,12 @@ impl Samplers {
         Some([TAG, self.numbers.number(&said)?.into(), 0, 0])
     }
 
-    /// What a record says, with the active upscaler mip-bias applied to surface samplers.
+    /// What a record says, with the active upscaler mip-bias applied.
     pub(super) fn read(&self, r: &Record) -> Option<D3D12_SAMPLER_DESC> {
         let said = (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()?;
         // SAFETY: 52 bytes of `D3D12_SAMPLER_DESC` stored by `record`.
         let d = unsafe { (&raw const *said).cast::<D3D12_SAMPLER_DESC>().read() };
-        Some(biased(d, (self.bias)(f32::from_bits(said[13]))))
+        Some((self.bias)(d, f32::from_bits(said[13])))
     }
 }
 
@@ -184,7 +226,7 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 /// Whether a sampler reads surface textures to be looked at (not comparison, min/max reduction, or flat single-LOD).
 fn looks(d: &D3D12_SAMPLER_DESC) -> bool {
-    d.Filter.0 >> 7 == 0 && d.MinLOD < d.MaxLOD
+    d.Filter.0 >> 7 == 0 && d.ComparisonFunc.0 <= 1 && d.MinLOD < d.MaxLOD
 }
 
 /// Adds `offset` to `MipLODBias` for filtered surface samplers (skipping point, comparison, reduction, and flat-LOD samplers).
@@ -257,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: |_| 0.0 };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: |d, _| d };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
@@ -269,24 +311,33 @@ mod tests {
     }
 
     #[test]
-    fn mip_bias_auto_follows_nvidia_curve_and_skips_title_biased_or_non_surface_samplers() {
+    fn mip_bias_auto_honours_engine_material_flag_and_leaves_decals_and_non_materials_unbiased() {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
-        assert!(close(mip_bias_offset(MipBiasMode::Auto, Some(2.0 / 3.0), 0.0), -1.585));
-        assert!(close(mip_bias_offset(MipBiasMode::Auto, Some(0.5), 0.0), -2.0));
-        assert_eq!(mip_bias_offset(MipBiasMode::Auto, Some(1.0), 0.0), 0.0);
-        assert_eq!(mip_bias_offset(MipBiasMode::Auto, None, 0.0), 0.0);
-        // Samplers carrying the engine's own upscaler bias (second < 0) are never double-biased.
-        assert_eq!(mip_bias_offset(MipBiasMode::Auto, Some(0.5), -1.0), 0.0);
-        assert_eq!(mip_bias_offset(MipBiasMode::Off, Some(0.5), 0.0), 0.0);
+        let surface = plain(&described([1, 1, 2], 0, 0)); // base MipLODBias = -0.5
+        // Engine-flagged material sampler (second < 0) receives upscaler bias on top of base (-0.5).
+        assert!(close(apply_mip_bias(surface, MipBiasMode::Auto, Some(2.0 / 3.0), -1.585).MipLODBias, -2.085));
+        assert!(close(apply_mip_bias(surface, MipBiasMode::Auto, Some(0.5), -2.0).MipLODBias, -2.5));
+        assert!(close(apply_mip_bias(surface, MipBiasMode::Auto, None, -1.75).MipLODBias, -2.25));
+        // Clamped to console card range [-2.0, 31/16].
+        assert!(close(apply_mip_bias(surface, MipBiasMode::Auto, None, -9.0).MipLODBias, -2.5));
+        // Live switch to Native AA (scale >= 0.99) clears engine upscaler bias cleanly.
+        assert_eq!(apply_mip_bias(surface, MipBiasMode::Auto, Some(1.0), -1.5).MipLODBias, -0.5);
+        // Non-material / decal / effect samplers (second == 0.0) are NEVER biased in Auto mode.
+        assert_eq!(apply_mip_bias(surface, MipBiasMode::Auto, Some(0.5), 0.0).MipLODBias, -0.5);
+        assert_eq!(apply_mip_bias(surface, MipBiasMode::Auto, Some(2.0 / 3.0), 0.0).MipLODBias, -0.5);
+        assert_eq!(apply_mip_bias(surface, MipBiasMode::Auto, Some(0.5), f32::NAN).MipLODBias, -0.5);
+        // Explicit Off disables both engine bias and override; explicit Offset replaces engine bias.
+        assert_eq!(apply_mip_bias(surface, MipBiasMode::Off, Some(0.5), -1.75).MipLODBias, -0.5);
+        assert!(close(apply_mip_bias(surface, MipBiasMode::Offset(-1.0), Some(0.5), -1.75).MipLODBias, -1.5));
+        assert!(close(apply_mip_bias(surface, MipBiasMode::AutoSoft, Some(0.5), 0.0).MipLODBias, -1.5));
         assert_eq!(parse_mip_bias("off"), MipBiasMode::Off);
         assert_eq!(parse_mip_bias("auto"), MipBiasMode::Auto);
         assert_eq!(parse_mip_bias("auto-soft"), MipBiasMode::AutoSoft);
-        // Surface sampler shifts; point/comparison/reduction/flat-LOD stay untouched.
-        let surface = plain(&described([1, 1, 2], 0, 0));
-        assert!(close(biased(surface, -1.5).MipLODBias, -2.0));
+        // Point/comparison/reduction/flat-LOD stay untouched by explicit surface bias.
         for kept in [
             plain(&described([0, 0, 1], 0, 0)),
             plain(&described([1, 1, 2], 0, 4)),
+            plain(&described([1, 1, 2], 0, 8)),
             plain(&described([1, 1, 2], 1, 0)),
             plain(&described([1, 1, 0], 0, 0)),
         ] {

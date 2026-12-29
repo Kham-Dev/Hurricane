@@ -199,6 +199,22 @@ pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
+/// Restores picture-tier residency priority for committed render-target resources.
+pub(super) fn stays_as_pictures(device: &ID3D12Device, these: &[&ID3D12Resource]) {
+    let how: Vec<_> = these
+        .iter()
+        // SAFETY: plain allocation-info query on live resources.
+        .map(|r| unsafe { device.GetResourceAllocationInfo(0, &[r.GetDesc()]) }.SizeInBytes)
+        .map(|bytes| {
+            let size = if bytes == u64::MAX { 0 } else { (bytes / (10 << 20)).min(0xFFFF) as i32 };
+            D3D12_RESIDENCY_PRIORITY(D3D12_RESIDENCY_PRIORITY_HIGH.0 | size)
+        })
+        .collect();
+    let all: Vec<Option<ID3D12Pageable>> = these.iter().map(|r| r.cast().ok()).collect();
+    // SAFETY: live objects; both slices live for the call.
+    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(all.len() as u32, all.as_ptr(), how.as_ptr())) };
+}
+
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on
 /// purpose, and what was put away for want of room comes on top.
 pub(super) fn memory() -> Option<[u64; 3]> {
