@@ -1342,6 +1342,21 @@ pub fn trouble() -> Vec<String> {
     store().map_or_else(Vec::new, |live| live.wrong.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
+/// Whether a key only presses a button and moves nothing, by a stick or the
+/// d-pad: on the map it acts where the mouse points (`menumouse::on_keys`).
+pub(super) fn only_button(vk: u8) -> bool {
+    load_bindings().is_some_and(|b| b.only_button(vk))
+}
+
+impl Bindings {
+    fn only_button(&self, vk: u8) -> bool {
+        let bound = |key: u8| key_sides(key).contains(&vk);
+        let presses = |bits: u32| self.buttons.iter().any(|&(key, bit)| bit & bits != 0 && bound(key));
+        // `AXES` from MoveLeft to LookUp: the two sticks.
+        presses(!0) && !presses(UP | DOWN | LEFT | RIGHT) && !self.axes[2..10].iter().flatten().any(|&key| bound(key))
+    }
+}
+
 /// Thread-local cached bindings snapshot (never locks `store()` for a frame
 /// unless the file or in-game controls changed).
 fn load_bindings() -> Option<Arc<Bindings>> {
@@ -2887,6 +2902,24 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_moves_the_map_is_not_only_a_button() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        // Space, X (X), Enter, both Shifts (A) and F (Y).
+        for vk in [0x20, b'X', 0x0D, 0xA0, 0xA1, b'F'] {
+            assert!(b.only_button(vk), "{vk:#x}");
+        }
+        // WASD, IJKL, the arrows, E (d-pad right too) and a key of nothing.
+        for vk in *b"WASDIJKLEP" {
+            assert!(!b.only_button(vk), "{vk:#x}");
+        }
+        for vk in 0x25..=0x28 {
+            assert!(!b.only_button(vk), "{vk:#x}");
+        }
+        // One key for both moves the map first.
+        assert!(!parse("X = W, Space\nMoveUp = W").unwrap().only_button(b'W'));
+    }
 
     #[test]
     fn old_single_key_lists_keep_the_rest_of_the_map_active() {

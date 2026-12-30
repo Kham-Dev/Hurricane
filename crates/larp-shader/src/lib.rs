@@ -78,7 +78,10 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/lds_init.rs"),
+        include_str!("emit/bitcode/opt/meet_barriers.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -91,6 +94,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/key.rs"),
+        include_str!("emit/lens.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
@@ -195,9 +199,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_WAVE_UNIFORM_OPT",
 ];
 
-/// Keep the paired-code allocator fallback and the three paired shadow routes
-/// independently reversible via `LARP_PAIRED_SHADOWS=0` (adapted from
-/// @frizzynero / nerofrizzy/Whiskey v0.1.1).
+/// Keep the paired-code allocator fallback and the paired shadow routes
+/// independently reversible via `LARP_PAIRED_SHADOWS=0`.
 pub(crate) fn paired_shadows() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {

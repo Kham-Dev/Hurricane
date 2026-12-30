@@ -9,7 +9,7 @@
 //! which only touches idle driver shader-cache mappings when free RAM drops low).
 use std::collections::HashMap;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
@@ -26,8 +26,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const PAGE: usize = 4096;
-/// The game's own reserved address space lies below this.
-const OTHERS_FROM: usize = 1 << 40;
+/// Scan all user-mode virtual addresses (driver shader caches can be mapped below 1 TiB).
+const FROM: usize = 1 << 16;
 
 /// What idle pages may leave the process working set under RAM pressure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,14 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// Bytes trimmed from the working set since process start.
 static WENT: AtomicU64 = AtomicU64::new(0);
+/// Urgent host-RAM shortage signaled by the pipeline cache; trims mapped files after 2 s quiet.
+static PRESSED: AtomicBool = AtomicBool::new(false);
+const PRESSED_QUIET: Duration = Duration::from_secs(2);
+
+/// Signals an urgent host-RAM shortage so idle mapped shader caches trim after `PRESSED_QUIET`.
+pub(crate) fn pressed() {
+    PRESSED.store(true, Relaxed);
+}
 
 /// Initializes background trimming from `LARP_RAM_TRIM` (defaults to `Mode::Driver`).
 pub(super) fn install() {
@@ -185,7 +193,7 @@ struct Stretch {
 fn files(all: bool) -> Vec<Stretch> {
     const SMALLEST: usize = 1 << 20;
     let mut names: HashMap<usize, Option<bool>> = HashMap::new();
-    let (mut list, mut at, mut asked) = (Vec::new(), OTHERS_FROM, 0u32);
+    let (mut list, mut at, mut asked) = (Vec::new(), FROM, 0u32);
     // SAFETY: zeroed `MEMORY_BASIC_INFORMATION`.
     let mut said: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: queries virtual memory regions of this process.
@@ -238,6 +246,7 @@ fn work() {
     let mut list = Vec::new();
     let mut whole: Option<(Instant, Duration)> = None;
     let mut told = (Instant::now(), 0u64);
+    let mut pressed = false;
     loop {
         std::thread::sleep(LOOKS);
         let mode = mode();
@@ -245,12 +254,17 @@ fn work() {
         let tight_pc = total <= 18 * GIB;
         let why = wanted(mode, total, free, has(), on, tight_pc);
         on = why.is_some();
+        if PRESSED.swap(false, Relaxed) && on && !pressed {
+            pressed = true;
+            listed = None;
+        }
+        pressed &= on;
         let Some(why) = why else { continue };
         if crate::render::compiles() {
             busy = Instant::now();
             continue;
         }
-        if busy.elapsed() < why.quiet() {
+        if busy.elapsed() < if pressed { PRESSED_QUIET } else { why.quiet() } {
             continue;
         }
         if mode == Mode::Whole {
@@ -273,13 +287,13 @@ fn work() {
             continue;
         }
         if listed.is_none_or(|since| since.elapsed() >= LISTED) {
-            (listed, list) = (Some(Instant::now()), files(mode == Mode::Files));
+            (listed, list) = (Some(Instant::now()), files(mode == Mode::Files || pressed));
             list.reverse();
         }
         let began = Instant::now();
         while began.elapsed() < LOOKS && !crate::render::compiles() {
             let Some(next) = list.last_mut() else { break };
-            if next.driver && busy.elapsed() < FILES_QUIET {
+            if next.driver && busy.elapsed() < if pressed { PRESSED_QUIET } else { FILES_QUIET } {
                 break;
             }
             let bytes = next.bytes.min(AT_A_TIME);
@@ -287,6 +301,7 @@ fn work() {
             (next.at, next.bytes) = (next.at + bytes, next.bytes - bytes);
             if next.bytes == 0 {
                 list.pop();
+                pressed &= !list.is_empty();
             }
             WENT.fetch_add(taken, Relaxed);
             if taken > 0 {
@@ -294,7 +309,7 @@ fn work() {
             }
         }
         let went = WENT.load(Relaxed);
-        if went > told.1 && told.0.elapsed() >= Duration::from_secs(30) {
+        if went > told.1 && (told.0.elapsed() >= Duration::from_secs(30) || (list.is_empty() && went - told.1 >= 256 * MIB)) {
             tracing::info!(
                 "system: trimmed idle file cache ({why:?}, {} MiB free): {} MiB, {} MiB total",
                 free / MIB,

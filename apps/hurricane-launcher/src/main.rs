@@ -1962,7 +1962,8 @@ impl App {
             }
             Action::SelectSystemSubTab(sub) => {
                 self.ui.picker = None;
-                if self.ui.system_sub_tab != sub || self.ui.list_scroll != 0 {
+                if self.ui.tab != Tab::System || self.ui.system_sub_tab != sub || self.ui.list_scroll != 0 {
+                    self.ui.tab = Tab::System;
                     self.ui.system_sub_tab = sub;
                     self.ui.list_scroll = 0;
                     if sub == render::SystemSubTab::Updates {

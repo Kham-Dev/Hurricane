@@ -559,6 +559,7 @@ mod tests {
         let tex_res = tex_res.unwrap();
         let tex = Arc::new(Tex {
             resource: tex_res.clone(),
+            near: false,
             id: 1,
             title: super::super::textures::Shape {
                 dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32,

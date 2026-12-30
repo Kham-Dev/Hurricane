@@ -311,6 +311,7 @@ fn dump_overlay_previews_when_requested() {
         frame_ms: Some(16.7),
         frames_ms: frames.clone(),
         frame_generation: Some(crate::perf::FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 120.0 }),
+        upscaler: Some("DLSS".into()),
         render: Some(([2560, 1440], [2560, 1440])),
         lows: Some(crate::perf::Lows { one_percent_ms: 19.2, tenth_percent_ms: 23.8, longest_ms: 36.2 }),
         gpu_percent: Some(68.0),

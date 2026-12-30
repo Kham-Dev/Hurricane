@@ -115,6 +115,7 @@ mod unseen;
 mod trial;
 mod turns;
 pub(crate) mod views;
+pub(crate) mod wine;
 mod written;
 #[cfg(test)]
 pub(crate) mod testgpu;
@@ -122,6 +123,7 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 
 pub(crate) use files::Landing;
+pub(crate) use pipelines::being_set;
 pub(crate) use recorder::Recorder;
 pub use prepare::{compile_everything, only_compiles};
 pub use start::{Places, install};
@@ -184,6 +186,11 @@ pub(crate) fn card_memory() -> u64 {
 /// What the game has of the card's memory, and what Windows gives it.
 pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
+}
+
+/// Returns `(was_short_ever, currently_short_or_urgent)` for streaming mip-distance throttling.
+pub(crate) fn card_memory_pressure() -> (bool, bool) {
+    card::pressure()
 }
 
 /// Whether host RAM and Windows commit have at least 2 GiB spare before stepping streaming budgets up.

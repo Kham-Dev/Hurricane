@@ -8,7 +8,7 @@
 //! * **Listened to** ([`listened`]): what becomes of its lists, buffers, views, the arena and the frame.
 //!
 //! Nothing here may unwind into the engine: a panic is counted and the call returns.
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -26,7 +26,7 @@ use super::on256;
 use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
-use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
+use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting_into};
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
@@ -309,11 +309,18 @@ fn barriers(b: usize, back: usize) {
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
-    // SAFETY: as above.
-    let said: Vec<Said> = unsafe { waiting(b) };
-    if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
-        c.inbox.put(said);
+    thread_local! {
+        static SAID: RefCell<Vec<Said>> = const { RefCell::new(Vec::new()) };
     }
+    SAID.with_borrow_mut(|said| {
+        said.clear();
+        // SAFETY: as above.
+        unsafe { waiting_into(b, said) };
+        if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+            c.inbox.put(said.drain(..));
+        }
+        said.clear();
+    });
 }
 
 extern "system" fn flush(b: usize) {
@@ -544,9 +551,9 @@ impl Card for State {
         unsafe { self.r.space.written_back_whole(at, bytes) };
     }
 
-    fn copy_batch(&self, ranges: &[(usize, usize)]) {
-        // SAFETY: disjoint frame heaps + lasting pool, copied in parallel across persistent WC helpers.
-        unsafe { self.r.space.written_back_whole_batch(ranges) };
+    fn copy_frame(&self, heaps: &[(usize, usize)], lasting: (usize, usize)) {
+        // SAFETY: transient frame heaps + persistent LASTING pool, copied/diffed in parallel.
+        unsafe { self.r.space.written_back_frame_batch(heaps, lasting) };
     }
 
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.

@@ -176,7 +176,12 @@ static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
 /// 0: no clock is wanted.
 pub(crate) fn wanted() -> u32 {
     static WANTED: OnceLock<u32> = OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var("LARP_PC_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *WANTED.get_or_init(|| {
+        std::env::var("LARP_PC_RENDER_TIMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| u32::from(crate::perf_xray_enabled()))
+    })
 }
 
 /// Kinds a report names of a queue.

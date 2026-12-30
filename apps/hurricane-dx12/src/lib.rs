@@ -47,7 +47,7 @@ extern "system" fn begin() -> usize {
     const ONLY_WHEN_USED: i32 = 40;
     // SAFETY: two options that this version has, set before anything else is asked of it.
     unsafe {
-        mi_option_set_default(GOES_BACK_AFTER, 200);
+        mi_option_set_default(GOES_BACK_AFTER, larp_core::large_pages::mimalloc_purge_delay_ms());
         mi_option_set_default(ONLY_WHEN_USED, 1);
     }
     hurricane_dx12::start::begin()

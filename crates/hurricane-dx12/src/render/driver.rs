@@ -34,14 +34,29 @@ const WAKE: &[u8] = include_bytes!("../../shaders/wake.dxil");
 /// Where such files are, below the user's `AppData\Local`.
 const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\"];
 
-/// Windows lets a program switch those copies off where the PC is set up for developers. What came of it, for the log.
-pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
-    let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
+/// Switches the driver's own implicit shader cache on or off for `device` (Developer Mode only).
+/// Never disables `IMPLICIT_D3D_CACHE_FOR_DRIVER` (Windows `D3DSCache`), which holds our compiled code.
+pub(super) fn its_own(device: &ID3D12Device, on: bool) -> bool {
+    let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
+    let how = if on { D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE } else { D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE };
     // SAFETY: a plain call.
-    match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) }) {
-        Ok(()) => "is off",
-        Err(_) => "stays on",
+    device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, how) }).is_ok()
+}
+
+/// Disables the driver's own implicit shader cache before waking the compiler so the driver
+/// does not latch onto its private cache process-wide; re-enables it if Windows `D3DSCache` is absent.
+pub(super) fn woken_without_its_own<E>(own: impl Fn(bool), look: impl FnOnce() -> Result<bool, E>) -> Result<bool, E> {
+    own(false);
+    let windows_cache = look();
+    if !matches!(windows_cache, Ok(true)) {
+        own(true);
     }
+    windows_cache
+}
+
+/// Windows lets a program switch the driver's own implicit shader cache off where Developer Mode is enabled.
+pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
+    if its_own(device, false) { "is off" } else { "stays on" }
 }
 
 /// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two

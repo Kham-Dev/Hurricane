@@ -100,6 +100,11 @@ pub(crate) fn addr(base: usize) -> usize {
     let at = AT.load(Ordering::Acquire);
     if at != 0 { at } else { base + QUEUE as usize }
 }
+
+/// Current record capacity of the scene draw queue (`1_048_446` if moved, else stock `47_500`).
+pub(crate) fn holds() -> usize {
+    HOLDS.load(Ordering::Acquire)
+}
 pub unsafe fn room(base: usize) {
     AT.store(base + QUEUE as usize, Ordering::Release);
     CURSOR_AT.store(base + CURSOR as usize, Ordering::Release);

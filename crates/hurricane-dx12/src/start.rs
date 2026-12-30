@@ -30,7 +30,7 @@ pub fn begin() -> usize {
         Ok(Ok(Some(entry))) => return entry,
         // (It was started to do something for the game, and that is done.)
         Ok(Ok(None)) => system::gone(0),
-        Ok(Err(why)) => why,
+        Ok(Err(why)) => mods::blamed(why),
         // (What it was stands in the panic's own message.)
         Err(_) => "something of ours failed while starting".into(),
     };
@@ -196,6 +196,7 @@ fn set_up() -> Result<Option<usize>, String> {
         engine::fast_simulation::verify_before_reloc(base);
         engine::scene_queue::room(base);
         engine::threads::recording_threads(base);
+        render::wine::configure_vkd3d();
         streamline::start(&at.program);
         render::card()?;
         if let Some(device) = render::device() {

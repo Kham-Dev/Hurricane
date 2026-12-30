@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, WaitForSingleObject, WaitOnAddress,
+    CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject, WaitOnAddress,
     WakeByAddressAll,
 };
 use windows::core::Interface;
@@ -55,10 +55,7 @@ fn elide_waits() -> bool {
 /// and `work()` wakeup counters to the periodic `lists:` log line.
 fn diag_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_SUBMIT_DIAG")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
+    *ON.get_or_init(|| crate::env_flag_with_xray("LARP_SUBMIT_DIAG"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +431,7 @@ impl Submission {
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
                             super::listing::ran(open.name, which);
+                            super::rays::ran(open.name);
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
                             if which == 0 && self.readback.is_some() {
@@ -746,10 +744,13 @@ impl Submission {
 
     /// Begins lists anew as soon as the card is through with them, until the process ends.
     pub(crate) fn make_ready(&self) {
-        crate::engine::placement::in_front();
-        // SAFETY: this thread's own.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        while self.all_ready() {
+        loop {
+            // Once gameplay starts, move command-list reset housekeeping off P-cores so it
+            // never preempts `DRAWS`, `RECORDS`, or `WORKS`.
+            crate::engine::placement::behind(true);
+            if !self.all_ready() {
+                break;
+            }
             let mut more = lock(&self.more.0);
             while !std::mem::take(&mut *more) {
                 more = self.more.1.wait(more).unwrap_or_else(|e| e.into_inner());

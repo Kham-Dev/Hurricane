@@ -85,10 +85,12 @@ const PATIENCE: Duration = Duration::from_secs(12);
 const LEAVES: Duration = Duration::from_secs(5);
 /// Below this `pipelines.bin` size, Windows' D3DSCache file ratio is too noisy to judge.
 const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+/// A healthy `D3DSCache` file is much smaller than `pipelines.bin` (often ~1/11); require at least 1/32.
+const WHOLE_CACHE_PART: u64 = 32;
 
 /// Whether Windows' `D3DSCache` file is large enough relative to `pipelines.bin` to trust it instead of keeping the driver's own cache active.
 fn windows_cache_healthy(place_bytes: u64, code_bytes: u64) -> bool {
-    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / 4
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / WHOLE_CACHE_PART
 }
 
 /// Separate log path beside `log` (`x-prepare.log`) so the compiler child never interleaves with the game's log.
@@ -458,7 +460,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     let Ok(program) = std::env::current_exe() else { return };
     let ready = Ready::new_with_salt(&folder, &program, &head, &depends(places), &amd_salt);
-    if let Some(place) = ready.place() {
+    if let Some(place) = ready.place().filter(|p| !super::finished::has_lost(&folder, &head, p)) {
         let before = looked_again(&folder, ready.of);
         let _ = LOOKED.set((before, ready.of));
         if before < IN_A_ROW {
@@ -885,14 +887,37 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
 /// What Windows has finished of what is kept in `folder`, for this program.
 fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
     let folder = folder?;
-    // (It is opened when something is compiled.)
-    driver::wake(device).inspect_err(|why| tracing::warn!(why, "PC renderer: the driver's compiler")).ok()?;
-    let files = if super::rays::maker(device) == super::rays::AMD { driver::files_of_amds() } else { driver::files() };
-    let Some(place) = Place::among(&files) else {
+    let is_amd = super::rays::maker(device) == super::rays::AMD;
+    // Disable NVIDIA's implicit driver cache before waking the compiler so the driver does not
+    // latch onto its private cache process-wide and leave Windows `D3DSCache` empty.
+    let mut place = None;
+    let woke = if is_amd {
+        driver::wake(device).map(|_| {
+            place = Place::among(&driver::files_of_amds());
+            place.is_some()
+        })
+    } else {
+        driver::woken_without_its_own(
+            |on| {
+                driver::its_own(device, on);
+            },
+            || {
+                driver::wake(device).map(|_| {
+                    place = Place::among(&driver::files());
+                    place.is_some()
+                })
+            },
+        )
+    };
+    woke.inspect_err(|why| tracing::warn!(why, "PC renderer: the driver's compiler")).ok()?;
+    let Some(place) = place else {
         tracing::info!("PC renderer: Windows keeps nothing for this driver");
         return None;
     };
-    let opened = compiled::card(device).and_then(|head| Finished::open(folder, &head, &place).map_err(|e| e.to_string()));
+    let opened = compiled::card(device).and_then(|head| {
+        super::finished::settles(folder, &head, &place);
+        Finished::open(folder, &head, &place).map_err(|e| e.to_string())
+    });
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 

@@ -84,9 +84,7 @@ thread_local! {
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_RENDER_PROF").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
+    *ON.get_or_init(|| crate::env_flag_with_xray("LARP_RENDER_PROF"))
 }
 
 #[inline]

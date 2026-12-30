@@ -196,18 +196,22 @@ impl Beside {
         unsafe { get_at::<u32>(self.kinds_at) | get_at::<u32>(self.kinds_at + 4) }
     }
 
+    /// Whether a job whose title function lies at `fn_rva` (relative to image base) needs a second context.
+    pub(super) fn needs_rva(&self, fn_rva: usize) -> bool {
+        let uses = self.table.uses;
+        match uses.binary_search_by_key(&fn_rva, |u| u.0) {
+            Ok(k) => uses[k].1 & self.in_use() != 0,
+            Err(_) => self.table.drawing.binary_search(&fn_rva).is_err(),
+        }
+    }
+
     /// Whether a job needs a second context. `record`: what the engine queues it with.
     ///
     /// # Safety
     /// A record of the engine's.
     pub(super) unsafe fn needs(&self, record: usize) -> bool {
         // SAFETY: the caller's.
-        let job = unsafe { self.function(record) };
-        let uses = self.table.uses;
-        match uses.binary_search_by_key(&job, |u| u.0) {
-            Ok(k) => uses[k].1 & self.in_use() != 0,
-            Err(_) => self.table.drawing.binary_search(&job).is_err(),
-        }
+        self.needs_rva(unsafe { self.function(record) })
     }
 
     /// Lends the thread at `seat` a second context for the job it is about to take. `false`: there is none.
@@ -616,6 +620,17 @@ pub(super) mod tests {
             may: vec![table.all_kinds, 0x40],
             turn: AtomicUsize::new(0),
         }))
+    }
+
+    impl Beside {
+        pub(in super::super) fn table_for_test(&self) -> &'static subrender::Beside {
+            self.table
+        }
+
+        pub(in super::super) fn set_kinds_for_test(&self, kinds: [u32; 2]) {
+            // SAFETY: test-owned `kinds_at` allocation created by `fake()`.
+            unsafe { put_at(self.kinds_at, kinds) };
+        }
     }
 
     #[test]

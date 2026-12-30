@@ -154,6 +154,7 @@ impl TableLayout {
     ///
     /// # Safety
     /// As [`Self::byte`].
+    #[allow(dead_code)]
     pub(crate) unsafe fn lines(self) -> ([usize; 3], impl Iterator<Item = Entry>) {
         // SAFETY: the caller's.
         unsafe {
@@ -161,6 +162,24 @@ impl TableLayout {
             let base = self.0 + 0x18;
             (counts, (0..counts.iter().sum::<usize>()).map(move |i| Entry::of(get::<u32>(base + 4 * i))))
         }
+    }
+    /// Counts for shader views, unordered views, and constants alongside the base address of packed line words.
+    ///
+    /// # Safety
+    /// As [`Self::byte`].
+    #[inline]
+    pub(crate) unsafe fn line_spans(self) -> ([usize; 3], usize) {
+        // SAFETY: the caller's.
+        unsafe { ([self.byte(0xb), self.byte(0xd), self.byte(0xf)], self.0 + 0x18) }
+    }
+    /// Decodes line `index` from the layout's packed line table at `base`.
+    ///
+    /// # Safety
+    /// `base` is from [`Self::line_spans`] and `index` is within the layout's total line count.
+    #[inline]
+    pub(crate) unsafe fn entry_at(base: usize, index: usize) -> Entry {
+        // SAFETY: the caller's.
+        Entry::of(unsafe { get::<u32>(base + 4 * index) })
     }
     pub(crate) fn address(self) -> usize {
         self.0
@@ -432,31 +451,54 @@ impl Engine {
         }
     }
 
-    /// The record of what a table's line wants, the engine's view made if it was not.
+    /// The record of what a table's line wants, specialized by constant `KIND` (`0` shader, `1` unordered, `2` constants)
+    /// so the inner table-rebuild loop hoists per-kind offsets, lazy-resolve checks, and the constant null record.
     ///
     /// # Safety
-    /// `ctx` is a context of the engine, on the thread that records into it.
+    /// `ctx` is a context of the engine, on the thread that records into it; `null_const` is `self.null(2, 0)` when `KIND == 2`.
     #[inline]
-    pub(crate) unsafe fn record(&self, ctx: usize, pipe: Pipe, kind: usize, line: Entry) -> u64 {
-        let (objects, lazy, record) = match kind {
-            0 => (at::SHADER, Some((at::SHADER_LAZY, 0)), VIEW_RECORD),
-            1 => (at::UNORDERED, None, VIEW_RECORD),
-            _ => (at::CONSTANT, Some((at::CONSTANT_LAZY, 1)), CONSTANT_RECORD),
+    pub(crate) unsafe fn record_kind<const KIND: usize>(&self, ctx: usize, pipe: Pipe, null_const: u64, line: Entry) -> u64 {
+        let objects = match KIND {
+            0 => at::SHADER,
+            1 => at::UNORDERED,
+            _ => at::CONSTANT,
         };
+        let rec_off = if KIND == 2 { CONSTANT_RECORD } else { VIEW_RECORD };
         // SAFETY: the caller's: slots of the context, objects the engine bound there.
         unsafe {
             let place = ctx + objects + 8 * line.slot;
             let mut object = get::<usize>(place);
-            // (Bytes that nobody has brought to the card yet: this many of them.)
-            if let Some((sizes, which)) = lazy
-                && let bytes @ 1.. = get::<u16>(ctx + sizes + 2 * line.slot)
-            {
-                ((ctx + sizes + 2 * line.slot) as *mut u16).write(0);
-                let which = which + if pipe == Pipe::Async { 2 } else { 0 };
-                object = self.resolve[which](ctx, line.slot, object, bytes.into());
-                (place as *mut usize).write(object);
+            if KIND != 1 {
+                let (sizes, which) = if KIND == 0 { (at::SHADER_LAZY, 0) } else { (at::CONSTANT_LAZY, 1) };
+                if let bytes @ 1.. = get::<u16>(ctx + sizes + 2 * line.slot) {
+                    ((ctx + sizes + 2 * line.slot) as *mut u16).write(0);
+                    let which = which + if pipe == Pipe::Async { 2 } else { 0 };
+                    object = self.resolve[which](ctx, line.slot, object, bytes.into());
+                    (place as *mut usize).write(object);
+                }
             }
-            if object == 0 { self.null(kind, line.null) } else { get::<u64>(object + record) }
+            if object == 0 {
+                if KIND == 2 { null_const } else { get::<u64>(self.nulls[KIND] + 8 * line.null) }
+            } else {
+                get::<u64>(object + rec_off)
+            }
+        }
+    }
+
+    /// The record of what a table's line wants, the engine's view made if it was not.
+    ///
+    /// # Safety
+    /// `ctx` is a context of the engine, on the thread that records into it.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) unsafe fn record(&self, ctx: usize, pipe: Pipe, kind: usize, line: Entry) -> u64 {
+        // SAFETY: the caller's.
+        unsafe {
+            match kind {
+                0 => self.record_kind::<0>(ctx, pipe, 0, line),
+                1 => self.record_kind::<1>(ctx, pipe, 0, line),
+                _ => self.record_kind::<2>(ctx, pipe, self.null(2, 0), line),
+            }
         }
     }
 

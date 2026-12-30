@@ -60,7 +60,7 @@ pub(super) fn paint_perf(
     let fps = figures.frame.filter(|&ms| ms > 0.01).map(|ms| 1000.0 / ms);
     let fg = crate::streamline::active_fg_ratio().and_then(|(ratio, backend)| {
         fps.map(|base| FrameGeneration {
-            backend: backend.to_owned(),
+            backend,
             ratio,
             fps: base * ratio,
         })
@@ -105,6 +105,7 @@ pub(super) fn paint_perf(
         frame_ms: figures.frame,
         frames_ms: figures.last.clone(),
         frame_generation: fg,
+        upscaler: crate::dlss::active_label(),
         render: crate::dlss::last_sizes(),
         lows,
         gpu_percent: figures.card,

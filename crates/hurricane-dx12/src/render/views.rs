@@ -43,6 +43,9 @@ use crate::d3d::err;
 use crate::system::pieces;
 use crate::title::get;
 
+#[path = "fade.rs"]
+pub(super) mod fade;
+
 /// Slots of the title's records (`view_heap_layout.hlsli`: the numbers are built into the programs).
 pub(crate) const TITLE: u32 = 606_782;
 /// A view of nothing.
@@ -323,7 +326,7 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 #[derive(Clone)]
 enum Keep {
     Ours(Arc<Tex>, Option<(u32, u32)>),
-    File(FileTexture),
+    File(FileTexture, Option<fade::Levels>),
 }
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
@@ -467,11 +470,14 @@ pub(crate) struct Views {
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
+    /// File texture handle most recently bound to each persistent slot (for mip-fade identity).
+    whose: Box<[AtomicU64]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
     /// Cache-line isolated count of slots with `WORTH` set so `is_coming` / `has_coming` skip the 606 KiB `waits` array in steady state.
     worth_coming: WorthComing,
     keeps: Box<[Mutex<Map<u32, Keep>>]>,
+    fades: Option<fade::Fades>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -537,9 +543,11 @@ impl Views {
             shows: (0..SHARDS).map(|_| Mutex::default()).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
+            whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             worth_coming: WorthComing(AtomicU32::new(0)),
             keeps: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            fades: fade::Fades::new(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -591,7 +599,7 @@ impl Views {
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
     pub(crate) fn whole_file(&self, handle: u64) -> Option<FileTexture> {
         let t = self.files.now(handle, None, BRING)?;
-        self.past(Keep::File(t.clone()));
+        self.past(Keep::File(t.clone(), None));
         Some(t)
     }
 
@@ -760,6 +768,13 @@ impl Views {
     pub(crate) fn told_word(&self, place: u32, packed: bool) -> u32 {
         let both = self.told[place as usize].load(Acquire);
         if packed { (both >> 32) as u32 } else { both as u32 }
+    }
+
+    /// Pointer to the cached table-word entry for persistent `place`, for software prefetching.
+    #[inline]
+    pub(crate) fn told_ptr(&self, place: u32) -> *const u8 {
+        debug_assert!(place < TITLE);
+        self.told.as_ptr().wrapping_add(place as usize).cast()
     }
 
     /// The slot with the view of persistent place `place`: its own, or that of the record it holds a copy of.
@@ -1134,13 +1149,19 @@ impl Views {
         let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
         if let Some(w) = self.waits.get(slot as usize) {
-            w.store(0, Release);
+            let prev = w.swap(0, AcqRel);
+            if prev & WORTH != 0 {
+                self.worth_coming.0.fetch_sub(1, Release);
+            }
         }
         let before = match keep {
             Some(k) => shard.insert(slot, k),
             None => shard.remove(&slot),
         };
         drop(shard);
+        if matches!(before, Some(Keep::File(_, Some(_)))) {
+            self.cancel_fade(slot);
+        }
         if let Some(k) = before {
             self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
         }
@@ -1255,7 +1276,7 @@ impl Views {
                 }
                 *uav
             }
-            Some(Keep::File(_)) => None,
+            Some(Keep::File(_, _)) => None,
         };
         // (A ready table with a copy of the record goes on showing what that says.)
         // SAFETY: the caller's.
@@ -1293,6 +1314,39 @@ impl Views {
         };
         // (Released outside the lock.)
         drop(gone);
+    }
+
+    /// Retires persistent slots pointing to stale, overwritten render targets without stalling the GPU.
+    /// Moves each `Keep::Ours` into `self.old` (held `FRAMES` frames) and writes a clean null descriptor
+    /// so no future draw binds it while in-flight command lists complete safely.
+    pub(crate) fn release_stale(&self, these: &HashSet<u32>) {
+        if these.is_empty() {
+            return;
+        }
+        let is = |k: &Keep| matches!(k, Keep::Ours(t, _) if these.contains(&t.id));
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<u32> = (0..SHARDS as u32)
+            .flat_map(|n| shard(n).iter().filter(|(_, k)| is(k)).map(|(&slot, _)| slot).collect::<Vec<_>>())
+            .collect();
+        for slot in slots {
+            let cleared = {
+                let _making = self.places.making(slot);
+                let uav = match shard(slot).get(&slot) {
+                    Some(k @ Keep::Ours(_, uav)) if is(k) => Some(*uav),
+                    _ => None,
+                };
+                if let Some(uav) = uav {
+                    self.turn(slot, None);
+                    self.clear_slot(slot, uav);
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                self.tell_borrowers(slot);
+            }
+        }
     }
 
     /// Writes the view the record of `place` speaks of, at `record`, into the place's own slot.
@@ -1578,7 +1632,7 @@ impl Views {
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t, _) => format!("tex{}", t.id),
-            Keep::File(t) => super::listing::file(t),
+            Keep::File(t, _) => super::listing::file(t),
         })
     }
 
@@ -1735,7 +1789,7 @@ impl Views {
             match self.files.now(handle, words, BRING) {
                 Some(t) => {
                     self.texture(slot, t.resource(), Some(&t.words), false);
-                    self.past(Keep::File(t));
+                    self.past(Keep::File(t, None));
                 }
                 None => {
                     no_view();
@@ -1747,6 +1801,7 @@ impl Views {
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
         // Reset arrival counter and WRITTEN/OFTEN flags (preserving COMING | WORTH so worth_coming stays balanced).
         self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
+        self.whose[slot as usize].store(handle, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
             no_view();
@@ -1758,8 +1813,21 @@ impl Views {
     fn see(&self, slot: u32, now: Seen) {
         match now {
             Seen::Here { what, coming } => self.show(slot, what, coming),
-            // (Until then it shows what it did: as a rule the same texture with fewer levels.)
-            Seen::Coming => self.waits_for(slot, true),
+            Seen::Coming { dim, format, content } => {
+                // Only keep the slot's existing descriptor while the new texture uploads if it is
+                // already a compatible file texture (same dimension/format and, when known, same
+                // archive content — e.g. a coarser mip of the same asset). Never leave a recycled
+                // buffer SRV, render target, or unrelated prop texture live in the slot.
+                let compatible = {
+                    let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+                    coming_compatible(shard.get(&slot), dim, format, content)
+                };
+                if compatible {
+                    self.waits_for(slot, true);
+                } else {
+                    self.show_null(slot, dim, true);
+                }
+            }
             Seen::Nothing => self.show(slot, None, false),
         }
     }
@@ -1801,17 +1869,33 @@ impl Views {
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
-        match &what {
-            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
-            None => self.null(slot, 4),
+        let (levels, fading) = self.fades.as_ref().map_or((None, false), |f| f.show(self, slot, what.as_ref()));
+        if !fading {
+            match &what {
+                Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
+                None => self.null(slot, 4),
+            }
         }
         let before = {
             let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
             match what {
-                Some(t) => shard.insert(slot, Keep::File(t)),
+                Some(t) => shard.insert(slot, Keep::File(t, levels)),
                 None => shard.remove(&slot),
             }
         };
+        self.waits_for(slot, coming);
+        if let Some(k) = before {
+            self.past(k);
+        }
+    }
+
+    /// Clears a slot to a typed null SRV of `dim` while an incompatible newly streamed texture is in flight.
+    fn show_null(&self, slot: u32, dim: u32, coming: bool) {
+        self.null(slot, dim.clamp(1, 10));
+        let before = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        if matches!(before, Some(Keep::File(_, Some(_)))) {
+            self.cancel_fade(slot);
+        }
         self.waits_for(slot, coming);
         if let Some(k) = before {
             self.past(k);
@@ -1823,13 +1907,17 @@ impl Views {
     #[inline]
     pub(crate) fn has_coming(&self) -> bool {
         self.worth_coming.0.load(Acquire) != 0
+            || self.fades.as_ref().is_some_and(|f| f.any.load(Acquire))
     }
 
-    /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
+    /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]),
+    /// or has an active mip fade that must finish before a named read.
     #[inline]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
-        self.worth_coming.0.load(Acquire) != 0
-            && self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0)
+        self.waits.get(slot as usize).is_some_and(|w| {
+            (self.worth_coming.0.load(Acquire) != 0 && w.load(Acquire) & WORTH != 0)
+                || self.read_by_name(slot)
+        })
     }
 
     /// The view in `slot` is about to be read by work the engine may do only once: it copies a tile of a map out of a texture it has just loaded, and
@@ -1839,6 +1927,9 @@ impl Views {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
         let now = waits.load(Acquire);
+        if now & WORTH == 0 {
+            return self.finish_fade(slot);
+        }
         let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
@@ -1859,6 +1950,7 @@ impl Views {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
         }
+        self.finish_fade(slot);
     }
 
     /// The engine wrote sampler `slot`.
@@ -1936,6 +2028,9 @@ impl Views {
     pub(crate) fn frame(&self) {
         super::prof::frame();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if let Some(fades) = &self.fades {
+            fades.advance(self);
+        }
         self.places.frame();
         self.blocks.frame();
         self.seconds_go(now);
@@ -2234,6 +2329,24 @@ impl Writer {
                 }
             }
         }
+    }
+}
+
+/// Whether an existing slot's `Keep` is safe to keep displaying while a `Seen::Coming` file
+/// texture uploads (same file-texture dimension/format and same archive content when known).
+fn coming_compatible(keep: Option<&Keep>, dim: u32, format: u32, content: Option<(u32, u32)>) -> bool {
+    let Some(Keep::File(prev, _)) = keep else {
+        return false;
+    };
+    if prev.words[1] != dim {
+        return false;
+    }
+    if format != 0 && prev.words[0] != format {
+        return false;
+    }
+    match (prev.content, content) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
     }
 }
 
@@ -2876,7 +2989,7 @@ mod tests {
         assert_eq!(v.counts.structures.load(Relaxed), 1);
 
         // Simulate TLAS build completion and upgrade pending heap slots.
-        let _ = rays.built(tlas_va, super::super::rays::Built { flags: 0, sum: 1, small: false }, 0, true);
+        let _ = rays.built(tlas_va, super::super::rays::Built { flags: 0, sum: 1, small: false, update_scratch: 0 }, 0, true);
         v.structure_built(tlas_va);
         assert_eq!(v.va(slot), tlas_va);
         assert_eq!(v.counts.structures_upgraded.load(Relaxed), 1);
@@ -2901,5 +3014,55 @@ mod tests {
         assert_eq!(cbv_stride(true, false), 0);
         assert_eq!(cbv_stride(false, true), 0);
         assert_eq!(cbv_stride(false, false), 0);
+    }
+
+    #[test]
+    fn release_stale_retires_persistent_views_and_seen_coming_clears_recycled_slots() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let files = Files::new(&gpu.device).expect("files");
+        let v = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
+
+        // Create a render target and bind it into persistent slot 10 (`Keep::Ours`).
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, crate::render::textures::TARGET, 0];
+        let tex = textures.of(0x2_0000, &shape).expect("render target");
+        let weak = Arc::downgrade(&tex);
+        v.own(10, 0x2_0000, &shape, None, false);
+        assert!(v.shown(10).is_some());
+        assert!(Arc::strong_count(&tex) >= 2, "views.keeps holds a strong ref");
+
+        // `release_stale` clears persistent slot 10 without stalling the GPU, moving `Keep::Ours`
+        // into `views.old` (held `FRAMES` frames) so `textures` can reclaim the target cleanly.
+        let ids = HashSet::from([tex.id]);
+        v.release_stale(&ids);
+        assert!(v.shown(10).is_none());
+        drop(tex);
+        textures.let_go(0x2_0000, 0);
+        for _ in 0..FRAMES {
+            v.frame();
+            textures.frame();
+        }
+        // `textures.frame()` retires `Gone` batches on the async `dx12-tex-reaper` thread.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while weak.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(weak.upgrade().is_none(), "stale target must drop after FRAMES once views retire");
+
+        // `Seen::Coming` on a recycled slot previously holding a render target (or buffer) must clear
+        // the slot to null rather than leaving the unrelated resource live while the new file uploads.
+        let tex2 = textures.of(0x3_0000, &shape).expect("render target 2");
+        v.own(11, 0x3_0000, &shape, None, false);
+        assert!(v.shown(11).is_some());
+        v.see(11, Seen::Coming { dim: 4, format: 28, content: Some((7, 42)) });
+        assert!(v.shown(11).is_none(), "Seen::Coming must clear prior Keep::Ours from recycled slot");
+        assert!(v.is_coming(11), "slot must still be marked waiting for the incoming texture");
+        drop(tex2);
+        assert!(!coming_compatible(None, 4, 28, Some((7, 42))));
+
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 }

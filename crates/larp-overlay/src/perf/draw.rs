@@ -17,8 +17,8 @@ impl Layout<'_> {
             match block {
                 Block::CompactBar(view) => compact_bar(&mut canvas, t, r, view),
                 Block::Header { version, fg } => full_header(&mut canvas, t, r, version, fg),
-                Block::HeroRate { real_fps, fg, frame_ms, render } => {
-                    hero_rate(&mut canvas, t, r, real_fps, fg, frame_ms, render);
+                Block::HeroRate { real_fps, fg, frame_ms, upscaler, render } => {
+                    hero_rate(&mut canvas, t, r, real_fps, fg, frame_ms, upscaler, render);
                 }
                 Block::Hardware { gpu, cpu } => hardware_strip(&mut canvas, t, r, gpu, cpu),
                 Block::Graph(view) => graph::draw(&mut canvas, t, r, view),
@@ -172,9 +172,9 @@ fn full_header(c: &mut Canvas, t: &Theme, r: Rect, version: &str, fg: Option<&Fr
     const VER_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 10.5);
     let mid = r.center().y;
 
-    // Right badge: Emerald `DLSS FG 2X` when FG active, or Sky `DX12` / Plum `NATIVE` when off.
+    // Right badge: Emerald `DLSS FG 2X` / `FSR 4.0.2 FG 2X` when FG active, or Sky `DX12` / Plum `NATIVE` when off.
     let (mode_txt, mode_ink, mode_bg, mode_rim) = if let Some(fg) = fg {
-        let txt = fit(&fg_badge_text(fg), BADGE_STYLE, 114.0);
+        let txt = fit(&fg_badge_text(fg), BADGE_STYLE, 124.0);
         (txt, t.ok, t.aqua_bg(), t.line_strong.mix(t.ok, 0.50))
     } else if *t == Theme::HURRICANE {
         let is_dx12 = version.contains("DX12");
@@ -216,6 +216,7 @@ fn hero_rate(
     real_fps: f32,
     fg: Option<&FrameGeneration>,
     frame_ms: Option<f32>,
+    upscaler: Option<&str>,
     render: Option<([u32; 2], [u32; 2])>,
 ) {
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
@@ -223,6 +224,7 @@ fn hero_rate(
     let unit_style = TextStyle::new(Face::Bold, 11.5);
     let fg_pill_style = TextStyle::new(Face::Bold, 12.5);
     let ms_style = TextStyle::new(Face::Bold, 15.5);
+    let up_style = TextStyle::new(Face::SemiBold, 10.5);
     let res_style = TextStyle::new(Face::Regular, 11.0);
 
     let right_x = r.right();
@@ -230,11 +232,18 @@ fn hero_rate(
     let ms_str = frame_ms
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|ms| format!("{ms:.1} ms"));
+    let up_fit = upscaler.map(|u| fit(u, up_style, 74.0));
+    let top_right_w = match (up_fit.as_deref(), ms_str.as_deref()) {
+        (Some(u), Some(m)) => measure(u, up_style) + 7.0 + measure(m, ms_style),
+        (Some(u), None) => measure(u, up_style),
+        (None, Some(m)) => measure(m, ms_style),
+        (None, None) => 0.0,
+    };
     let right_col_w = res_str
         .as_deref()
-        .map(|s| measure(s, res_style).min(138.0))
+        .map(|s| measure(s, res_style).min(144.0))
         .unwrap_or(0.0)
-        .max(ms_str.as_deref().map(|s| measure(s, ms_style)).unwrap_or(0.0));
+        .max(top_right_w.min(144.0));
     let left_avail = (r.width - right_col_w - if right_col_w > 0.0 { 10.0 } else { 0.0 }).max(84.0);
 
     let disp = digits(real_fps);
@@ -268,13 +277,29 @@ fn hero_rate(
         }
     }
 
-    // Right column: real frametime + render -> output resolution.
-    if let Some(ms_txt) = ms_str {
-        let ms_y = if res_str.is_some() { r.y + 13.0 } else { cy };
-        right(c, right_x, ms_y, &ms_txt, ms_style, t.fg);
+    // Right column: active upscaler version + real frametime, and render -> output resolution below.
+    let has_top = ms_str.is_some() || up_fit.is_some();
+    let top_y = if res_str.is_some() { r.y + 13.0 } else { cy };
+    let up_ink = if *t == Theme::HURRICANE { Rgb::hex(0x7dd3fc) } else { t.muted };
+    match (up_fit.as_deref(), ms_str.as_deref()) {
+        (Some(u), Some(ms_txt)) => {
+            let ms_start = right(c, right_x, top_y, ms_txt, ms_style, t.fg);
+            let avail = (ms_start - (r.right() - right_col_w) - 6.0).max(0.0);
+            if avail >= 22.0 {
+                let fitted_u = fit(u, up_style, avail);
+                right(c, ms_start - 7.0, top_y + 1.5, &fitted_u, up_style, up_ink);
+            }
+        }
+        (None, Some(ms_txt)) => {
+            right(c, right_x, top_y, ms_txt, ms_style, t.fg);
+        }
+        (Some(u), None) => {
+            right(c, right_x, top_y, u, up_style, up_ink);
+        }
+        (None, None) => {}
     }
     if let Some(res_txt) = res_str {
-        let res_y = if frame_ms.is_some() { r.bottom() - 10.0 } else { cy };
+        let res_y = if has_top { r.bottom() - 10.0 } else { cy };
         let fitted = fit(&res_txt, res_style, right_col_w.max(60.0));
         right(c, right_x, res_y, &fitted, res_style, t.muted);
     }
@@ -413,6 +438,7 @@ mod tests {
             312.0,
             Some(&fg),
             Some(3.2),
+            Some("DLSS"),
             Some(([1280, 720], [1920, 1080])),
         );
         let picture = canvas.finish(0.0);

@@ -1,6 +1,8 @@
 use super::*;
 use std::path::PathBuf;
 
+use windows_sys::Win32::System::Threading::CreateEventW;
+
 /// A folder of a test's own, which goes with it.
 pub(in crate::system) struct Folder(pub(in crate::system) PathBuf);
 impl Folder {
@@ -230,4 +232,32 @@ fn the_games_own_files_can_be_read() {
     }
     println!("{files} files, blocks by kind {blocks:?}, {} MiB", bytes >> 20);
     assert!(files > 100 && blocks[8] > 1000 && blocks[1] > 100 && blocks[7] > 10);
+}
+
+#[test]
+fn transient_sharing_and_commit_errors_retry_on_open() {
+    for code in [8, 32, 33, 1450, 1455] {
+        assert!(is_held(&io::Error::from_raw_os_error(code)), "code {code}");
+    }
+    for code in [2, 3, 5, 21] {
+        assert!(!is_held(&io::Error::from_raw_os_error(code)), "code {code}");
+    }
+    let mut tries = 0usize;
+    let ok = open_with_retry(
+        || {
+            tries += 1;
+            if tries < 3 { Err(io::Error::from_raw_os_error(32)) } else { Ok(42u32) }
+        },
+        "test.rpf",
+    );
+    assert_eq!((ok.unwrap(), tries), (42, 3));
+    let mut not_found_tries = 0usize;
+    let err = open_with_retry::<u32>(
+        || {
+            not_found_tries += 1;
+            Err(io::Error::from_raw_os_error(2))
+        },
+        "missing.rpf",
+    );
+    assert_eq!((err.unwrap_err().raw_os_error(), not_found_tries), (Some(2), 1));
 }

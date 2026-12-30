@@ -82,7 +82,11 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
-    let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
+    let compiled = compiled::card(device).and_then(|head| {
+        let opened = Compiled::open(folder, head)?;
+        super::finished::game_in(folder, &head);
+        Ok(opened)
+    });
     let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
     if compiled.is_some() {
         // Keep AMD's implicit driver cache enabled even under Windows Developer Mode:
@@ -101,6 +105,18 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
             (compiled, None, Vec::new())
         }
     }
+}
+
+/// Whether non-readback render targets and depth textures rest in `DIRECT_QUEUE_COMMON`
+/// (`Textures::on_one_queue`): default ON on AMD when all title work runs on the single graphics
+/// queue (`one_queue`), or overridden via `LARP_PC_RENDER_NEAR=0|1`; never enabled with async compute.
+fn rest_near(one_queue: bool, amd: bool, asked: Option<&str>) -> bool {
+    one_queue
+        && match asked.map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => amd,
+        }
 }
 
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
@@ -128,7 +144,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Arc::new(Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).leaving(prepare::fallen(&device, places)));
     let space = Arc::new(Space::new(&device)?);
-    let textures = Arc::new(Textures::new(&device)?);
+    let near = rest_near(
+        crate::engine::threads::one_queue(),
+        card::is_amd(),
+        std::env::var("LARP_PC_RENDER_NEAR").ok().as_deref(),
+    );
+    tracing::info!(
+        "PC renderer: targets and depth rest in {}",
+        if near { "DIRECT_QUEUE_COMMON" } else { "COMMON" }
+    );
+    let textures = Arc::new(Textures::new(&device)?.on_one_queue(near));
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
@@ -292,5 +317,15 @@ mod tests {
     fn a_thread_stands_as_high_as_somebody_asks() {
         let asked = Some("pc-mapping=15, pc-loads=1,pc-files=3,pc-x,pc-loads-1=-1");
         assert_eq!(["pc-mapping", "pc-loads-0", "pc-loads-1", "pc-files", "pc-x"].map(|n| rank(n, asked)), [15, 1, -1, rank("pc-files", None), 0]);
+    }
+
+    #[test]
+    fn targets_rest_near_on_amd_single_queue_and_never_with_async_compute() {
+        assert_eq!([true, false].map(|amd| rest_near(true, amd, None)), [true, false]);
+        assert_eq!(
+            [("0", true), ("1", false), (" 1 ", false), ("other", true)].map(|(asked, amd)| rest_near(true, amd, Some(asked))),
+            [false, true, true, true]
+        );
+        assert!(![None, Some("1")].iter().any(|&asked| rest_near(false, true, asked)));
     }
 }

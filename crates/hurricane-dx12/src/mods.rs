@@ -768,6 +768,79 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Mods loaded by [`load_mods`], for [`blamed`] if a later startup hook hits modified bytes.
+static LOADED_MODS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn module_loaded(name: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated UTF-16 module name; read-only query without ref-count change.
+    unsafe { !GetModuleHandleW(wide.as_ptr()).is_null() }
+}
+
+#[cfg(not(windows))]
+fn module_loaded(_name: &str) -> bool {
+    false
+}
+
+/// What [`larp_loader::DetourError::OtherCode`] says: somebody patched that site before us.
+const CHANGED_BEFORE: &str = "is not the code the hook was written for";
+
+/// The `.dll` and `.asi` files of `dir` that are in this process (`there`) and that our own
+/// loader did not bring: VISE, where it lies beside this program, loads what is in `bin\plugins`
+/// by itself even when our mod loader is off. Skips VISE's own bundled plugins (`vise*`).
+fn others_plugins(dir: &Path, ours: &[String], there: impl Fn(&str) -> bool) -> Vec<String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+        .map(|p| file_name(&p))
+        .collect();
+    names.retain(|name| {
+        !name.to_ascii_lowercase().starts_with("vise")
+            && !ours.iter().any(|mine| mine.eq_ignore_ascii_case(name))
+            && there(name)
+    });
+    names.sort_unstable();
+    names
+}
+
+/// With such a plugin no start works until it is out of there, so the player sees it first.
+fn with_plugins(why: String, plugins: &[String]) -> String {
+    if plugins.is_empty() || !why.contains(CHANGED_BEFORE) {
+        return why;
+    }
+    format!(
+        "what lies in bin\\plugins ({}) has probably changed the game's code first. Disable it in the launcher's Mods page or move it out of there, and \
+         start again. An .asi that does not need VISE belongs in the mods folder beside Hurricane.exe. What failed: {why}",
+        plugins.join(", ")
+    )
+}
+
+/// Annotates a startup error with any VISE plugin or loaded mod that may have patched code first.
+pub fn blamed(why: String) -> String {
+    let ours = LOADED_MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let plugins = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("plugins")))
+        .map_or_else(Vec::new, |dir| others_plugins(&dir, &ours, module_loaded));
+    let why = if !ours.is_empty() && why.contains(CHANGED_BEFORE) {
+        format!("{why}. Loaded before failure (mods: {})", ours.join(", "))
+    } else {
+        why
+    };
+    with_plugins(why, &plugins)
+}
+
 /// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
 /// folders in search order) with `load`, by file name within a folder, a file
 /// name already seen in an earlier folder skipped, and tells `event` what
@@ -836,6 +909,41 @@ fn mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+fn dependency_found(name: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::SearchPathW;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("api-ms-") || lower.starts_with("ext-ms-") {
+        return true;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated UTF-16 name; zero-length buffer queries existence only.
+    unsafe {
+        !GetModuleHandleW(wide.as_ptr()).is_null()
+            || SearchPathW(std::ptr::null(), wide.as_ptr(), std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+    }
+}
+
+fn missing_imports(data: &[u8], found: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let mut missing: Vec<String> = Vec::new();
+    for needed in larp_pe::ImageInfo::parse(data).ok()?.imports {
+        if !found(&needed.dll) && !missing.iter().any(|m| m.eq_ignore_ascii_case(&needed.dll)) {
+            missing.push(needed.dll);
+        }
+    }
+    Some(missing)
+}
+
+fn explain_missing_mod_deps(missing: Option<Vec<String>>) -> String {
+    match missing {
+        None => "the file is damaged, or is not a 64-bit DLL".into(),
+        Some(names) if names.is_empty() => "all direct imports are present, but a transitive dependency is missing".into(),
+        Some(names) => format!("missing required DLL(s): {}", names.join(", ")),
+    }
+}
+
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
@@ -860,8 +968,14 @@ pub fn load_mods() {
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
+            LOADED_MODS.lock().unwrap_or_else(|e| e.into_inner()).push(file_name(&dll));
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-                    }
+        }
+        ModEvent::Failed(dll, code @ ERROR_MOD_NOT_FOUND) if dll.is_file() => {
+            let name = file_stem(&dll);
+            let why = explain_missing_mod_deps(std::fs::read(&dll).ok().and_then(|data| missing_imports(&data, dependency_found)));
+            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load: {why}");
+        }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
@@ -917,5 +1031,27 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    #[test]
+    fn a_plugin_that_changed_the_code_first_is_named_first() {
+        let folder = std::env::temp_dir().join(format!("hurricane-others-plugins-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        for name in ["zebra.asi", "Alpha.asi", "VISE-luau.asi", "both.asi", "idle.asi", "Alpha.ini"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        // Not what comes with VISE, what our own loader brought, or what nobody loaded.
+        let plugins = super::others_plugins(&folder, &["BOTH.asi".into()], |name| name != "idle.asi");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(plugins, ["Alpha.asi", "zebra.asi"]);
+        assert!(super::others_plugins(&folder, &[], |_| true).is_empty(), "there is no such folder");
+
+        let other = format!("the game's files, paths at +11348f0: {}", larp_loader::DetourError::OtherCode(0x1_4113_48F0));
+        let said = super::with_plugins(other.clone(), &plugins);
+        assert!(said.starts_with("what lies in bin\\plugins (Alpha.asi, zebra.asi) has probably changed the game's code first."), "{said}");
+        assert!(said.ends_with(&format!("What failed: {other}")), "{said}");
+        // Without one of them, and for whatever else keeps the game from starting, all is as it was.
+        assert_eq!(super::with_plugins(other.clone(), &[]), other);
+        assert_eq!(super::with_plugins("there is no render.pack".into(), &plugins), "there is no render.pack");
     }
 }

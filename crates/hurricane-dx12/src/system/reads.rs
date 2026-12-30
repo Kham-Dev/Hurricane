@@ -45,6 +45,15 @@ pub(super) struct Read {
     pub(super) bytes: u32,
 }
 
+impl Read {
+    /// Byte span in a file eligible for adjacent-read coalescing (excludes cached block textures).
+    fn piece(&self) -> Option<(&'static File, u64, u64)> {
+        let Source::File(file, at) = self.from else { return None };
+        let fits = !matches!(self.packing, Packing::Blocks(_));
+        (fits && self.stored > 0 && self.bytes > 0 && self.to != 0).then(|| (file, at, at + u64::from(self.stored)))
+    }
+}
+
 /// How many reads somebody waits for are still on their way.
 #[derive(Default)]
 pub(super) struct Left {
@@ -138,6 +147,26 @@ impl Lanes {
         self.paid[lane] += next.cost() * Self::PRICE[lane];
         Some(next)
     }
+
+    /// Pulls adjacent queued reads from the same file (up to 256 KiB total, <= 4 KiB gap) so they share one drive I/O.
+    fn with(&mut self, first: &Read) -> Vec<Underway> {
+        const TOGETHER: u64 = 256 << 10;
+        const GAP: u64 = 4 << 10;
+        let mut all = Vec::new();
+        let Some((file, from, mut end)) = first.piece() else { return all };
+        let next = |lanes: &Lanes, lane: usize, end: u64| {
+            let (other, at, its_end) = lanes.waiting[lane].front()?.read.piece()?;
+            (std::ptr::eq(file, other) && (end..=end + GAP).contains(&at) && its_end - from <= TOGETHER).then_some(its_end)
+        };
+        let Some(lane) = (0..3).find(|&lane| next(self, lane, end).is_some()) else { return all };
+        while let Some(its_end) = next(self, lane, end) {
+            let Some(one) = self.waiting[lane].pop_front() else { break };
+            self.paid[lane] += one.cost() * Self::PRICE[lane];
+            end = its_end;
+            all.push(one);
+        }
+        all
+    }
 }
 
 /// The bytes something is being read into, for whoever wants to give that memory to somebody else.
@@ -177,6 +206,8 @@ impl Places {
 #[derive(Default)]
 struct Counts {
     reads: AtomicU64,
+    /// Adjacent reads satisfied from the same drive read as the preceding entry.
+    together: AtomicU64,
     stored: AtomicU64,
     bytes: AtomicU64,
     kept: AtomicU64,
@@ -193,12 +224,18 @@ struct Reads {
     more: Condvar,
     places: Mutex<Places>,
     numbers: AtomicU64,
+    workers: usize,
     store: Option<Store>,
     tables: Option<Tables>,
     counts: Counts,
 }
 
 static READS: OnceLock<Reads> = OnceLock::new();
+
+fn together_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_READS_TOGETHER").is_ok_and(|v| v.trim() == "0"))
+}
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(|e| e.into_inner())
@@ -209,6 +246,7 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Room {
     packed: Vec<u8>,
     other: Vec<u8>,
+    together: Vec<u8>,
     unpacker: Option<larp_deflate::Decompressor>,
 }
 
@@ -216,7 +254,7 @@ impl Room {
     /// What only one read in many has needed goes again.
     fn tidy(&mut self) {
         const KEPT: usize = 16 << 20;
-        for buffer in [&mut self.packed, &mut self.other] {
+        for buffer in [&mut self.packed, &mut self.other, &mut self.together] {
             if buffer.capacity() > KEPT {
                 *buffer = Vec::new();
             }
@@ -247,13 +285,14 @@ fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
 }
 
 impl Reads {
-    fn new(store: Option<Store>) -> Reads {
+    fn new(workers: usize, store: Option<Store>) -> Reads {
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
         Reads {
             lanes: Mutex::default(),
             more: Condvar::new(),
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
+            workers: workers.max(1),
             store,
             tables,
             counts: Counts::default(),
@@ -282,25 +321,50 @@ impl Reads {
         crate::engine::placement::behind(true);
         let mut room = Room::default();
         loop {
-            let next = {
+            let (next, with) = {
                 let mut lanes = lock(&self.lanes);
                 loop {
                     if let Some(next) = lanes.next() {
-                        break next;
+                        let many = lanes.waiting.iter().map(VecDeque::len).sum::<usize>() > self.workers;
+                        let with = if many && together_enabled() { lanes.with(&next.read) } else { Vec::new() };
+                        break (next, with);
                     }
                     lanes = self.more.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 }
             };
             self.counts.waited.fetch_max(next.since.elapsed().as_micros() as u64, Relaxed);
-            self.finish(next, &mut room);
+            if with.is_empty() {
+                self.finish(next, None, &mut room);
+            } else {
+                self.finish_all(next, with, &mut room);
+            }
         }
     }
 
-    /// Does a read, and says so.
-    fn finish(&self, underway: Underway, room: &mut Room) {
+    /// Reads adjacent spans from one file in a single OS read, then unpacks each entry individually.
+    fn finish_all(&self, first: Underway, with: Vec<Underway>, room: &mut Room) {
+        let ends = with.last().and_then(|last| last.read.piece());
+        let (Some((file, from, _)), Some((_, _, end))) = (first.read.piece(), ends) else {
+            return std::iter::once(first).chain(with).for_each(|one| self.finish(one, None, room));
+        };
+        let mut together = std::mem::take(&mut room.together);
+        let bytes = part(&mut together, (end - from) as usize);
+        let began = Instant::now();
+        let read = file.read(from, bytes).is_ok();
+        self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        self.counts.together.fetch_add(with.len() as u64, Relaxed);
+        for one in std::iter::once(first).chain(with) {
+            let had = one.read.piece().filter(|_| read).map(|(_, at, end)| &bytes[(at - from) as usize..(end - from) as usize]);
+            self.finish(one, had, room);
+        }
+        room.together = together;
+    }
+
+    /// Does a read, and says so. `had`: pre-fetched stored bytes when coalesced.
+    fn finish(&self, underway: Underway, had: Option<&[u8]>, room: &mut Room) {
         let Underway { read, landing, left, number, .. } = underway;
         let there = matches!(landing, Landing::There);
-        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, room);
+        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, had, room);
         self.counts.reads.fetch_add(1, Relaxed);
         if !ok {
             self.counts.failed.fetch_add(1, Relaxed);
@@ -313,7 +377,7 @@ impl Reads {
     }
 
     /// Whether the bytes are in their place. If not, there are noughts.
-    fn do_it(&self, read: &Read, room: &mut Room) -> bool {
+    fn do_it(&self, read: &Read, had: Option<&[u8]>, room: &mut Room) -> bool {
         if read.bytes == 0 {
             return true;
         }
@@ -324,9 +388,9 @@ impl Reads {
         // SAFETY: the place is the engine's for this read, or the renderer's, which has as many bytes; nobody else touches it until it has landed.
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
         let mut why = String::new();
-        // (Damaged bytes are read once more.)
-        for _ in 0..2 {
-            let done = self.unpacked(read, out, room);
+        // (Damaged bytes are read once more from the original source.)
+        for from in [had.map_or(read.from, |had| Source::Memory(had.as_ptr() as usize)), read.from] {
+            let done = self.unpacked(&Read { from, ..*read }, out, room);
             room.tidy();
             match done {
                 Ok(n) => {
@@ -355,7 +419,7 @@ impl Reads {
             self.have(read, out)?;
             return Ok(stored);
         }
-        let Room { packed, other, unpacker } = room;
+        let Room { packed, other, unpacker, .. } = room;
         let key = match (read.packing, read.from, &self.store) {
             (Packing::Blocks(format), Source::File(file, at), Some(store)) => {
                 let key = Key::new(file, at, read.stored, read.bytes, format);
@@ -450,7 +514,7 @@ pub(super) fn now(all: Vec<Read>) -> bool {
         start(URGENT, all);
     }
     for read in mine {
-        ROOM.with_borrow_mut(|room| reads().finish(read, room));
+        ROOM.with_borrow_mut(|room| reads().finish(read, None, room));
     }
     left.wait();
     left.failed.load(SeqCst) == 0
@@ -468,8 +532,9 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting: usize = lock(&reads.lanes).waiting.iter().map(VecDeque::len).sum();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
+        "files: {} reads ({} coalesced), {:.1} MiB to {:.1} MiB, {} textures as they were kept; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
         take(&counts.reads),
+        take(&counts.together),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
         take(&counts.kept),
@@ -484,16 +549,17 @@ pub(super) fn line() -> String {
 
 /// Starts the threads.
 pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String> {
-    if READS.set(Reads::new(store)).is_err() {
-        return Err("the threads that read are there already".into());
-    }
     let shared_behind = crate::engine::placement::shared_behind();
     let threads = if shared_behind && std::env::var_os("LARP_PC_READ_WORKERS").is_none() {
         threads.min(2)
     } else {
         threads
     };
-    for i in 0..threads.max(1) {
+    let workers = threads.max(1);
+    if READS.set(Reads::new(workers, store)).is_err() {
+        return Err("the threads that read are there already".into());
+    }
+    for i in 0..workers {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
             .spawn(|| reads().work())

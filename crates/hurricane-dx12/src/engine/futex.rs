@@ -52,6 +52,51 @@ fn linked_recheck_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
 }
 
+fn futex_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_OPT").ok().as_deref()))
+}
+
+/// Wakes unparked user-space spinners ahead of kernel sleepers and orders sleepers LIFO by TSC stamp.
+fn futex_warm_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_WARM").ok().as_deref()))
+}
+
+/// Isolated on a pair of cache lines (adjacent line prefetchers pull 128 B).
+#[repr(align(128))]
+struct Alone<T>(T);
+
+const GLANCES: u32 = 32;
+
+fn futex_glances() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("LARP_JOB_FUTEX_GLANCES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v <= 4096)
+            .unwrap_or(GLANCES)
+    })
+}
+
+static PARKED: [Alone<AtomicU32>; 128] = [const { Alone(AtomicU32::new(0)) }; 128];
+static PARK_SEQ: [Alone<AtomicU64>; 128] = [const { Alone(AtomicU64::new(0)) }; 128];
+
+fn parked_at(awake: &AtomicU32) -> &'static AtomicU32 {
+    &PARKED[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % PARKED.len()].0
+}
+
+fn park_seq_at(awake: &AtomicU32) -> &'static AtomicU64 {
+    &PARK_SEQ[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % PARK_SEQ.len()].0
+}
+
+#[inline(always)]
+fn stamp_seq() -> u64 {
+    // SAFETY: every x86_64 CPU supports RDTSC.
+    (unsafe { std::arch::x86_64::_rdtsc() }) >> 1
+}
+
 unsafe fn queue_head_published(queue: usize) -> bool {
     let dequeue = unsafe { &*((queue + QUEUE_DEQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
     let seq = unsafe { &*((queue + QUEUE_SEQS + 4 * (dequeue & QUEUE_MASK) as usize) as *const AtomicU32) };
@@ -91,6 +136,59 @@ fn note_linked_recheck_hit() -> u64 {
     hits
 }
 
+/// Two-tier warm wake: claims unparked user-space spinners (`parked == 0`, zero syscall)
+/// ahead of kernel sleepers, and orders sleepers LIFO by `seq` so the warmest L2/L3 worker wakes first.
+fn wake_mask_warm<'a>(
+    n: usize,
+    ask: i32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    unparked: impl Fn(usize) -> bool,
+    seq: impl Fn(usize) -> u64,
+    mut wake: impl FnMut(usize),
+) -> u32 {
+    debug_assert!(n <= u64::BITS as usize);
+    let mut need = ask.min(n as i32);
+    if need <= 0 {
+        return 0;
+    }
+    fence(Ordering::SeqCst);
+    let mut sleepers = 0u64;
+    for i in 0..n {
+        if slot(i).load(Ordering::Acquire) == 0 {
+            sleepers |= 1u64 << i;
+        } else {
+            need -= 1;
+            if need == 0 {
+                return 0;
+            }
+        }
+    }
+    let mut woken = 0;
+    while need > 0 && sleepers != 0 {
+        let mut scan = sleepers;
+        let mut best_i = scan.trailing_zeros() as usize;
+        let mut best_score = 0u64;
+        let mut first = true;
+        while scan != 0 {
+            let i = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            let score = (u64::from(unparked(i)) << 63) | (seq(i) & ((1u64 << 63) - 1));
+            if first || score > best_score {
+                best_i = i;
+                best_score = score;
+                first = false;
+            }
+        }
+        sleepers &= !(1u64 << best_i);
+        if slot(best_i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(best_i);
+            woken += 1;
+        }
+        need -= 1;
+    }
+    woken
+}
+
 fn wake_exact<'a>(
     n: usize,
     ask: i32,
@@ -105,7 +203,7 @@ fn wake_exact<'a>(
     let mut asleep = [0u8; MAX_EXACT_SLOTS];
     let mut sleepers = 0;
     for i in 0..n {
-        if slot(i).load(Ordering::SeqCst) != 0 {
+        if slot(i).load(Ordering::Acquire) != 0 {
             need -= 1;
         } else {
             asleep[sleepers] = i as u8;
@@ -160,8 +258,11 @@ unsafe fn sysdep_awake<'a>(slots: usize, i: usize) -> &'a AtomicU32 {
     unsafe { &*((slots + i * SYSDEP_SLOT_STRIDE + SYSDEP_SLOT_AWAKE) as *const AtomicU32) }
 }
 
-/// The sleeper at this word gets up.
-fn wake_one(awake: &AtomicU32) {
+/// The sleeper at this word gets up; with `opt`, skips `WakeByAddressSingle` when the worker has not parked yet.
+fn wake_one(awake: &AtomicU32, opt: bool) {
+    if opt && parked_at(awake).load(Ordering::SeqCst) == 0 {
+        return;
+    }
     super::jobs::woke((awake as *const AtomicU32) as usize, || {
         // SAFETY: only an address, by which the system finds who waits.
         unsafe { WakeByAddressSingle((awake as *const AtomicU32).cast()) }
@@ -171,7 +272,7 @@ fn wake_one(awake: &AtomicU32) {
 /// In place of `Job_PoolWakeWorkers(pool, count)`: `WakeByAddressSingle` on
 /// the awake word of each sleeper claimed (0 -> 1) instead of `SetEvent` on
 /// its kernel event. With `LARP_SYSDEP_EXACT_WAKE` exactly `count` minus
-/// those awake are claimed (`wake_exact`).
+/// those awake are claimed (`wake_exact` / `wake_mask_warm`).
 extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
     if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
         // SAFETY: the function as it was, stored by the detour.
@@ -180,6 +281,7 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         original(pool, count);
         return;
     }
+    let opt = futex_opt_enabled();
     // SAFETY: `pool` is the title's SysDependency pool: its worker array at
     // +0, its worker count at +0x14 (what the original reads).
     unsafe {
@@ -192,19 +294,27 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
             return;
         }
         if exact_wake_enabled() {
+            if opt && n <= MAX_EXACT_SLOTS && futex_warm_enabled() {
+                wake_mask_warm(
+                    n,
+                    count,
+                    |i| sysdep_awake(slots, i),
+                    |i| parked_at(sysdep_awake(slots, i)).load(Ordering::Acquire) == 0,
+                    |i| park_seq_at(sysdep_awake(slots, i)).load(Ordering::Relaxed),
+                    |i| wake_one(sysdep_awake(slots, i), opt),
+                );
+                return;
+            }
             if count == 1 {
-                // Same publication fence and first-sleeper order as wake_exact.
-                // One awake worker satisfies the request. If none is awake,
-                // a lost CAS on slot zero also means demand was covered.
                 fence(Ordering::SeqCst);
                 for i in 0..n {
-                    if sysdep_awake(slots, i).load(Ordering::SeqCst) != 0 {
+                    if sysdep_awake(slots, i).load(Ordering::Acquire) != 0 {
                         return;
                     }
                 }
                 let first = sysdep_awake(slots, 0);
                 if first.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                    wake_one(first);
+                    wake_one(first, opt);
                 }
                 return;
             }
@@ -212,7 +322,7 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
                 n,
                 count,
                 |i| sysdep_awake(slots, i),
-                |i| wake_one(sysdep_awake(slots, i)),
+                |i| wake_one(sysdep_awake(slots, i), opt),
             )
             .is_some()
             {
@@ -224,8 +334,6 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         }
         for i in 0..n {
             count -= sysdep_awake(slots, i).load(Ordering::Acquire) as i32;
-            // Awake flags are 0/1. Once covered, no later slot can
-            // increase demand. Avoid touching the remaining worker lines.
             if count <= 0 {
                 return;
             }
@@ -233,7 +341,7 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         for i in 0..n {
             let awake = sysdep_awake(slots, i);
             if awake.load(Ordering::Relaxed) == 0 && awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                wake_one(awake);
+                wake_one(awake, opt);
                 count -= 1;
                 if count <= 0 {
                     break;
@@ -245,15 +353,11 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
 
 /// In place of the worker's `WaitForSingleObject(slot.event, INFINITE)` at
 /// `0x221C3B9` (`rcx` = the slot, from the call stub): a last look at the
-/// linked pool, then `WaitOnAddress` on the slot's awake word. (Hurricane spins
-/// a moment on that word first, for as long as the render phase says. Here
-/// the worker has looked on already, `jobs.rs`.)
+/// linked pool, brief user-space glances, then `WaitOnAddress` on the slot's awake word.
 extern "system" fn sysdep_worker_wait(slot: usize) {
-    // The wait stub is installed only when the immutable futex switch is on.
     // SAFETY: `slot` is the waiting worker's own slot.
     unsafe {
         let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const AtomicU32);
-        // A producer may already have claimed us before we reach the stub.
         if awake.load(Ordering::Acquire) != 0 {
             return;
         }
@@ -263,21 +367,46 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
                 note_linked_recheck_hit();
                 return;
             }
-            // The fence and linked queue walk can overlap a wake. Avoid
-            // entering WaitOnAddress if the waker has already claimed us.
             if awake.load(Ordering::Acquire) != 0 {
                 return;
             }
         }
-        let zero: u32 = 0;
-        super::jobs::slept(slot + SYSDEP_SLOT_AWAKE, || {
+        let sleep = || {
+            let zero: u32 = 0;
             let _ = WaitOnAddress(
                 (awake as *const AtomicU32).cast(),
                 (&zero as *const u32).cast(),
                 4,
                 SYSDEP_WAIT_TIMEOUT_MS,
             );
-        });
+        };
+        if futex_opt_enabled() {
+            let warm = futex_warm_enabled();
+            if warm {
+                park_seq_at(awake).store(stamp_seq(), Ordering::Relaxed);
+            }
+            for _ in 0..futex_glances() {
+                std::hint::spin_loop();
+                if awake.load(Ordering::Acquire) != 0 {
+                    return;
+                }
+            }
+            if warm {
+                park_seq_at(awake).store(stamp_seq(), Ordering::Relaxed);
+            }
+            let parked = parked_at(awake);
+            parked.fetch_add(1, Ordering::SeqCst);
+            if awake.load(Ordering::SeqCst) == 0 {
+                sleep();
+            }
+            parked.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            sleep();
+        }
+        if awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Acquire).is_ok() {
+            return;
+        }
+        super::jobs::slept(slot + SYSDEP_SLOT_AWAKE, || ());
     }
 }
 

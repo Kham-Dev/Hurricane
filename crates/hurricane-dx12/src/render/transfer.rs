@@ -3,6 +3,7 @@
 //! The engine names both ends of a copy by its own objects. Bytes of buffers are bytes of the title's space here ([`Space`]); a texture is
 //! ours, and one that is only copied into becomes ours with its first copy (what showed it is written anew); a texture that lies in memory
 //! row by row, for the processor to fill or read, is a run of rows in the space, laid out by the engine's own function.
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
@@ -22,6 +23,27 @@ const CHUNK: u64 = 4 << 20;
 const FRAMES: u64 = 6;
 /// Pieces kept for later.
 const KEPT: usize = 8;
+/// Thread-local sub-allocation page reserved out of the ordinary six-frame ring for small uploads.
+const PAGE: u64 = 4096;
+
+struct Page {
+    owner: u64,
+    frame: u64,
+    buffer: std::sync::Weak<Mapped>,
+    next: u64,
+    end: u64,
+}
+
+thread_local! {
+    static UPLOAD_PAGE: Cell<Option<Page>> = const { Cell::new(None) };
+}
+
+fn small_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_TRANSFER_OPT").is_ok_and(|v| v.trim() == "0"))
+}
+
+static NEXT_UPLOADS_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct Chunks {
@@ -31,6 +53,7 @@ struct Chunks {
 }
 
 pub(crate) struct Uploads {
+    id: u64,
     device: ID3D12Device,
     chunks: Mutex<Chunks>,
     frame: AtomicU64,
@@ -38,11 +61,39 @@ pub(crate) struct Uploads {
 
 impl Uploads {
     pub(super) fn new(device: &ID3D12Device) -> Uploads {
-        Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0) }
+        Uploads { id: NEXT_UPLOADS_ID.fetch_add(1, Relaxed), device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0) }
     }
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
+        if bytes > 0 && bytes <= PAGE / 4 && matches!(align, 16 | 512) && small_opt() {
+            return self.small(bytes, align);
+        }
+        self.reserve(bytes, align)
+    }
+
+    fn small(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
+        // Sample before reserving: a racing frame change can only shorten this page's use.
+        let frame = self.frame.load(Relaxed);
+        if let Some(mut page) = UPLOAD_PAGE.take()
+            && page.owner == self.id
+            && page.frame == frame
+        {
+            let at = page.next.next_multiple_of(align);
+            if at + bytes <= page.end
+                && let Some(m) = page.buffer.upgrade()
+            {
+                page.next = at + bytes;
+                UPLOAD_PAGE.set(Some(page));
+                return Ok((m, at));
+            }
+        }
+        let (m, at) = self.reserve(PAGE, 512)?;
+        UPLOAD_PAGE.set(Some(Page { owner: self.id, frame, buffer: Arc::downgrade(&m), next: at + bytes, end: at + PAGE }));
+        Ok((m, at))
+    }
+
+    fn reserve(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
         // A dedicated upload doesn't touch the pool. Let other recorders suballocate while the driver
         // creates and maps it, and date it when it joins the retirement queue.
         if bytes > CHUNK {

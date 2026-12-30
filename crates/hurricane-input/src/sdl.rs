@@ -57,13 +57,9 @@ const HINTS: [(&CStr, &CStr); 3] = [
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
 
-const PS_TO_HID_HINTS: [(&CStr, &CStr); 3] = [
+const PS_TO_HID_HINTS: [(&CStr, &CStr); 2] = [
     (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
     (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
-    (
-        c"SDL_GAMECONTROLLER_IGNORE_DEVICES",
-        c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2",
-    ),
 ];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,6 +84,31 @@ fn ps_pads_to_hid() -> bool {
 
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
+
+/// `SDL_GUID`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid([u8; 16]);
+
+/// The vendor and product of the device itself, as SDL writes them in its GUID
+/// (little-endian, at bytes 4 and 8).
+fn device_ids(guid: Guid) -> (u16, u16) {
+    let word = |at: usize| u16::from_le_bytes([guid.0[at], guid.0[at + 1]]);
+    (word(4), word(8))
+}
+
+/// Steam Input's virtual pad (`28DE:11FF`). For it `SDL_GetGamepad{Vendor,Product}ForID`
+/// answer with the physical pad behind it (e.g. `054C` for a DualShock 4 or DualSense),
+/// which our direct HID reader cannot open: Steam hides it, or over Steam Link it is not
+/// attached to this PC at all.
+fn steam_virtual((vendor, product): (u16, u16)) -> bool {
+    vendor == 0x28de && product == 0x11ff
+}
+
+/// Whether SDL3 should leave this pad to `playstation.rs`'s native HID reader.
+fn skip_for_hid(vendor: u16, product: u16, device: (u16, u16), hid_preferred: bool) -> bool {
+    hid_preferred && !steam_virtual(device) && crate::playstation::Sony::of(vendor, product).is_some()
+}
 
 macro_rules! api {
     ($($field:ident: $name:literal => $ty:ty,)*) => {
@@ -128,6 +149,9 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
+    get_gamepad_product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
+    get_gamepad_guid_for_id: c"SDL_GetGamepadGUIDForID" => unsafe extern "C" fn(u32) -> Guid,
 }
 
 impl Api {
@@ -379,6 +403,22 @@ impl Thread<'_> {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
+            // SAFETY: instance id returned by `SDL_GetGamepads`.
+            let (vendor, product, device) = unsafe {
+                (
+                    (self.api.get_gamepad_vendor_for_id)(id),
+                    (self.api.get_gamepad_product_for_id)(id),
+                    device_ids((self.api.get_gamepad_guid_for_id)(id)),
+                )
+            };
+            if skip_for_hid(vendor, product, device, ps_pads_to_hid()) {
+                tracing::info!(
+                    id,
+                    "input: SDL3 leaving native PlayStation pad {vendor:04X}:{product:04X} to HID reader"
+                );
+                self.refused.push(id);
+                continue;
+            }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
                 return;
             };
@@ -567,5 +607,26 @@ mod tests {
         let req = Feedback::FIRST.motors(1000, 2000);
         assert_eq!(request_for(7, Some((7, req))), Some(req));
         assert_eq!(request_for(8, Some((7, req))), None);
+    }
+
+    #[test]
+    fn steam_inputs_virtual_pad_is_known_by_its_own_ids() {
+        let guid = |vendor: u16, product: u16| {
+            let mut bytes = [0; 16];
+            bytes[4..6].copy_from_slice(&vendor.to_le_bytes());
+            bytes[8..10].copy_from_slice(&product.to_le_bytes());
+            Guid(bytes)
+        };
+        let steam = device_ids(guid(0x28de, 0x11ff));
+        let ds4 = device_ids(guid(0x054c, 0x09cc));
+        let deck = device_ids(guid(0x28de, 0x1205));
+        assert!(steam_virtual(steam));
+        assert!(!steam_virtual(ds4));
+        assert!(!steam_virtual(deck), "the Steam Deck's own pad");
+        // SDL reports the DualShock 4 behind Steam Input, and it stays with SDL all the same.
+        assert!(!skip_for_hid(0x054C, 0x09CC, steam, true));
+        // Native Sony pads are left to `playstation.rs` when HID is preferred.
+        assert!(skip_for_hid(0x054C, 0x09CC, ds4, true));
+        assert!(!skip_for_hid(0x054C, 0x09CC, ds4, false));
     }
 }

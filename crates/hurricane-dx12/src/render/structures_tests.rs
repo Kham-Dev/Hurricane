@@ -217,15 +217,20 @@ fn rays_hit_what_the_engine_described() {
     let whole = unsafe { get::<u64>(a) };
     assert!(size[1] == 0 && size[0] > 0x40 && u64::from(size[0]) <= whole, "{size:?} of {whole}");
 
-    // Moved corners: brought up to date.
+    // Moved corners: brought up to date without re-querying `sizes()`.
     s.d.write(plain, &floats(&corners(0.0, 7.5)));
+    let asked_count = |line: &str| -> u64 {
+        line.split(" sizes asked").next().unwrap().rsplit(';').next().unwrap().trim().parse().unwrap()
+    };
+    let asked_before_update = asked_count(&s.d.r.rays.line());
     // SAFETY: as above.
     unsafe { s.d.rec.build(&[a], &[a_at], &[1]) };
+    assert_eq!(asked_count(&s.d.r.rays.line()), asked_before_update, "in-place BLAS update should skip PrebuildInfo query");
     s.top(&[(0.0, 1, a_at)]);
     let got = s.hits();
     assert_eq!((got[0], got[1], got[2]), (hit(10000, 7.5, 3, 0.0), want[1], hit(10100, 8.5, 3, 4.0)));
 
-    // Made smaller; the first one goes. It can still be brought up to date.
+    // Made smaller; the first one goes. It can still be brought up to date without re-querying `sizes()`.
     let small = s.d.r.rays.take(size[0].into()).unwrap();
     // SAFETY: as above.
     unsafe { s.d.rec.make_small(&[a_at], &[small]) };
@@ -235,8 +240,10 @@ fn rays_hit_what_the_engine_described() {
     assert!(s.d.r.rays.given_back(a_at, ""));
     (0..8).for_each(|_| s.d.r.frame());
     s.d.write(plain, &floats(&corners(0.0, 2.0)));
+    let asked_before_small_update = asked_count(&s.d.r.rays.line());
     // SAFETY: as above.
     unsafe { s.d.rec.build(&[a], &[small], &[1]) };
+    assert_eq!(asked_count(&s.d.r.rays.line()), asked_before_small_update, "compacted BLAS update should reuse cached update_scratch");
     s.top(&[(2.0, 5, small)]);
     let got = s.hits();
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));

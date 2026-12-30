@@ -35,7 +35,7 @@ const REPLACED: [(usize, usize); 10] = [
 ];
 
 /// What the rest of this crate changes in the program, and how many bytes at most.
-const CHANGED_TOO: [(usize, usize, &str); 14] = [
+const CHANGED_TOO: [(usize, usize, &str); 17] = [
     (0x7C_5EE1, 5, "the camera's turn back to the middle in a vehicle"),
     (0xD1_AB6A, 5, "the notch in a PlayStation pad's trigger in vehicles"),
     (0xE4_E3D0, 8, "the camera by the mouse"),
@@ -47,6 +47,9 @@ const CHANGED_TOO: [(usize, usize, &str); 14] = [
     (0x232_2EC3, 5, "the map's zoom"),
     (0x232_3392, 5, "the map's cursor"),
     (0x232_3DF0, 7, "the map's beginning of its input"),
+    (0x232_4150, 7, "the press on the map"),
+    (0x232_4198, 5, "what the press on the map asks for"),
+    (0x232_519E, 5, "where a marker goes on the map"),
     (0x4E5_9960, 17, "a PlayStation pad's haptics"),
     (0x619_4E18, 8, "a PlayStation pad's motors"),
     (0x65F_1CF0, 8, "a PlayStation pad's triggers and light"),
@@ -228,6 +231,7 @@ fn everything_finds_its_place_in_the_program() {
             mouselook::install_asked(base);
             vehicle::install(base);
             native_actions::install(base);
+            mapmark::install(base);
         }
     });
     assert_eq!(*warnings.0.lock().unwrap(), [""; 0]);

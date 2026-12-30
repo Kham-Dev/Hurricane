@@ -131,9 +131,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(super) fn wanted() -> bool {
-    std::env::var("LARP_FRAME_DIAG")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    crate::env_flag_with_xray("LARP_FRAME_DIAG")
 }
 
 #[inline]
@@ -216,8 +214,11 @@ extern "system" fn hook_wait_flip(handle: usize, arg1: u64) -> u64 {
     };
     let dt = now_ns().saturating_sub(t0);
     if dt < 500_000_000 {
-        WAIT_FLIP_NS.fetch_add(dt, Relaxed);
-        WAIT_FLIP_MAX_NS.fetch_max(dt, Relaxed);
+        super::split::record_wait_flip_us(dt / 1_000);
+        if ACTIVE.load(Relaxed) {
+            WAIT_FLIP_NS.fetch_add(dt, Relaxed);
+            WAIT_FLIP_MAX_NS.fetch_max(dt, Relaxed);
+        }
     }
     res
 }
@@ -324,20 +325,36 @@ fn emit() {
     );
 }
 
-/// Installs call-site timers when profiling is enabled.
+/// Installs the always-on `wait_flip` sensor (1 call/frame, feeds adaptive main-vs-wave
+/// priority balance) and all remaining call-site timers when profiling is enabled.
 ///
 /// # Safety
 /// The retail image is mapped at `base` and no title code is running yet.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    if !wanted() {
+    let diag = wanted();
+    let need_wait_flip = diag || super::split::main_balance_enabled();
+    if !need_wait_flip {
         return Ok(());
     }
     let _ = EPOCH.set(Instant::now());
     BASE.store(base, Release);
+    // Always verify and install the single `wait_flip` call-site hook first.
+    {
+        // SAFETY: mapped retail image prior to thread startup.
+        let got = unsafe { std::slice::from_raw_parts((base + WAIT_FLIP_CALL) as *const u8, 5) };
+        if got != WAIT_FLIP_BYTES {
+            return Err(format!("frame_diag wait_flip: unexpected bytes at +{WAIT_FLIP_CALL:#x}: {got:02x?}"));
+        }
+        // SAFETY: verified exact 5-byte `E8` call site before title threads begin.
+        unsafe { larp_loader::call_site(base + WAIT_FLIP_CALL, &WAIT_FLIP_BYTES, hook_wait_flip as *const () as usize) }
+            .map_err(|e| format!("frame_diag wait_flip at +{WAIT_FLIP_CALL:#x}: {e}"))?;
+    }
+    if !diag {
+        return Ok(());
+    }
     let sites: &[(&str, usize, &[u8; 5], usize)] = &[
         ("wait_main", WAIT_MAIN_CALL, &WAIT_MAIN_BYTES, hook_wait_main as *const () as usize),
         ("wave", WAVE_CALL, &WAVE_BYTES, hook_wave as *const () as usize),
-        ("wait_flip", WAIT_FLIP_CALL, &WAIT_FLIP_BYTES, hook_wait_flip as *const () as usize),
         ("main_wait", MAIN_WAIT_CALL, &MAIN_WAIT_BYTES, hook_main_wait as *const () as usize),
         ("rt_collect", RT_COLLECT_CALL, &RT_COLLECT_BYTES, hook_rt_collect as *const () as usize),
         ("rt_post", RT_POST_CALL, &RT_POST_BYTES, hook_rt_post as *const () as usize),
@@ -364,7 +381,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         ("s_0b1ae00", s5::CALL, &s5::BYTES, hook_s5 as *const () as usize),
         ("s_10d6590", s6::CALL, &s6::BYTES, hook_s6 as *const () as usize),
     ];
-    let mut installed = 0usize;
+    let mut installed = 1usize;
     let skip_rt_collect = super::ray_ahead::active();
     for &(name, rva, expected, target) in sites {
         if skip_rt_collect && rva == RT_COLLECT_CALL {

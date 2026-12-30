@@ -168,8 +168,7 @@ impl Recorder {
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
-            rays::barrier(&list);
-            self.tracker.memory_work();
+            rays::barrier_after_build(&list, self.compute_queue);
             self.worked = true;
             slow::spent(slow::On::Structures, began.elapsed());
         }
@@ -345,12 +344,19 @@ impl Recorder {
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
-        // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
-        if !again && sizes[0] > room {
-            return Err("a structure that takes more than its memory".into());
-        }
-        let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // In-place BLAS updates keep identical geometry counts/formats, so reuse the cached
+        // `update_scratch` size and skip `PrebuildKey` + `GetRaytracingAccelerationStructurePrebuildInfo`.
+        // (TOP structures may vary instance count between builds, so always query `sizes()` for TOP.)
+        let (update_scratch, notes) = if again && !top && let Some(cached_scratch) = before.map(|b| b.update_scratch).filter(|&s| s != 0) {
+            (cached_scratch, cached_scratch.max(256).next_multiple_of(256))
+        } else {
+            // (Asked now: what the engine was told once may have been for fewer instances.)
+            let sizes = all.sizes(&job.of, &geometries);
+            if !again && sizes[0] > room {
+                return Err("a structure that takes more than its memory".into());
+            }
+            (sizes[2], sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256))
+        };
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -384,21 +390,36 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), update_scratch };
         let place = all.built(job.to, is, kept, top);
+        // Updatable BLASes keep their unpacked 16-bit indices across `PERFORM_UPDATE` refits.
+        let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
+        if !top && (!again || !use_ib_cache) {
+            all.clear_cached_ibs(job.to);
+        }
 
         let bench_va = self.bench.as_ref().expect("a bench").va;
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
-                let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                let run = Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD), binding: None };
-                batch.decode(r, run, g.numbers_at(), bench_va, numbers);
-                numbers_at = to;
+                let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+                let hit = (use_ib_cache && again).then(|| all.cached_ib_hit(job.to, i, key, numbers, self.number)).flatten();
+                if let Some(va) = hit {
+                    numbers_at = va;
+                } else {
+                    let cached = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, false, self.number)).flatten();
+                    let (to, out_base) = match cached {
+                        Some((va, _)) => (va, all.ib_cache_va()),
+                        None => (self.bench(numbers), bench_va),
+                    };
+                    let (from, at) = split(numbers_at);
+                    let end = self.end_of(g.numbers_at(), at);
+                    let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    let run = Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD), binding: None };
+                    batch.decode(r, run, g.numbers_at(), out_base, numbers);
+                    numbers_at = to;
+                }
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
             }
@@ -588,17 +609,17 @@ impl Recorder {
             };
             if !batch.unpacking.is_empty() {
                 run(&batch.unpacking);
-                rays::barrier(&list);
+                rays::barrier_after_unpack(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
             let at_once = r.rays.at_once();
             if at_once.is_some() && !batch.beside.is_empty() {
-                rays::barrier(&list);
+                rays::barrier_after_unpack(&list);
             }
             for (i, b) in batch.builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
-                    rays::barrier(&list);
+                    rays::barrier_after_build(&list, self.compute_queue);
                 }
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
@@ -615,7 +636,7 @@ impl Recorder {
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            rays::barrier(&list);
+            rays::barrier_after_build(&list, self.compute_queue);
             for b in &batch.builds {
                 if b.of.kind == TOP {
                     r.views.structure_built(b.to);
@@ -638,10 +659,9 @@ impl Recorder {
                 copied = true;
             }
             if copied {
-                rays::barrier(&list);
+                rays::barrier_after_copy(&list, self.compute_queue);
             }
         }
-        self.tracker.memory_work();
         self.worked = true;
     }
 }

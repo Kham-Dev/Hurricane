@@ -7,9 +7,10 @@
 //! From Hurricane (`apps/larp/src/hooks.rs`, `spin_fixes`), after upstream v0.6.3 (GPL-3.0-or-later). Its third one, the memory of a frame
 //! without divisions (`+0x31e30`), is not here: the renderer has that function (`render::on256`).
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use larp_game::hooks::SpinFixes;
+use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
 /// The owner word of a free `sysCriticalSectionToken` (no owner, count 0).
 const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
@@ -64,6 +65,163 @@ impl LockProfSlot {
 
 static LOCK_PROF: [LockProfSlot; LOCK_PROF_SLOTS] = [const { LockProfSlot::new() }; LOCK_PROF_SLOTS];
 
+const LOCK_CALLER_SLOTS: usize = 1024;
+/// Retail `.text` upper bound (`0x5F4_1000` plus margin) used to filter stack frames.
+const TITLE_TEXT_LIMIT: usize = 0x0600_0000;
+
+/// Opt-in contended lock caller RVA sampler (`HURRICANE_PERF_XRAY=1` or `LARP_LOCK_CALLERS=1`).
+/// Zero overhead when unset.
+#[inline]
+fn lock_callers_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::env_flag_with_xray("LARP_LOCK_CALLERS"))
+}
+
+struct LockCallerSlot {
+    /// `0` = empty, `1` = claiming, `2` = published.
+    state: AtomicU8,
+    lock_key: AtomicU64,
+    /// Packed `(caller1_rva << 32) | caller0_rva`.
+    callers: AtomicU64,
+    ticks: AtomicU64,
+    hits: AtomicU64,
+}
+
+impl LockCallerSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            lock_key: AtomicU64::new(0),
+            callers: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+        }
+    }
+}
+
+struct LockCallerTable {
+    slots: [LockCallerSlot; LOCK_CALLER_SLOTS],
+}
+
+impl LockCallerTable {
+    const fn new() -> Self {
+        Self { slots: [const { LockCallerSlot::new() }; LOCK_CALLER_SLOTS] }
+    }
+
+    fn record(&self, key: u64, callers: u64, dt: u64) {
+        if key == 0 || callers == 0 {
+            return;
+        }
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ callers.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let start = ((h >> 32) ^ h) as usize & (LOCK_CALLER_SLOTS - 1);
+        for probe in 0..LOCK_CALLER_SLOTS {
+            let slot = &self.slots[(start + probe) & (LOCK_CALLER_SLOTS - 1)];
+            let st = slot.state.load(Ordering::Acquire);
+            if st == 2 {
+                if slot.lock_key.load(Ordering::Relaxed) == key && slot.callers.load(Ordering::Relaxed) == callers {
+                    slot.ticks.fetch_add(dt, Ordering::Relaxed);
+                    slot.hits.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            } else if st == 0
+                && slot.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            {
+                slot.lock_key.store(key, Ordering::Relaxed);
+                slot.callers.store(callers, Ordering::Relaxed);
+                slot.ticks.store(dt, Ordering::Relaxed);
+                slot.hits.store(1, Ordering::Relaxed);
+                slot.state.store(2, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    fn drain_for_keys(&self, hot_keys: &[u64], frames: u64, ticks_per_ms: f64) -> Option<String> {
+        let mut drained: Vec<(u64, u64, u64, u64)> = Vec::new();
+        for slot in &self.slots {
+            if slot.state.load(Ordering::Acquire) != 2 {
+                continue;
+            }
+            let ticks = slot.ticks.swap(0, Ordering::Relaxed);
+            let hits = slot.hits.swap(0, Ordering::Relaxed);
+            if hits != 0 {
+                let key = slot.lock_key.load(Ordering::Relaxed);
+                let callers = slot.callers.load(Ordering::Relaxed);
+                if hot_keys.contains(&key) {
+                    drained.push((key, callers, ticks, hits));
+                }
+            }
+        }
+        if hot_keys.is_empty() || drained.is_empty() {
+            return None;
+        }
+        let nf = frames.max(1) as f64;
+        let tpms = ticks_per_ms.max(1.0);
+        let mut groups = Vec::new();
+        for &key in hot_keys {
+            let mut entries: Vec<(u64, u64, u64)> = drained
+                .iter()
+                .filter(|&&(k, ..)| k == key)
+                .map(|&(_, callers, ticks, hits)| (ticks, hits, callers))
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            entries.truncate(3);
+            let formatted: Vec<String> = entries
+                .into_iter()
+                .map(|(ticks, hits, packed)| {
+                    let c0 = packed as u32;
+                    let c1 = (packed >> 32) as u32;
+                    let ms_fr = (ticks as f64 / tpms) / nf;
+                    let n_fr = hits as f64 / nf;
+                    if c1 != 0 {
+                        format!("+{c0:#x}<+{c1:#x}:{ms_fr:.2}ms/fr({n_fr:.1}/fr)")
+                    } else {
+                        format!("+{c0:#x}:{ms_fr:.2}ms/fr({n_fr:.1}/fr)")
+                    }
+                })
+                .collect();
+            groups.push(format!("{}=[{}]", format_lock_key(key), formatted.join(", ")));
+        }
+        (!groups.is_empty()).then(|| format!("lock callers ({frames}fr): {}", groups.join(" | ")))
+    }
+}
+
+static LOCK_CALLER_PROF: LockCallerTable = LockCallerTable::new();
+
+fn format_lock_key(key: u64) -> String {
+    if key & (1u64 << 63) == 0 {
+        format!("rva:0x{key:x}")
+    } else {
+        format!("heap:0x{:x}", key & !(1u64 << 63))
+    }
+}
+
+fn capture_title_callers(base: usize) -> u64 {
+    if base == 0 {
+        return 0;
+    }
+    let mut up = [std::ptr::null_mut(); 12];
+    // SAFETY: walks this thread's own stack into `up`.
+    let n = unsafe { RtlCaptureStackBackTrace(1, up.len() as u32, up.as_mut_ptr(), std::ptr::null_mut()) };
+    let mut c0 = 0u32;
+    let mut c1 = 0u32;
+    for &frame in &up[..usize::from(n)] {
+        let off = (frame as usize).wrapping_sub(base);
+        if off > 0 && off < TITLE_TEXT_LIMIT {
+            if c0 == 0 {
+                c0 = off as u32;
+            } else {
+                c1 = off as u32;
+                break;
+            }
+        }
+    }
+    u64::from(c0) | (u64::from(c1) << 32)
+}
+
 #[inline]
 fn lock_tsc() -> u64 {
     // SAFETY: RDTSC has no preconditions on x86_64.
@@ -98,15 +256,22 @@ fn record_contended_lock(lock: usize, dt: u64, slow: u64) {
                     Err(v) => prev_max = v,
                 }
             }
-            return;
+            break;
         }
+    }
+    if lock_callers_enabled() {
+        let base = SPIN_FIX_STATE.get().map_or(0, |s| s.base);
+        let callers = capture_title_callers(base);
+        LOCK_CALLER_PROF.record(key, callers, dt);
     }
 }
 
 /// Drains contended `sysCriticalSectionToken` wait statistics for the last `frames` frames.
-/// Returns `None` when total contended wait is negligible (`< 0.15 ms/fr`).
-pub(super) fn drain_hot_locks(frames: u64, ticks_per_ms: f64) -> Option<String> {
-    let frames = frames.max(1) as f64;
+/// Returns empty when total contended wait is negligible (`< 0.15 ms/fr`).
+/// When `HURRICANE_PERF_XRAY=1` or `LARP_LOCK_CALLERS=1` is active, appends a second line with
+/// the top `.text` caller RVAs for each hot lock.
+pub(super) fn drain_hot_locks(frames: u64, ticks_per_ms: f64) -> Vec<String> {
+    let frames_f = frames.max(1) as f64;
     let tpms = ticks_per_ms.max(1.0);
     let mut rows: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
     let mut total_ticks = 0u64;
@@ -124,26 +289,32 @@ pub(super) fn drain_hot_locks(frames: u64, ticks_per_ms: f64) -> Option<String> 
             rows.push((ticks, max_t, contended, slow, key));
         }
     }
-    let total_ms_fr = (total_ticks as f64 / tpms) / frames;
+    let total_ms_fr = (total_ticks as f64 / tpms) / frames_f;
     if total_ms_fr < 0.15 || rows.is_empty() {
-        return None;
+        if lock_callers_enabled() {
+            let _ = LOCK_CALLER_PROF.drain_for_keys(&[], frames, tpms);
+        }
+        return Vec::new();
     }
     rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     rows.truncate(5);
+    let hot_keys: Vec<u64> = rows.iter().map(|&(_, _, _, _, k)| k).collect();
     let top: Vec<String> = rows
         .into_iter()
         .map(|(t, mx, n, slow, k)| {
-            let ms_fr = (t as f64 / tpms) / frames;
+            let ms_fr = (t as f64 / tpms) / frames_f;
             let mx_ms = mx as f64 / tpms;
-            let tag = if k & (1u64 << 63) == 0 {
-                format!("rva:0x{k:x}")
-            } else {
-                format!("heap:0x{:x}", k & !(1u64 << 63))
-            };
-            format!("{tag}:{ms_fr:.2}ms/fr(max={mx_ms:.2}ms,{:.1}/fr,slow={slow})", n as f64 / frames)
+            let tag = format_lock_key(k);
+            format!("{tag}:{ms_fr:.2}ms/fr(max={mx_ms:.2}ms,{:.1}/fr,slow={slow})", n as f64 / frames_f)
         })
         .collect();
-    Some(format!("locks contended ({}fr): total={total_ms_fr:.2}ms/fr | [{}]", frames as u64, top.join(", ")))
+    let mut out = vec![format!("locks contended ({frames}fr): total={total_ms_fr:.2}ms/fr | [{}]", top.join(", "))];
+    if lock_callers_enabled()
+        && let Some(callers_line) = LOCK_CALLER_PROF.drain_for_keys(&hot_keys, frames, tpms)
+    {
+        out.push(callers_line);
+    }
+    out
 }
 
 /// The calling thread's TLS array (`gs:[0x58]`).
@@ -323,9 +494,13 @@ pub(super) fn install(base: usize) {
     if SPIN_FIX_STATE.set(state).is_err() {
         return;
     }
+    let leave_lock = hurricane_input::native_controls() && !lock_callers_enabled();
     // SAFETY: the retail image mapped at `base`, before any title thread
     // runs; the state is published above.
-    match unsafe { install_sites(base, &fixes) } {
+    match unsafe { install_sites(base, &fixes, leave_lock) } {
+        [Ok(()), Ok(())] if leave_lock => {
+            tracing::info!("the engine: waits for its jobs' queue give way (LARP_TTAS_SPINFIX); its lock stays its own so TrueKeys' trigger pressure bar works");
+        }
         [Ok(()), Ok(())] => tracing::info!("the engine: waits for its lock and its jobs' queue give way (LARP_TTAS_SPINFIX)"),
         [lock, pop] => tracing::warn!("the engine: only partly: its lock {lock:?}, its jobs' queue {pop:?} (LARP_TTAS_SPINFIX)"),
     }
@@ -334,14 +509,23 @@ pub(super) fn install(base: usize) {
 /// Each loader call compares its own site's entry bytes before writing: a
 /// mismatch leaves that site the title's and the other is placed on its own.
 ///
+/// `leave_lock`: the lock stays the title's. TrueKeys draws its trigger
+/// pressure bar with functions of the title's, this one among them, and only
+/// when each begins with the title's original prologue; with ours in place
+/// the bar never shows.
+///
 /// # Safety
 /// The sites are mapped and no thread runs them; the state is published before
 /// title code runs.
-unsafe fn install_sites(base: usize, fixes: &SpinFixes) -> [Result<(), larp_loader::DetourError>; 2] {
+unsafe fn install_sites(base: usize, fixes: &SpinFixes, leave_lock: bool) -> [Result<(), larp_loader::DetourError>; 2] {
     // SAFETY: as this function's contract; the hooks have the sites' signatures.
     unsafe {
         [
-            larp_loader::replace(base + fixes.critical_lock.rva, fixes.critical_lock.entry, critical_lock_hook as *const () as usize),
+            if leave_lock {
+                Ok(())
+            } else {
+                larp_loader::replace(base + fixes.critical_lock.rva, fixes.critical_lock.entry, critical_lock_hook as *const () as usize)
+            },
             larp_loader::replace(base + fixes.mpmc_pop.rva, fixes.mpmc_pop.entry, mpmc_pop_hook as *const () as usize),
         ]
     }
@@ -447,7 +631,7 @@ mod tests {
             }
             page[bad.rva + bad.entry.len() - 1] ^= 1;
             // SAFETY: synthetic sites in our own buffer; nothing runs them.
-            let results = unsafe { install_sites(base, &fixes) };
+            let results = unsafe { install_sites(base, &fixes, false) };
             // SAFETY: re-borrow the buffer the loader wrote through `base`.
             let page = unsafe { std::slice::from_raw_parts(base as *const u8, 0x2000) };
             for (site, result) in sites.into_iter().zip(results) {
@@ -463,6 +647,27 @@ mod tests {
     }
 
     #[test]
+    fn with_truekeys_the_lock_stays_the_titles_and_the_queue_is_ours() {
+        let mut fixes = larp_game::hooks::hooks(crate::title::BUILD).unwrap().spin_fixes.unwrap();
+        fixes.critical_lock.rva = 0x100;
+        fixes.mpmc_pop.rva = 0x200;
+        // Never executed and never freed.
+        let page: &'static mut [u8] = vec![0u8; 0x2000].leak();
+        let base = page.as_mut_ptr() as usize;
+        for site in [fixes.critical_lock, fixes.mpmc_pop] {
+            page[site.rva..site.rva + site.entry.len()].copy_from_slice(site.entry);
+        }
+        // SAFETY: synthetic sites in our own buffer; nothing runs them.
+        let results = unsafe { install_sites(base, &fixes, true) };
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        // SAFETY: re-borrow the buffer the loader wrote through `base`.
+        let page = unsafe { std::slice::from_raw_parts(base as *const u8, 0x2000) };
+        let lock = fixes.critical_lock;
+        assert_eq!(page[lock.rva..lock.rva + lock.entry.len()], *lock.entry, "as TrueKeys knows it");
+        assert_eq!(page[fixes.mpmc_pop.rva], 0xE9, "a jump to the host version");
+    }
+
+    #[test]
     fn missing_title_tls_uses_the_thread_id_thunk() {
         extern "system" fn get_tid() -> u32 {
             731
@@ -470,5 +675,23 @@ mod tests {
         let fixes = larp_game::hooks::hooks(crate::title::BUILD).unwrap().spin_fixes.unwrap();
         let base = get_tid as *const () as usize - fixes.get_current_tid;
         assert_eq!(resolve_title_tid(&SpinFixState { fixes, base, tls_index: None }), 731);
+    }
+
+    #[test]
+    fn lock_caller_table_aggregates_sorts_and_drains() {
+        let table = LockCallerTable::new();
+        let lock_a = 0x071c_27c0u64;
+        let lock_b = 0x09e4_e9b8u64;
+        let c_hot = 0x0022_1100u64 | (0x0033_4400u64 << 32);
+        let c_warm = 0x0011_2200u64;
+        table.record(lock_a, c_warm, 50_000);
+        table.record(lock_a, c_hot, 120_000);
+        table.record(lock_a, c_hot, 180_000);
+        table.record(lock_b, 0x0044_5500, 90_000);
+
+        let line = table.drain_for_keys(&[lock_a, lock_b], 10, 1_000.0).expect("callers line");
+        assert!(line.contains("rva:0x71c27c0=[+0x221100<+0x334400:30.00ms/fr(0.2/fr), +0x112200:5.00ms/fr(0.1/fr)]"), "{line}");
+        assert!(line.contains("rva:0x9e4e9b8=[+0x445500:9.00ms/fr(0.1/fr)]"), "{line}");
+        assert!(table.drain_for_keys(&[lock_a, lock_b], 10, 1_000.0).is_none(), "second drain is empty");
     }
 }

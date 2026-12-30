@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
+use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
 const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -187,16 +188,17 @@ static C: Counters = Counters {
 
 fn main_prof_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_JOB_PROFILE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-            || crate::engine::frame_diag::enabled()
+    *ON.get_or_init(|| match std::env::var("LARP_JOB_PROFILE").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => crate::engine::frame_diag::enabled() || crate::perf_xray_enabled(),
     })
 }
 
 const PROFILE_WINDOW_FRAMES: u32 = 300;
 const CALLER_SLOTS: usize = 8;
+const DESC_CALLER_SLOTS: usize = 4;
+const TITLE_TEXT_LIMIT: usize = 0x0600_0000;
 
 #[derive(Default)]
 struct MainProfile {
@@ -208,6 +210,7 @@ struct MainProfile {
     desc_ticks: u64,
     desc_waits: u32,
     callers: [(u64, u64, u32); CALLER_SLOTS],
+    desc_callers: [(u64, u64, u32); DESC_CALLER_SLOTS],
 }
 
 impl MainProfile {
@@ -224,9 +227,19 @@ impl MainProfile {
         }
     }
 
-    fn record_desc(&mut self, ticks: u64) {
+    fn record_desc(&mut self, caller_off: u64, ticks: u64) {
         self.desc_ticks = self.desc_ticks.saturating_add(ticks);
         self.desc_waits = self.desc_waits.saturating_add(1);
+        if caller_off != 0 {
+            for slot in &mut self.desc_callers {
+                if slot.0 == caller_off || slot.0 == 0 {
+                    slot.0 = caller_off;
+                    slot.1 = slot.1.saturating_add(ticks);
+                    slot.2 = slot.2.saturating_add(1);
+                    return;
+                }
+            }
+        }
     }
 
     fn on_frame(&mut self, now_tsc: u64, ticks_per_ms: u64) -> Option<String> {
@@ -251,12 +264,21 @@ impl MainProfile {
         let top = sorted
             .iter()
             .filter(|s| s.0 != 0 && s.2 != 0)
-            .take(3)
+            .take(CALLER_SLOTS)
             .map(|&(ret, ticks, count)| format!("{ret:#x}:{:.2}ms({:.1}/fr)", (ticks as f64 / tpms) / n, f64::from(count) / n))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut dsorted = self.desc_callers;
+        dsorted.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let dtop = dsorted
+            .iter()
+            .filter(|s| s.0 != 0 && s.2 != 0)
+            .map(|&(ret, ticks, count)| format!("{ret:#x}:{:.2}ms({:.1}/fr)", (ticks as f64 / tpms) / n, f64::from(count) / n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let desc_part = if dtop.is_empty() { String::new() } else { format!(" | desc_callers=[{dtop}]") };
         let line = format!(
-            "main thread ({}fr): frame={frame_ms:.2}ms | taskgraph_wait={tg_ms:.2}ms ({:.1}/fr) | desc_wait={desc_ms:.2}ms ({:.1}/fr) | main_work={main_work_ms:.2}ms | top_joins=[{top}]",
+            "main thread ({}fr): frame={frame_ms:.2}ms | taskgraph_wait={tg_ms:.2}ms ({:.1}/fr) | desc_wait={desc_ms:.2}ms ({:.1}/fr) | main_work={main_work_ms:.2}ms | top_joins=[{top}]{desc_part}",
             self.frames,
             f64::from(self.tg_joins) / n,
             f64::from(self.desc_waits) / n,
@@ -268,6 +290,7 @@ impl MainProfile {
         self.desc_ticks = 0;
         self.desc_waits = 0;
         self.callers = [(0, 0, 0); CALLER_SLOTS];
+        self.desc_callers = [(0, 0, 0); DESC_CALLER_SLOTS];
         Some(line)
     }
 }
@@ -616,6 +639,22 @@ pub(super) fn descriptor_wait_requested() -> bool {
     default_on(std::env::var("LARP_JOINWAKE_5DF640").ok().as_deref())
 }
 
+fn capture_desc_caller(base: usize) -> u64 {
+    if base == 0 {
+        return 0;
+    }
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: walks the calling thread's own stack into `frames`.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    for &frame in &frames[..usize::from(n)] {
+        let off = (frame as usize).wrapping_sub(base);
+        if off > 0 && off < TITLE_TEXT_LIMIT && !(0x005D_F5F0..0x005D_F660).contains(&off) {
+            return off as u64;
+        }
+    }
+    0
+}
+
 /// Descriptor wait with the existing pre-wake policy.
 ///
 /// # Safety
@@ -623,10 +662,9 @@ pub(super) fn descriptor_wait_requested() -> bool {
 pub(super) unsafe extern "system" fn desc_wait(handle: usize) -> u32 {
     let is_main = if DESC_ACTIVE.load(Relaxed) { desc_entered() } else { false };
     let nested_in_tg = if is_main { OPEN.try_with(|o| o.get().0 != 0).unwrap_or(false) } else { false };
-    let t0 = if is_main {
-        if !nested_in_tg {
-            MAIN_WAITING.0.store(true, Relaxed);
-        }
+    let track = is_main && !nested_in_tg;
+    let t0 = if track {
+        MAIN_WAITING.0.store(true, Relaxed);
         tsc()
     } else {
         0
@@ -635,14 +673,17 @@ pub(super) unsafe extern "system" fn desc_wait(handle: usize) -> u32 {
         let wait = std::mem::transmute::<usize, WaitThunk>(BASE.load(Relaxed) + WAIT_THUNK);
         wait(handle)
     };
-    if is_main && !nested_in_tg {
+    if track {
         MAIN_WAITING.0.store(false, Relaxed);
-        let d = tsc().saturating_sub(t0);
-        let _ = MAIN_PROFILE.try_with(|p| {
-            if let Ok(mut p) = p.try_borrow_mut() {
-                p.record_desc(d);
-            }
-        });
+        if main_prof_enabled() {
+            let d = tsc().saturating_sub(t0);
+            let caller = capture_desc_caller(BASE.load(Relaxed));
+            let _ = MAIN_PROFILE.try_with(|p| {
+                if let Ok(mut p) = p.try_borrow_mut() {
+                    p.record_desc(caller, d);
+                }
+            });
+        }
     }
     result
 }
@@ -830,7 +871,7 @@ mod tests {
             // 20 ms frame = 11 ms TaskGraph wait (8 ms world + 3 ms other) + 4 ms desc_wait + 5 ms main_work
             prof.record_join(MAIN_JOIN_RET, 8 * tpms);
             prof.record_join(0x0012_3456, 3 * tpms);
-            prof.record_desc(4 * tpms);
+            prof.record_desc(0x005D_F5AB, 4 * tpms);
             clock += 20 * tpms;
             summary = prof.on_frame(clock, tpms);
         }
@@ -840,6 +881,7 @@ mod tests {
         assert!(line.contains("desc_wait=4.00ms (1.0/fr)"), "{line}");
         assert!(line.contains("main_work=5.00ms"), "{line}");
         assert!(line.contains("0x67b779:8.00ms(1.0/fr), 0x123456:3.00ms(1.0/fr)"), "{line}");
+        assert!(line.contains("desc_callers=[0x5df5ab:4.00ms(1.0/fr)]"), "{line}");
     }
 
     #[test]

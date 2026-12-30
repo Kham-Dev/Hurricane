@@ -29,6 +29,28 @@ const KEPT: usize = 256 << 20;
 const PATIENCE: u32 = 16;
 const MOMENT: Duration = Duration::from_millis(1);
 
+fn env_enabled(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn physical_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut kib = 0;
+    // SAFETY: both queries write to local structs of the required size.
+    unsafe {
+        if GetPhysicallyInstalledSystemMemory(&mut kib) != 0 {
+            return kib.saturating_mul(1024);
+        }
+        let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut all) != 0 { all.ullTotalPhys } else { 0 }
+    }
+}
+
+fn kept_bytes(ram: u64, asked: Option<&str>) -> usize {
+    let usual = if ram >= 24 << 30 { 2 * KEPT } else { KEPT };
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).and_then(|mb| mb.checked_mul(1 << 20)).unwrap_or(usual)
+}
+
 // ---- The engine's list ---------------------------------------------------------------------------------------------------------------------
 
 /// How many chunks there are for the processor and for the card (a byte each), how many slots of the processor's last one stay when the list is
@@ -127,13 +149,29 @@ impl Free {
         pages.checked_next_power_of_two().map_or(ORDERS, |n| n.trailing_zeros() as usize)
     }
 
-    /// The lowest block of 2^`order` pages: what is in use stays together that way.
-    fn take(&mut self, order: usize) -> Option<u32> {
-        let (at, mut have) = (order..ORDERS).filter_map(|k| Some((*self.0[k].first()?, k))).min()?;
-        self.0[have].remove(&at);
+    /// The lowest block of 2^`order` pages outside all outstanding off-lock decommits.
+    fn take(&mut self, order: usize, reserved: &BTreeMap<u32, u32>) -> Option<u32> {
+        let first = |k: usize| {
+            if reserved.is_empty() {
+                return Some((*self.0[k].first()?, k));
+            }
+            let len = 1 << order;
+            self.0[k].iter().find_map(|&block| {
+                let mut at = block;
+                while at < block + (1 << k) {
+                    match reserved.range(..at + len).next_back() {
+                        Some((_, &end)) if at < end => at = end.next_multiple_of(len),
+                        _ => return Some((at, k)),
+                    }
+                }
+                None
+            })
+        };
+        let (at, mut have) = (order..ORDERS).filter_map(first).min()?;
+        self.0[have].remove(&(at >> have << have));
         while have > order {
             have -= 1;
-            self.0[have].insert(at + (1 << have));
+            self.0[have].insert(((at >> have) ^ 1) << have);
         }
         Some(at)
     }
@@ -147,18 +185,71 @@ impl Free {
     }
 }
 
+/// Intrusive O(1) FIFO over pages still kept committed so recycled pages never build unbounded queue history.
+struct Returns {
+    links: Box<[Link]>,
+    first: u32,
+    last: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Link {
+    prev: u32,
+    next: u32,
+    end: bool,
+}
+
+impl Returns {
+    const NONE: u32 = u32::MAX;
+
+    fn new(pages: u32) -> Self {
+        Self { links: vec![Link::default(); pages as usize].into(), first: Self::NONE, last: Self::NONE }
+    }
+
+    fn push(&mut self, page: u32, end: bool) {
+        if self.last == Self::NONE {
+            self.first = page;
+        } else {
+            self.links[self.last as usize].next = page;
+        }
+        self.links[page as usize] = Link { prev: self.last, next: Self::NONE, end };
+        self.last = page;
+    }
+
+    fn unlink(&mut self, page: u32) -> bool {
+        let Link { prev, next, end } = self.links[page as usize];
+        if prev == Self::NONE {
+            self.first = next;
+        } else {
+            let before = &mut self.links[prev as usize];
+            before.next = next;
+            before.end |= end;
+        }
+        if next == Self::NONE {
+            self.last = prev;
+        } else {
+            self.links[next as usize].prev = prev;
+        }
+        end
+    }
+}
+
 /// The pages that came back and still have their memory.
 struct Kept {
     is: Box<[u64]>,
     pages: u32,
-    /// As they came. (What is no longer kept stays in here until its turn comes.)
+    /// Fallback FIFO queue when `live` is disabled.
     order: VecDeque<(u32, u32)>,
+    live: Option<Returns>,
+    coalesce: bool,
     most: u32,
 }
 
 impl Kept {
     fn new(pages: u32, most: u32) -> Kept {
-        Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), most }
+        let live = env_enabled("LARP_PC_STREAM_FIFO").then(|| Returns::new(pages));
+        let coalesce = env_enabled("LARP_PC_STREAM_COALESCE");
+        Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), live, coalesce, most }
     }
 
     fn has(&self, page: u32) -> bool {
@@ -170,6 +261,9 @@ impl Kept {
         let mut had = 0;
         for p in page..page + pages {
             if self.has(p) {
+                if let Some(live) = &mut self.live {
+                    live.unlink(p);
+                }
                 self.is[(p / 64) as usize] &= !(1 << (p % 64));
                 had += 1;
             }
@@ -180,10 +274,53 @@ impl Kept {
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
     fn give(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
+        let mut pending: Option<(u32, u32)> = None;
+        let join = self.coalesce;
+        self.evict(page, pages, |at, n| {
+            if !join {
+                return gone(at, n);
+            }
+            if let Some((start, len)) = pending {
+                if start + len == at || at + n == start {
+                    pending = Some((start.min(at), len + n));
+                    return;
+                }
+                gone(start, len);
+            }
+            pending = Some((at, n));
+        });
+        if let Some((at, n)) = pending {
+            gone(at, n);
+        }
+    }
+
+    fn evict(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
         for p in page..page + pages {
             self.is[(p / 64) as usize] |= 1 << (p % 64);
+            if let Some(live) = &mut self.live {
+                live.push(p, p + 1 == page + pages);
+            }
         }
         self.pages += pages;
+        if let Some(live) = &mut self.live {
+            while self.pages > self.most {
+                let mut first = live.first;
+                loop {
+                    let p = live.first;
+                    let end = live.unlink(p);
+                    self.is[(p / 64) as usize] &= !(1 << (p % 64));
+                    self.pages -= 1;
+                    if end || live.first != p + 1 {
+                        gone(first, p + 1 - first);
+                        first = live.first;
+                    }
+                    if end {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
         self.order.push_back((page, pages));
         while self.pages > self.most {
             let Some((from, n)) = self.order.pop_front() else { return };
@@ -266,12 +403,20 @@ struct Pool {
     pages: u32,
     free: Free,
     kept: Kept,
+    /// When true, `VirtualAlloc`/`VirtualFree` run outside the pool mutex with contiguous batching.
+    off_lock: bool,
+    smooth: bool,
+    cold: Vec<(u32, u32)>,
+    evicted: Vec<(u32, u32)>,
+    /// Outstanding off-lock decommits `[start, end)` excluded from `Free::take`.
+    reserved: BTreeMap<u32, u32>,
     blocks: BTreeMap<u32, Block>,
     shared: BTreeMap<u32, Shared>,
     /// For each side and length of the longest free run: the shared pages that have it.
     room: [[BTreeSet<u32>; SLOTS as usize + 1]; 2],
     /// Blocks that came back while something is still being read into them.
     landing: Vec<(u32, usize, u32)>,
+    batch_land: bool,
     figures: Figures,
     /// Whether something is being read into these bytes.
     awaited: fn(usize, usize) -> bool,
@@ -286,6 +431,8 @@ struct Counts {
     over_budget: u64,
     no_room: u64,
     landed_late: u64,
+    commits: u64,
+    decommits: u64,
 }
 
 impl Pool {
@@ -296,15 +443,27 @@ impl Pool {
             pages,
             free: Free::new(pages),
             kept: Kept::new(pages, (KEPT / PAGE) as u32),
+            off_lock: false,
+            smooth: false,
+            cold: Vec::new(),
+            evicted: Vec::new(),
+            reserved: BTreeMap::new(),
             blocks: BTreeMap::new(),
             shared: BTreeMap::new(),
             room: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             landing: Vec::new(),
+            batch_land: env_enabled("LARP_PC_STREAM_LAND"),
             figures,
             awaited,
             refused_in_a_row: 0,
             counts: Counts::default(),
         }
+    }
+
+    fn optimize(&mut self, ram: u64, asked: Option<&str>) {
+        self.off_lock = true;
+        self.smooth = env_enabled("LARP_PC_STREAM_SMOOTH");
+        self.kept.most = (kept_bytes(ram, asked) / PAGE).min(self.pages as usize) as u32;
     }
 
     fn address(&self, page: u32) -> usize {
@@ -337,19 +496,30 @@ impl Pool {
 
     /// 2^`order` pages, `pages` of them with memory.
     fn take(&mut self, order: usize, pages: u32) -> Option<u32> {
-        self.land();
-        let page = if order < ORDERS { self.free.take(order) } else { None };
+        if !self.batch_land {
+            self.land();
+        }
+        let mut page = if order < ORDERS { self.free.take(order, &self.reserved) } else { None };
+        if self.batch_land && page.is_none() && !self.landing.is_empty() && order < ORDERS {
+            self.land();
+            page = self.free.take(order, &self.reserved);
+        }
         let Some(page) = page else {
             self.counts.no_room += 1;
             return None;
         };
         if !self.kept.take(page, pages) {
-            if !memory::commit(self.address(page), pages as usize * PAGE) {
-                self.free.give(page, order);
-                self.counts.no_room += 1;
-                return None;
+            if self.off_lock {
+                self.cold.push((page, pages));
+            } else {
+                self.counts.commits += 1;
+                if !memory::commit(self.address(page), pages as usize * PAGE) {
+                    self.free.give(page, order);
+                    self.counts.no_room += 1;
+                    return None;
+                }
+                mark_committed_pages(page, pages, true);
             }
-            mark_committed_pages(page, pages, true);
         }
         self.charge(pages);
         Some(page)
@@ -358,7 +528,11 @@ impl Pool {
     /// Pages that nobody has any more.
     fn give(&mut self, page: u32, order: usize, pages: u32) {
         self.discharge(pages);
-        if (self.awaited)(self.address(page), pages as usize * PAGE) {
+        if self.cold.contains(&(page, pages)) {
+            self.reserved.insert(page, page + pages);
+            self.evicted.push((page, pages));
+            self.free.give(page, order);
+        } else if (self.awaited)(self.address(page), pages as usize * PAGE) {
             self.counts.landed_late += 1;
             self.landing.push((page, order, pages));
         } else {
@@ -369,10 +543,18 @@ impl Pool {
     fn rest(&mut self, page: u32, order: usize, pages: u32) {
         let at = self.at;
         self.kept.give(page, pages, |page, pages| {
-            // Clear bitmap BEFORE VirtualFree(MEM_DECOMMIT) so concurrent VirtualQuery probes
-            // never report MEM_COMMIT for a page being decommitted.
-            mark_committed_pages(page, pages, false);
-            memory::empty(at + page as usize * PAGE, pages as usize * PAGE);
+            if self.off_lock {
+                self.reserved.insert(page, page + pages);
+                self.evicted.push((page, pages));
+            } else {
+                for_each_unpinned_pages(page, pages, |sub_page, sub_pages| {
+                    self.counts.decommits += 1;
+                    // Clear bitmap BEFORE VirtualFree(MEM_DECOMMIT) so concurrent VirtualQuery probes
+                    // never report MEM_COMMIT for a page being decommitted.
+                    mark_committed_pages(sub_page, sub_pages, false);
+                    memory::empty(at + sub_page as usize * PAGE, sub_pages as usize * PAGE);
+                });
+            }
         });
         self.free.give(page, order);
     }
@@ -436,6 +618,9 @@ impl Pool {
         if !self.allowed(promised) {
             return false;
         }
+        if self.batch_land {
+            self.land();
+        }
         for i in chunks {
             let (bytes, side) = (list.bytes(i), list.side(i));
             let at = if bytes < LARGE {
@@ -445,14 +630,33 @@ impl Pool {
                 self.block(bytes, side)
             };
             let Some(at) = at else {
-                (0..i).rev().for_each(|i| self.back(list.address(i), slots_of(list.bytes(i))));
+                self.undo(list, i);
                 return false;
             };
             list.put(i, at);
         }
-        list.put_first();
-        self.counts.out += 1;
+        if self.cold.is_empty() {
+            list.put_first();
+            self.counts.out += 1;
+        }
         true
+    }
+
+    fn undo(&mut self, list: List, count: usize) {
+        for i in (0..count).rev() {
+            self.back(list.address(i), slots_of(list.bytes(i)));
+        }
+        self.cold.clear();
+    }
+
+    /// Hides/restores cold shared pages from other threads while their backing memory commits off-lock.
+    fn share_cold(&mut self, available: bool) {
+        for &(page, _) in &self.cold {
+            if let Some(shared) = self.shared.get(&page) {
+                let room = &mut self.room[shared.side as usize][longest_run(shared.used) as usize];
+                if available { room.insert(page); } else { room.remove(&page); }
+            }
+        }
     }
 
     /// Whether all of these slots of a page are in use.
@@ -554,12 +758,14 @@ static ASKED: OnceLock<Asked> = OnceLock::new();
 /// Adaptive budgets following live VRAM headroom, plus timestamp of last adjustment.
 static AIM: Mutex<Option<(Aim, Instant)>> = Mutex::new(None);
 
-/// Lock-free committed-page bitmap (1 bit per 64 KiB page) covering the entire
-/// streamed world pool so mod `VirtualQuery` probes bypass kernel transitions.
+/// Lock-free committed-page and D3D12-pinned-page bitmaps (1 bit per 64 KiB page) covering the
+/// entire streamed world pool so mod `VirtualQuery` probes bypass kernel transitions and pages
+/// permanently pinned by `OpenExistingHeapFromAddress1` are never passed to `VirtualFree(MEM_DECOMMIT)`.
 struct CommittedMap {
     base: usize,
     pages: usize,
     bits: Box<[AtomicU64]>,
+    pinned: Box<[AtomicU64]>,
 }
 
 static COMMITTED_MAP: OnceLock<CommittedMap> = OnceLock::new();
@@ -571,6 +777,7 @@ impl CommittedMap {
             base,
             pages,
             bits: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            pinned: (0..words).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -584,6 +791,51 @@ impl CommittedMap {
             } else {
                 word.fetch_and(!mask, std::sync::atomic::Ordering::Release);
             }
+        }
+    }
+
+    /// Marks any streamed-pool pages overlapping `[from, to)` as permanently pinned (e.g. opened
+    /// via `ID3D12Device13::OpenExistingHeapFromAddress1`) so they stay committed and are skipped
+    /// during `VirtualFree(MEM_DECOMMIT)`. Returns how many streamed pages were pinned.
+    fn pin_range(&self, from: usize, to: usize) -> usize {
+        let pool_end = self.base.saturating_add(self.pages.saturating_mul(PAGE));
+        let start = from.max(self.base);
+        let end = to.min(pool_end);
+        if start >= end {
+            return 0;
+        }
+        let first_page = (start - self.base) / PAGE;
+        let end_page = (end - self.base).div_ceil(PAGE).min(self.pages);
+        for p in first_page..end_page {
+            let mask = 1u64 << (p & 63);
+            self.pinned[p >> 6].fetch_or(mask, std::sync::atomic::Ordering::Release);
+            self.bits[p >> 6].fetch_or(mask, std::sync::atomic::Ordering::Release);
+        }
+        end_page - first_page
+    }
+
+    #[inline]
+    fn is_pinned(&self, page: u32) -> bool {
+        let p = page as usize;
+        if p >= self.pages {
+            return false;
+        }
+        (self.pinned[p >> 6].load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p & 63))) != 0
+    }
+
+    /// Splits `[first_page, first_page + count)` into maximal contiguous unpinned sub-runs.
+    fn for_each_unpinned(&self, first_page: u32, count: u32, mut f: impl FnMut(u32, u32)) {
+        let end = first_page.saturating_add(count);
+        let mut run_start: Option<u32> = None;
+        for p in first_page..end {
+            if !self.is_pinned(p) {
+                run_start.get_or_insert(p);
+            } else if let Some(start) = run_start.take() {
+                f(start, p - start);
+            }
+        }
+        if let Some(start) = run_start {
+            f(start, end - start);
         }
     }
 
@@ -622,6 +874,24 @@ fn mark_committed_pages(first_page: u32, count: u32, committed: bool) {
     if let Some(map) = COMMITTED_MAP.get() {
         map.set_range(first_page, count, committed);
     }
+}
+
+fn for_each_unpinned_pages(first_page: u32, count: u32, mut f: impl FnMut(u32, u32)) {
+    if count == 0 {
+        return;
+    }
+    if let Some(map) = COMMITTED_MAP.get() {
+        map.for_each_unpinned(first_page, count, f);
+    } else {
+        f(first_page, count);
+    }
+}
+
+/// Records that `[from, to)` was opened by D3D12 via `OpenExistingHeapFromAddress1` and is
+/// permanently pinned by Windows. Any overlapping streamed-pool pages stay committed and are
+/// skipped on decommit to prevent `ERROR_INVALID_PARAMETER` (`0x80070057`) errors.
+pub(crate) fn pin_range(from: usize, to: usize) -> usize {
+    COMMITTED_MAP.get().map_or(0, |map| map.pin_range(from, to))
 }
 
 /// Lock-free query for `mods::vq_cache`: returns `(allocation_base, region_start, region_size)`
@@ -666,6 +936,35 @@ mod committed_map_tests {
             Some((base, base + 65 * PAGE, 2 * PAGE))
         );
     }
+
+    #[test]
+    fn pinned_pages_are_excluded_from_decommit_subruns_and_stay_committed() {
+        let base = 0x20_0000_0000usize;
+        let map = CommittedMap::new(base, 256);
+        map.set_range(10, 10, true);
+
+        // Outside the streamed pool pins 0 pages.
+        assert_eq!(map.pin_range(base - 4 * PAGE, base), 0);
+        assert_eq!(map.pin_range(base + 300 * PAGE, base + 304 * PAGE), 0);
+
+        // Pin pages 12..14 and page 17.
+        assert_eq!(map.pin_range(base + 12 * PAGE, base + 14 * PAGE), 2);
+        assert_eq!(map.pin_range(base + 17 * PAGE + 0x100, base + 17 * PAGE + 0x800), 1);
+
+        let mut subruns = Vec::new();
+        map.for_each_unpinned(10, 10, |start, count| {
+            subruns.push((start, count));
+            map.set_range(start, count, false);
+        });
+        assert_eq!(subruns, vec![(10, 2), (14, 3), (18, 2)]);
+
+        // Unpinned pages were cleared; pinned pages stayed committed.
+        assert_eq!(map.query(base + 10 * PAGE), None);
+        assert_eq!(map.query(base + 12 * PAGE), Some((base, base + 12 * PAGE, 2 * PAGE)));
+        assert_eq!(map.query(base + 14 * PAGE), None);
+        assert_eq!(map.query(base + 17 * PAGE), Some((base, base + 17 * PAGE, PAGE)));
+        assert_eq!(map.query(base + 18 * PAGE), None);
+    }
 }
 
 /// What the pool has to know from others.
@@ -682,6 +981,99 @@ pub struct Asked {
 
 fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn lock_pool(mutex: &Mutex<Pool>) -> MutexGuard<'_, Pool> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Coalesces contiguous page runs within one off-lock batch into single `VirtualAlloc`/`VirtualFree` calls.
+fn page_runs(batch: &mut [(u32, u32)], join: bool) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let join = join && batch.windows(2).any(|pair| pair[0].0 + pair[0].1 >= pair[1].0);
+    if join {
+        batch.sort_unstable_by_key(|&(page, _)| page);
+    }
+    let mut runs = batch.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let (page, mut pages) = runs.next()?;
+        if join {
+            while let Some((_, n)) = runs.next_if(|&(next, _)| next == page + pages) {
+                pages += n;
+            }
+        }
+        Some((page, pages))
+    })
+}
+
+/// Runs queued decommits outside the pool mutex while their pages stay excluded via `reserved`.
+fn decommit<'a>(mutex: &'a Mutex<Pool>, mut pool: MutexGuard<'a, Pool>, mut empty: impl FnMut(usize, usize)) -> MutexGuard<'a, Pool> {
+    if pool.evicted.is_empty() {
+        return pool;
+    }
+    debug_assert!(pool.cold.is_empty(), "a pending list must take its commits before unlocking");
+    let base = pool.at;
+    let join = pool.smooth && pool.kept.coalesce;
+    let mut runs = std::mem::take(&mut pool.evicted);
+    drop(pool);
+    let mut calls = 0;
+    for (page, pages) in page_runs(&mut runs, join) {
+        for_each_unpinned_pages(page, pages, |sub_page, sub_pages| {
+            calls += 1;
+            mark_committed_pages(sub_page, sub_pages, false);
+            empty(base + sub_page as usize * PAGE, sub_pages as usize * PAGE);
+        });
+    }
+    pool = lock_pool(mutex);
+    pool.counts.decommits += calls;
+    for (page, pages) in runs.drain(..) {
+        let end = pool.reserved.remove(&page);
+        debug_assert_eq!(end, Some(page + pages));
+    }
+    pool.evicted = runs;
+    pool
+}
+
+/// Reserves chunks under the pool mutex and commits cold pages off-lock with rollback safety.
+fn allocate(mutex: &Mutex<Pool>, list: List, commit: impl Fn(usize, usize) -> bool) -> (MutexGuard<'_, Pool>, bool) {
+    let mut pool = lock_pool(mutex);
+    let (landing, refused) = (pool.landing.len(), pool.counts.no_room);
+    let mut ok = pool.hand_out(list);
+    if !ok && pool.landing.len() < landing && !pool.evicted.is_empty() && pool.counts.no_room != refused {
+        pool.counts.no_room = refused;
+        pool = decommit(mutex, pool, memory::empty);
+        ok = pool.hand_out(list);
+    }
+    if !ok || pool.cold.is_empty() {
+        return (decommit(mutex, pool, memory::empty), ok);
+    }
+    pool.share_cold(false);
+    let base = pool.at;
+    let join = pool.smooth;
+    let mut cold = std::mem::take(&mut pool.cold);
+    drop(decommit(mutex, pool, memory::empty));
+    let mut calls = 0;
+    let committed = page_runs(&mut cold, join).all(|(page, pages)| {
+        calls += 1;
+        let ok = commit(base + page as usize * PAGE, pages as usize * PAGE);
+        if ok {
+            mark_committed_pages(page, pages, true);
+        }
+        ok
+    });
+    let mut pool = lock_pool(mutex);
+    pool.counts.commits += calls;
+    pool.cold = cold;
+    if committed {
+        pool.share_cold(true);
+        pool.cold.clear();
+        list.put_first();
+        pool.counts.out += 1;
+    } else {
+        pool.counts.no_room += 1;
+        pool.undo(list, list.count());
+        pool = decommit(mutex, pool, memory::empty);
+    }
+    (pool, committed)
 }
 
 /// Ten contiguous per-kind `AtomicU64` words in the engine's `.data`.
@@ -735,7 +1127,17 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         let _ = COMMITTED_MAP.set(CommittedMap::new(at, bytes / PAGE));
-        POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
+        let mut pool = Pool::new(at, bytes, figures, awaited);
+        if env_enabled("LARP_PC_STREAM_POOL_OPT") {
+            pool.optimize(physical_memory(), std::env::var("LARP_PC_STREAM_KEPT_MB").ok().as_deref());
+        }
+        tracing::info!(
+            off_lock = pool.off_lock,
+            kept_mib = pool.kept.most as usize * PAGE >> 20,
+            smooth = pool.smooth,
+            "streamed memory: pool configuration"
+        );
+        POOL.set(Mutex::new(pool)).is_ok()
     }
 }
 
@@ -766,9 +1168,10 @@ fn kinds_line(used: [u64; KINDS], shares: [u64; KINDS], size: f32) -> String {
 
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
 extern "system" fn hand_out(_orders: usize, list: *mut u8) -> bool {
-    let Some(mut pool) = pool() else { return false };
+    let Some(mutex) = POOL.get() else { return false };
     // SAFETY: the engine's list, which is this call's.
-    if pool.hand_out(unsafe { List::new(list) }) {
+    let (mut pool, ok) = allocate(mutex, unsafe { List::new(list) }, memory::commit);
+    if ok {
         pool.refused_in_a_row = 0;
         return true;
     }
@@ -790,8 +1193,10 @@ extern "system" fn give_back(_orders: usize, list: *mut u8) {
             crate::render::memory_goes(list.address(i) + stays, bytes - stays);
         }
     }
-    if let Some(mut pool) = pool() {
+    if let Some(mutex) = POOL.get() {
+        let mut pool = lock_pool(mutex);
         pool.give_back(list);
+        drop(decommit(mutex, pool, memory::empty));
     }
     CAME_BACK.notify_all();
 }

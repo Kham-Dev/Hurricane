@@ -51,6 +51,11 @@ fn crashed(at: usize) {
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         tracing::error!("the game has stood still for half a minute and ends itself; this is where its threads are:");
         larp_loader::dump_stacks();
+    } else if let Some(pipeline) = crate::render::being_set() {
+        // SAFETY: the crashing thread stays paused here while logging the pipeline it was setting.
+        within(Duration::from_secs(4), move || {
+            tracing::error!("crash while setting pipeline state: {}", unsafe { pipeline.words() });
+        });
     }
     within(Duration::from_secs(4), last_things);
 }

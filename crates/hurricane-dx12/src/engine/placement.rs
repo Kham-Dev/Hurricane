@@ -523,10 +523,13 @@ pub(crate) fn rank(what: Option<usize>, wish: i32) -> i32 {
 
 /// Widens engine simulation workers (`WORKS`) onto shared-L3 E-cores on hybrid Intel CPUs
 /// only when explicitly requested (`LARP_JOB_CORES=all`). By default on `>= 8P` shared-L3 hybrid
-/// CPUs, Pool 0 (`8` primary workers) stays pinned to fast P-cores while Pool 1 (`5` overflow
-/// helper workers) runs on the shared-L3 E-cores via [`pin_overflow_pool`], adding physical core
-/// throughput in heavy downtown areas without exposing primary waves to E-core stragglers.
-/// Dual-CCD AMD X3D (`slower == false`) is never widened across CCDs.
+/// CPUs (`LARP_JOB_CORES=tiered`), Pool 0 (`8` primary workers) stays pinned to fast P-cores while
+/// Pool 1 (`5` workers, which receive direct frame-blocking visibility/culling jobs such as
+/// `+0x23e00f0` as well as linked Pool 0 overflow) is widened across all shared-L3 P+E cores via
+/// [`pin_overflow_pool`] so Windows spills them to E-cores while P-cores are saturated by `RECORDS`
+/// and immediately boosts them onto free P-cores during `wait_flip` / partial-wave gaps.
+/// `LARP_JOB_CORES=ecore` restores the strict E-core-only cage; dual-CCD AMD X3D (`slower == false`)
+/// is never widened across CCDs.
 pub(crate) fn widen(thread: HANDLE, what: Option<usize>, wish: i32) {
     static MASK: OnceLock<Option<usize>> = OnceLock::new();
     if what == Some(WORKS)
@@ -540,10 +543,11 @@ pub(crate) fn widen(thread: HANDLE, what: Option<usize>, wish: i32) {
                     "threads: engine job workers widened across shared-L3 P+E cores (LARP_JOB_CORES=all)"
                 );
             } else if at.slower && at.bound.is_some() {
+                let overflow = overflow_pool_placement(at, std::env::var("LARP_JOB_CORES").ok().as_deref()).map(|(m, _)| m);
                 tracing::info!(
                     workers = listed(at.bound),
-                    overflow = listed(overflow_ecore_mask(at, std::env::var("LARP_JOB_CORES").ok().as_deref())),
-                    "threads: Pool 0 simulation workers pinned to fast P-cores (LARP_JOB_CORES=fast|tiered|all)"
+                    overflow = listed(overflow),
+                    "threads: Pool 0 simulation workers pinned to fast P-cores (LARP_JOB_CORES=tiered|ecore|fast|all)"
                 );
             }
             chosen
@@ -553,39 +557,51 @@ pub(crate) fn widen(thread: HANDLE, what: Option<usize>, wish: i32) {
     }
 }
 
-fn overflow_ecore_mask(at: Placement, asked: Option<&str>) -> Option<usize> {
+/// Returns `Some((affinity_mask, ecore_caged))` for `SysDependency` Pool 1 workers on shared-L3
+/// hybrid Intel CPUs (`>= 8P`). Returns `None` on uniform CPUs, dual-CCD AMD X3D, `fast`, or `all`.
+fn overflow_pool_placement(at: Placement, asked: Option<&str>) -> Option<(usize, bool)> {
     if !at.slower {
         return None;
     }
+    let bound = at.bound?;
     let behind = at.behind?;
     if behind.count_ones() < 2 {
         return None;
     }
     let trimmed = asked.map(str::trim);
-    let enabled = match trimmed {
-        None | Some("") => true,
-        Some(v) if v.eq_ignore_ascii_case("tiered") || v.eq_ignore_ascii_case("auto") => true,
-        Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => false,
-        Some(v) if v.eq_ignore_ascii_case("fast") || v.eq_ignore_ascii_case("pcore") || off(Some(v)) => false,
-        _ => true,
-    };
-    enabled.then_some(behind)
+    match trimmed {
+        None | Some("") => Some((bound | behind, false)),
+        Some(v) if v.eq_ignore_ascii_case("tiered") || v.eq_ignore_ascii_case("auto") => Some((bound | behind, false)),
+        Some(v) if v.eq_ignore_ascii_case("ecore") || v.eq_ignore_ascii_case("ecores") => Some((behind, true)),
+        Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => None,
+        Some(v) if v.eq_ignore_ascii_case("fast") || v.eq_ignore_ascii_case("pcore") || off(Some(v)) => None,
+        _ => Some((bound | behind, false)),
+    }
 }
 
-/// Pins a `SysDependency` Pool 1 overflow worker onto shared-L3 E-cores on hybrid Intel CPUs
-/// (`LARP_JOB_CORES=tiered`, default on). Returns `true` if the calling thread was placed on E-cores.
+/// Applies the Pool 1 affinity policy on hybrid Intel CPUs (`LARP_JOB_CORES=tiered` default widens
+/// Pool 1 across shared-L3 P+E cores; `LARP_JOB_CORES=ecore` hard-pins Pool 1 to E-cores only).
+/// Returns `true` ONLY when Pool 1 is strictly caged to E-cores (so `jobs.rs` caps its spin).
 /// No-op (`false`) on uniform AMD/Intel CPUs and dual-CCD AMD X3D (`slower == false`).
 pub(crate) fn pin_overflow_pool() -> bool {
-    static MASK: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(mask) = *MASK.get_or_init(|| {
+    static CHOICE: OnceLock<Option<(usize, bool)>> = OnceLock::new();
+    let Some((mask, ecore_caged)) = *CHOICE.get_or_init(|| {
         let at = placement();
-        let chosen = overflow_ecore_mask(at, std::env::var("LARP_JOB_CORES").ok().as_deref());
-        if let Some(m) = chosen {
-            tracing::info!(
-                overflow_ecores = listed(Some(m)),
-                pcores = listed(at.bound),
-                "threads: Pool 1 overflow workers pinned to shared-L3 E-cores; Pool 0 stays on fast P-cores (LARP_JOB_CORES=fast disables)"
-            );
+        let chosen = overflow_pool_placement(at, std::env::var("LARP_JOB_CORES").ok().as_deref());
+        if let Some((m, caged)) = chosen {
+            if caged {
+                tracing::info!(
+                    overflow_ecores = listed(Some(m)),
+                    pcores = listed(at.bound),
+                    "threads: Pool 1 workers caged to shared-L3 E-cores (LARP_JOB_CORES=ecore); Pool 0 stays on fast P-cores"
+                );
+            } else {
+                tracing::info!(
+                    pool1_cores = listed(Some(m)),
+                    pool0_pcores = listed(at.bound),
+                    "threads: Pool 1 workers widened across shared-L3 P+E cores; Pool 0 stays on fast P-cores (LARP_JOB_CORES=tiered|ecore|fast|all)"
+                );
+            }
         }
         chosen
     }) else {
@@ -595,7 +611,7 @@ pub(crate) fn pin_overflow_pool() -> bool {
     let me = unsafe { GetCurrentThread() };
     hold(me, mask);
     full_speed(me);
-    true
+    ecore_caged
 }
 
 fn wider(at: Placement, asked: Option<&str>) -> Option<usize> {
@@ -848,11 +864,12 @@ mod tests {
         assert_eq!(wider(hybrid, Some("1")), Some(0xF_FFFF));
         let dual_ccd = Placement { bound: Some(0xFFFF), behind: Some(0xFFFF_0000), slower: false, ..Placement::default() };
         assert_eq!(wider(dual_ccd, Some("all")), None);
-        assert_eq!(overflow_ecore_mask(hybrid, None), Some(0xF_0000));
-        assert_eq!(overflow_ecore_mask(hybrid, Some("tiered")), Some(0xF_0000));
-        assert_eq!(overflow_ecore_mask(hybrid, Some("fast")), None);
-        assert_eq!(overflow_ecore_mask(hybrid, Some("all")), None);
-        assert_eq!(overflow_ecore_mask(dual_ccd, None), None);
+        assert_eq!(overflow_pool_placement(hybrid, None), Some((0xF_FFFF, false)));
+        assert_eq!(overflow_pool_placement(hybrid, Some("tiered")), Some((0xF_FFFF, false)));
+        assert_eq!(overflow_pool_placement(hybrid, Some("ecore")), Some((0xF_0000, true)));
+        assert_eq!(overflow_pool_placement(hybrid, Some("fast")), None);
+        assert_eq!(overflow_pool_placement(hybrid, Some("all")), None);
+        assert_eq!(overflow_pool_placement(dual_ccd, None), None);
     }
 
     #[test]

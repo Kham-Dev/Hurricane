@@ -188,4 +188,10 @@ impl Plan {
                 .is_some_and(|w| w.from.iter().any(|(_, from)| matches!(from, Source::FirstGroupX)))
         })
     }
+
+    /// Whether any stage may perform a UAV write (explicit table/root UAV or bindless `t252` heap).
+    #[inline]
+    pub(crate) fn may_write_uav(&self) -> bool {
+        self.system.is_some() || self.stages.iter().any(|s| !s.uavs.is_empty() || !s.root_uavs.is_empty())
+    }
 }

@@ -116,10 +116,12 @@ mod f16native;
 pub mod host;
 mod interphigh;
 pub mod key;
+mod lens;
 pub use key::{
     EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,
     settings_generation, settings_hash, signature_of,
 };
+pub use lens::has_wide_lens;
 mod lower;
 mod made;
 mod meshexact;
@@ -662,6 +664,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // reads it: every form and retry below starts from this program (as upstream's
     // `translate_plain`).
     postfx::apply(&mut native);
+    lens::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

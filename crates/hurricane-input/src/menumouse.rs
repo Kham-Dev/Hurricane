@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+use crate::keys::{Keys, MOUSE};
 use crate::pad::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
 /// What the mouse is for now.
@@ -120,6 +121,25 @@ pub(super) fn on_pad_activity() {
     let mode = ui.mode;
     *ui = Ui { mode, ..Default::default() };
     *lock(&DRAG) = None;
+}
+
+/// A newly pressed key takes navigation back from the mouse. Check the UI
+/// only on a keyboard edge, never for a held key or a mouse button.
+/// On the map a key that is only a `button` leaves the cursor to the mouse:
+/// the title would centre it first, and set or remove a saved point there.
+pub(super) fn on_keys(keys: Keys, previous: Keys, mode: impl FnOnce() -> UiMode, button: impl Fn(u8) -> bool) {
+    let pressed = keys.without(previous).without(MOUSE);
+    if pressed.is_empty() {
+        return;
+    }
+    let yields = match mode() {
+        UiMode::None => false,
+        UiMode::Menu => true,
+        UiMode::Map => pressed.iter().any(|vk| !button(vk)),
+    };
+    if yields {
+        on_pad_activity();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -471,6 +491,8 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 mod tests {
     use super::*;
 
+    static CURSOR_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {
         let mut ui = Ui { mode: UiMode::Map, ..Default::default() };
@@ -537,6 +559,7 @@ mod tests {
 
     #[test]
     fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
+        let _guard = lock(&CURSOR_TEST);
         let mut ui = Ui::default();
         assert!(!ui.note_move_xy(500, 300));
         assert!(!ui.note_move_xy(500, 300));
@@ -548,5 +571,54 @@ mod tests {
         on_pad_activity();
         assert!(!map_cursor_active());
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_edges_yield_map_cursor_while_mouse_buttons_and_held_keys_do_not() {
+        let _guard = lock(&CURSOR_TEST);
+        let of = |keys: &[u8]| -> Keys { keys.iter().copied().collect() };
+        let down = 0x28;
+        set_map_cursor_active(true);
+        ZOOM_WHEEL.store(120, Ordering::Relaxed);
+        on_keys(of(&[down]), of(&[]), || UiMode::Map, |_| false);
+        assert!(!map_cursor_active());
+        assert_eq!(take_zoom_wheel(), 0);
+
+        set_map_cursor_active(true);
+        on_keys(of(&[down]), of(&[down]), || UiMode::Map, |_| false);
+        assert!(map_cursor_active());
+        on_keys(of(&[down, b'W']), of(&[down]), || UiMode::Map, |_| false);
+        assert!(!map_cursor_active());
+
+        set_map_cursor_active(true);
+        on_keys(of(&[1, 2, 4, 5, 6]), of(&[]), || UiMode::Map, |_| false);
+        assert!(map_cursor_active());
+        on_keys(of(&[down]), of(&[]), || UiMode::None, |_| false);
+        assert!(map_cursor_active());
+        on_keys(of(&[1, down]), of(&[]), || UiMode::Menu, |_| false);
+        assert!(!map_cursor_active());
+        cancel();
+    }
+
+    #[test]
+    fn a_button_key_acts_where_the_mouse_points_on_the_map() {
+        let _guard = lock(&CURSOR_TEST);
+        let of = |keys: &[u8]| -> Keys { keys.iter().copied().collect() };
+        let space = 0x20;
+        let button = |vk| vk == space;
+        set_map_cursor_active(true);
+        on_keys(of(&[space]), of(&[]), || UiMode::Map, button);
+        assert!(map_cursor_active());
+        // A key that moves the cursor takes it, alone or with a button's.
+        on_keys(of(&[space, b'W']), of(&[space]), || UiMode::Map, button);
+        assert!(!map_cursor_active());
+        set_map_cursor_active(true);
+        on_keys(of(&[space, b'W']), of(&[]), || UiMode::Map, button);
+        assert!(!map_cursor_active());
+        // A menu has no cursor to keep.
+        set_map_cursor_active(true);
+        on_keys(of(&[space]), of(&[]), || UiMode::Menu, button);
+        assert!(!map_cursor_active());
+        cancel();
     }
 }

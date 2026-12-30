@@ -80,6 +80,7 @@ impl Lists for AtOnce {
     fn send(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
         listing::ran(open.name, 0);
+        crate::render::rays::ran(open.name);
         self.gpu.execute(&open.list);
         drop(allocator);
         self.ran.lock().unwrap().tokens.push(token);
@@ -1354,6 +1355,168 @@ fn copy_batch_coalesces_adjacent_and_disjoint_runs_into_one_call() {
     assert_eq!(ss, &[plain(10).ptr, plain(20).ptr, plain(50).ptr, plain(5).ptr]);
     assert_eq!(ssz, &[2, 2, 1, 2]);
     assert_eq!(dsz.iter().sum::<u32>(), ssz.iter().sum::<u32>());
+}
+
+#[test]
+fn persistent_cell_tag_encoding_and_resolution() {
+    // Pure bit-encoding invariants: PERSISTENT_BASE + place never aliases slots, UNRESOLVED, or NONE.
+    for slot in [0, 1, NULL, super::super::views::SLOTS - 1, UNRESOLVED, NONE] {
+        let c = Cell { record: 0x1000, slot, short: 0, len: 0, va: 0 };
+        assert_eq!(c.persistent_place(), None, "slot {slot:#x} must not decode as persistent");
+    }
+    for place in [0, 7, 42, TITLE - 1] {
+        let c = Cell { record: 0x1000, slot: PERSISTENT_BASE + place, short: 0, len: 0, va: 0 };
+        assert_eq!(c.persistent_place(), Some(place));
+    }
+    let mut table = Table { run: NONE, ..Table::default() };
+    table.cells = vec![
+        Cell { record: 0x1000, slot: 12, short: 0, len: 0, va: 0 },
+        Cell { record: 0x2000, slot: PERSISTENT_BASE + 7, short: 0, len: 0, va: 0 },
+        Cell { record: 0x3000, slot: UNRESOLVED, short: 0, len: 0, va: 0 },
+        Cell { record: 0x4000, slot: NONE, short: 0, len: 0, va: 0 },
+    ];
+    assert_eq!(table.bound_slot(0), Some(12));
+    assert_eq!(table.bound_slot(1), None, "persistent tag must not bypass Views::of");
+    assert_eq!(table.bound_slot(2), None);
+    assert_eq!(table.bound_slot(3), None);
+    assert_eq!(table.bound_slot(99), Some(NULL));
+
+    let Some(mut d) = Desk::new("persist_tag", &[], &[]) else { return };
+    persistent(&d);
+    let layout = d.layout(2, &[(0, 0), (1, 1)], &[], &[]);
+    d.bind(0, 0, d.record(7));
+    d.bind(0, 1, d.record(8));
+    let mut roots = Roots::default();
+    roots.tables[0] = (layout, TABLE_A);
+    // SAFETY: Desk's context and layout are live for this test.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.table(Pipe::Compute, 1, 0, &roots);
+        assert_eq!(d.rec.tables[1][0].cells[0].slot, PERSISTENT_BASE + 7);
+        assert_eq!(d.rec.tables[1][0].cells[1].slot, PERSISTENT_BASE + 8);
+        assert!(d.rec.tables[1][0].persistent_cells);
+        assert_eq!(d.rec.slot_of(1, 0, 0), 7);
+        // `slot_of` resolves via `views.of(place)` without mutating the persistent tag.
+        assert_eq!(d.rec.tables[1][0].cells[0].slot, PERSISTENT_BASE + 7);
+        assert_eq!(d.rec.bytes_of(1, 0, 0), d.r.views.va(7));
+        let resolved = d.rec.cell(1, 0, 1);
+        assert_eq!(resolved.slot, 8);
+        assert_eq!(resolved.va, d.r.views.va(8));
+        assert_eq!(d.rec.tables[1][0].cells[1].slot, PERSISTENT_BASE + 8);
+        d.rec.end();
+    }
+    d.rec.segment();
+    d.quiet();
+}
+
+#[test]
+fn transient_raw_srv_caches_and_promotes_disjointly() {
+    let Some(mut d) = Desk::new("raw_srv_cache", &[], &[]) else { return };
+    // Build a transient raw-buffer SRV record (whole buffer -> Form::Raw, !unordered) outside `d.records`.
+    let buf = api::buffer(HIGH + 0x100, 256);
+    let words = super::super::records::of_object(false, Name::of(buf), None, super::super::records::NOWHERE).expect("raw srv record");
+    let key = RecordKey::from_words(words);
+    let rec1 = d.m.of(words) as u64;
+    let rec2 = d.m.of(words) as u64;
+    let layout = d.layout(1, &[(0, 0)], &[], &[]);
+    d.bind(0, 0, rec1 as usize);
+    let mut roots = Roots::default();
+    roots.tables[0] = (layout, TABLE_A);
+    // SAFETY: Desk's context, layout, and records are live.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.table(Pipe::Compute, 1, 0, &roots);
+        assert_eq!(d.rec.tables[1][0].cells[0].slot, UNRESOLVED);
+        // First lookup: caches `(NONE, short, len, va)` in `transient_cache`.
+        let c1 = d.rec.cell(1, 0, 0);
+        assert_eq!(c1.slot, NONE);
+        assert_ne!(c1.va, 0);
+        assert_eq!(d.rec.transient_cache.get(&key).copied(), Some((NONE, c1.short, c1.len, c1.va)));
+
+        // Second lookup on a fresh copy of the same record hits `transient_cache` with `last_view == None`.
+        d.bind(0, 0, rec2 as usize);
+        d.rec.tables[1][0].dirty = true;
+        d.rec.table(Pipe::Compute, 1, 0, &roots);
+        let c2 = d.rec.cell(1, 0, 0);
+        assert_eq!((c2.slot, c2.short, c2.va), (NONE, c1.short, c1.va));
+        assert!(d.rec.last_view.is_none());
+
+        // Materializing a descriptor via `slot_for` without `last_view` promotes cleanly into `persist_transient`
+        // and removes the `(NONE, ...)` entry from `transient_cache` so the two caches remain disjoint.
+        let slot = d.rec.slot_for(1, 0, 0, c2);
+        assert!(slot < PERSISTENT_BASE && slot != NULL);
+        assert!(!d.rec.transient_cache.contains_key(&key), "promoted key must be removed from transient_cache");
+        assert_eq!(d.rec.persist_transient.get(&key).map(|e| e.slot), Some(slot));
+
+        // Third lookup hits `persist_transient` directly with the materialized slot.
+        let c3 = d.rec.look_up(rec2);
+        assert_eq!(c3.slot, slot);
+        assert_eq!(c3.va, c1.va);
+        d.rec.end();
+    }
+    d.rec.segment();
+    d.quiet();
+}
+
+#[test]
+fn transient_cbv_slot_cache_reuses_within_frame_and_clears_next_frame() {
+    let Some(mut d) = Desk::new("cbv_slot_cache", &[], &[]) else { return };
+    // SAFETY: Desk's context is live.
+    unsafe {
+        assert!(d.rec.begin());
+        let va = d.r.space.va(ARENA);
+        assert_ne!(va, 0);
+        let s1 = d.rec.const_ring_slot(va, 64);
+        let used_after_first = d.rec.ring.1;
+        // 64 and 256 align to the same 256-byte CBV size: must reuse `s1`.
+        assert_eq!(d.rec.const_ring_slot(va, 256), s1);
+        assert_eq!(d.rec.ring.1, used_after_first);
+        // Larger aligned size allocates a distinct ring slot.
+        let s2 = d.rec.const_ring_slot(va, 512);
+        assert_ne!(s2, s1);
+        assert_eq!(d.rec.ring.1, used_after_first + 1);
+        d.rec.end();
+
+        // Advance frame: `begin()` must clear `const_slot_cache`.
+        d.r.frame();
+        assert!(d.rec.begin());
+        assert!(d.rec.const_slot_cache.is_empty());
+        let s3 = d.rec.const_ring_slot(va, 64);
+        assert_ne!(s3, s1);
+        d.rec.end();
+    }
+    d.rec.segment();
+    d.quiet();
+}
+
+#[test]
+fn program_of_skips_arc_clone_and_survives_cache_rehash() {
+    let Some(code) = compiled("cs_6_6", "[numthreads(1,1,1)] void main() {}") else { return };
+    let data = Data { stage: COMPUTE, ..Data::default() }.written();
+    let objects = [
+        Object { programs: vec![(5, 1)], parts: Vec::new() },
+        Object { programs: vec![(5, 2)], parts: Vec::new() },
+    ];
+    let Some(mut d) = Desk::new("prog_ref", &[(1, 3, 0, data.clone(), code.clone()), (2, 3, 0, data, code)], &objects) else {
+        return;
+    };
+    let p1_ptr = d.rec.program_of(1).expect("program 1") as *const Program;
+    let sc_before = Arc::strong_count(d.rec.program_cache.get(&1).expect("cached"));
+    let p2_ptr = d.rec.program_of(2).expect("program 2") as *const Program;
+    assert_ne!(p1_ptr, p2_ptr);
+    assert_eq!(Arc::strong_count(d.rec.program_cache.get(&1).expect("cached")), sc_before);
+
+    // Force `program_cache` to grow & rehash while `self.program` holds a `ProgramRef` into it.
+    let extra = Arc::clone(d.rec.program_cache.get(&2).expect("cached"));
+    for k in 100..228usize {
+        d.rec.program_cache.insert(k, Arc::clone(&extra));
+    }
+    drop(extra);
+    assert_eq!(d.rec.current_program().map(std::ptr::from_ref), Some(p2_ptr));
+    assert_eq!(d.rec.program_of(1).map(std::ptr::from_ref), Some(p1_ptr));
+    assert_eq!(Arc::strong_count(d.rec.program_cache.get(&1).expect("cached")), sc_before);
+    d.rec.segment();
+    d.quiet();
 }
 
 #[path = "device_tests.rs"]

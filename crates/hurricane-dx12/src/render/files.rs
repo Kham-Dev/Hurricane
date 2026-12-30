@@ -37,16 +37,19 @@ pub(crate) use super::handles::is_handle;
 
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
-/// Of the card's memory, what textures nobody shows leave to everybody else (minimum floor on 8 GB cards).
+/// Of the card's memory, what textures nobody shows leave to everybody else (minimum floor on <= 8 GB cards).
+const RESERVE_SMALL: u64 = 640 << 20;
 const RESERVE: u64 = 1 << 30;
-/// Adaptive VRAM headroom scaled cleanly above `card::SHORT` (768 MiB) on larger cards.
+/// Adaptive VRAM headroom scaled cleanly above `card::short_margin()` across 8 / 10 / 12 / 16+ GB cards.
 fn reserve(budget: u64) -> u64 {
     if budget >= 15 << 30 {
         2 << 30
     } else if budget >= 10 << 30 {
         1536 << 20
-    } else {
+    } else if budget >= 9 << 30 {
         RESERVE
+    } else {
+        RESERVE_SMALL
     }
 }
 
@@ -56,12 +59,16 @@ fn reserve(budget: u64) -> u64 {
 /// `reserve(budget)` while freshly trimmed textures are not double-evicted during compaction.
 fn kept_limit(budget: u64, used: u64, kept: u64, reclaimable: u64) -> u64 {
     let others = used.saturating_sub(kept.saturating_add(reclaimable));
-    budget.saturating_sub(reserve(budget)).saturating_sub(others)
+    let target = budget.saturating_sub(reserve(budget)).min(super::card::governor::target());
+    target.saturating_sub(others)
 }
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
-/// Default ceiling for unused world textures on <= 12 GB cards: 1/8 of DXGI budget, or 3 minutes idle.
+/// Default ceiling for unused world textures on 10–12 GB cards: 1/8 of DXGI budget, or 3 minutes idle.
 const KEPT_PART: u64 = 8;
+/// Bounded unused-texture cache ceiling on <= 8 GB cards (128 MiB) so recently evicted textures can
+/// be reused without starving live textures or pushing WDDM over budget.
+const KEPT_SMALL_CAP: u64 = 128 << 20;
 const KEPT_LONG_SECS: u64 = 180;
 
 /// Adaptive unused-texture byte cap and idle expiry scaled to VRAM budget while respecting `kept_limit`.
@@ -70,6 +77,8 @@ fn default_kept_budget(budget: u64) -> (u64, Duration) {
         (budget / 4, Duration::from_secs(600))
     } else if budget >= 15 << 30 {
         (budget / 5, Duration::from_secs(300))
+    } else if budget < 9 << 30 {
+        ((budget / KEPT_PART).min(KEPT_SMALL_CAP), Duration::from_secs(KEPT_LONG_SECS))
     } else {
         (budget / KEPT_PART, Duration::from_secs(KEPT_LONG_SECS))
     }
@@ -152,6 +161,9 @@ fn late_files() -> Duration {
 pub(crate) struct FileTexture {
     /// The view's words, with the levels as the texture has them.
     pub(crate) words: [u32; 10],
+    /// Archive content identity `(path, index)` when known, so recycled slots never display a
+    /// different asset while a newly streamed texture is in flight.
+    pub(crate) content: Option<(u32, u32)>,
     /// (Whoever shows it holds the place it lies in.)
     there: Arc<Made>,
 }
@@ -191,8 +203,10 @@ pub(crate) enum Asked {
 pub(crate) enum Seen {
     /// This (`None`: the texture has no such view). `coming`: what the view is meant for is still on its way.
     Here { what: Option<FileTexture>, coming: bool },
-    /// Nothing yet, but the card is about to have it.
-    Coming,
+    /// Nothing yet, but the card is about to have it. Carries target SRV `(dim, format)` and
+    /// archive `content` so recycled descriptor slots only retain a prior texture when it is
+    /// genuinely a compatible older mip of the same asset.
+    Coming { dim: u32, format: u32, content: Option<(u32, u32)> },
     Nothing,
 }
 
@@ -737,8 +751,8 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
 }
 
 /// What a texture shows with a view's words.
-fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
-    Some(FileTexture { words: tex.view(words)?, there: tex.there()? })
+fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, content: Option<(u32, u32)>) -> Option<FileTexture> {
+    Some(FileTexture { words: tex.view(words)?, content, there: tex.there()? })
 }
 
 /// A view asks for finer levels than the texture has.
@@ -1354,18 +1368,25 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
+        let (tex, coming, content) = {
             let mut books = self.books();
             match books.get(handle) {
-                Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
-                    None if r.flying > 0 => return Seen::Coming,
-                    None => return Seen::Nothing,
-                },
+                Some(r) => {
+                    let content = r.content.map(|c| (c.path, c.index));
+                    match &r.shown {
+                        Some(t) => (t.clone(), r.coming(words, t), content),
+                        None if r.flying > 0 => {
+                            let dim = words.map_or(4, |w| w[1].clamp(2, 10));
+                            let format = words.map_or(0, |w| w[0]);
+                            return Seen::Coming { dim, format, content };
+                        }
+                        None => return Seen::Nothing,
+                    }
+                }
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words), coming }
+        Seen::Here { what: shown(&tex, words, content), coming }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1397,8 +1418,12 @@ impl Files {
         if !ready() {
             self.wait(limit, ready);
         }
-        let tex = self.books().get(handle)?.shown.clone()?;
-        shown(&tex, words)
+        let (tex, content) = {
+            let mut books = self.books();
+            let r = books.get(handle)?;
+            (r.shown.clone()?, r.content.map(|c| (c.path, c.index)))
+        };
+        shown(&tex, words, content)
     }
 
     /// Waits until something is so that textures which arrive make so. Whether it is.

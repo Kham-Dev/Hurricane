@@ -20,7 +20,7 @@ use crate::title::get;
 
 fn render_diag_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RENDER_DIAG").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
+    *ON.get_or_init(|| crate::env_flag_with_xray("LARP_RENDER_DIAG"))
 }
 
 /// Of the frames' data only the bytes a lock says were written go to the card (`LARP_PC_RENDER_WRITTEN_PARTS=0`: the whole buffer, as before).

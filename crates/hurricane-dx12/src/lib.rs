@@ -31,3 +31,36 @@ pub mod settings;
 pub mod start;
 pub mod system;
 pub mod title;
+
+/// Umbrella performance X-Ray diagnostic switch (`HURRICANE_PERF_XRAY=1`).
+///
+/// Zero-cost (`OnceLock<bool>`) when unset. Enables outer frame timers, DX12/subrender/job
+/// profilers, GPU pass timestamps, submit diagnostics, unfit buffer histograms, and contended
+/// lock caller RVA sampling in one pass. Because the prefix is `HURRICANE_`, launchers pass it
+/// through without needing allowlist changes.
+#[inline]
+pub(crate) fn perf_xray_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("HURRICANE_PERF_XRAY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!(
+                "Hurricane perf X-Ray active (HURRICANE_PERF_XRAY=1): frame_diag, job_profile, subrender_prof, render_prof, submit_diag, gpu_times, lock_callers"
+            );
+        }
+        on
+    })
+}
+
+/// Evaluates an opt-in diagnostic environment variable with fallback to `HURRICANE_PERF_XRAY=1`.
+/// An explicit `0`/`off`/`false`/`no` on `name` still disables that individual probe.
+#[inline]
+pub(crate) fn env_flag_with_xray(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => perf_xray_enabled(),
+    }
+}

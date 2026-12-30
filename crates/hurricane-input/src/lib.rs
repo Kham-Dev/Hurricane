@@ -14,6 +14,7 @@ mod frame;
 mod haptics;
 mod joined;
 mod keys;
+mod mapmark;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
@@ -66,7 +67,7 @@ static HOST: OnceLock<Host> = OnceLock::new();
 static NATIVE_CONTROLS: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` when external/bundled TrueKeys owns native PC keyboard & mouse input.
-pub(crate) fn native_controls() -> bool {
+pub fn native_controls() -> bool {
     NATIVE_CONTROLS.load(Ordering::Acquire)
 }
 
@@ -123,6 +124,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     unsafe {
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base);
+        mapmark::install(base);
         if native_controls {
             tracing::info!("input: TrueKeys native controls active — yielding built-in KB+M hooks while keeping controllers + haptics");
         } else {

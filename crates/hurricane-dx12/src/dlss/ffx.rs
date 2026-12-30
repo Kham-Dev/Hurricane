@@ -132,10 +132,15 @@ impl Dispatch {
     }
 }
 
-/// How many places within a pixel the pictures go through: DLSS wants 8 for each pixel of the output that a drawn one covers, and 16 at the least.
-fn phases(render: u32, output: u32) -> i32 {
+/// Minimum jitter sequence length when Ray Reconstruction is active, even at DLAA / Quality.
+const RAYS_PHASES: i32 = 32;
+
+/// How many places within a pixel the pictures go through: 8 per output/render area ratio,
+/// at least 16 for SR and at least 32 when Ray Reconstruction is active.
+pub(crate) fn phases(render: u32, output: u32, rays: bool) -> i32 {
     let ratio = output as f32 / render.max(1) as f32;
-    ((8.0 * ratio * ratio).ceil() as i32).max(16)
+    let base = ((8.0 * ratio * ratio).ceil() as i32).max(16);
+    if rays { base.max(RAYS_PHASES) } else { base }
 }
 
 /// Halton's sequence, as FidelityFX has it.
@@ -155,11 +160,11 @@ fn jitter(index: i32, count: i32) -> [f32; 2] {
     [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
 }
 
-/// Answers a question.
+/// Answers a question (`rays`: true when DLSS Ray Reconstruction is active).
 ///
 /// # Safety
 /// As [`Create::read`]; where the description has places for answers, those can be written.
-pub(crate) unsafe fn answer(desc: *const u8) -> u32 {
+pub(crate) unsafe fn answer(desc: *const u8, rays: bool) -> u32 {
     if desc.is_null() {
         return PARAMETER;
     }
@@ -171,7 +176,7 @@ pub(crate) unsafe fn answer(desc: *const u8) -> u32 {
                 if render == 0 || to.is_null() {
                     return PARAMETER;
                 }
-                to.write_unaligned(phases(render, output));
+                to.write_unaligned(phases(render, output, rays));
                 OK
             }
             QUERY_JITTER => {
@@ -283,9 +288,9 @@ mod tests {
         unsafe {
             assert_eq!(Create::read(d.0.as_ptr()), Err(UNKNOWN_TYPE));
             assert_eq!(Dispatch::read(d.0.as_ptr()), Err(UNKNOWN_TYPE));
-            assert_eq!(answer(d.0.as_ptr()), UNKNOWN_TYPE);
+            assert_eq!(answer(d.0.as_ptr(), false), UNKNOWN_TYPE);
             assert_eq!(Create::read(std::ptr::null()), Err(PARAMETER));
-            assert_eq!(answer(std::ptr::null()), PARAMETER);
+            assert_eq!(answer(std::ptr::null(), false), PARAMETER);
         }
     }
 
@@ -296,13 +301,17 @@ mod tests {
         unsafe {
             for (render, output, want) in [(2560, 3840, 18), (1920, 3840, 32), (3840, 3840, 16)] {
                 let d = Desc::of(QUERY_PHASES).u(0x10, render).u(0x14, output).p(0x18, &raw mut n as usize);
-                assert_eq!((answer(d.0.as_ptr()), n), (OK, want));
+                assert_eq!((answer(d.0.as_ptr(), false), n), (OK, want));
+            }
+            for (render, output, want) in [(2560, 3840, 32), (3840, 3840, 32), (1280, 3840, 72)] {
+                let d = Desc::of(QUERY_PHASES).u(0x10, render).u(0x14, output).p(0x18, &raw mut n as usize);
+                assert_eq!((answer(d.0.as_ptr(), true), n), (OK, want));
             }
             let d = Desc::of(QUERY_PHASES).u(0x14, 3840).p(0x18, &raw mut n as usize);
-            assert_eq!(answer(d.0.as_ptr()), PARAMETER);
+            assert_eq!(answer(d.0.as_ptr(), false), PARAMETER);
             let mut d = |count: u32| Desc::of(QUERY_JITTER).u(0x14, count).p(0x18, &raw mut x as usize).p(0x20, &raw mut y as usize);
-            assert_eq!(answer(d(0).0.as_ptr()), PARAMETER);
-            assert_eq!(answer(d(18).0.as_ptr()), OK);
+            assert_eq!(answer(d(0).0.as_ptr(), false), PARAMETER);
+            assert_eq!(answer(d(18).0.as_ptr(), false), OK);
         }
         assert_eq!(x, 0.0);
         assert!((y - (1.0 / 3.0 - 0.5)).abs() < 1e-6);

@@ -6,6 +6,7 @@
 //! the log says what to do if it is too little; it stays when this program is gone.
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{s, w};
@@ -225,6 +226,17 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text)
     }
 }
 
+/// Active NVIDIA shader-heap size in MiB observed for this process run (`0` = unknown / non-NVIDIA).
+static SHADER_HEAP_MIB: AtomicU32 = AtomicU32::new(0);
+
+/// Returns NVIDIA's active shader-heap size in MiB for this process run, if queried.
+pub(super) fn shader_heap_mib() -> Option<u32> {
+    match SHADER_HEAP_MIB.load(Relaxed) {
+        0 => None,
+        mib => Some(mib),
+    }
+}
+
 /// Before the device is made: the setting is there from here on. If it cannot be, the game runs all the same, and the log says what to do. (Test
 /// programs leave the driver's settings alone.)
 pub(super) fn ask_for_room() {
@@ -233,6 +245,9 @@ pub(super) fn ask_for_room() {
     }
     let there = set();
     if let Ok((before, _)) = &there {
+        const DEFAULT_MIB: u32 = 512;
+        let active_mib = if *before == 0 { DEFAULT_MIB } else { (*before >> 20).max(1) };
+        SHADER_HEAP_MIB.store(active_mib, Relaxed);
         crate::session::room_for_programs(*before);
     }
     match there {

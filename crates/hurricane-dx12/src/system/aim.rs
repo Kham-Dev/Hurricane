@@ -23,11 +23,15 @@ const FIXED: usize = 2;
 const STEPS: u64 = 16;
 /// Minimum free VRAM headroom required before stepping budgets upward.
 const ROOM: i64 = 128 << 20;
-/// Deficit beyond `short_margin()` that unlocks the emergency floor on < 10 GiB cards
-/// (e.g. when Discord/OBS or Frame Generation shrinks live DXGI budget to ~5.5-6.0 GB).
-const SEVERE_DEFICIT: i64 = 256 << 20;
-/// Minimum textures budget even under emergency step-down (stays safely above engine's 250 MiB floor).
-const TEXTURES_EMERGENCY_MIN: u64 = 320 << 20;
+/// Deficit beyond `short_margin()` that unlocks the emergency floor on < 10 GiB cards.
+/// Sized to `512 MiB` so an 8 GB card (margin 512–640 MiB) only drops below `least` when
+/// effective VRAM genuinely reaches/exceeds the live DXGI budget, not while ~750 MiB is free.
+const SEVERE_DEFICIT: i64 = 512 << 20;
+/// Consecutive seconds of severe deficit required before stepping below `least` into `emergency`.
+const SEVERE_HOLD: u32 = 3;
+/// Minimum textures budget even under emergency step-down. The engine subtracts 200 MiB internally,
+/// so 512 MiB keeps >= 312 MiB effective texture space and avoids violent character/road mip thrash.
+const TEXTURES_EMERGENCY_MIN: u64 = 512 << 20;
 /// Large-card fallback floor (in eighths) and debounce windows (seconds).
 const LEAST: u64 = 5;
 const FULL: u32 = 3;
@@ -47,27 +51,30 @@ pub(super) struct Aim {
     pub(super) now: [u64; KINDS],
     /// Consecutive seconds a large card was over budget (`Some` only for `Aim::falling`).
     full: Option<u32>,
+    /// Consecutive seconds a small card experienced severe over-budget deficit (`left < -SEVERE_DEFICIT`).
+    severe_secs: u32,
     /// Consecutive seconds a large card had comfortable headroom.
     roomy: u32,
 }
 
 impl Aim {
     /// Small-card (< 10 GiB) adaptive budget starting at `target` and growing up to `most`.
-    /// Under severe DXGI over-budget pressure (`left < -SEVERE_DEFICIT`), steps below `least`
-    /// down to `emergency` (~55% of `least`, textures >= 320 MiB) to stop VRAM-limit flicker.
+    /// Under sustained severe DXGI over-budget pressure (`left < -SEVERE_DEFICIT` for `SEVERE_HOLD` s),
+    /// steps below `least` down to `emergency` (~75% of `least`, textures >= 512 MiB) without triggering
+    /// texture-eviction thrash.
     pub(super) fn new(most: [u64; KINDS], target: u64, pool: u64) -> Aim {
         let least = most.map(|share| lowered(share, target.min(pool), pool));
-        let tight = ((target as u128 * 55 / 100) as u64).max(1280 << 20).min(target).min(pool);
+        let tight = ((target as u128 * 75 / 100) as u64).max(1600 << 20).min(target).min(pool);
         let mut emergency = most.map(|share| lowered(share, tight, pool));
         emergency[TEXTURES] = emergency[TEXTURES].max(TEXTURES_EMERGENCY_MIN.min(least[TEXTURES]));
         emergency[FIXED] = least[FIXED];
-        Aim { least, emergency, most, now: least, full: None, roomy: 0 }
+        Aim { least, emergency, most, now: least, full: None, severe_secs: 0, roomy: 0 }
     }
 
     /// Large-card (>= 10 GiB) budget starting at `most` and stepping down only under sustained pressure.
     pub(super) fn falling(most: [u64; KINDS]) -> Aim {
         let least = most.map(|share| lowered(share, LEAST, 8));
-        Aim { least, emergency: least, most, now: most, full: Some(0), roomy: 0 }
+        Aim { least, emergency: least, most, now: most, full: Some(0), severe_secs: 0, roomy: 0 }
     }
 
     pub(super) fn falls(&self) -> bool {
@@ -85,7 +92,13 @@ impl Aim {
                 return false;
             }
         }
-        let severe = self.full.is_none() && left.is_some_and(|l| l < -SEVERE_DEFICIT);
+        let severe = if self.full.is_none() && left.is_some_and(|l| l < -SEVERE_DEFICIT) {
+            self.severe_secs = self.severe_secs.saturating_add(1);
+            self.severe_secs >= SEVERE_HOLD
+        } else {
+            self.severe_secs = 0;
+            false
+        };
         for (i, now) in self.now.iter_mut().enumerate().filter(|&(i, _)| i != FIXED) {
             let (least, emergency, most) = (self.least[i], self.emergency[i], self.most[i]);
             let floor = if severe { emergency } else { least };
@@ -200,8 +213,12 @@ mod tests {
         }
         assert_eq!(aim.now, begin);
         assert!(!aim.step(OWN, Some(-1), true));
-        // Severe over-budget deficit (e.g. Discord/FG shrinking 8 GB DXGI budget to 5.7 GB)
-        // steps below `least` down to `emergency` and recovers cleanly once headroom returns.
+        // Brief severe deficit (< SEVERE_HOLD seconds) must not slam budgets below `least`.
+        assert!(!aim.step(OWN, Some(-SEVERE_DEFICIT - 1), true));
+        assert!(!aim.step(OWN, Some(-SEVERE_DEFICIT - 1), true));
+        assert_eq!(aim.now, begin);
+        // Sustained severe over-budget deficit steps below `least` down to `emergency`
+        // while keeping textures >= 512 MiB (312 MiB effective after engine's 200 MiB reserve).
         for _ in 0..STEPS {
             aim.step(OWN, Some(-SEVERE_DEFICIT - 1), true);
         }

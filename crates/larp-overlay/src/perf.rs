@@ -26,6 +26,8 @@ pub struct PerfView {
     pub frames_ms: Vec<f32>,
     /// What reaches the screen while frame generation runs.
     pub frame_generation: Option<FrameGeneration>,
+    /// Active upscaler label (e.g. `"FSR 4.1.2"`, `"DLSS"`, `"DLSS RR"`, `"XeSS"`).
+    pub upscaler: Option<String>,
     /// The size rendered at and the size put out.
     pub render: Option<([u32; 2], [u32; 2])>,
     pub lows: Option<Lows>,
@@ -216,6 +218,27 @@ mod tests {
     }
 
     #[test]
+    fn fsr_version_badges_and_upscaler_label_format_without_duplicate_fg() {
+        let fg = FrameGeneration { backend: "FSR 4.0.2 FG".into(), ratio: 2.0, fps: 124.0 };
+        assert_eq!(layout::fg_badge_text(&fg), "FSR 4.0.2 FG 2X");
+        assert_eq!(layout::fg_compact_badge_text(&fg), "124 FG · FSR 4.0.2 2X");
+        let dlss_fg = FrameGeneration { backend: "DLSS FG".into(), ratio: 2.0, fps: 120.0 };
+        assert_eq!(layout::fg_compact_badge_text(&dlss_fg), "120 FG · DLSS 2X");
+
+        let v = PerfView {
+            version: "Hurricane-v2.6.4 DX12".into(),
+            fps: Some(62.0),
+            frame_ms: Some(16.1),
+            frame_generation: Some(fg),
+            upscaler: Some("FSR 4.1.2".into()),
+            render: Some(([1968, 1104], [2560, 1440])),
+            full: Some(Box::default()),
+            ..Default::default()
+        };
+        check_size(&v, 1.0);
+    }
+
+    #[test]
     fn extremes_and_long_text_render() {
         let long = "A very long name × ".repeat(20);
         let v = PerfView {
@@ -225,6 +248,7 @@ mod tests {
             fps: Some(f32::MAX),
             frame_ms: Some(f32::INFINITY),
             frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),
+            upscaler: Some(long.clone()),
             render: Some(([u32::MAX; 2], [u32::MAX; 2])),
             lows: Some(Lows { one_percent_ms: 0.0, tenth_percent_ms: f32::NAN, longest_ms: f32::MAX }),
             gpu_percent: Some(f32::NAN),

@@ -46,10 +46,12 @@ impl Frame {
 /// Who copies a stretch of memory (address, bytes), and who tells the card's queue of a count.
 pub(super) trait Card {
     fn copy(&self, at: usize, bytes: usize);
-    fn copy_batch(&self, ranges: &[(usize, usize)]) {
-        for &(at, bytes) in ranges {
+    /// Copies transient frame heaps unconditionally and the persistent `LASTING` pool (which may be diffed).
+    fn copy_frame(&self, heaps: &[(usize, usize)], lasting: (usize, usize)) {
+        for &(at, bytes) in heaps {
             self.copy(at, bytes);
         }
+        self.copy(lasting.0, lasting.1);
     }
     fn told(&self, count: u64);
 }
@@ -149,8 +151,7 @@ impl Turns {
             (f.count, f.heaps, f.since)
         };
         let began = Instant::now();
-        let batch = [heaps[0], heaps[1], heaps[2], (lasting[0], lasting[1])];
-        card.copy_batch(&batch);
+        card.copy_frame(&heaps, (lasting[0], lasting[1]));
         self.went.fetch_add(1, Relaxed);
         self.before.fetch_add((began - since).as_nanos() as u64, Relaxed);
         self.copying.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);

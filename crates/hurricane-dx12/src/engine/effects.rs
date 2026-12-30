@@ -97,6 +97,9 @@ mod focus {
     pub(super) const MADE_FOR: usize = 0xA4;
 }
 
+/// Whether DoF was explicitly cleared by the user setting and has not been restored yet.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
 /// # Safety
 /// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
 unsafe fn focus(kept: usize) {
@@ -107,7 +110,13 @@ unsafe fn focus(kept: usize) {
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let wanted = if left_out(FOCUS) { 0 } else { ((object + focus::MADE_FOR) as *const u32).read() };
+        let off = left_out(FOCUS);
+        let wanted = match off {
+            true => 0,
+            false if TAKEN.load(Relaxed) => ((object + focus::MADE_FOR) as *const u32).read(),
+            false => return,
+        };
+        TAKEN.store(off, Relaxed);
         if way.read() != wanted {
             way.write(wanted);
         }
@@ -202,6 +211,14 @@ mod tests {
         assert_eq!(now(), 4);
         without(ScreenEffect::DepthOfField, turn);
         assert_eq!(now(), 0);
+        turn();
+        assert_eq!(now(), 4);
+        // External camera changes to DoF stay untouched when the setting is at default.
+        // SAFETY: this test's own.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(0) };
+        turn();
+        assert_eq!(now(), 0);
+        without(ScreenEffect::DepthOfField, turn);
         turn();
         assert_eq!(now(), 4);
         // There is none yet.

@@ -55,7 +55,7 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 256 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
@@ -246,7 +246,7 @@ fn amd_rt_update_and_rdna2_batch_policy() {
     assert!(!may_update_on_card(true, false, ALLOW_UPDATE, ALLOW_UPDATE | ALLOW_COMPACTION));
     assert!(may_update_on_card(true, false, ALLOW_UPDATE, ALLOW_UPDATE));
     assert!(may_update_on_card(true, false, ALLOW_UPDATE | ALLOW_COMPACTION, ALLOW_UPDATE | ALLOW_COMPACTION));
-    assert_eq!(max_builds_at_once(true), Some(4));
+    assert_eq!(max_builds_at_once(true), Some(16));
     assert_eq!(max_builds_at_once(false), None);
     assert!(drop_unbuilt_on_card(true, None));
     assert!(!drop_unbuilt_on_card(false, None));
@@ -306,6 +306,98 @@ fn prebuild_cache_distinguishes_inputs_and_reuses_identical_queries() {
     let t2 = r.sizes(&top, &[]);
     assert_eq!(t1, t2);
     assert_eq!(r.counts.prebuild_hits.load(Relaxed), hits_before + 2);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn prebuild_cache_evicts_and_stays_hot() {
+    let mut cache = PrebuildCache::new(3);
+    let key = |n: u32| PrebuildKey::Top { flags: FAST_TRACE, count: n };
+    cache.insert(key(1), [1, 1, 1]);
+    cache.insert(key(2), [2, 2, 2]);
+    cache.insert(key(3), [3, 3, 3]);
+    assert_eq!(cache.get_active(&key(1)), Some([1, 1, 1]));
+
+    // 4th distinct key rotates generation 1 into `warm` and starts fresh `active`.
+    cache.insert(key(4), [4, 4, 4]);
+    assert_eq!(cache.get_active(&key(1)), None);
+    assert_eq!(cache.get_warm(&key(1)), Some([1, 1, 1]));
+
+    // Promote hot key(1) from `warm` -> `active`, then fill and rotate again.
+    let v = cache.get_warm(&key(1)).unwrap();
+    cache.insert(key(1), v);
+    cache.insert(key(5), [5, 5, 5]);
+    cache.insert(key(6), [6, 6, 6]); // rotates {4, 1, 5} into `warm`, evicts cold {2, 3}.
+    assert_eq!(cache.get_warm(&key(1)), Some([1, 1, 1]), "promoted hot key survives rotation");
+    assert_eq!(cache.get_warm(&key(2)), None, "cold key evicted after two generations");
+    assert_eq!(cache.get_active(&key(6)), Some([6, 6, 6]), "new entries stay cached instead of freezing");
+}
+
+#[test]
+fn scoped_rtas_barriers_pass_debug_layer_on_direct_and_compute_queues() {
+    let Some(gpu) = Gpu::get() else { return };
+    for (kind, compute_queue) in [(D3D12_COMMAND_LIST_TYPE_DIRECT, false), (D3D12_COMMAND_LIST_TYPE_COMPUTE, true)] {
+        // SAFETY: valid test allocator and command list matching queue type.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            barrier_after_unpack(&list);
+            barrier_after_build(&list, compute_queue);
+            barrier_after_copy(&list, compute_queue);
+            list.Close().expect("scoped RTAS barriers accepted by D3D12");
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn cached_unpacked_ibs_reuse_and_follow_compaction() {
+    let Some((gpu, r)) = rays() else { return };
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let key = (0x1000, 32, 64, false);
+    let list_a = super::super::listing::number();
+    let list_b = super::super::listing::number();
+    let list_c = super::super::listing::number();
+
+    // Initial build on list_a: allocates and reports cache miss.
+    let (va0, hit0) = r.cached_ib(a, 0, key, 256, false, list_a).unwrap();
+    assert!(!hit0);
+    // Same open list_a sees its own earlier unpack as a hit.
+    assert_eq!(r.cached_ib(a, 0, key, 256, true, list_a), Some((va0, true)));
+    // A different list_b before list_a has been handed over must miss (list_a may never run or run later).
+    let (va_b, hit_b) = r.cached_ib(a, 0, key, 256, true, list_b).unwrap();
+    assert!(!hit_b && va_b != va0);
+
+    // Once list_b is handed over, a subsequent list_c hits without re-allocating.
+    ran(list_b);
+    assert_eq!(r.cached_ib(a, 0, key, 256, true, list_c), Some((va_b, true)));
+
+    // Changed key: misses and allocates a fresh slot on list_c.
+    let key2 = (0x2000, 32, 64, true);
+    let (va2, hit2) = r.cached_ib(a, 0, key2, 256, true, list_c).unwrap();
+    assert!(!hit2 && va2 != va_b);
+
+    // Compaction moves cached entries to the compacted destination, keeping readiness tied to list_c.
+    let is = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 9, small: false, update_scratch: 512 };
+    r.built(a, is, 0, false);
+    r.made_small(a, b);
+    assert_eq!(r.at(b).and_then(|(_, built)| built).map(|b| b.update_scratch), Some(512));
+    ran(list_c);
+    let list_d = super::super::listing::number();
+    assert_eq!(r.cached_ib(b, 0, key2, 256, true, list_d), Some((va2, true)));
+
+    // Clearing drops the cached entry; a subsequent lookup misses.
+    r.clear_cached_ibs(b);
+    let (_, hit_after_clear) = r.cached_ib(b, 0, key2, 256, true, list_d).unwrap();
+    assert!(!hit_after_clear);
+
+    // Giving back releases cached memory after the frame delay.
+    assert!(r.given_back(a, "") && r.given_back(b, ""));
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.ib_cache.bytes().0, 0);
+
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

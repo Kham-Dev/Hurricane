@@ -7,7 +7,10 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod absent_part;
+mod addon_records;
 mod aim;
+mod at_speed;
 mod bare_vehicle;
 mod batch_draw;
 mod batches;
@@ -19,8 +22,11 @@ mod console_only;
 pub mod crowds;
 mod csm_tuning;
 mod cutscene_question;
+pub(crate) mod draw_distance;
 mod driver_threads;
+mod early;
 pub mod effects;
+mod fade_in;
 mod far_objects;
 pub(crate) mod fast_simulation;
 pub(crate) mod finer;
@@ -30,8 +36,13 @@ pub(crate) mod frame_diag;
 mod full_pool;
 mod futex;
 mod glass;
+mod gradient;
 mod hair;
+mod heap_scan;
 mod hotspots;
+mod image;
+mod interior_bounds;
+mod io_lock;
 pub(crate) mod jobs;
 mod jobpool;
 mod joinwake;
@@ -39,10 +50,15 @@ mod loading_frame;
 mod low_latency;
 #[cfg(test)]
 mod mapped;
+mod model_check;
+mod model_detail;
 mod near_far;
 pub(crate) mod object_room;
 mod occlusion;
 pub(crate) mod order;
+mod page_transitions;
+mod patch_pair;
+mod people;
 mod phase_room;
 mod phone_exposure;
 pub(crate) mod placement;
@@ -59,24 +75,34 @@ mod reflection_tiles;
 mod requests;
 mod rt_room;
 pub(crate) mod rtultra;
-mod save_wait;
 pub mod scene_queue;
 mod script_rate;
+mod shared_pages;
 mod shared_shader;
 mod small;
 mod spins;
 mod split;
 mod stale_job;
+mod steady_reflections;
 pub(crate) mod sun_reach;
 mod sun_shaders;
 mod tables;
+pub(crate) mod texture_distance;
 mod textures;
 pub mod threads;
+mod title_code;
+mod tree_change;
 mod tree_fade;
+mod tree_keys;
+mod tree_quality;
+mod tree_reflections;
 mod trees;
 mod unheld;
+mod unlisted_size;
 mod uploads;
+mod vehicle_lod_distances;
 pub mod view_angle;
+mod visible;
 mod wait_events;
 mod watchdog;
 mod water_order;
@@ -135,6 +161,10 @@ fn switch_off(name: &str) -> bool {
     std::env::var(name)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+pub(super) fn enabled(name: &str) -> bool {
+    !switch_off(name)
 }
 
 /// The calling thread's block of the program's thread-local data (nought: it has none).
@@ -214,8 +244,30 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         reflections::install(base)?;
         rtultra::install(base);
         finer::install(base);
+        if let Err(why) = texture_distance::install(base) {
+            tracing::warn!(why, "the engine: texture distance is left as it is");
+        }
+        at_speed::install(base);
+        let start = draw_distance::install(base, hooks)?;
         hair::install(base);
-        trees::install(base);
+        if let Err(why) = tree_change::install(crate::title::BUILD, base) {
+            tracing::warn!(why, "the engine: tree change smoothing is left as it is");
+        }
+        let trees_quality_ok = if crate::settings::tree_distance().is_some_and(|s| s > 1.0) {
+            trees::install(base);
+            false
+        } else {
+            match tree_quality::install(crate::title::BUILD, base) {
+                Ok(ok) => ok,
+                Err(why) => {
+                    tracing::warn!(why, "the engine: tree quality coordination is left as it is");
+                    false
+                }
+            }
+        };
+        if let Err(why) = model_detail::install(base, start, trees_quality_ok) {
+            tracing::warn!(why, "the engine: model detail distances are left as they are");
+        }
         csm_tuning::install(crate::title::BUILD, base);
         for (what, done) in [
             ("batch_4eea9a0", batch_draw::install(base)),
@@ -234,7 +286,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("phone exposure", phone_exposure::install(base)),
             ("RT reflection distance", far_objects::install(base)),
             ("RT corner room", rt_room::install(base)),
-            ("tree imposter fade", tree_fade::install(crate::title::BUILD, base)),
+            ("tree imposter fade", tree_fade::install(crate::title::BUILD, base, trees_quality_ok)),
+            ("LOD gradient dither", gradient::install(crate::title::BUILD, base)),
+            ("streaming fade-in", fade_in::install(crate::title::BUILD, base)),
             ("upload queue list end", uploads::install(base)),
             ("full pool guard", full_pool::install(base)),
             ("cutscene query guard", cutscene_question::install(base)),
@@ -247,7 +301,12 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             ("console-only CPU instructions", console_only::install(base)),
             ("16-bit record-set overflow guard", record_guard::install(base)),
             ("unfinished vehicle script guard", bare_vehicle::install(base)),
-            ("real-time save wait timeout", save_wait::install(base)),
+            ("absent-part null guard", absent_part::install(base)),
+            ("unlisted-size null guard", unlisted_size::install(base)),
+            ("visible list guard", visible::install(crate::title::BUILD, base)),
+            ("early frame heaps guard", early::install(crate::title::BUILD, base)),
+            ("streaming I/O lock", io_lock::install(base)),
+            ("AVX2 heap bin scanner", heap_scan::install(base)),
             ("ray_ahead", ray_ahead::install(base)),
             ("frame diagnostics", frame_diag::install(base)),
         ] {
@@ -255,11 +314,19 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 tracing::warn!(why, "the engine: {what} is left as it is");
             }
         }
+        steady_reflections::install(crate::title::BUILD, base);
+        tree_reflections::install(crate::title::BUILD, base);
+        shared_pages::install(crate::title::BUILD, base);
+        addon_records::install(base);
+        interior_bounds::install(base);
+        model_check::install(base);
+        page_transitions::install(base);
+        vehicle_lod_distances::install(base);
         occlusion::install(base);
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
-    rain::install(base, weather::installed());
+    rain::install(base, image::BYTES, weather::installed());
     tracing::info!("the engine: every change is in place");
     Ok(())
 }

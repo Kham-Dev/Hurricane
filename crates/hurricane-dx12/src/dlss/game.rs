@@ -25,8 +25,14 @@ const FIDELITY: u32 = 7;
 const CAPABLE: u8 = 0x40;
 /// "quality": the part of the output's width and height that is drawn if nothing is asked for.
 const QUALITY: f64 = 2.0 / 3.0;
-/// The engine lights its picture in squares of so many pixels.
-const GRID: i32 = 16;
+/// Render-dimension step granularity: multiples of 8 give exact 2:1 `1920x1080` at 4K Performance
+/// instead of `1920x1088` (cleaner thin wires/hair). Set `LARP_PC_RENDER_STEP=16` to revert.
+fn render_grid() -> i32 {
+    static STEP: OnceLock<i32> = OnceLock::new();
+    *STEP.get_or_init(|| {
+        if std::env::var("LARP_PC_RENDER_STEP").is_ok_and(|v| v.trim() == "16") { 16 } else { 8 }
+    })
+}
 
 enum Upscaler {
     Dlss(Arc<Ngx>),
@@ -45,6 +51,19 @@ impl Upscaler {
 }
 
 static BACKEND: OnceLock<Upscaler> = OnceLock::new();
+/// Live display label of the active upscaler (e.g. `"FSR 4.1.2"`, `"DLSS"`, `"DLSS RR"`, `"XeSS"`).
+static ACTIVE_LABEL: Mutex<Option<String>> = Mutex::new(None);
+/// Cached DLSS sub-mode for `ACTIVE_LABEL` updates without per-frame mutex locking (`0`=unset, `1`=SR, `2`=RR).
+static LAST_DLSS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn set_active_label(label: impl Into<String>) {
+    *lock(&ACTIVE_LABEL) = Some(label.into());
+}
+
+/// Active upscaler display label for the F9 HUD and logs (`None` when using built-in TAA).
+pub(crate) fn active_label() -> Option<String> {
+    lock(&ACTIVE_LABEL).clone()
+}
 
 /// Whether an external PC upscaler (DLSS, FSR, or XeSS) answers in this run.
 pub(crate) fn ready() -> bool {
@@ -206,6 +225,7 @@ pub(crate) fn start(program: &Path, data: &Path) {
     match started {
         Ok(backend) => {
             let name = backend.name();
+            set_active_label(name);
             let _ = BACKEND.set(backend);
             tracing::info!(
                 backend = name,
@@ -229,7 +249,8 @@ pub(crate) fn pick(picked: u32, caps: u8, ready: bool) -> u32 {
     if ready {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::info!("DLSS: the engine picked upscaler {picked} (caps {caps:#x}) and gets {answer} (7: DLSS, 6: its own TAA)");
+            let active = active_label().unwrap_or_else(|| "PC upscaler".into());
+            tracing::info!("Upscaler: the engine picked upscaler {picked} (caps {caps:#x}) and gets {answer} (7: {active}, 6: built-in TAA)");
         }
     }
     answer
@@ -247,7 +268,8 @@ pub(crate) fn render_size(output: [i32; 2]) -> [i32; 2] {
     let mut last = lock(&SHOWN_SIZE);
     if *last != Some((output, drawn)) {
         *last = Some((output, drawn));
-        tracing::info!("DLSS: output {output:?} is drawn at {drawn:?} (scale {scale:.3})");
+        let active = active_label().unwrap_or_else(|| "Upscaler".into());
+        tracing::info!("Upscaler ({active}): output {output:?} is drawn at {drawn:?} (scale {scale:.3})");
     }
     drawn
 }
@@ -266,7 +288,7 @@ fn size(output: [i32; 2], scale: f64) -> [i32; 2] {
         scale
     };
     // (Without scaling it is every line, also of an output that is no whole number of squares.)
-    let grid = if eff_scale == 1.0 { 1 } else { GRID };
+    let grid = if eff_scale == 1.0 { 1 } else { render_grid() };
     let mut drawn = output.map(|side| (((f64::from(side) * eff_scale / f64::from(grid)).round() as i32).min(side / grid)).max(1) * grid);
     if drawn[0] > MAX_NATIVE_RENDER_WIDTH {
         drawn[0] = (MAX_NATIVE_RENDER_WIDTH / grid) * grid;
@@ -316,11 +338,31 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Features nobody wants any more, until the card is through with what was begun before that.
 static LEFT: Mutex<Vec<(Instant, ActiveFeature)>> = Mutex::new(Vec::new());
 
+fn device_ok() -> bool {
+    render::device().is_none_or(|d| {
+        // SAFETY: plain query on a live device; removal signals fences without completing GPU work.
+        unsafe { d.GetDeviceRemovedReason() }.is_ok()
+    })
+}
+
+fn reset_retire_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_DLSS_RESET_RETIRE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn leave(feature: Option<ActiveFeature>) {
+    let ok = device_ok();
     let gone: Vec<_> = {
         let mut left = lock(&LEFT);
         left.extend(feature.map(|f| (Instant::now(), f)));
-        left.extract_if(.., |(when, _)| render::through(*when)).collect()
+        if ok {
+            left.extract_if(.., |(when, _)| render::through(*when)).collect()
+        } else {
+            Vec::new()
+        }
     };
     drop(gone);
 }
@@ -347,7 +389,7 @@ impl Places {
 /// Says a thing the first time only.
 fn once(said: &AtomicBool, why: impl FnOnce() -> String) {
     if !said.swap(true, Relaxed) {
-        tracing::warn!("DLSS: {}", why());
+        tracing::warn!("Upscaler: {}", why());
     }
 }
 
@@ -355,10 +397,16 @@ extern "system" fn create(to: *mut *mut c_void, desc: *const u8, _memory: *const
     if to.is_null() {
         return ffx::PARAMETER;
     }
+    if reset_retire_enabled() {
+        // Target teardown between destroy and create may have drained the last lists; reclaim old
+        // NGX features before allocating the replacement context to avoid mode-switch VRAM spikes.
+        leave(None);
+    }
     // SAFETY: the engine's call: a description of FidelityFX's, and the place for its context.
     match unsafe { Create::read(desc) } {
         Ok(of) => {
-            tracing::info!("DLSS: the game makes its upscaler: {of:?}");
+            let active = active_label().unwrap_or_else(|| "Upscaler".into());
+            tracing::info!("Upscaler ({active}): the game makes its upscaler: {of:?}");
             let context = Box::new(Context { of, features: Mutex::default() });
             // SAFETY: as above.
             unsafe { to.write(Box::into_raw(context).cast()) };
@@ -402,8 +450,9 @@ extern "system" fn query(at: *mut *mut c_void, desc: *mut u8) -> u32 {
             }
         }
     }
+    let rr_phases = matches!(BACKEND.get(), Some(Upscaler::Dlss(_))) && rr::on();
     // SAFETY: the engine's call: a description with places for the answers.
-    let code = unsafe { ffx::answer(desc) };
+    let code = unsafe { ffx::answer(desc, rr_phases) };
     if code != ffx::OK {
         static SAID: AtomicBool = AtomicBool::new(false);
         once(&SAID, || format!("a question that is not answered ({code})"));
@@ -436,7 +485,8 @@ extern "system" fn dispatch(at: *mut *mut c_void, desc: *const u8) -> u32 {
             places.add(of.jitter);
             if n == 1 || n == 200 || n.is_multiple_of(3000) {
                 let well = if n == 1 { "only one yet" } else if places.wander() { "they wander as they should" } else { "THEY HARDLY WANDER" };
-                tracing::info!("DLSS: {n} pictures made, {} failed; places within a pixel {:?}: {well}", FAILED.load(Relaxed), places.0);
+                let active = active_label().unwrap_or_else(|| "Upscaler".into());
+                tracing::info!("Upscaler ({active}): {n} pictures made, {} failed; places within a pixel {:?}: {well}", FAILED.load(Relaxed), places.0);
                 *places = Places::NONE;
             }
             ffx::OK
@@ -553,10 +603,11 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
         leave(features.sr.take());
     }
     let rr_preset = rr_preset_now();
-    let rr_auto_exposure = context.of.auto_exposure || exposure.is_none();
+    // Ray Reconstruction never uses NGX auto-exposure; always pass the engine's exposure texture.
+    let rr_auto_exposure = false;
     let rr_fits = rr_active
         && features.rr.as_ref().is_some_and(|f| {
-            f.render == of.render && f.output == output && f.preset == rr_preset && (f.auto_exposure || !rr_auto_exposure)
+            f.render == of.render && f.output == output && f.preset == rr_preset
         });
     if !rr_fits {
         if let Some(old_rr) = features.rr.take() {
@@ -664,6 +715,9 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                             }
                         }
                         if !rr_done {
+                            if LAST_DLSS_MODE.swap(1, Relaxed) != 1 {
+                                set_active_label("DLSS");
+                            }
                             note_rr_frame(false, false);
                             features.last_rr = false;
                             if features.sr.is_none() {
@@ -687,6 +741,8 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                                 reset: reset || was_rr,
                             };
                             f.evaluate(list, &pic)?;
+                        } else if LAST_DLSS_MODE.swap(2, Relaxed) != 2 {
+                            set_active_label("DLSS RR");
                         }
                     }
                     Upscaler::Fsr(fsr) => {
@@ -696,6 +752,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch) -> Result<(), Str
                                 context.of.most_render[1].max(of.render[1]),
                             ];
                             let f = fsr.feature(&context.of, max_r, output)?;
+                            set_active_label(format!("FSR {}", f.provider));
                             tracing::info!("FSR {}: made for {:?} to {output:?}", f.provider, of.render);
                             features.sr = Some(ActiveFeature::Fsr(f));
                         }
@@ -830,16 +887,16 @@ mod tests {
     fn each_mode_has_its_size() {
         let of = |mode, output| size(output, scale(mode).unwrap());
         assert_eq!(of(None, [3840, 2160]), [2560, 1440]);
-        assert_eq!(of(Some("quality"), [2560, 1440]), [1712, 960]);
+        assert_eq!(of(Some("quality"), [2560, 1440]), [1704, 960]);
         assert_eq!(of(Some(" Native "), [3840, 2160]), [3840, 2160]);
         assert_eq!(of(Some("native"), [1920, 1080]), [1920, 1080]);
-        assert_eq!(of(Some("balanced"), [3840, 2160]), [2224, 1248]);
-        assert_eq!(of(Some("performance"), [3840, 2160]), [1920, 1088]);
+        assert_eq!(of(Some("balanced"), [3840, 2160]), [2224, 1256]);
+        assert_eq!(of(Some("performance"), [3840, 2160]), [1920, 1080]);
         // Ultrawide <= 4096 stays native; > 4096 clamps render width safely at 4096 px.
         assert_eq!(of(Some("native"), [3440, 1440]), [3440, 1440]);
-        assert_eq!(of(Some("quality"), [5120, 1440]), [3408, 960]);
+        assert_eq!(of(Some("quality"), [5120, 1440]), [3416, 960]);
         assert_eq!(of(Some("native"), [5120, 1440]), [4096, 1152]);
-        assert_eq!(of(None, [8, 8]), [16, 16]);
+        assert_eq!(of(None, [8, 8]), [8, 8]);
         assert_eq!(scale(Some("best")), None);
         set_preset(5);
         assert_eq!(preset_letter(preset_now()), 'E');

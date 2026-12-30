@@ -152,6 +152,31 @@ fn is_long(took: Duration, usual: Duration) -> bool {
     !usual.is_zero() && took > late(usual)
 }
 
+/// Frames >= 150 ms are logged immediately as warnings (up to 200 per run) with blame breakdown.
+const STOP: Duration = Duration::from_millis(150);
+const STOPS: u64 = 200;
+
+fn stopped(long: &Long) {
+    static TOLD_STOPS: AtomicU64 = AtomicU64::new(0);
+    static MARK: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if TOLD_STOPS.fetch_add(1, Relaxed) < STOPS {
+        tracing::warn!("PC renderer: frame stall: {long}");
+    }
+    let Some(file) = MARK.get_or_init(|| std::env::var_os("LARP_PC_LONG_MARK").map(Into::into)) else {
+        return;
+    };
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_none_or(|l| l.elapsed() > Duration::from_secs(10)) {
+        *last = Some(Instant::now());
+        let file = file.clone();
+        let line = long.to_string();
+        let _ = std::thread::spawn(move || {
+            let _ = std::fs::write(file, line);
+        });
+    }
+}
+
 impl Slow {
     /// A frame is over.
     pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) {
@@ -163,6 +188,9 @@ impl Slow {
         self.before = now;
         if !is_long(took, usual) {
             return;
+        }
+        if took >= STOP && !usual.is_zero() {
+            stopped(&Long { number, took, over: SystemTime::now(), of });
         }
         let at = self.longest.partition_point(|l| l.took >= took);
         if at < TOLD {

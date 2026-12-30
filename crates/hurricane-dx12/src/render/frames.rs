@@ -111,9 +111,10 @@ pub fn world_drawn() -> bool {
 
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
+    crate::engine::draw_distance::frame();
     crate::engine::reflections::keep();
     crate::engine::rtultra::frame();
-    crate::engine::finer::frame();
+    crate::engine::texture_distance::frame();
     BEGUN.fetch_add(1, Relaxed) + 1
 }
 

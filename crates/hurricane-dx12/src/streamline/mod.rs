@@ -998,15 +998,15 @@ static LAST: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static ACTIVE_RATIO_X100: AtomicU32 = AtomicU32::new(0);
 
 /// Returns `(multiplier, backend_label)` while DLSS or FSR Frame Generation is active, for Hurricane's F9 HUD.
-pub(crate) fn active_fg_ratio() -> Option<(f32, &'static str)> {
+pub(crate) fn active_fg_ratio() -> Option<(f32, String)> {
     let raw = ACTIVE_RATIO_X100.load(Relaxed);
     if raw > 100 {
-        return Some((raw as f32 / 100.0, "DLSS FG"));
+        return Some((raw as f32 / 100.0, "DLSS FG".to_owned()));
     }
     if proxy_fg_mode() {
         let count = between_now();
         if count > 0 {
-            return Some(((count + 1) as f32, "DLSS FG"));
+            return Some(((count + 1) as f32, "DLSS FG".to_owned()));
         }
     }
     crate::fsrfg::active_fg_ratio()

@@ -94,6 +94,7 @@ struct Reader {
     pad_used: bool,
     buttons: Kept,
     keys: Kept,
+    held: Keys,
     stuck_keys: keys::StuckKeyFilter,
     /// Something of ours had the input in the frame before.
     out: bool,
@@ -119,6 +120,7 @@ impl Reader {
             pad_used: false,
             buttons: Kept::default(),
             keys: Kept::default(),
+            held: Keys::default(),
             stuck_keys: keys::StuckKeyFilter::default(),
             out: false,
             every_press: false,
@@ -223,6 +225,8 @@ pub(crate) fn next() -> Keys {
     let typed = if native {
         None
     } else {
+        let previous = std::mem::replace(&mut reader.held, held);
+        menumouse::on_keys(held, previous, crate::mouselook::ui_mode, mnk::only_button);
         mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons())
     };
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);

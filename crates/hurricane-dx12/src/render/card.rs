@@ -16,6 +16,11 @@ use windows::core::{Interface, PCSTR};
 use super::{crash, driver_profile, sampler_places};
 use crate::d3d::err;
 
+#[path = "governor.rs"]
+pub(super) mod governor;
+#[path = "residency.rs"]
+mod residency;
+
 /// What this renderer cannot do without, as far as a device says it can.
 #[derive(Clone, Copy, Debug, Default)]
 struct Can {
@@ -85,6 +90,7 @@ pub(super) struct Card {
     pub(super) memory: u64,
     pub(super) vendor_id: u32,
     pub(super) device_id: u32,
+    pub(super) driver: u64,
     pub(super) wave64: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
@@ -101,13 +107,21 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
 }
 
+/// Dedicated VRAM threshold (`9 GiB`) below which small-card margins apply (e.g. 6–8 GB GPUs).
+const SMALL_VRAM_THRESHOLD: u64 = 9 << 30;
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 /// Larger short-VRAM threshold when frame generation is active, leaving headroom for optical-flow/history buffers.
 const SHORT_FG: u64 = 1024 << 20;
 /// Extra headroom required before exiting the short-VRAM state, preventing threshold oscillation.
 const SHORT_HYSTERESIS: u64 = 256 << 20;
+/// Tighter short-VRAM thresholds for <= 9 GiB GPUs so 8 GB cards are not permanently pinned in
+/// short/emergency mode at ~5.7 GB while still keeping 512–640 MiB free before Windows eviction.
+const SHORT_SMALL: u64 = 512 << 20;
+const SHORT_FG_SMALL: u64 = 640 << 20;
+const SHORT_HYSTERESIS_SMALL: u64 = 128 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+static WAS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// PCI vendor ID for AMD GPUs.
 pub(super) const AMD: u32 = 0x1002;
@@ -115,6 +129,34 @@ pub(super) const AMD: u32 = 0x1002;
 /// Whether the active graphics adapter is AMD (`VendorId == 0x1002`).
 pub(super) fn is_amd() -> bool {
     get().is_some_and(|c| c.vendor_id == AMD)
+}
+
+/// Whether the active graphics adapter is NVIDIA (`VendorId == 0x10DE`).
+pub(super) fn is_nvidia() -> bool {
+    get().is_some_and(|c| c.vendor_id == driver_profile::NVIDIA)
+}
+
+/// Whether an NVIDIA adapter description names a Blackwell GPU (RTX 50 series / Blackwell workstation,
+/// excluding Ada Lovelace RTX 40 / RTX 5000 Ada / L40 cards).
+pub(super) fn is_blackwell_name(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    let has_ada = upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA");
+    if has_ada || upper.contains("L40") || (upper.contains("RTX 40") && !upper.contains("QUADRO")) {
+        return false;
+    }
+    (upper.contains("RTX 50") && !upper.contains("QUADRO")) || upper.contains("BLACKWELL")
+}
+
+/// Returns true when the fast NVIDIA sun-shadow compute shader (`0xab54_55fc_6abb_804f`) is safe to use:
+/// Windows native NVIDIA, excluding Blackwell GPUs on drivers 616.00..620.99 (or unknown version 0).
+pub(super) fn sun_fast_on_nvidia_for(vendor: u32, name: &str, driver: u64, wine: bool) -> bool {
+    let (build, revision) = ((driver >> 16) & 0xffff, driver & 0xffff);
+    let bad_blackwell = driver == 0 || (61600..62100).contains(&((build % 10) * 10_000 + revision));
+    vendor == driver_profile::NVIDIA && !wine && !(bad_blackwell && is_blackwell_name(name))
+}
+
+pub(super) fn sun_fast_on_nvidia() -> bool {
+    get().is_some_and(|c| sun_fast_on_nvidia_for(c.vendor_id, &c.name, c.driver, super::wine::on_wine()))
 }
 
 /// Whether the active graphics adapter natively executes 64-lane waves (`WaveLaneCountMax >= 64`).
@@ -156,22 +198,54 @@ pub(super) fn framegen_active() -> bool {
     crate::streamline::generates_now() || crate::fsrfg::active_now()
 }
 
+/// Whether the active graphics adapter has <= 9 GiB dedicated VRAM (e.g. 6–8 GB cards).
+pub(super) fn is_small_vram() -> bool {
+    get().is_some_and(|c| c.memory > 0 && c.memory <= SMALL_VRAM_THRESHOLD)
+}
+
+/// Minimum DXGI local-VRAM headroom before caches and empty heaps shed aggressively.
+pub(super) fn short_margin_for(dedicated_vram: u64, fg: bool) -> u64 {
+    let small = dedicated_vram > 0 && dedicated_vram <= SMALL_VRAM_THRESHOLD;
+    match (small, fg) {
+        (true, true) => SHORT_FG_SMALL,
+        (true, false) => SHORT_SMALL,
+        (false, true) => SHORT_FG,
+        (false, false) => SHORT,
+    }
+}
+
+/// Hysteresis added to `short_margin` before exiting the short-VRAM state.
+pub(super) fn short_hysteresis_for(dedicated_vram: u64) -> u64 {
+    if dedicated_vram > 0 && dedicated_vram <= SMALL_VRAM_THRESHOLD {
+        SHORT_HYSTERESIS_SMALL
+    } else {
+        SHORT_HYSTERESIS
+    }
+}
+
 /// Minimum DXGI local-VRAM headroom before caches and empty heaps shed aggressively.
 pub(super) fn short_margin() -> u64 {
-    if framegen_active() { SHORT_FG } else { SHORT }
+    let vram = get().map_or(0, |c| c.memory);
+    short_margin_for(vram, framegen_active())
 }
 
 /// Updates short-VRAM state with hysteresis so caches do not thrash near the threshold.
 pub(super) fn is_short_now(was_short: bool, used: u64, room: u64) -> bool {
-    let margin = short_margin() + if was_short { SHORT_HYSTERESIS } else { 0 };
+    let vram = get().map_or(0, |c| c.memory);
+    let margin = short_margin_for(vram, framegen_active()) + if was_short { short_hysteresis_for(vram) } else { 0 };
     used + margin > room
 }
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     let was = IS_SHORT.load(Relaxed);
+    let now = Instant::now();
     let memory = memory_used();
+    governor::frame(now, memory);
     let short = memory.is_some_and(|[used, room]| is_short_now(was, used, room));
+    if short {
+        WAS_SHORT.store(true, Relaxed);
+    }
     IS_SHORT.store(short, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
@@ -181,13 +255,23 @@ pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
 }
 
+/// Whether the card's memory has been short at any point since the renderer started.
+pub(super) fn was_short() -> bool {
+    WAS_SHORT.load(Relaxed)
+}
+
+/// Returns `(was_short_ever, currently_short_or_urgent)` for streaming mip-distance throttling.
+pub(super) fn pressure() -> (bool, bool) {
+    (was_short(), short() || governor::urgent())
+}
+
 /// What is kept for so long with nothing in it is not wanted any more.
 const KEPT: Duration = Duration::from_secs(5);
 
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || since.elapsed() >= KEPT
+    short() || governor::urgent() || since.elapsed() >= KEPT
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
@@ -215,6 +299,36 @@ pub(super) fn stays_as_pictures(device: &ID3D12Device, these: &[&ID3D12Resource]
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(all.len() as u32, all.as_ptr(), how.as_ptr())) };
 }
 
+/// DXGI local and non-local `[budget, usage]` pairs for this adapter.
+pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
+    let [used, room] = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    let [beside, non_local_room] = memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+    Some([[room, used], [non_local_room, beside]])
+}
+
+/// Whether the adapter shares host system RAM (`UMA`, or DXGI exposes no separate non-local segment).
+pub(super) fn shares_memory(uma: bool, groups: Option<[[u64; 2]; 2]>) -> bool {
+    uma || groups.is_some_and(|[_, [non_local_room, _]]| non_local_room == 0)
+}
+
+/// Whether the active graphics adapter uses unified host/GPU memory (including BIOS-carveout APUs).
+pub(super) fn is_uma() -> bool {
+    let uma = get().is_some_and(|card| {
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: a plain query for node 0 into a structure of the size given.
+        unsafe {
+            card.device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+        }
+        .is_ok()
+            && arch.UMA.as_bool()
+    });
+    shares_memory(uma, groups())
+}
+
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on
 /// purpose, and what was put away for want of room comes on top.
 pub(super) fn memory() -> Option<[u64; 3]> {
@@ -224,6 +338,9 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
+    if let Some(line) = governor::line() {
+        return format!("{} of {} MiB on the card, {} beside it (DXGI); {line}", used >> 20, room >> 20, beside >> 20);
+    }
     let strayed = super::strayed::bytes();
     let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB evicted by Windows)", strayed >> 20) };
     format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
@@ -384,6 +501,7 @@ pub(super) fn make() -> Result<(), String> {
             memory: said.DedicatedVideoMemory as u64,
             vendor_id: said.VendorId,
             device_id: said.DeviceId,
+            driver,
             wave64,
             _samplers: samplers,
         });
@@ -423,6 +541,49 @@ mod tests {
         assert!(!is_rdna3_device(0x10de, 0x744c));
         assert!(is_rdna2_device(0x73bf));
         assert!(!is_rdna2_device(0x73f0));
+    }
+
+    #[test]
+    fn unified_memory_cards_are_detected_with_or_without_a_bios_carveout() {
+        assert!(!shares_memory(false, Some([[7 << 30, 2 << 30], [15 << 30, 1 << 30]])));
+        assert!(!shares_memory(false, None));
+        assert!(shares_memory(true, None));
+        assert!(shares_memory(true, Some([[2 << 30, 1 << 30], [14 << 30, 0]])));
+        assert!(shares_memory(false, Some([[8 << 30, 5 << 30], [0, 0]])));
+    }
+
+    #[test]
+    fn small_vram_cards_use_proportional_short_margins() {
+        let mib = |n: u64| n << 20;
+        // 8 GB RTX 4060 / RX 7600: 512 MiB without FG, 640 MiB with FG, 128 MiB hysteresis.
+        assert_eq!(short_margin_for(mib(7956), false), mib(512));
+        assert_eq!(short_margin_for(mib(7956), true), mib(640));
+        assert_eq!(short_hysteresis_for(mib(7956)), mib(128));
+        // 12–24 GB cards retain 768 / 1024 MiB and 256 MiB hysteresis.
+        assert_eq!(short_margin_for(mib(12_288), false), mib(768));
+        assert_eq!(short_margin_for(mib(12_288), true), mib(1024));
+        assert_eq!(short_hysteresis_for(mib(12_288)), mib(256));
+    }
+
+    #[test]
+    fn blackwell_driver_616_to_620_is_guarded_from_fast_sun_shadow() {
+        let nv = driver_profile::NVIDIA;
+        let of = |n: u64| 32 << 48 | (10 + n / 10_000) << 16 | n % 10_000;
+        for (vendor, name, drv, wine, ok) in [
+            (nv, "NVIDIA GeForce RTX 4090", of(61742), false, true),
+            (nv, "NVIDIA GeForce RTX 3080", of(61742), false, true),
+            (nv, "NVIDIA RTX 5000 Ada Generation", of(61742), false, true),
+            (nv, "NVIDIA GeForce RTX 5090", of(61599), false, true),
+            (nv, "NVIDIA GeForce RTX 5090", of(61600), false, false),
+            (nv, "NVIDIA GeForce RTX 5070", of(61742), false, false),
+            (nv, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", of(62099), false, false),
+            (nv, "NVIDIA GeForce RTX 5090", of(62100), false, true),
+            (nv, "NVIDIA GeForce RTX 5090", 0, false, false),
+            (nv, "NVIDIA GeForce RTX 4090", of(62100), true, false),
+            (AMD, "AMD Radeon RX 9070 XT", of(62100), false, false),
+        ] {
+            assert_eq!(sun_fast_on_nvidia_for(vendor, name, drv, wine), ok, "{name} {drv:#x} wine={wine}");
+        }
     }
 
     #[test]

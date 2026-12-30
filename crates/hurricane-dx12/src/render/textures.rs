@@ -153,6 +153,9 @@ impl InPlace {
 /// A texture of ours.
 pub(crate) struct Tex {
     pub(crate) resource: ID3D12Resource,
+    /// At home it is in `DIRECT_QUEUE_COMMON`, not `COMMON`: a non-readback target or depth texture
+    /// when all title work runs on the single direct graphics queue.
+    pub(crate) near: bool,
     /// Told apart for good (an object's address is used again).
     pub(crate) id: u32,
     /// The title's description it was made from.
@@ -432,6 +435,8 @@ impl Tex {
 struct Cards {
     /// Of [`STAND_INS`]: whether the other one is needed.
     stand_in: [bool; 3],
+    /// See [`Textures::on_one_queue`].
+    one_queue: bool,
     device: ID3D12Device10,
 }
 
@@ -448,6 +453,8 @@ fn reap_gone_async(done: Vec<Gone>) {
         match std::thread::Builder::new().name("dx12-tex-reaper".into()).spawn(move || {
             tracing::info!("PC renderer: async texture/readback reaper thread started");
             while let Ok(batch) = rx.recv() {
+                // Keep COM `Release()` teardown off fast P-cores once gameplay starts.
+                crate::engine::placement::behind(true);
                 drop(batch);
             }
         }) {
@@ -479,10 +486,26 @@ struct Gone {
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 
+const LIVE_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct LiveShard(RwLock<Map<usize, Arc<Tex>>>);
+
+impl Default for LiveShard {
+    fn default() -> Self {
+        Self(RwLock::default())
+    }
+}
+
+#[inline]
+fn live_shard(object: usize) -> usize {
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) & (LIVE_SHARDS - 1)
+}
+
 /// See the module.
 pub(crate) struct Textures {
     cards: Cards,
-    by_object: RwLock<Map<usize, Arc<Tex>>>,
+    by_object: Box<[LiveShard; LIVE_SHARDS]>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
@@ -506,6 +529,9 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Is told the IDs of stale overwritten/duplicate targets reclaimed under VRAM pressure so
+    /// persistent descriptor slots release their `Arc<Tex>` references cleanly without a GPU stall.
+    stale_views: OnceLock<Box<dyn Fn(&HashSet<u32>) + Send + Sync>>,
     /// Bumped on texture release or object-address reuse so per-`Recorder` barrier caches
     /// invalidate lock-free without acquiring `by_object`'s `RwLock` on every barrier.
     release_epoch: AtomicU64,
@@ -543,8 +569,8 @@ impl Textures {
             r.is_err() || s.Support1.0 & both != both
         });
         Ok(Textures {
-            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
-            by_object: RwLock::default(),
+            cards: Cards { stand_in, one_queue: false, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
+            by_object: Box::new(std::array::from_fn(|_| LiveShard::default())),
             targets: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
@@ -559,6 +585,7 @@ impl Textures {
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             left: OnceLock::new(),
+            stale_views: OnceLock::new(),
             release_epoch: AtomicU64::new(0),
         })
     }
@@ -582,6 +609,11 @@ impl Textures {
     /// Who makes room before many are made ([`Self::make_room`]). (Once.)
     pub(crate) fn on_want_of_room(&self, make: Box<Room>) {
         let _ = self.room.set(make);
+    }
+
+    /// Who clears persistent views pointing to stale reclaimed render targets without stalling the GPU. (Once.)
+    pub(crate) fn on_stale(&self, clear: Box<dyn Fn(&HashSet<u32>) + Send + Sync>) {
+        let _ = self.stale_views.set(clear);
     }
 
     /// The card's description of a title texture: format, castable formats, flags.
@@ -613,8 +645,20 @@ impl Textures {
         (format, casts, flags)
     }
 
+    /// `one`: everything that uses non-readback render targets runs on the direct graphics queue.
+    /// Targets and depth then rest in `DIRECT_QUEUE_COMMON` (`Tex::near`) to avoid AMD DCC
+    /// decompression stalls on every `COMMON` transition.
+    pub(crate) fn on_one_queue(mut self, one: bool) -> Textures {
+        self.cards.one_queue = one;
+        self
+    }
+
     /// Makes a texture for a description.
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
+        self.make_with(title, false)
+    }
+
+    fn make_with(&self, title: Shape, may_be_in_place: bool) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
@@ -628,8 +672,12 @@ impl Textures {
             Flags: D3D12_RESOURCE_FLAGS(flags as i32),
             ..Default::default()
         };
+        // Row-major `in_place` textures may be read on the async COPY queue (`ReadbackQueue`),
+        // so only non-readback render targets and depth buffers rest in `DIRECT_QUEUE_COMMON`.
+        let near = |flags: u32| self.cards.one_queue && !may_be_in_place && flags & (TARGET | DEPTH) != 0;
         let create = |format: u32, flags: u32, casts: &[u32]| -> windows::core::Result<Option<ID3D12Resource>> {
             let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+            let layout = if near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: a plain creation; the descriptions and the list live for the call.
             unsafe {
@@ -637,7 +685,7 @@ impl Textures {
                     &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
-                    D3D12_BARRIER_LAYOUT_COMMON,
+                    layout,
                     None,
                     None,
                     if list.is_empty() { None } else { Some(&list) },
@@ -686,7 +734,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now() })
+        Ok(Tex { resource, near: near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now() })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -733,18 +781,20 @@ impl Textures {
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
-        let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
+        let shard = &self.by_object[live_shard(object)].0;
+        let known = there(&shard.read().unwrap_or_else(|e| e.into_inner()));
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        const PLAIN: [u32; 2] = [1, 0x100];
+        match self.make_with(shape, PLAIN.contains(&words[11])) {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
                 let before = {
-                    let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+                    let mut all = shard.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
                         self.counts.given_up.fetch_add(t.bytes, Relaxed);
@@ -810,7 +860,7 @@ impl Textures {
 
     /// Texture `id` is an object's no longer: it goes as said above. (The object may have another by now.)
     fn released(&self, object: usize, id: u32) {
-        let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.by_object[live_shard(object)].0.write().unwrap_or_else(|e| e.into_inner());
         if all.get(&object).is_some_and(|t| t.id == id)
             && let Some(t) = all.remove(&object)
         {
@@ -916,7 +966,7 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        self.by_object[live_shard(object)].0.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -968,19 +1018,49 @@ impl Textures {
             .map(|((object, t), _)| (*object, t.id))
             .collect();
         drop(all);
-        let bytes: u64 = old.into_iter().filter_map(|(object, id)| self.goes_if_nobody_has_it(object, id)).sum();
+        let (mut bytes, mut reclaimed_ids, mut reclaimed_objs) = (0u64, HashSet::new(), HashSet::new());
+        let has_view_hook = self.stale_views.get().is_some();
+        for (object, id) in old {
+            if let Some(b) = self.reclaim_stale(object, id, now, has_view_hook) {
+                bytes += b;
+                reclaimed_ids.insert(id);
+                reclaimed_objs.insert(object);
+            }
+        }
+        if !reclaimed_objs.is_empty() {
+            for book in [&self.targets, &self.copied] {
+                book.write().unwrap_or_else(|e| e.into_inner()).retain(|_, obj| !reclaimed_objs.contains(obj));
+            }
+        }
+        if !reclaimed_ids.is_empty()
+            && let Some(clear_views) = self.stale_views.get()
+        {
+            clear_views(&reclaimed_ids);
+        }
         if bytes > 0 {
             self.counts.old.fetch_add(bytes, Relaxed);
-            tracing::info!("PC renderer: reclaimed {} MiB of stale unreferenced render targets under VRAM pressure", bytes >> 20);
+            tracing::info!(
+                count = reclaimed_ids.len(),
+                "PC renderer: reclaimed {} MiB of stale render targets under VRAM pressure",
+                bytes >> 20
+            );
         }
     }
 
-    /// Releases stale target `id` if no view or command list still references it.
-    fn goes_if_nobody_has_it(&self, object: usize, id: u32) -> Option<u64> {
+    /// Reclaims stale target `id` under VRAM pressure. When `has_view_hook` is true, persistent view
+    /// slots holding `Keep::Ours` are retired into `views.old` (held `FRAMES` frames) right after;
+    /// otherwise only targets with `strong_count == 1` are removed.
+    fn reclaim_stale(&self, object: usize, id: u32, now: u32, has_view_hook: bool) -> Option<u64> {
         let gone = {
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
-            let alone = all.get(&object).is_some_and(|t| t.id == id && Arc::strong_count(t) == 1);
-            if alone { all.remove(&object) } else { None }
+            let mut all = self.by_object[live_shard(object)].0.write().unwrap_or_else(|e| e.into_inner());
+            let ok = all.get(&object).is_some_and(|t| {
+                t.id == id
+                    && t.used.is_least()
+                    && stale::is_old(t.used.last(), now)
+                    && t.in_place.is_none()
+                    && (has_view_hook || Arc::strong_count(t) == 1)
+            });
+            if ok { all.remove(&object) } else { None }
         }?;
         self.release_epoch.fetch_add(1, Release);
         let bytes = gone.bytes;
@@ -1030,12 +1110,23 @@ impl Textures {
 
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
+        let mut out = Vec::new();
+        for shard in self.by_object.iter() {
+            let all = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            out.extend(all.iter().map(|(&o, t)| (o, t.clone())));
+        }
+        out
     }
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
+        let (mut there, mut bytes) = (0usize, 0u64);
+        for shard in self.by_object.iter() {
+            for t in shard.0.read().unwrap_or_else(|e| e.into_inner()).values() {
+                there += 1;
+                bytes += t.bytes;
+            }
+        }
         let stale_summary = self.old_ones();
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \

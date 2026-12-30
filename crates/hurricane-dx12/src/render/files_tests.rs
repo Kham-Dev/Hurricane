@@ -29,7 +29,7 @@ impl Shows for Slots {
     fn arrived(&self, slot: u32, turn: u32, now: &dyn Fn() -> Seen) {
         let (what, coming) = match now() {
             Seen::Here { what, coming } => (what, coming),
-            Seen::Coming => (None, true),
+            Seen::Coming { .. } => (None, true),
             Seen::Nothing => (None, false),
         };
         lock(&self.said).push((slot, turn, what.map(|t| (t.words[4], t.words[5])), coming));
@@ -159,7 +159,7 @@ fn a_texture_is_shown_when_its_last_byte_is_there() {
     assert!(matches!(p.landing(at - 4096, 16), Landing::There) && matches!(p.landing(at + bytes.len() - 8, 16), Landing::Across));
     b.land(at, bytes, true);
     assert!(!p.reads_pending(handle) && matches!(p.landing(at, 16), Landing::There));
-    assert!(matches!(f.view(handle, 41, 1, None), Seen::Coming));
+    assert!(matches!(f.view(handle, 41, 1, None), Seen::Coming { .. }));
     f.settle();
     // (The texture's first level is the file's third.)
     assert_eq!(b.said(), [(40, 3, Some((0, u32::MAX)), false), (41, 1, Some((0, u32::MAX)), false)]);
@@ -330,7 +330,7 @@ fn a_loaded_texture_lives_as_long_as_something_names_it() {
         handle
     };
     let handle = load();
-    assert!(p.is_loaded(handle) && matches!(f.view(handle, 70, 1, None), Seen::Coming));
+    assert!(p.is_loaded(handle) && matches!(f.view(handle, 70, 1, None), Seen::Coming { .. }));
     assert_eq!(p.memory_start(handle, 4096).as_deref(), Ok(&file.tiled[..4096]));
     f.settle();
     b.holds(handle, &file, 0);
@@ -352,7 +352,7 @@ fn a_loaded_texture_lives_as_long_as_something_names_it() {
     assert!(!p.is_loaded(handle) && f.now(handle, None, Duration::ZERO).is_none());
     // One that ends before the card has it comes to nothing, and nobody is told of it.
     let handle = load();
-    assert!(matches!(f.view(handle, 71, 1, None), Seen::Coming));
+    assert!(matches!(f.view(handle, 71, 1, None), Seen::Coming { .. }));
     p.field_names(handle, false);
     f.settle();
     assert!(b.said().is_empty());
@@ -374,7 +374,7 @@ fn a_texture_in_the_titles_memory_follows_what_the_title_writes() {
     assert_eq!((f.known(at, &key), f.plain(0, &key)), (None, None));
     let handle = f.plain(at, &key).expect("a handle");
     assert_eq!((f.plain(at, &key), f.known(at, &key)), (Some(handle), Some(handle)), "one for all who ask");
-    assert!(matches!(f.view(handle, 5, 1, Some(&view_from(0))), Seen::Coming));
+    assert!(matches!(f.view(handle, 5, 1, Some(&view_from(0))), Seen::Coming { .. }));
     f.settle();
     b.holds(handle, &files[0], 0);
     assert_eq!(b.said(), [(5, 1, Some((0, u32::MAX)), false)]);
@@ -428,7 +428,7 @@ fn a_texture_in_the_titles_memory_follows_what_the_title_writes() {
     assert_eq!(f.known(at, &key), None);
     b.said();
     let nowhere = f.plain(0x10000, &key).expect("a handle");
-    assert!(matches!(f.view(nowhere, 9, 1, None), Seen::Coming));
+    assert!(matches!(f.view(nowhere, 9, 1, None), Seen::Coming { .. }));
     f.settle();
     assert_eq!(b.said(), [(9, 1, None, false)]);
     assert!(f.now(nowhere, None, Duration::from_millis(1)).is_none());
@@ -458,7 +458,7 @@ impl Shows for Last {
         let its = &mut lock(&self.0)[slot as usize];
         match now() {
             Seen::Here { what, coming } => *its = (what.map(|t| t.resource().clone()), coming),
-            Seen::Coming => its.1 = true,
+            Seen::Coming { .. } => its.1 = true,
             Seen::Nothing => *its = (None, false),
         }
     }
@@ -591,10 +591,12 @@ fn vram_trim_keeps_headroom_and_avoids_double_eviction() {
     use super::super::files_card::floor;
 
     let mib = |n: u64| n << 20;
-    // Adaptive reserve scales above card::SHORT (768 MiB) across 8 / 12 / 16+ GB cards.
-    assert_eq!(reserve(mib(7_200)), mib(1_024));
+    // Adaptive reserve scales cleanly above card::short_margin() across 8 / 10 / 12 / 16+ GB cards.
+    assert_eq!(reserve(mib(7_200)), mib(640));
+    assert_eq!(reserve(mib(9_500)), mib(1_024));
     assert_eq!(reserve(mib(11_000)), mib(1_536));
     assert_eq!(reserve(mib(22_373)), mib(2_048));
+    assert_eq!(default_kept_budget(mib(7_200)).0, mib(128));
 
     // Compaction floor caps absolute steady-state holes on large cards (512 MiB large, 64 MiB small)
     // without shrinking the 2-heap minimum on small workloads.
@@ -617,6 +619,6 @@ fn vram_trim_keeps_headroom_and_avoids_double_eviction() {
     // `reclaimable` credits those excess holes so the remaining 9.4 GiB cache is NOT double-trimmed.
     assert_eq!(kept_limit(budget, used, most, trimmed), most);
 
-    // 8 GB card leaves a full 1 GiB free even with steady-state holes inside live heaps.
-    assert_eq!(kept_limit(mib(7_200), mib(6_800), mib(2_000), 0), mib(1_376));
+    // 8 GB card leaves 640 MiB free even with steady-state holes inside live heaps.
+    assert_eq!(kept_limit(mib(7_200), mib(6_800), mib(2_000), 0), mib(1_760));
 }

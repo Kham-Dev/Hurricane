@@ -11,6 +11,9 @@ use super::bindings::{Bindings, Constants, RawBuffer, StaticSampler};
 use super::desc::Stage;
 use super::plan::{Source, TableView};
 
+#[path = "own_opt.rs"]
+mod opt;
+
 /// Kind, space, first and last register of every binding a DXIL container declares (`PSV0`), sorted.
 fn declared_bindings(code: &[u8]) -> Option<Vec<[u32; 4]>> {
     let word = |bytes: &[u8], at: usize| Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?));
@@ -145,10 +148,10 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             }
             return Some((code, None));
         }
-        return None;
+        return opt::lookup(hash, stage, pack_code, super::card::is_nvidia()).map(|code| (code, None));
     }
     if stage != Stage::Compute {
-        return None;
+        return opt::lookup(hash, stage, pack_code, super::card::is_nvidia()).map(|code| (code, None));
     }
     const HALF: &[u8] = include_bytes!("../../shaders/shadow_002e.dxil");
     const FULL: &[u8] = include_bytes!("../../shaders/shadow_07c9.dxil");
@@ -162,6 +165,7 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const SUN_TILE_CLASSIFY_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_9991.vsh5");
     const SHADOW_CASCADES_ALPHA_CODE: &[u8] = include_bytes!("../../shaders/shadow_ab54.dxil");
     const SHADOW_CASCADES_ALPHA_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_ab54.vsh5");
+    const SHADOW_CASCADES_ALPHA_FAST: &[u8] = include_bytes!("../../shaders/shadow_ab54_fast.dxil");
     const SHADOW_MISC_ALPHA_CODE: &[u8] = include_bytes!("../../shaders/shadow_31d7.dxil");
     const SHADOW_MISC_ALPHA_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_31d7.vsh5");
     const SHADOW_MISC_HAIR_ALPHA_CODE: &[u8] = include_bytes!("../../shaders/shadow_1d44.dxil");
@@ -171,9 +175,7 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
     const SHADOW_MISC_ALPHA_PPPC_CODE: &[u8] = include_bytes!("../../shaders/shadow_fa0b.dxil");
     const SHADOW_MISC_ALPHA_PPPC_BINDINGS: &[u8] = include_bytes!("../../shaders/shadow_fa0b.vsh5");
     const SHADOW_CASCADES_CB: &[u8] = include_bytes!("../../shaders/shadow_be6c.dxil");
-    const SHADOW_CASCADES_CB_AMD: &[u8] = include_bytes!("../../shaders/shadow_be6c_amd.dxil");
     const SHADOW_CASCADES_ALPHA_CB: &[u8] = include_bytes!("../../shaders/shadow_922e.dxil");
-    const SHADOW_CASCADES_ALPHA_CB_AMD: &[u8] = include_bytes!("../../shaders/shadow_922e_amd.dxil");
     const RT_DISTANT_SHADOW_TILED: &[u8] = include_bytes!("../../shaders/shadow_a1b2.dxil");
     const RT_DISTANT_LOD_LIGHT: &[u8] = include_bytes!("../../shaders/shadow_b0f7.dxil");
     const SHADOW_FILTER_A: &[u8] = include_bytes!("../../shaders/shadow_b1eb.dxil");
@@ -265,10 +267,17 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             None,
         ),
         0xab54_55fc_6abb_804f => {
-            let b = SHADOW_CASCADES_ALPHA_PARSED
-                .get_or_init(|| Arc::new(Bindings::read(SHADOW_CASCADES_ALPHA_BINDINGS).expect("embedded ab54 VSH5")))
-                .clone();
-            (1 << 13, "ShadowTiledCascadesAlpha", "8-bit LanePairs tiled alpha shadow fix", SHADOW_CASCADES_ALPHA_CODE, Some(b))
+            if opt::enabled()
+                && super::card::sun_fast_on_nvidia()
+                && let Some(fast) = match_psv(&[SHADOW_CASCADES_ALPHA_FAST])
+            {
+                (1 << 30, "ShadowTiledCascadesAlphaFast", "8-bit fast NVIDIA sun-shadow override", fast, None)
+            } else {
+                let b = SHADOW_CASCADES_ALPHA_PARSED
+                    .get_or_init(|| Arc::new(Bindings::read(SHADOW_CASCADES_ALPHA_BINDINGS).expect("embedded ab54 VSH5")))
+                    .clone();
+                (1 << 13, "ShadowTiledCascadesAlpha", "8-bit LanePairs tiled alpha shadow fix", SHADOW_CASCADES_ALPHA_CODE, Some(b))
+            }
         }
         0x31d7_0320_7b51_549a => {
             let b = SHADOW_MISC_ALPHA_PARSED
@@ -307,20 +316,18 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             (1 << 19, "ShadowTiledMiscAlphaPPPC", "8-bit LanePairs tiled misc alpha shadow fix", SHADOW_MISC_ALPHA_PPPC_CODE, Some(b))
         }
         0xbe6c_e5d8_49d5_1127 => {
-            let (code, kind) = if super::card::supports_wave64() {
-                (SHADOW_CASCADES_CB_AMD, "native Wave64 0-barrier checkerboard sun-shadow fix")
-            } else {
-                (SHADOW_CASCADES_CB, "8-bit stripped Wave32 checkerboard sun-shadow fix")
-            };
-            (1 << 20, "ShadowTiledCascadesCB", kind, match_psv(&[code])?, None)
+            if super::card::supports_wave64() {
+                // Keep Wave64 GPUs (AMD) off the legacy 9-bit WIDE_TILES blob; runtime `amd_shaders`
+                // translates native Wave64 0-barrier 8-bit tiles via `with_wide_tiles_disabled`.
+                return None;
+            }
+            (1 << 20, "ShadowTiledCascadesCB", "8-bit stripped Wave32 checkerboard sun-shadow fix", match_psv(&[SHADOW_CASCADES_CB])?, None)
         }
         0x922e_1d0e_e1e1_9a85 => {
-            let (code, kind) = if super::card::supports_wave64() {
-                (SHADOW_CASCADES_ALPHA_CB_AMD, "native Wave64 0-barrier checkerboard alpha sun-shadow fix")
-            } else {
-                (SHADOW_CASCADES_ALPHA_CB, "8-bit stripped Wave32 checkerboard alpha sun-shadow fix")
-            };
-            (1 << 21, "ShadowTiledCascadesAlphaCB", kind, match_psv(&[code])?, None)
+            if super::card::supports_wave64() {
+                return None;
+            }
+            (1 << 21, "ShadowTiledCascadesAlphaCB", "8-bit stripped Wave32 checkerboard alpha sun-shadow fix", match_psv(&[SHADOW_CASCADES_ALPHA_CB])?, None)
         }
         0x0e90_505e_ff27_4aa4 if !super::card::supports_wave64() => (
             1 << 22,
@@ -378,7 +385,7 @@ pub(super) fn override_program(hash: u64, stage: Stage, pack_code: &[u8]) -> Opt
             match_psv(&[RDNA2_CONES_1171])?,
             None,
         ),
-        _ => return None,
+        _ => return opt::lookup(hash, stage, pack_code, super::card::is_nvidia()).map(|code| (code, None)),
     };
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
@@ -672,6 +679,53 @@ mod tests {
                 let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
                 pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for {hash:016x}: {e}"));
             }
+            // Verify fast 8-bit NVIDIA sun-shadow override compiles against live render.pack bindings.
+            {
+                const FAST_AB54: &[u8] = include_bytes!("../../shaders/shadow_ab54_fast.dxil");
+                let pack_ab54 = pack.program(0xab54_55fc_6abb_804f, Stage::Compute).expect("ab54");
+                assert_eq!(
+                    declared_bindings(FAST_AB54),
+                    declared_bindings(&pack_ab54.code),
+                    "shadow_ab54_fast PSV0 must match ab54 bindings"
+                );
+                let sig = super::super::rootsig::build(&[(Stage::Compute, &pack_ab54.bindings)], false).expect("rootsig");
+                let rs: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &sig.bytes) }.expect("CreateRootSignature");
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: FAST_AB54.as_ptr().cast(), BytecodeLength: FAST_AB54.len() },
+                    ..Default::default()
+                };
+                let pso: Result<ID3D12PipelineState, _> = unsafe { gpu.device.CreateComputePipelineState(&desc) };
+                let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+                pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for shadow_ab54_fast: {e}"));
+            }
+            // Verify all 66 optimized native shader overrides match live render.pack PSV0 exactly and compile on D3D12.
+            for s in opt::OPT_SHADERS {
+                let len = u32::from_le_bytes(s.dxil[24..28].try_into().unwrap()) as usize;
+                assert!(s.dxil.starts_with(b"DXBC") && len == s.dxil.len(), "opt {:016x} {:?}", s.hash, s.stage);
+                let prog = pack.program(s.hash, s.stage).expect("pack program for opt shader");
+                if !s.nvidia_only || super::super::card::is_nvidia() {
+                    assert!(prog.code.is_own(), "opt {:016x} {:?} must override live render.pack", s.hash, s.stage);
+                    assert_eq!(&*prog.code, s.dxil, "opt {:016x} {:?} bytes mismatch", s.hash, s.stage);
+                } else {
+                    assert_eq!(opt::lookup_for(s.hash, s.stage, &prog.code, true), Some(s.dxil), "opt PSV0 mismatch {:016x} {:?}", s.hash, s.stage);
+                }
+                if s.nvidia_only {
+                    assert!(opt::lookup_for(s.hash, s.stage, &prog.code, false).is_none(), "nvidia_only gate {:016x}", s.hash);
+                }
+                if s.stage == Stage::Compute {
+                    let sig = super::super::rootsig::build(&[(Stage::Compute, &prog.bindings)], false).expect("rootsig");
+                    let rs: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &sig.bytes) }.expect("CreateRootSignature");
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: s.dxil.as_ptr().cast(), BytecodeLength: s.dxil.len() },
+                        ..Default::default()
+                    };
+                    let pso: Result<ID3D12PipelineState, _> = unsafe { gpu.device.CreateComputePipelineState(&desc) };
+                    let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+                    pso.unwrap_or_else(|e| panic!("CreateComputePipelineState failed for opt {:016x}: {e}", s.hash));
+                }
+            }
         }
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
@@ -699,5 +753,51 @@ mod tests {
         assert!(!ray_bin_opt_for(Some("0")));
         assert!(!ray_bin_opt_for(Some("off")));
         assert!(!ray_bin_opt_for(Some("false")));
+    }
+
+    #[test]
+    fn opt_lookup_requires_exact_psv0_match_not_subset() {
+        // Synthesize a minimal DXBC container with a PSV0 part containing the given sorted bindings.
+        fn fake_dxbc_with_psv0(bindings: &[[u32; 4]]) -> Vec<u8> {
+            let mut psv = Vec::new();
+            psv.extend_from_slice(&0u32.to_le_bytes()); // RuntimeInfo size = 0 -> list starts at offset 4
+            psv.extend_from_slice(&(bindings.len() as u32).to_le_bytes());
+            psv.extend_from_slice(&16u32.to_le_bytes());
+            for b in bindings {
+                for w in b {
+                    psv.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            let part_offset = 36u32;
+            let total = 36 + 8 + psv.len();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]); // hash
+            out.extend_from_slice(&1u32.to_le_bytes()); // version
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // part count
+            out.extend_from_slice(&part_offset.to_le_bytes());
+            out.extend_from_slice(b"PSV0");
+            out.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+            out.extend_from_slice(&psv);
+            out
+        }
+
+        let sample = &opt::OPT_SHADERS[0];
+        let exact_bindings = declared_bindings(sample.dxil).expect("sample PSV0");
+        assert!(!exact_bindings.is_empty());
+
+        // Exact PSV0 match succeeds (for non-RT candidate or matching SFI0).
+        let exact_pack = fake_dxbc_with_psv0(&exact_bindings);
+        assert_eq!(opt::lookup_for(sample.hash, sample.stage, &exact_pack, true), Some(sample.dxil));
+
+        // Strict superset pack (candidate is a strict subset — e.g. unpromoted cb128 shifting cb128..cb134) MUST be rejected.
+        let mut superset = exact_bindings.clone();
+        superset.push([0, 1, 134, 134]);
+        let superset_pack = fake_dxbc_with_psv0(&superset);
+        assert_eq!(opt::lookup_for(sample.hash, sample.stage, &superset_pack, true), None);
+
+        // Empty / invalid pack code is rejected.
+        assert_eq!(opt::lookup_for(sample.hash, sample.stage, &[], true), None);
     }
 }

@@ -31,7 +31,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
 use windows::core::{Interface, PCSTR};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::bindings::Bindings;
@@ -78,14 +77,25 @@ pub enum Rectangles {
     Itself,
 }
 
+/// Root signature, binding plan, rectangle mode, and compiler recipe built once per pipeline.
+/// Populated synchronously when shaders are already in RAM, or lazily on a background compiler
+/// thread when AMD runtime shader translation is needed (never stalling the game's recording thread).
+struct Prepared {
+    plan: Arc<Plan>,
+    signature: ID3D12RootSignature,
+    rectangles: Rectangles,
+    recipe: Recipe,
+}
+
 /// A pipeline: what to set for it, and its state as soon as that is made.
 pub struct Made {
-    /// What to set. Equal ones of one root signature are one object.
-    pub plan: Arc<Plan>,
-    /// None only where [`Self::failed`] says why. Equal ones are one object. Every one opens both descriptor heaps to the programs, so a
-    /// list has to have both set (`SetDescriptorHeaps`) before it sets a signature.
-    pub signature: Option<ID3D12RootSignature>,
-    pub rectangles: Rectangles,
+    /// Binding plan, root signature, rectangle mode, and compiler recipe. Always populated before
+    /// `state` becomes non-null.
+    prepared: OnceLock<Prepared>,
+    /// Pipeline description + quad flag for deferred preparation on a background worker thread.
+    pending: Option<(Pipeline, bool)>,
+    /// True if this is a compute pipeline (known immediately even before `prepared` is built).
+    compute: bool,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -95,8 +105,6 @@ pub struct Made {
     told: Condvar,
     /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
-    /// What its state is made of. None: there will be none.
-    recipe: Option<Recipe>,
     /// By what its description says ([`super::ahead::name_of`]).
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
@@ -107,13 +115,85 @@ pub struct Made {
     timed_out: AtomicBool,
 }
 
-/// A pipeline state, and whether some list had it set before ([`Made::set`]).
+/// A pipeline state, and when a list first set it ([`Made::set`]).
 struct State {
     state: ID3D12PipelineState,
-    used: OnceLock<()>,
+    used: OnceLock<Instant>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
     sets: AtomicU32,
+}
+
+thread_local! {
+    /// Pipeline currently being passed to `SetPipelineState` on this thread, or null.
+    static BEING_SET: std::cell::Cell<*const Made> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Active pipeline being set on a crashing thread, for crash-site driver diagnostics.
+pub(crate) struct BeingSet(*const Made);
+
+// SAFETY: read-only while the crashing thread stays blocked in its crash handler.
+unsafe impl Send for BeingSet {}
+
+impl BeingSet {
+    /// # Safety
+    /// The thread from which [`being_set`] was captured must remain blocked inside its crash handler.
+    pub(crate) unsafe fn words(&self) -> String {
+        // SAFETY: the caller on the crashing thread holds `&Made` until `while_set` exits.
+        let made = unsafe { &*self.0 };
+        let first = match made.there().and_then(|s| s.used.get()) {
+            Some(since) => format!("first set {:.3} s ago", since.elapsed().as_secs_f64()),
+            None => "never set before".into(),
+        };
+        format!("{} ({:032x}), {first}", made.past(), made.name)
+    }
+}
+
+/// Returns the pipeline this thread is currently setting in `SetPipelineState`, if any.
+pub(crate) fn being_set() -> Option<BeingSet> {
+    let made = BEING_SET.get();
+    (!made.is_null()).then_some(BeingSet(made))
+}
+
+const ROOMY: u64 = 2 << 30;
+
+/// Tracks host-RAM shortage transitions so mapped file caches trim before evicting pipelines.
+#[derive(Default)]
+struct Shortage {
+    low: bool,
+    times: u32,
+    least: Option<u64>,
+}
+
+impl Shortage {
+    fn look(&mut self, free: u64) -> bool {
+        if free != 0 {
+            self.least = Some(self.least.map_or(free, |least| least.min(free)));
+        }
+        let begins = !self.low && (1..ROOMY).contains(&free);
+        self.low = begins || (self.low && free < ROOMY + (512 << 20));
+        self.times += u32::from(begins);
+        begins
+    }
+}
+
+fn env_on(name: &str) -> bool {
+    !std::env::var(name)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn all_stay_short() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_on("LARP_PC_SHORTAGE") && kept_here() > KEPT)
+}
+
+pub(super) fn compute_stays_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_on("LARP_PC_KEEP_COMPUTE"))
+}
+
+fn memory_free() -> u64 {
+    super::promise::ram_now().map_or(0, |ram| ram.free_phys)
 }
 
 const NOT_ASKED: u8 = 0;
@@ -129,10 +209,17 @@ const LONG: Duration = Duration::from_millis(20);
 /// How many of those are told of.
 const TOLD: u64 = 64;
 
-/// How many states stay on a PC with so many bytes of memory. What is there already nobody waits for: made during play one takes 2 ms, but now and then
-/// 90, when Windows is putting its file of them in order ([`super::finished`]).
-pub(crate) fn kept_with(memory: u64) -> usize {
+/// How many states stay on a PC with so many bytes of memory (`memory`), of which `free` are available
+/// (clamped by commit headroom), and `room` is NVIDIA's active shader heap in MiB if known.
+///
+/// - When NVIDIA's shader heap is `< 1024 MiB` (e.g. non-admin default 512 MiB), cap to `KEPT` (4,096)
+///   to avoid driver shader-heap exhaustion crashes.
+/// - On 16 GB PCs with `>= 10 GiB` free RAM+commit headroom (and `>= 1 GiB` shader heap on NVIDIA),
+///   keep `2 * KEPT` (8,192) to cut mid-gameplay PSO reloads.
+pub(crate) fn kept_with(memory: u64, free: u64, room: Option<u32>) -> usize {
     match memory >> 30 {
+        _ if room.is_some_and(|mib| mib < 1024) => KEPT,
+        14..20 if free >> 30 >= 10 => 2 * KEPT,
         0..20 => KEPT,
         20..44 => 2 * KEPT,
         _ => 4 * KEPT,
@@ -141,18 +228,37 @@ pub(crate) fn kept_with(memory: u64) -> usize {
 
 /// As many as stay on this one.
 pub(crate) fn kept_here() -> usize {
-    // SAFETY: a plain question; the structure says how large it is.
-    let memory = unsafe {
-        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
-        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullTotalPhys }
-    };
-    kept_with(memory)
+    let is_nvidia = super::card::get().is_some_and(|c| c.vendor_id == super::driver_profile::NVIDIA);
+    let room = super::driver_profile::shader_heap_mib();
+    // If NVIDIA did not report its shader heap size, keep 16 GB rigs conservatively at KEPT.
+    let counts = !is_nvidia || room.is_some();
+    super::promise::ram_now().map_or(KEPT, |ram| {
+        let free = if counts { ram.free_phys.min(ram.avail_commit) } else { 0 };
+        kept_with(ram.total_phys, free, room)
+    })
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
 impl Made {
+    /// What to set. Always `Some` once [`Self::state`] is `Some`. Equal ones of one root signature are one object.
+    #[inline]
+    pub fn plan(&self) -> Option<&Arc<Plan>> {
+        self.prepared.get().map(|p| &p.plan)
+    }
+
+    /// Root signature for this pipeline. Always `Some` once [`Self::state`] is `Some`.
+    #[inline]
+    pub fn signature(&self) -> Option<&ID3D12RootSignature> {
+        self.prepared.get().map(|p| &p.signature)
+    }
+
+    /// How this pipeline draws rectangle lists.
+    #[inline]
+    pub fn rectangles(&self) -> Rectangles {
+        self.prepared.get().map_or(Rectangles::No, |p| p.rectangles)
+    }
+
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
     pub fn state(&self) -> Option<&ID3D12PipelineState> {
         Some(&self.there()?.state)
@@ -174,13 +280,16 @@ impl Made {
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
         let mut first = false;
-        used.get_or_init(|| {
-            first = true;
-            set();
+        self.while_set(|| {
+            used.get_or_init(|| {
+                first = true;
+                set();
+                Instant::now()
+            });
+            if !first {
+                set();
+            }
         });
-        if !first {
-            set();
-        }
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
@@ -188,9 +297,19 @@ impl Made {
         true
     }
 
+    fn while_set(&self, f: impl FnOnce()) {
+        BEING_SET.set(self);
+        f();
+        BEING_SET.set(std::ptr::null());
+    }
+
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
     /// The programs, and what became of the state so far.
     pub(super) fn past(&self) -> String {
-        let programs = self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default();
+        let programs = self.programs_label();
         match self.there() {
             Some(s) => format!("{programs}, made {:.1} s ago and set {} times since", s.born.elapsed().as_secs_f64(), s.sets.load(Ordering::Relaxed)),
             None => format!("{programs}, which is gone"),
@@ -204,7 +323,28 @@ impl Made {
 
     /// Short human-readable label of the shaders in this pipeline (for slow-compile diagnostics).
     pub(crate) fn programs_label(&self) -> String {
-        self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_else(|| format!("pipeline {:032x}", self.name))
+        if let Some(p) = self.prepared.get() {
+            return p.recipe.programs.to_string();
+        }
+        if let Some((of, quad)) = &self.pending {
+            let mut parts = Vec::with_capacity(2);
+            if let Some(h) = of.compute {
+                parts.push(format!("compute {h:016x}"));
+            } else if let Some(h) = of.mesh {
+                parts.push(format!("mesh {h:016x}"));
+            } else if let Some(h) = of.vertex {
+                parts.push(format!("vertex {h:016x}"));
+            }
+            if let Some(h) = of.pixel {
+                parts.push(format!("with {} {h:016x}", if *quad { "quad mask pixel" } else { "pixel" }));
+            } else if *quad {
+                parts.push("with the quad mask alone".to_owned());
+            }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
+        }
+        format!("pipeline {:032x}", self.name)
     }
 
     /// True if an earlier frame already hit the wait timeout while this pipeline is still compiling.
@@ -284,23 +424,56 @@ impl Made {
     }
 
     /// A pipeline there will be no state of.
-    fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
-        made.finish(Err(why));
-        made
-    }
-
-    fn new(plan: Arc<Plan>, signature: Option<ID3D12RootSignature>, rectangles: Rectangles, recipe: Option<Recipe>, name: Name) -> Self {
-        Self {
-            plan,
-            signature,
-            rectangles,
+    fn refused(why: String, name: Name, compute: bool) -> Self {
+        let made = Self {
+            prepared: OnceLock::new(),
+            pending: None,
+            compute,
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             done: Mutex::new(false),
             told: Condvar::new(),
             asked: AtomicU8::new(NOT_ASKED),
-            recipe,
+            name,
+            last: AtomicU32::new(0),
+            timed_out: AtomicBool::new(false),
+        };
+        made.finish(Err(why));
+        made
+    }
+
+    /// A pipeline whose shaders are not yet in RAM (AMD runtime translation) and will be described
+    /// and compiled entirely on a background worker thread without blocking the recording thread.
+    fn deferred(of: Pipeline, quad: bool, name: Name) -> Self {
+        let compute = of.compute.is_some();
+        Self {
+            prepared: OnceLock::new(),
+            pending: Some((of, quad)),
+            compute,
+            state: AtomicPtr::default(),
+            failed: OnceLock::new(),
+            done: Mutex::new(false),
+            told: Condvar::new(),
+            asked: AtomicU8::new(NOT_ASKED),
+            name,
+            last: AtomicU32::new(0),
+            timed_out: AtomicBool::new(false),
+        }
+    }
+
+    fn new(plan: Arc<Plan>, signature: ID3D12RootSignature, rectangles: Rectangles, recipe: Recipe, name: Name) -> Self {
+        let compute = recipe.programs.first.stage == Stage::Compute;
+        let prepared = OnceLock::new();
+        let _ = prepared.set(Prepared { plan, signature, rectangles, recipe });
+        Self {
+            prepared,
+            pending: None,
+            compute,
+            state: AtomicPtr::default(),
+            failed: OnceLock::new(),
+            done: Mutex::new(false),
+            told: Condvar::new(),
+            asked: AtomicU8::new(NOT_ASKED),
             name,
             last: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
@@ -340,8 +513,11 @@ pub struct Stats {
 pub struct Pipelines {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
+    /// Compute pipelines stay resident while host RAM is short.
+    compute_stays: bool,
     /// So many states stay ([`KEPT`]).
     most: usize,
+    shortage: Mutex<Shortage>,
 }
 
 /// The programs of a pipeline: the first one, the pixel program or 0, and whether it is the form for quads.
@@ -373,6 +549,20 @@ fn disable_rdna3_conservative_raster(is_rdna3: bool, mesh: Option<u64>, pixel: O
     is_rdna3 && mesh == Some(RDNA3_CR_HANG_MESH) && pixel == Some(RDNA3_CR_HANG_PIXEL)
 }
 
+/// Maximum concurrent pipeline compiler workers on AMD during live gameplay (`world_drawn() == true`).
+/// Caps heavy `amdxc64.dll` LLVM compiles to ~25% of hardware threads (2..=6) so the game's
+/// recording threads are never starved into multi-second hitches. Menus/loading (`!world_drawn()`)
+/// use the full worker pool.
+fn amd_live_worker_cap(lps: usize, world_drawn: bool, total_threads: usize, env_override: Option<&str>) -> usize {
+    if !world_drawn {
+        return total_threads;
+    }
+    if let Some(n) = env_override.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        return total_threads.min(n);
+    }
+    total_threads.min((lps / 4).clamp(2, 6))
+}
+
 struct Shared {
     device: ID3D12Device2,
     /// Those the driver's compiler falls over on this PC ([`Pipelines::leaving`]).
@@ -381,6 +571,8 @@ struct Shared {
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
+    /// Total worker threads in this pool (`usize::MAX` when constructed with 0 threads for tests).
+    total_threads: usize,
     /// The most threads that make things ahead at a time: a draw that waits finds another.
     most_ahead: usize,
     formats: Formats,
@@ -418,6 +610,8 @@ struct Shared {
 struct Queues {
     now: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
+    /// Threads currently compiling `NOW` pipelines.
+    at_now: usize,
     /// Threads that make something ahead now.
     at_ahead: usize,
     over: bool,
@@ -442,6 +636,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
+            total_threads: if threads == 0 { usize::MAX } else { threads },
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
             formats: Formats::of(device),
             all: Mutex::default(),
@@ -469,7 +664,13 @@ impl Pipelines {
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, most: KEPT })
+        Ok(Self { shared, threads, compute_stays: compute_stays_asked(), most: KEPT, shortage: Mutex::default() })
+    }
+
+    /// While host RAM is short, keep compute pipelines resident and only evict idle graphics states.
+    pub(crate) fn compute_stays(mut self, on: bool) -> Self {
+        self.compute_stays = on;
+        self
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -596,12 +797,36 @@ impl Pipelines {
         made.want(self.shared.turn.load(Ordering::Relaxed))
     }
 
+    fn stay_now(&self, count: usize, free: u64, all_stay: bool) -> usize {
+        let mut s = lock(&self.shortage);
+        if s.look(free) {
+            crate::system::trim::pressed();
+            if s.times <= 20 {
+                tracing::info!(
+                    "PC renderer: host memory low ({} MiB free); trimming idle mapped files",
+                    free >> 20
+                );
+            }
+        }
+        drop(s);
+        if !all_stay && count > KEPT.min(self.most) && (1..ROOMY / 2).contains(&free) {
+            KEPT.min(self.most)
+        } else {
+            self.most
+        }
+    }
+
     /// A turn is over (a second or so). When there are too many states, those nobody wanted for longest are taken away; and those taken away
     /// earlier are given back to the driver as soon as `through` says that the card is through with all lists begun before a time.
     ///
     /// # Safety
     /// Whoever wanted a state ([`Self::want`]) has it in a list, or is through with it, [`STAYS`] turns later.
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) -> u32 {
+        // SAFETY: the caller's.
+        unsafe { self.turn_with(through, memory_free(), all_stay_short()) }
+    }
+
+    unsafe fn turn_with(&self, through: &dyn Fn(Instant) -> bool, free_now: u64, all_stay: bool) -> u32 {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
@@ -626,14 +851,26 @@ impl Pipelines {
         };
         drop(free);
         let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS {
+        let most = self.stay_now(count, free_now, all_stay);
+        let compute_stays = self.compute_stays && !all_stay && (1..ROOMY / 2).contains(&free_now);
+        let effective = if compute_stays {
+            lock(&s.there).iter().filter(|m| !m.is_compute()).count()
+        } else {
+            count
+        };
+        if effective <= most || now <= STAYS {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = (effective - most + most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
+        let mut idle: Vec<(u32, usize)> = there
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.last.load(Ordering::Relaxed), i))
+            .filter(|&(last, i)| last <= until && !(compute_stays && there[i].is_compute()))
+            .collect();
         idle.sort_unstable();
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
@@ -697,7 +934,13 @@ impl Shared {
         let known = lock(&self.all).get(&key).cloned();
         let made = known.unwrap_or_else(|| {
             let name = compiled::name(NAMELESS, &key);
-            let fresh = Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
+            let fresh = if self.pack.is_fast_ready(of, quad) {
+                Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name, of.compute.is_some())))
+            } else {
+                // AMD shader not yet in RAM: never stall the game's recording thread running
+                // `larp-shader` / `dxil.dll` or reading `.amds1` from disk. Defer description to the worker.
+                Arc::new(Made::deferred(of.clone(), quad, name))
+            };
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
         });
@@ -727,7 +970,7 @@ impl Shared {
     /// Everything but the pipeline state.
     fn describe(&self, of: &Pipeline, quad: bool, name: Name) -> Result<Made, String> {
         let (plan, recipe) = self.recipe(of, quad)?;
-        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name))
+        Ok(Made::new(plan, recipe.signature.clone(), recipe.rectangles, recipe, name))
     }
 
     /// What a pipeline reads, and what it is made of.
@@ -827,35 +1070,52 @@ impl Shared {
     fn make_all(&self) {
         let mut behind = false;
         while let Some((made, ahead)) = self.next() {
-            if behind != ahead {
-                behind = ahead;
-                crate::engine::placement::behind(ahead);
+            // On AMD during live gameplay (`world_drawn()`), keep ALL compiler threads at
+            // BELOW_NORMAL so heavy `amdxc64.dll` LLVM compiles never preempt the game's recording threads.
+            let want_behind = ahead || (self.pack.is_amd() && super::frames::world_drawn());
+            if behind != want_behind {
+                behind = want_behind;
+                crate::engine::placement::behind(behind);
                 // The game's own threads go before work nobody waits for.
                 // SAFETY: this thread's own priority.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
             }
             self.make_one(&made);
-            if ahead {
-                lock(&self.queues).at_ahead -= 1;
-                // (Whoever left the next one to others because too many were at it.)
-                self.work.notify_one();
+            {
+                let mut q = lock(&self.queues);
+                if ahead {
+                    q.at_ahead -= 1;
+                } else {
+                    q.at_now -= 1;
+                }
             }
+            // Wake any sibling parked on either `most_ahead` or AMD live-gameplay concurrency cap.
+            self.work.notify_one();
         }
+    }
+
+    /// Total concurrent compiler workers allowed right now on AMD.
+    fn amd_live_cap(&self) -> usize {
+        if !self.pack.is_amd() {
+            return usize::MAX;
+        }
+        let lps = std::thread::available_parallelism().map_or(8, usize::from);
+        let env = std::env::var("LARP_AMD_LIVE_COMPILE_THREADS").ok();
+        amd_live_worker_cap(lps, super::frames::world_drawn(), self.total_threads, env.as_deref())
     }
 
     /// Effective speculative `ahead` worker cap on AMD:
     /// - During menus/loading (`!world_drawn()`): allow up to `min(10)` threads (reserving 2 threads
     ///   for `NOW` draws on 12-worker pools) so cold AMD caches drain faster on high-core CPUs.
-    /// - During live 3D gameplay (`world_drawn()`): allow up to `min(6)` below-normal threads on
-    ///   16+ logical-processor CPUs (`min(3)` on smaller CPUs) so backlogs finish without stalling
-    ///   recording threads or leaving 16c/32t CPUs starved at 25-30% CPU.
+    /// - During live 3D gameplay (`world_drawn()`): bounded strictly below `amd_live_cap()` so at
+    ///   least one compiler slot remains available for `NOW` draws while recording threads stay unstarved.
     fn most_ahead_now(&self) -> usize {
         if !super::card::is_amd() {
             return self.most_ahead;
         }
         if super::frames::world_drawn() {
-            let lps = std::thread::available_parallelism().map_or(8, usize::from);
-            self.most_ahead.min(if lps >= 16 { 6 } else { 3 })
+            let live_cap = self.amd_live_cap();
+            self.most_ahead.min(live_cap.saturating_sub(1).max(1))
         } else {
             self.most_ahead.min(10)
         }
@@ -868,14 +1128,18 @@ impl Shared {
             if q.over {
                 return None;
             }
-            if let Some(made) = q.now.pop_front() {
-                return Some((made, false));
-            }
-            if q.at_ahead < self.most_ahead_now()
-                && let Some(made) = q.ahead.pop_front()
-            {
-                q.at_ahead += 1;
-                return Some((made, true));
+            let live_cap = self.amd_live_cap();
+            if q.at_now + q.at_ahead < live_cap {
+                if let Some(made) = q.now.pop_front() {
+                    q.at_now += 1;
+                    return Some((made, false));
+                }
+                if q.at_ahead < self.most_ahead_now()
+                    && let Some(made) = q.ahead.pop_front()
+                {
+                    q.at_ahead += 1;
+                    return Some((made, true));
+                }
             }
             q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
         }
@@ -883,25 +1147,61 @@ impl Shared {
 
     fn make_one(&self, made: &Arc<Made>) {
         let now = made.asked.load(Ordering::Acquire) == NOW;
-        let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
+        if !made.begin() {
+            return;
+        }
         let (began, at_work) = (Instant::now(), AtWork::now());
+        // Resolve deferred AMD pipeline description (shader translation + root signature) here on
+        // the worker thread so `Shared::ask()` never stalls the recording thread.
+        if made.prepared.get().is_none() {
+            let Some((of, quad)) = made.pending.as_ref() else {
+                return;
+            };
+            let prep = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.recipe(of, *quad)))
+                .unwrap_or_else(|_| Err("its description panicked".to_owned()));
+            match prep {
+                Ok((plan, recipe)) => {
+                    let _ = made.prepared.set(Prepared {
+                        plan,
+                        signature: recipe.signature.clone(),
+                        rectangles: recipe.rectangles,
+                        recipe,
+                    });
+                }
+                Err(why) => {
+                    let micros = began.elapsed().as_micros() as u64;
+                    self.micros.fetch_add(micros, Ordering::AcqRel);
+                    self.longest_micros.fetch_max(micros, Ordering::AcqRel);
+                    self.failed.fetch_add(1, Ordering::AcqRel);
+                    made.finish(Err(why));
+                    return;
+                }
+            }
+        }
+        let Some(prepared) = made.prepared.get() else { return };
+        let recipe = &prepared.recipe;
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
+        let share = (now && (began.elapsed() >= LONG || result.as_ref().is_ok_and(|(_, d)| d.is_some()))).then(|| at_work.share());
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
                 Ok((_, Some(_))) => "from disk",
                 Ok(_) => "compiled",
                 Err(_) => "refused",
             };
-            tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
+            tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, share.unwrap_or(0.0));
         }
         let result = result.map(|(state, from_disk)| {
             if let Some(driver) = from_disk {
                 self.from_disk.fetch_add(1, Ordering::AcqRel);
                 self.compiled_again.fetch_add(u64::from(driver >= super::prepare::COMPILED), Ordering::AcqRel);
                 self.from_disk_micros.fetch_add(micros, Ordering::AcqRel);
+                if now && let Some(pct) = share {
+                    let work = Duration::from_secs_f64((micros as f64 / 1_000_000.0) * (pct / 100.0).clamp(0.0, 1.0));
+                    super::finished::loaded(work);
+                }
             }
             state
         });
@@ -1679,15 +1979,59 @@ pub(crate) mod tests {
         // Another state is another pipeline over the same signature and plan; the quad mask adds words of its own.
         g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
         let b = pipelines.prepare(&described(V_TRIANGLE, None, g.clone()), false);
-        assert!(!Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a.plan, &b.plan) && a.signature == b.signature);
+        assert!(!Arc::ptr_eq(&a, &b) && Arc::ptr_eq(a.plan().unwrap(), b.plan().unwrap()) && a.signature() == b.signature());
         let quad = pipelines.get(&described(V_TRIANGLE, None, g.clone()), true);
-        assert!(quad.signature != a.signature);
-        assert_eq!(quad.plan.stages[1].words.as_ref().unwrap().from, [(0, Source::QuadMask), (1, Source::Zero)]);
+        assert!(quad.signature() != a.signature());
+        assert_eq!(quad.plan().unwrap().stages[1].words.as_ref().unwrap().from, [(0, Source::QuadMask), (1, Source::Zero)]);
         // The corners are read alike: the same signature, and the same plan.
         let c = pipelines.get(&described(V_CORNERS, None, Graphics { topology: TOPOLOGY_RECTANGLES, ..g }), false);
-        assert!(Arc::ptr_eq(&a.plan, &c.plan) && !Arc::ptr_eq(&a, &c));
-        assert_eq!((a.rectangles, c.rectangles), (Rectangles::No, Rectangles::GeometryStage));
+        assert!(Arc::ptr_eq(a.plan().unwrap(), c.plan().unwrap()) && !Arc::ptr_eq(&a, &c));
+        assert_eq!((a.rectangles(), c.rectangles()), (Rectangles::No, Rectangles::GeometryStage));
         assert_eq!(pipelines.stats(), Stats { waiting: 4, signatures: 2, plans: 2, ..Stats::default() });
+    }
+
+    #[test]
+    fn amd_live_worker_cap_respects_world_drawn_and_env() {
+        // Menus/loading (!world_drawn): use full pool regardless of core count.
+        assert_eq!(amd_live_worker_cap(16, false, 12, None), 12);
+        assert_eq!(amd_live_worker_cap(8, false, 6, None), 6);
+        // Live gameplay (world_drawn): keep ~75% of threads free for recording threads.
+        assert_eq!(amd_live_worker_cap(8, true, 6, None), 2);
+        assert_eq!(amd_live_worker_cap(12, true, 9, None), 3);
+        assert_eq!(amd_live_worker_cap(16, true, 12, None), 4);
+        assert_eq!(amd_live_worker_cap(32, true, 12, None), 6);
+        // Explicit override clamps cleanly to total pool size.
+        assert_eq!(amd_live_worker_cap(16, true, 12, Some("8")), 8);
+        assert_eq!(amd_live_worker_cap(16, true, 4, Some("8")), 4);
+        assert_eq!(amd_live_worker_cap(16, true, 12, Some("0")), 4);
+    }
+
+    #[test]
+    fn deferred_made_starts_unprepared_with_readable_label() {
+        let p = Pipeline {
+            compute: None,
+            mesh: Some(0x1234_5678_9abc_def0),
+            vertex: None,
+            pixel: Some(0xfedc_ba98_7654_3210),
+            graphics: None,
+        };
+        let made = Made::deferred(p, false, 42);
+        assert!(made.plan().is_none());
+        assert!(made.signature().is_none());
+        assert_eq!(made.rectangles(), Rectangles::No);
+        assert!(!made.is_compute());
+        assert_eq!(made.programs_label(), "mesh 123456789abcdef0 with pixel fedcba9876543210");
+
+        let cp = Pipeline {
+            compute: Some(0xaaaa_bbbb_cccc_dddd),
+            mesh: None,
+            vertex: None,
+            pixel: None,
+            graphics: None,
+        };
+        let cmade = Made::deferred(cp, false, 99);
+        assert!(cmade.is_compute());
+        assert_eq!(cmade.programs_label(), "compute aaaabbbbccccdddd");
     }
 
     #[test]
@@ -1715,7 +2059,15 @@ pub(crate) mod tests {
     #[test]
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20), 0, None)), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        // 16 GB with >= 10 GiB free+commit headroom boosts to 2 * KEPT unless NVIDIA shader heap < 1024 MiB.
+        assert_eq!(kept_with((16 << 30) - (900 << 20), 11 << 30, None), 2 * KEPT);
+        assert_eq!(kept_with((16 << 30) - (900 << 20), 11 << 30, Some(2048)), 2 * KEPT);
+        assert_eq!(kept_with((16 << 30) - (900 << 20), 9 << 30, Some(2048)), KEPT);
+        // Small NVIDIA shader heap (< 1024 MiB) caps resident PSOs to KEPT regardless of RAM.
+        assert_eq!(kept_with(64 << 30, 50 << 30, Some(512)), KEPT);
+        assert_eq!(kept_with(32 << 30, 20 << 30, Some(512)), KEPT);
+        assert_eq!(kept_with(64 << 30, 50 << 30, Some(1024)), 4 * KEPT);
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
@@ -1969,7 +2321,7 @@ pub(crate) mod tests {
             let idle = Pipelines::new(&device, pack.clone(), 0).unwrap();
             let target = Graphics { targets: drawing_to(&[DXGI_FORMAT_R8G8B8A8_UNORM]), ..depth_alone() };
             let made = idle.get(&described(V_TRIANGLE, Some(P_TAKING), target), false);
-            let recipe = made.recipe.as_ref().unwrap();
+            let recipe = &made.prepared.get().unwrap().recipe;
             let [first, pixel] = [(V_TRIANGLE, Stage::Vertex), (P_TAKING, Stage::Pixel)].map(|(h, stage)| pack.find(h, stage).unwrap().code);
             assert!(recipe.make_of(&idle.shared.device, &first, Some(&pixel), None).unwrap_err().contains("refuses it"));
         }
@@ -2073,8 +2425,8 @@ pub(crate) mod tests {
                 self.list.Reset(&self.allocator, None).unwrap();
                 assert!(made.set(&self.list));
                 self.list.SetDescriptorHeaps(&self.heaps);
-                self.list.SetGraphicsRootSignature(made.signature.as_ref());
-                for stage in &made.plan.stages {
+                self.list.SetGraphicsRootSignature(made.signature());
+                for stage in &made.plan().expect("prepared").stages {
                     let Some(words) = &stage.words else { continue };
                     let WordsAt::Constants { param } = words.at else { panic!("no room for a few words?") };
                     // (What no program asks for is nonsense, so that one that reads it is seen.)
@@ -2312,7 +2664,7 @@ pub(crate) mod tests {
                 for (p, want) in [(after(Some(1), None), behind_vertex), (after(None, Some(2)), behind_mesh)] {
                     let is_mesh = p.mesh.is_some();
                     let made = idle.get(&p, false);
-                    let recipe = made.recipe.as_ref().unwrap();
+                    let recipe = &made.prepared.get().unwrap().recipe;
                     let (Pixel::Of(pixel), first) = (&recipe.programs.pixel, &recipe.programs.first) else { panic!() };
                     let ours = values::misfit(&values::handed_on(&first.code).unwrap(), &values::taken(&pixel.code).unwrap(), is_mesh);
                     made.finish(recipe.make_of(&idle.shared.device, &first.code, Some(&pixel.code), None));
@@ -2487,7 +2839,7 @@ pub(crate) mod tests {
             asked.insert((p.mesh, p.pixel));
             for (quad, stage) in [(false, Stage::Pixel), (true, Stage::Quad)] {
                 let made = pipelines.get(&p, quad);
-                let recipe = made.recipe.as_ref().unwrap();
+                let recipe = &made.prepared.get().unwrap().recipe;
                 let (first, pixel) = (pack.find(p.mesh.unwrap(), Stage::Mesh).unwrap(), pack.find(p.pixel.unwrap(), stage).unwrap());
                 if recipe.make_of(&pipelines.shared.device, &first.code, Some(&pixel.code), None).is_ok() {
                     taken.push(recipe.programs.to_string());

@@ -127,6 +127,13 @@ impl Program {
         self.of.pixel
     }
 
+    /// True for `PS_BlitColourAndDepth`, which draws cutscene black bars over an upscaled output
+    /// while targeting the lower-resolution scene depth buffer.
+    #[inline]
+    pub(crate) fn paints_the_bars(&self) -> bool {
+        self.of.pixel == Some(0x813a_7ead_7f09_ebd7)
+    }
+
     /// Its mesh program's hash, if it has one.
     #[inline]
     pub(crate) fn mesh(&self) -> Option<u64> {

@@ -180,6 +180,7 @@ static EXPLICIT_FSR: OnceLock<bool> = OnceLock::new();
 static SELECTED: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_RATIO_X100: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_LABEL: Mutex<Option<String>> = Mutex::new(None);
 static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
 static GEN: Mutex<Option<FsrContext>> = Mutex::new(None);
 
@@ -241,10 +242,18 @@ pub(crate) fn active_now() -> bool {
     !larp_core::optiscaler::holds_fg() && SELECTED.load(Relaxed) && WANTED.load(Relaxed) > 0 && RUNTIME.get().is_some()
 }
 
-/// Live multiplier for the Hurricane F9 performance HUD.
-pub(crate) fn active_fg_ratio() -> Option<(f32, &'static str)> {
+/// Live multiplier and active versioned backend label for the Hurricane F9 performance HUD.
+pub(crate) fn active_fg_ratio() -> Option<(f32, String)> {
     let raw = ACTIVE_RATIO_X100.load(Relaxed);
-    (raw > 100).then_some((raw as f32 / 100.0, "FSR FG"))
+    if raw <= 100 {
+        return None;
+    }
+    let label = ACTIVE_LABEL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| "FSR FG".to_owned());
+    Some((raw as f32 / 100.0, label))
 }
 
 fn copy_key(tex: &ID3D12Resource) -> (u64, u32, i32, u32) {
@@ -495,6 +504,7 @@ fn create_context(
         return Err(format!("FSR FG ffxCreateContext failed ({code})"));
     }
     let provider = rt::provider(&mut handle).unwrap_or_else(|| "3.1".into());
+    *ACTIVE_LABEL.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("FSR {provider} FG"));
     let interp_out = make_interp_output(device, size, format)?;
     let car = if ours.car() {
         crate::render::between_car::Car::new(device)

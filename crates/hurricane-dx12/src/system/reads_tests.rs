@@ -170,3 +170,57 @@ fn many_threads_ask_at_once() {
         }
     });
 }
+
+#[test]
+fn neighbours_are_read_together() {
+    let folder = Folder::new("neighbours");
+    let says = bytes(1 << 20, 15);
+    let (a, b) = (folder.file("a.bin", &says).file(), folder.file("b.bin", &says).file());
+    let mut out = vec![0u8; 2 << 20];
+    let left = Arc::new(Left::default());
+    let mut to = out.chunks_mut(64 << 10);
+    let mut one = |file, at: u64, bytes: usize| {
+        Underway::new(read_from(Source::File(file, at), bytes, Packing::None, &mut to.next().unwrap()[..bytes]), left.clone())
+    };
+    let kb = 1u64 << 10;
+    let all = vec![
+        one(a, 0, 30 << 10),
+        one(a, 32 * kb, 60 << 10),
+        one(a, 92 * kb, 64 << 10),
+        one(b, 156 * kb, 1000),
+        one(a, 700 * kb, 1000),
+        one(a, 0, 1000),
+    ];
+    let mut lanes = Lanes::default();
+    lanes.add(SOON, all.into_iter());
+    let sizes = |with: &[Underway]| with.iter().map(|one| one.read.stored).collect::<Vec<_>>();
+    let first = lanes.next().unwrap();
+    assert_eq!(sizes(&lanes.with(&first.read)), [60 << 10, 64 << 10]);
+    for _ in 0..3 {
+        let next = lanes.next().unwrap();
+        assert!(lanes.with(&next.read).is_empty(), "{} bytes at {}", next.read.stored, next.read.piece().unwrap().1);
+    }
+    lanes.add(SOON, (0..12).map(|i| one(a, i * 60 * kb, 60 << 10)));
+    let first = lanes.next().unwrap();
+    assert_eq!(lanes.with(&first.read).len(), 3);
+    let (one, two) = (stream(&says[..5000]), stream(&says[9000..12000]));
+    let mut file = [&one[..], &[7; 100], &two[..], &[1; 50]].concat();
+    file.extend_from_slice(&says[..2000]);
+    let c = folder.file("c.bin", &file).file();
+    let (mut x, mut y, mut z, mut w) = (vec![0u8; 5000], vec![0u8; 3000], vec![9u8; 50], vec![0u8; 2000]);
+    let (at_two, at_bad) = (one.len() + 100, one.len() + 100 + two.len());
+    let left = Arc::new(Left::default());
+    left.add(4);
+    let mut all = vec![
+        read_from(Source::File(c, 0), one.len(), Packing::Stream, &mut x),
+        read_from(Source::File(c, at_two as u64), two.len(), Packing::Stream, &mut y),
+        read_from(Source::File(c, at_bad as u64), 50, Packing::Stream, &mut z),
+        read_from(Source::File(c, at_bad as u64 + 50), 2000, Packing::None, &mut w),
+    ];
+    let with = all.split_off(1).into_iter().map(|read| Underway::new(read, left.clone())).collect();
+    let reads = Reads::new(1, None);
+    reads.finish_all(Underway::new(all.remove(0), left.clone()), with, &mut Room::default());
+    left.wait();
+    assert_eq!((x == says[..5000], y == says[9000..12000], w == says[..2000]), (true, true, true));
+    assert!(z.iter().all(|&b| b == 0) && left.failed.load(SeqCst) == 1);
+}

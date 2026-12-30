@@ -53,6 +53,7 @@ pub(super) enum Block<'a> {
         /// Optional Frame Generation output shown beside real FPS in purple/pink.
         fg: Option<&'a FrameGeneration>,
         frame_ms: Option<f32>,
+        upscaler: Option<&'a str>,
         render: Option<([u32; 2], [u32; 2])>,
     },
     Hardware { gpu: Option<&'a str>, cpu: Option<&'a str> },
@@ -93,10 +94,15 @@ pub(super) fn fg_badge_text(fg: &FrameGeneration) -> String {
     }
 }
 
-/// Purple/pink side badge on F9 Mini Bar: `120 FG · 2X` or `120 FG · DLSS 2X`.
+/// Purple/pink side badge on F9 Mini Bar: `120 FG · 2X`, `120 FG · DLSS 2X`, `120 FG · FSR 4.0.2 2X`.
 pub(super) fn fg_compact_badge_text(fg: &FrameGeneration) -> String {
     let fg_fps = fg.fps.clamp(0.0, 9999.0);
     let backend = fg.backend.trim();
+    let backend = backend
+        .strip_suffix(" FG")
+        .or_else(|| backend.strip_suffix(" fg"))
+        .unwrap_or(backend)
+        .trim();
     let mult = fg_mult_text(fg.ratio);
     if backend.is_empty() {
         format!("{fg_fps:.0} FG · {mult}")
@@ -186,6 +192,7 @@ impl<'a> Layout<'a> {
         layout.push(13.0, 22.0, Block::Header { version: &view.version, fg });
 
         if let Some(real_fps) = view.fps.or_else(|| fg.map(|f| f.fps)) {
+            let upscaler = view.upscaler.as_deref().map(str::trim).filter(|s| !s.is_empty());
             layout.push(
                 10.0,
                 44.0,
@@ -193,6 +200,7 @@ impl<'a> Layout<'a> {
                     real_fps,
                     fg: view.fps.and(fg),
                     frame_ms: view.frame_ms,
+                    upscaler,
                     render: view.render,
                 },
             );

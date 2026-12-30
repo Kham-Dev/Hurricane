@@ -25,17 +25,30 @@ impl Sum {
 }
 
 impl Hasher for Sum {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let (words, rest) = bytes.as_chunks::<8>();
         words.iter().for_each(|w| self.add(u64::from_le_bytes(*w)));
-        if !rest.is_empty() {
-            let mut last = [0; 8];
-            last[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(last));
+        let n = rest.len();
+        if n != 0 {
+            let word = if n >= 4 {
+                let lo = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let hi = u32::from_le_bytes([rest[n - 4], rest[n - 3], rest[n - 2], rest[n - 1]]);
+                u64::from(lo) | (u64::from(hi) << ((n - 4) * 8))
+            } else {
+                u64::from(rest[0])
+                    | (u64::from(rest[n >> 1]) << ((n >> 1) * 8))
+                    | (u64::from(rest[n - 1]) << ((n - 1) * 8))
+            };
+            self.add(word);
         }
     }
     #[inline]
     fn write_u8(&mut self, n: u8) {
+        self.add(n.into());
+    }
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
         self.add(n.into());
     }
     #[inline]
@@ -47,8 +60,37 @@ impl Hasher for Sum {
         self.add(n);
     }
     #[inline]
+    fn write_u128(&mut self, n: u128) {
+        self.add(n as u64);
+        self.add((n >> 64) as u64);
+    }
+    #[inline]
     fn write_usize(&mut self, n: usize) {
         self.add(n as u64);
+    }
+    #[inline]
+    fn write_i8(&mut self, n: i8) {
+        self.add((n as u8).into());
+    }
+    #[inline]
+    fn write_i16(&mut self, n: i16) {
+        self.add((n as u16).into());
+    }
+    #[inline]
+    fn write_i32(&mut self, n: i32) {
+        self.add((n as u32).into());
+    }
+    #[inline]
+    fn write_i64(&mut self, n: i64) {
+        self.add(n as u64);
+    }
+    #[inline]
+    fn write_i128(&mut self, n: i128) {
+        self.write_u128(n as u128);
+    }
+    #[inline]
+    fn write_isize(&mut self, n: isize) {
+        self.add(n as usize as u64);
     }
     #[inline]
     fn finish(&self) -> u64 {

@@ -75,6 +75,9 @@ const BETWEEN: std::time::Duration = std::time::Duration::from_millis(4);
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good (48 MiB burst reserve, >= [`LOW`]).
 const SPARE: usize = (48 << 20) / HEAP as usize;
+/// Tighter buffer-heap reserve when VRAM is actively short on < 12 GiB cards (releases 40 MiB of idle heaps).
+const LOW_SHORT: usize = (8 << 20) / GRANULE as usize;
+const SPARE_SHORT: usize = (8 << 20) / HEAP as usize;
 /// Dedicated VRAM threshold (`12 GiB`) above which buffer heap reserves scale up to absorb
 /// heavy streaming / settings-reset bursts without synchronous `CreateHeap` stalls.
 const HIGH_VRAM_THRESHOLD: u64 = 12 << 30;
@@ -83,11 +86,13 @@ const SPARE_HIGH_VRAM: usize = (96 << 20) / HEAP as usize;
 /// Maximum heaps the background thread creates per wake batch outside the lock.
 const REFILL_BATCH_MAX: usize = 8;
 
-/// Returns `(low_granules, spare_heaps)` for the given dedicated VRAM size.
+/// Returns `(low_granules, spare_heaps)` for the given dedicated VRAM size and short-VRAM state.
 #[inline]
-fn reserve_limits_for(dedicated_vram: u64) -> (usize, usize) {
+fn reserve_limits_for(dedicated_vram: u64, short: bool) -> (usize, usize) {
     if dedicated_vram >= HIGH_VRAM_THRESHOLD {
         (LOW_HIGH_VRAM, SPARE_HIGH_VRAM)
+    } else if short {
+        (LOW_SHORT, SPARE_SHORT)
     } else {
         (LOW, SPARE)
     }
@@ -96,7 +101,7 @@ fn reserve_limits_for(dedicated_vram: u64) -> (usize, usize) {
 #[inline]
 fn reserve_limits() -> (usize, usize) {
     let vram = card::get().map_or(0, |c| c.memory);
-    reserve_limits_for(vram)
+    reserve_limits_for(vram, card::short())
 }
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
@@ -181,6 +186,8 @@ struct Arena {
     /// Its title address, and its length.
     address: u64,
     len: u64,
+    /// Its GPU virtual address in the window that holds it (`window.va + address % STEP`).
+    va: u64,
     /// How much from its beginning on holds constants, and the address of that below [`SHORT`] (0: none).
     named: u64,
     short: u64,
@@ -316,9 +323,9 @@ struct Part {
     shown_at: Box<[AtomicU16]>,
     /// How often each granule was written, or got other memory.
     written: Box<[AtomicU32]>,
-    /// Whether the card has ever bound/targeted this granule for GPU writes (UAV, copy/query dst)
-    /// since its current backing tile was assigned (`0` = CPU-only so far, `1` = GPU-writable).
-    gpu_written: Box<[AtomicU8]>,
+    /// Per-4 KiB-page GPU-write source bitmask within each 64 KiB granule (16 pages x 4 source bits = 64 bits).
+    /// Cleared to `0` when the granule's backing tile is retired.
+    gpu_written: Box<[AtomicU64]>,
     /// Packed `(slot + 1) | (last_used_frame << 32)` for single-granule secondary addresses (`0`: none).
     second: Box<[AtomicU64]>,
 }
@@ -561,7 +568,7 @@ impl Space {
                 also_before: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
-                gpu_written: (0..PER).map(|_| AtomicU8::new(0)).collect(),
+                gpu_written: (0..PER).map(|_| AtomicU64::new(0)).collect(),
                 second: (0..PER).map(|_| AtomicU64::new(0)).collect(),
             })
         })
@@ -583,60 +590,112 @@ impl Space {
         }
     }
 
-    /// GPU-write source bitmask constants stored inside `Part::gpu_written` (`AtomicU8`).
+    /// GPU-write source bitmask constants packed into 4 bits per 4 KiB page inside `Part::gpu_written` (`AtomicU64`).
     pub(crate) const GPU_SRC_UAV_VIEW: u8 = 0x01;
     pub(crate) const GPU_SRC_ROOT_UAV: u8 = 0x02;
     pub(crate) const GPU_SRC_RT_STRUCT: u8 = 0x04;
     pub(crate) const GPU_SRC_TRANSFER: u8 = 0x08;
 
-    /// Marks every granule in `[address, address + len.max(1))` as GPU-writable (UAV view, root UAV,
+    /// 4 KiB page size for fine-grained GPU-write tracking inside each 64 KiB granule.
+    const GPU_WRITE_PAGE: u64 = 4096;
+
+    /// `LARP_PC_KNOWN_CARD_PAGES=0` falls back to coarse 64 KiB granule-wide GPU-write checks.
+    #[inline]
+    fn known_card_pages() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| !std::env::var("LARP_PC_KNOWN_CARD_PAGES").is_ok_and(|v| v.trim() == "0"))
+    }
+
+    /// Replicates 4-bit `src` into every 4 KiB page nibble overlapping `[from, to)` within one granule.
+    #[inline]
+    fn page_nibble_mask(from: u64, to: u64, src: u8) -> u64 {
+        let first = (from % GRANULE) / Self::GPU_WRITE_PAGE;
+        let last = ((to - 1) % GRANULE) / Self::GPU_WRITE_PAGE;
+        let bits = u64::from(src & 0x0f);
+        let mut mask = 0u64;
+        for p in first..=last {
+            mask |= bits << (p * 4);
+        }
+        mask
+    }
+
+    /// ORs together the 4-bit `GPU_SRC_*` nibbles for every 4 KiB page overlapping `[from, to)` within one granule.
+    #[inline]
+    fn collapse_page_nibbles(val: u64, from: u64, to: u64, per_page: bool) -> u8 {
+        if val == 0 {
+            return 0;
+        }
+        let (first, last) = if per_page {
+            ((from % GRANULE) / Self::GPU_WRITE_PAGE, ((to - 1) % GRANULE) / Self::GPU_WRITE_PAGE)
+        } else {
+            (0, 15)
+        };
+        let mut acc = 0u8;
+        for p in first..=last {
+            acc |= ((val >> (p * 4)) & 0x0f) as u8;
+        }
+        acc
+    }
+
+    /// Marks every 4 KiB page in `[address, address + len.max(1))` as GPU-writable (UAV view, root UAV,
     /// copy or query destination) with its source bit so CPU-only dirty-range diffing never skips
-    /// bytes the GPU modified and diagnostics can pinpoint which path marked each granule.
+    /// bytes the GPU modified and neighboring CPU-only buffers in other 4 KiB pages of the same
+    /// 64 KiB granule stay diffable.
     #[inline]
     pub(crate) fn mark_gpu_written(&self, address: u64, len: u64, src: u8) {
         let bytes = len.max(1);
         if !Self::holds(address, bytes) || self.in_arena(address) {
             return;
         }
-        let bit = src.max(1);
+        let bit = (src & 0x0f).max(1);
+        let end_addr = address + bytes;
         let first = address / GRANULE;
-        let last = (address + bytes - 1) / GRANULE;
+        let last = (end_addr - 1) / GRANULE;
         let mut g = first;
         while g <= last {
             let step = g / PER;
             let end = last.min((step + 1) * PER - 1);
             let p = self.part_of(step);
-            let start = (g % PER) as usize;
-            let stop = (end % PER) as usize;
-            for slot in &p.gpu_written[start..=stop] {
-                if (slot.load(Relaxed) & bit) != bit {
-                    slot.fetch_or(bit, Release);
+            for cur in g..=end {
+                let g_from = address.max(cur * GRANULE);
+                let g_to = end_addr.min((cur + 1) * GRANULE);
+                let mask = Self::page_nibble_mask(g_from, g_to, bit);
+                let slot = &p.gpu_written[(cur % PER) as usize];
+                if (slot.load(Relaxed) & mask) != mask {
+                    slot.fetch_or(mask, Release);
                 }
             }
             g = end + 1;
         }
     }
 
-    /// Returns the combined `GPU_SRC_*` bitmask across `[address, address + len)` (0 if untouched).
+    /// Returns the combined `GPU_SRC_*` bitmask across `[address, address + len)` at 4 KiB page
+    /// granularity (`0` if untouched).
     #[inline]
     pub(crate) fn gpu_written_mask(&self, address: u64, len: u64) -> u8 {
         if len == 0 || !Self::holds(address, len) {
             return 0;
         }
+        let per_page = Self::known_card_pages();
+        let all_bits = Self::GPU_SRC_UAV_VIEW | Self::GPU_SRC_ROOT_UAV | Self::GPU_SRC_RT_STRUCT | Self::GPU_SRC_TRANSFER;
         let mut mask = 0u8;
+        let end_addr = address + len;
         let first = address / GRANULE;
-        let last = (address + len - 1) / GRANULE;
+        let last = (end_addr - 1) / GRANULE;
         let mut g = first;
         while g <= last {
             let step = g / PER;
             let end = last.min((step + 1) * PER - 1);
             if let Some(p) = self.part(step) {
-                let start = (g % PER) as usize;
-                let stop = (end % PER) as usize;
-                for slot in &p.gpu_written[start..=stop] {
-                    mask |= slot.load(Acquire);
-                    if mask == (Self::GPU_SRC_UAV_VIEW | Self::GPU_SRC_ROOT_UAV | Self::GPU_SRC_RT_STRUCT | Self::GPU_SRC_TRANSFER) {
-                        return mask;
+                for cur in g..=end {
+                    let val = p.gpu_written[(cur % PER) as usize].load(Acquire);
+                    if val != 0 {
+                        let g_from = address.max(cur * GRANULE);
+                        let g_to = end_addr.min((cur + 1) * GRANULE);
+                        mask |= Self::collapse_page_nibbles(val, g_from, g_to, per_page);
+                        if mask == all_bits {
+                            return mask;
+                        }
                     }
                 }
             }
@@ -764,9 +823,18 @@ impl Space {
         if address == 0 || !Self::holds(address, len) {
             return None;
         }
+        if let Some(b) = self.arena.get()
+            && let Some(off) = address.checked_sub(b.address)
+            && off < b.len
+            && len <= b.len - off
+        {
+            return Some(b.va + off);
+        }
         let g0 = address / GRANULE;
+        let last_g = (address + len.max(1) - 1) / GRANULE;
         if let Some(p) = self.part(g0 / PER) {
-            let bits = p.shown_at[(g0 % PER) as usize].load(Acquire);
+            let idx0 = (g0 % PER) as usize;
+            let bits = p.shown_at[idx0].load(Acquire);
             let n = bits & BLOCK;
             if n != 0 {
                 if let Some(s) = self.shown[usize::from(n) - 1].get()
@@ -776,8 +844,13 @@ impl Space {
                 }
                 return None;
             }
-            if Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g))) {
-                return Some(self.window_at(address)?.va + address % STEP);
+            let backed = if last_g == g0 {
+                p.granules[idx0].load(Acquire) != 0
+            } else {
+                Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g)))
+            };
+            if backed {
+                return Some(p.window.get()?.va + address % STEP);
             }
         }
         None
@@ -789,9 +862,26 @@ impl Space {
         if address == 0 || !Self::holds(address, len) {
             return None;
         }
+        if let Some(b) = self.arena.get()
+            && let Some(off) = address.checked_sub(b.address)
+            && off < b.len
+            && len <= b.len - off
+        {
+            if address % 16 != 0 {
+                return Some((b.va + off, None));
+            }
+            if address + len <= SHORT {
+                return Some((b.va + off, Some(address)));
+            }
+            if off < b.named {
+                return Some((b.va + off, (b.short != 0).then(|| b.short + off)));
+            }
+        }
         let g0 = address / GRANULE;
+        let last_g = (address + len.max(1) - 1) / GRANULE;
         let p = self.part(g0 / PER)?;
-        let bits = p.shown_at[(g0 % PER) as usize].load(Acquire);
+        let idx0 = (g0 % PER) as usize;
+        let bits = p.shown_at[idx0].load(Acquire);
         let n = bits & BLOCK;
         if n != 0 {
             if let Some(s) = self.shown[usize::from(n) - 1].get()
@@ -801,10 +891,14 @@ impl Space {
             }
             return None;
         }
-        if !Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g))) {
+        if last_g == g0 {
+            if p.granules[idx0].load(Acquire) == 0 {
+                return None;
+            }
+        } else if !Self::touched(address, len).all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g))) {
             return None;
         }
-        let va = self.window_at(address)?.va + address % STEP;
+        let va = p.window.get()?.va + address % STEP;
         let short = if address % 16 != 0 {
             None
         } else if address + len <= SHORT {
@@ -814,9 +908,8 @@ impl Space {
         {
             (b.short != 0).then(|| b.short + (address - b.address))
         } else {
-            let last_g = (address + len.max(1) - 1) / GRANULE;
             let fast = if last_g == g0 {
-                let a = &p.second[(g0 % PER) as usize];
+                let a = &p.second[idx0];
                 let now = self.frame.load(Relaxed) as u32;
                 let mut has = a.load(Acquire);
                 let mut hit = None;
@@ -916,14 +1009,15 @@ impl Space {
         }
     }
 
-    /// Parallel batch variant of [`Self::written_back_whole`] for disjoint frame-data heaps.
+    /// Parallel frame batch: transient `heaps` are streamed unconditionally while the persistent
+    /// `lasting` pool (`rva::LASTING`) is AVX2 shadow-diffed per 64-byte cache line.
     ///
     /// # Safety
-    /// See [`Cached::written_back_whole_batch`].
-    pub(crate) unsafe fn written_back_whole_batch(&self, ranges: &[(usize, usize)]) {
+    /// See [`Cached::written_back_frame_batch`].
+    pub(crate) unsafe fn written_back_frame_batch(&self, heaps: &[(usize, usize)], lasting: (usize, usize)) {
         if let Some(c) = self.cached() {
             // SAFETY: the caller's.
-            unsafe { c.written_back_whole_batch(ranges) };
+            unsafe { c.written_back_frame_batch(heaps, lasting) };
         }
     }
 
@@ -1235,7 +1329,13 @@ impl Space {
                     tracing::warn!("space: {} bytes at {address:#x} are opened by their address, and stay with this program: {asks:?}", end - address);
                 }
                 // SAFETY: committed memory of the title's, whole granules of one allocation.
-                (from, to, unsafe { device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize) })
+                let opened = unsafe { device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize) };
+                if opened.is_ok() {
+                    // Windows permanently locks pages opened via OpenExistingHeapFromAddress1;
+                    // notify the streamed pool so it never attempts VirtualFree(MEM_DECOMMIT) on them.
+                    crate::system::streamed::pin_range(from as usize, to as usize);
+                }
+                (from, to, opened)
             }
         };
         let heap: ID3D12Heap = heap.map_err(err("opening memory in place"))?;
@@ -1279,15 +1379,24 @@ impl Space {
         if self.backed(address, len) {
             return Ok(());
         }
-        self.back_locked(&mut self.lock(), address, len, false)
+        let b = self.lock();
+        let mut b = self.ensure_free_tiles(b, address, len, false)?;
+        self.back_locked(&mut b, address, len, false)
     }
 
     /// A buffer lies in the bytes from now on that only the card uses, and the processor where the engine says so: memory stands behind them until it
     /// is let go. `Ok(true)`: some of them were the title's own memory shown in place, and are the card's now, elsewhere: whatever names them by the
     /// card's address has to be told.
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
-        let mut b = self.lock();
-        let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
+        if !Self::holds(address, len) || len > STEP {
+            self.counts.outside.fetch_add(1, Relaxed);
+            return Err(format!("{address:#x} and {len} bytes behind it have no window"));
+        }
+        let b = self.lock();
+        // Pre-allocate any needed GPU upload heaps OUTSIDE `self.backing` before inspecting or
+        // mutating `shown`/`meant`/`held`, keeping the entire ownership transition atomic.
+        let mut b = self.ensure_free_tiles(b, address, len, true)?;
+        let shown = Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
         // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
         // addresses in this buffer was this buffer, before the engine said so, or is gone: no two things lie at one address.
         let end = address + len.max(1);
@@ -1363,10 +1472,11 @@ impl Space {
     }
 
     fn hold_for_copy(&self, address: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
-        let mut b = self.lock();
         if !Self::holds(address, len) || len > STEP {
             return Ok(None);
         }
+        let b = self.lock();
+        let mut b = self.ensure_free_tiles(b, address, len, false)?;
         if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
             return Ok(None);
         }
@@ -1628,6 +1738,59 @@ impl Space {
         Some(heap)
     }
 
+    /// Ensures `b.free` holds enough tiles for all unbacked granules in `[address, address + len)`
+    /// by dropping `self.backing` around synchronous `CreateHeap` calls so other recording/unlock
+    /// threads and the background refill worker never stall behind WDDM heap creation.
+    fn ensure_free_tiles<'a>(
+        &'a self,
+        mut b: MutexGuard<'a, Backing>,
+        address: u64,
+        len: u64,
+        instead: bool,
+    ) -> Result<MutexGuard<'a, Backing>, String> {
+        if !Self::holds(address, len) || len > STEP {
+            return Ok(b);
+        }
+        let per_heap = (HEAP / GRANULE) as usize;
+        loop {
+            let missing = Self::touched(address, len)
+                .filter(|&(g, _)| (instead || self.shown_at(g) == 0) && self.granule(g) == 0 && !b.places.contains_key(&g))
+                .count();
+            if b.free.len() >= missing {
+                return Ok(b);
+            }
+            let deficit = missing - b.free.len();
+            let need_heaps = deficit.div_ceil(per_heap).min(REFILL_BATCH_MAX);
+            if self.worker.load(Acquire) {
+                self.called.notify_one();
+            }
+            drop(b);
+            let hurry = std::time::Instant::now();
+            let mut made = Vec::with_capacity(need_heaps);
+            let mut failed = None;
+            for _ in 0..need_heaps {
+                match self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) {
+                    Ok(heap) => made.push(heap),
+                    Err(why) => {
+                        failed = Some(why);
+                        break;
+                    }
+                }
+            }
+            if !made.is_empty() {
+                self.counts.at_once.fetch_add(made.len() as u64, Relaxed);
+                slow::spent(On::Heaps, hurry.elapsed());
+            }
+            b = self.lock();
+            for h in made {
+                Self::deal(&mut b, h);
+            }
+            if let Some(why) = failed {
+                return Err(why);
+            }
+        }
+    }
+
     /// (Under the backing's lock. `instead`: also behind what is shown in place, which it is no longer then.)
     fn back_locked(&self, b: &mut Backing, address: u64, len: u64, instead: bool) -> Result<(), String> {
         if !Self::holds(address, len) || len > STEP {
@@ -1794,6 +1957,7 @@ impl Space {
             *b.held.entry(g).or_default() += 1;
             self.set_granule(g, cpu + tile * GRANULE as usize);
         }
+        let va = self.window(address / STEP)?.va + address % STEP;
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
         if short != 0 {
@@ -1801,7 +1965,7 @@ impl Space {
                 second.lasting.push(Self::row(address, named));
             }
         }
-        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
+        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, va, named, short, on_card, cached });
         Ok(cpu)
     }
 
@@ -2794,10 +2958,15 @@ mod tests {
         // A piece as the title's heaps are made of, and memory from somewhere else: a reservation with two committed runs in it.
         pieces::open_with(&gpu.device).expect("a device that opens memory");
         let piece = pieces::new(20 << 20, 0).expect("a piece") as u64;
-        let runs = 0x11_0000_0000u64;
-        // SAFETY: memory of our own at a low address, as the title's is.
+        let runs = (0x11u64..0x38)
+            .map(|g| g << 32)
+            .find(|&addr| {
+                // SAFETY: probing a low address, as the title's is, until a free 64 MiB slot is reserved.
+                !unsafe { VirtualAlloc(Some(addr as *const _), 64 << 20, MEM_RESERVE, PAGE_READWRITE) }.is_null()
+            })
+            .expect("the test's addresses are taken");
+        // SAFETY: committed runs inside the reservation above.
         unsafe {
-            assert!(!VirtualAlloc(Some(runs as *const _), 64 << 20, MEM_RESERVE, PAGE_READWRITE).is_null(), "the test's addresses are taken");
             for (from, len) in [(0u64, 20usize << 20), (24 << 20, 1 << 20)] {
                 assert!(!VirtualAlloc(Some((runs + from) as *const _), len, MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE).is_null());
             }
@@ -3026,5 +3195,52 @@ mod tests {
             assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len], "payload mismatch for len={len}");
             assert!(dst[dst_off + len..].iter().all(|&b| b == 0xA5), "tail sentinel clobbered for len={len}");
         }
+    }
+
+    #[test]
+    fn small_vram_short_mode_trims_empty_buffer_heap_reserve() {
+        let gib = |n: u64| n << 30;
+        assert_eq!(reserve_limits_for(gib(8), false), (LOW, SPARE));
+        assert_eq!(reserve_limits_for(gib(8), true), (LOW_SHORT, SPARE_SHORT));
+        assert_eq!(reserve_limits_for(gib(24), false), (LOW_HIGH_VRAM, SPARE_HIGH_VRAM));
+        assert_eq!(reserve_limits_for(gib(24), true), (LOW_HIGH_VRAM, SPARE_HIGH_VRAM));
+    }
+
+    #[test]
+    fn ensure_free_tiles_allocates_outside_backing_lock() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        // Empty `b.free` so `hold` must synchronously allocate multiple 1 MiB heaps via `ensure_free_tiles`.
+        assert!(space.lock().free.is_empty());
+        let address = 0x10_0000_0000u64;
+        let bytes = 3 * HEAP + GRANULE;
+        assert_eq!(space.hold(address, bytes), Ok(false));
+        assert!(space.backed(address, bytes));
+        assert!(space.counts.at_once.load(Relaxed) >= 4);
+        space.let_go(address, bytes);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn gpu_written_tracks_4kib_pages_without_poisoning_sibling_pages() {
+        let m0 = Space::page_nibble_mask(0, 1, Space::GPU_SRC_UAV_VIEW);
+        assert_eq!(m0, 0x1);
+        let m_cross = Space::page_nibble_mask(4095, 4097, Space::GPU_SRC_TRANSFER);
+        assert_eq!(m_cross, 0x88);
+        let m_last = Space::page_nibble_mask(GRANULE - 1, GRANULE, Space::GPU_SRC_RT_STRUCT);
+        assert_eq!(m_last, 4u64 << 60);
+        let combined = m0 | (u64::from(Space::GPU_SRC_ROOT_UAV) << (4 * 4));
+        assert_eq!(Space::collapse_page_nibbles(combined, 0, 4096, true), Space::GPU_SRC_UAV_VIEW);
+        assert_eq!(Space::collapse_page_nibbles(combined, 4096, 8192, true), 0);
+        assert_eq!(Space::collapse_page_nibbles(combined, 0x4000, 0x5000, true), Space::GPU_SRC_ROOT_UAV);
+        assert_eq!(
+            Space::collapse_page_nibbles(combined, 0, GRANULE, true),
+            Space::GPU_SRC_UAV_VIEW | Space::GPU_SRC_ROOT_UAV
+        );
+        assert_eq!(
+            Space::collapse_page_nibbles(combined, 4096, 8192, false),
+            Space::GPU_SRC_UAV_VIEW | Space::GPU_SRC_ROOT_UAV
+        );
     }
 }

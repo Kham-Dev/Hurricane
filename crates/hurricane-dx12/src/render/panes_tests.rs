@@ -31,6 +31,7 @@ fn surfaces(gpu: &Gpu) -> Arc<Tex> {
     let title = Shape { dimension: 3, width: W.into(), height: H, depth: 1, mips: 1, format, samples: 1, flags: 0 };
     Arc::new(Tex {
         resource: made.unwrap(),
+        near: false,
         id: 1,
         title,
         format,

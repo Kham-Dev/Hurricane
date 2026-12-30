@@ -3053,6 +3053,47 @@ impl Canvas {
         let preset_y1 = deck_y0 - s(14.0);
         let preset_y0 = preset_y1 - preset_card_h;
 
+        // Compact clickable Play-page health alert when disk headroom or Windows pagefile is risky
+        // (prevents out-of-memory stutters and failed shader cache writes before the user clicks Play).
+        let low_disk = ui.setup_report.disk_free_gb < 10;
+        let bad_pagefile = ui.setup_report.pagefile_level(hw) != crate::setup::CheckLevel::Ok;
+        let alert_h = s(32.0);
+        let alert_y1 = preset_y0 - s(10.0);
+        let alert_y0 = alert_y1 - alert_h;
+        if (low_disk || bad_pagefile) && alert_y0 >= top_y + s(188.0) {
+            let alert_msg = match (low_disk, bad_pagefile) {
+                (true, true) => format!(
+                    "Low game-drive space ({} GB free) & Windows pagefile needs attention — shaders/streaming may stall",
+                    ui.setup_report.disk_free_gb
+                ),
+                (true, false) => format!(
+                    "Low free space on game drive ({} GB free) — keep 10+ GB free for shader caches & streaming",
+                    ui.setup_report.disk_free_gb
+                ),
+                (false, true) => format!(
+                    "Windows pagefile needs attention ({} GB free on C:) — fix to prevent out-of-memory stutters/crashes",
+                    ui.setup_report.os_disk_free_gb
+                ),
+                (false, false) => String::new(),
+            };
+            let act = Action::SelectSystemSubTab(SystemSubTab::Health);
+            let hov = !blocked && ui.hover_action == Some(act);
+            self.rounded_rect(lx0, alert_y0, lx1, alert_y1, s(9.0), H_WARN_BG, if hov { 0.96 } else { 0.88 });
+            self.rounded_outline(lx0, alert_y0, lx1, alert_y1, s(9.0), one, H_WARN_BDR, 1.0);
+            let af = (BODY_FACE, px(10.8), 600);
+            let cta = "Open Health Check →";
+            let cta_w = self.width(cta, af);
+            let cta_x = lx1 - s(14.0) - cta_w;
+            let msg_max = (cta_x - lx0 - s(28.0)).max(s(120.0));
+            let fitted = self.fitted(&alert_msg, af, msg_max);
+            let mid_y = alert_y0 + alert_h * 0.5;
+            self.text(lx0 + s(14.0), mid_y, &fitted, af, H_WARN_TXT);
+            self.text(cta_x, mid_y, cta, af, if hov { WHITE } else { H_GOLD });
+            if !blocked {
+                hits.push(HitRect { x0: lx0, y0: alert_y0, x1: lx1, y1: alert_y1, action: act, row_idx: None });
+            }
+        }
+
         // Quality Preset Card
         self.rounded_rect(lx0, preset_y0, lx1, preset_y1, s(13.0), (0x0E, 0x08, 0x19), 0.86);
         self.rounded_outline(lx0, preset_y0, lx1, preset_y1, s(13.0), one, H_CARD_BDR, 1.0);

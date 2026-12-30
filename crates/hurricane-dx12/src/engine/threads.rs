@@ -47,7 +47,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -64,6 +64,14 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+/// True only when recording threads expanded and async compute was explicitly patched off,
+/// guaranteeing every title texture is used solely on the direct graphics queue.
+static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title is guaranteed to execute graphics/compute work exclusively on the direct queue.
+pub(crate) fn one_queue() -> bool {
+    ONE_QUEUE.load(Ordering::Acquire)
+}
 
 /// Where the engine marks which groups of its constants changed, a word for each slot: where the arrays went, or in the program at `base` if it keeps
 /// its own threads.
@@ -1056,10 +1064,8 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    let beside = if super::split::wanted() {
-        // `split` replaces `order`, which owns `beside`'s lent async-compute context pool.
-        // Without `order` lending contexts, leaving `beside` active leaves worker `async_ctx == NULL`.
-        Err("lighting split owns the worker queue".to_string())
+    let beside = if !crate::settings::async_compute_enabled() {
+        Err("disabled in settings".to_string())
     } else {
         let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
         match super::beside::asked(&kinds, s.beside.all_kinds) {
@@ -1067,6 +1073,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
             Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },
         }
     };
+    let one_queue = beside.is_err();
     let beside = match beside {
         Ok(contexts) => format!("{contexts} contexts to lend"),
         Err(why) => {
@@ -1075,5 +1082,6 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         }
     };
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+    ONE_QUEUE.store(one_queue, Ordering::Release);
     Ok((s.replay.len(), beside))
 }

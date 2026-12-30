@@ -121,24 +121,26 @@ impl Look {
 
 #[cfg(test)]
 const USUAL: Look = Look {
-    micros: 5,
+    micros: 0,
     at_once: ALL,
-    hot_micros: 18,
-    hot_at_once: 4,
-    join_hot_micros: 30,
-    join_hot_at_once: 4,
-    join_spill_micros: 10,
+    hot_micros: 12,
+    hot_at_once: 2,
+    join_hot_micros: 20,
+    join_hot_at_once: 3,
+    join_spill_micros: 4,
 };
 const ALL: u32 = 64;
 
+/// Caps active P-core spin-waiters while `title-main` and `RECORDS` are running so idle
+/// simulation workers yield SMT execution slots instead of preempting subrender recording.
 fn default_hot_workers(p_phys_cores: usize) -> u32 {
-    (p_phys_cores / 2).clamp(3, 4) as u32
+    (p_phys_cores / 4).clamp(2, 3) as u32
 }
 
 /// Caps long spin-slots during `TaskGraph` joins so spinning workers do not steal P-core
 /// bandwidth from in-flight simulation jobs or the boosted critical-path `RECORDS` producers.
 fn default_join_hot_workers(p_phys_cores: usize) -> u32 {
-    (p_phys_cores / 2).clamp(3, 4) as u32
+    (p_phys_cores / 2).clamp(2, 3) as u32
 }
 
 fn default_look() -> Look {
@@ -146,13 +148,13 @@ fn default_look() -> Look {
         .map(|t| if t.p_phys_cores > 0 { t.p_phys_cores } else { t.total_phys_cores })
         .unwrap_or(8);
     Look {
-        micros: 5,
+        micros: 0,
         at_once: ALL,
-        hot_micros: 18,
+        hot_micros: 12,
         hot_at_once: default_hot_workers(p_cores),
-        join_hot_micros: 30,
+        join_hot_micros: 20,
         join_hot_at_once: default_join_hot_workers(p_cores),
-        join_spill_micros: 10,
+        join_spill_micros: 4,
     }
 }
 
@@ -256,6 +258,8 @@ struct State {
     since: Mutex<(Instant, Vec<u32>)>,
     /// How many look on just now.
     looking: Alone,
+    /// How many E-core overflow workers look on just now (isolated from Pool 0).
+    ecore_looking: Alone,
     /// How many hold a longer hot-tier look-ahead slot just now.
     hot_looking: Alone,
 }
@@ -298,6 +302,7 @@ impl State {
             now: AtomicUsize::new(LOADING),
             since: Mutex::new((at, Vec::new())),
             looking: Alone(AtomicU32::new(0)),
+            ecore_looking: Alone(AtomicU32::new(0)),
             hot_looking: Alone(AtomicU32::new(0)),
         }
     }
@@ -637,8 +642,8 @@ fn maybe_report_profiles(state: &State) {
     }
     drop(prev);
     drop(profs);
-    if let Some(locks) = super::spins::drain_hot_locks(PROF_WINDOW_FRAMES, tpms) {
-        tracing::info!("{locks}");
+    for line in super::spins::drain_hot_locks(PROF_WINDOW_FRAMES, tpms) {
+        tracing::info!("{line}");
     }
 }
 
@@ -651,42 +656,78 @@ pub(crate) fn lines() -> Vec<String> {
 }
 
 thread_local! {
-    /// `0` = uninitialized, `1` = P-core worker (Pool 0 or uniform CPU), `2` = E-core overflow worker (Pool 1 on hybrid Intel).
+    /// `0` = uninitialized, `1` = Pool 0 worker (fast cores), `2` = Pool 1 worker (widened/uniform),
+    /// `3` = Pool 1 worker (strictly E-core caged via `LARP_JOB_CORES=ecore`).
     static WORKER_TIER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Whether this worker thread is currently elevated to `THREAD_PRIORITY_ABOVE_NORMAL` by
+    /// `split::works_should_boost` (avoids redundant `SetThreadPriority` syscalls in steady state).
+    static WORKER_BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[inline]
-fn worker_is_ecore_overflow(state: &State, pool: *const Pool) -> bool {
-    let tier = WORKER_TIER.with(|t| t.get());
+fn worker_pool_tier(state: &State, pool: *const Pool) -> u8 {
+    let tier = WORKER_TIER.with(std::cell::Cell::get);
     if tier != 0 {
-        return tier == 2;
+        return tier;
     }
     let is_pool1 = state.base != 0 && (pool as usize) == state.base + POOLS + size_of::<Pool>();
-    let pinned_ecore = is_pool1 && super::placement::pin_overflow_pool();
-    WORKER_TIER.with(|t| t.set(if pinned_ecore { 2 } else { 1 }));
-    pinned_ecore
+    let tier = if is_pool1 {
+        if super::placement::pin_overflow_pool() { 3 } else { 2 }
+    } else {
+        1
+    };
+    WORKER_TIER.with(|t| t.set(tier));
+    tier
+}
+
+#[inline]
+fn sync_worker_balance_priority(tier: u8) {
+    if tier == 3 {
+        return;
+    }
+    let want = super::split::works_should_boost(tier == 2);
+    if want == WORKER_BOOSTED.with(std::cell::Cell::get) {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let target = if want {
+        super::placement::at_most(THREAD_PRIORITY_ABOVE_NORMAL)
+    } else {
+        THREAD_PRIORITY_NORMAL
+    };
+    // SAFETY: Win32 pseudo-handle for the calling worker thread.
+    if unsafe { SetThreadPriority(GetCurrentThread(), target) } != 0 {
+        WORKER_BOOSTED.with(|b| b.set(want));
+    }
 }
 
 /// In place of the engine's function where a worker asks its own pool.
 unsafe extern "system" fn next(pool: *const Pool) -> usize {
     // SAFETY: the function this stands in for, and the pool it was called with.
     let (take, pool_ref) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
-    if let Some(state) = STATE.get() && pool_ref.count > 1 {
-        let _ = worker_is_ecore_overflow(state, pool);
-    }
+    let tier = if let Some(state) = STATE.get() && pool_ref.count > 1 {
+        let t = worker_pool_tier(state, pool);
+        sync_worker_balance_priority(t);
+        t
+    } else {
+        0
+    };
     // SAFETY: as above.
     let job = unsafe { take(pool_ref) };
     match STATE.get() {
         // (A pool with one worker has work now and then: that one sleeps.)
         Some(state) if job == 0 && pool_ref.count > 1 => {
             let turn = state.now.load(Relaxed);
-            let look = if worker_is_ecore_overflow(state, pool) {
-                Look::flat(20, ALL)
+            let ecore = tier == 3;
+            let look = if ecore {
+                Look::flat(8, 2)
             } else {
                 state.look(turn)
             };
             // SAFETY: as above.
-            MINE.with(|mine| unsafe { look_on(state, look, pool_ref, take, |what, n| mine.add(turn, what, n)) })
+            MINE.with(|mine| unsafe { look_on(state, look, pool_ref, ecore, take, |what, n| mine.add(turn, what, n)) })
         }
         _ => job,
     }
@@ -708,7 +749,7 @@ fn try_claim_hot(counter: &AtomicU32, limit: u32) -> bool {
 ///
 /// # Safety
 /// `take` takes a job out of a pool.
-unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
+unsafe fn look_on(state: &State, look: Look, pool: &Pool, ecore: bool, take: Take, count: impl Fn(What, u64)) -> usize {
     /// Between two looks: about a tenth of a microsecond, in which the processor is the neighbour's.
     const PAUSES: u32 = 8;
     let waiting = look.join_hot_at_once > 0 && super::joinwake::main_waiting();
@@ -730,8 +771,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
     }
     let fallback_most = u64::from(if hot { look.hot_micros } else { look.micros }) * state.ticks;
     let capped = look.at_once < ALL;
+    let cap_counter = if ecore { &state.ecore_looking.0 } else { &state.looking.0 };
     let mut found = 0;
-    if !capped || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
+    if !capped || cap_counter.fetch_add(1, Relaxed) < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
         let (begun, most) = (ticks(), u64::from(micros) * state.ticks);
@@ -761,7 +803,7 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         count(What::Looked, gone);
     }
     if capped {
-        state.looking.0.fetch_sub(1, Relaxed);
+        cap_counter.fetch_sub(1, Relaxed);
     }
     if hot {
         state.hot_looking.0.fetch_sub(1, Relaxed);
@@ -857,7 +899,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         let stub = job_dispatch_stub(run_job_profiled as *const () as usize);
         // SAFETY: verified 5-byte `mov rcx, rbx; call qword ptr [rbx]` at +0x221c297 before workers start.
         match unsafe { larp_loader::call_stub(base + JOB_DISPATCH_SITE, &JOB_DISPATCH_BYTES, &stub) } {
-            Ok(()) => tracing::info!("the engine: SysDependency job callback X-ray active (LARP_JOB_PROFILE=1)"),
+            Ok(()) => tracing::info!("the engine: SysDependency job callback X-ray active (LARP_JOB_PROFILE=1 / HURRICANE_PERF_XRAY=1)"),
             Err(e) => tracing::warn!("the engine: SysDependency job callback X-ray unavailable: {e}"),
         }
     }
@@ -884,8 +926,8 @@ mod tests {
         for not in ["", "x4", "30x", "a", "30,", "1001", "1,2,3,4,5"] {
             assert_eq!(looks(not), None, "{not}");
         }
-        assert_eq!([4, 6, 8, 12, 16].map(default_hot_workers), [3, 3, 4, 4, 4]);
-        assert_eq!([4, 6, 8, 12, 16].map(default_join_hot_workers), [3, 3, 4, 4, 4]);
+        assert_eq!([4, 6, 8, 12, 16].map(default_hot_workers), [2, 2, 2, 3, 3]);
+        assert_eq!([4, 6, 8, 12, 16].map(default_join_hot_workers), [2, 3, 3, 3, 3]);
     }
 
     #[test]
@@ -941,7 +983,7 @@ mod tests {
 
     fn look_for(state: &State, look: Look, pool: &Pool) -> (usize, [u64; 3]) {
         let counted = [const { std::cell::Cell::new(0) }; 3];
-        let job = unsafe { look_on(state, look, pool, take, |what, n| counted[what as usize].set(counted[what as usize].get() + n)) };
+        let job = unsafe { look_on(state, look, pool, false, take, |what, n| counted[what as usize].set(counted[what as usize].get() + n)) };
         (job, counted.map(|n| n.get()))
     }
 

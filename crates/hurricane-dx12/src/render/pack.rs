@@ -220,6 +220,22 @@ impl Pack {
         self.amd.is_some()
     }
 
+    /// True when every stage of `of` can be resolved immediately in RAM with zero disk I/O or
+    /// runtime shader translation (always true on non-AMD packs). When false on AMD, `Shared::ask()`
+    /// returns a deferred `Made` in microseconds and lets background compiler threads run translation.
+    pub(super) fn is_fast_ready(&self, of: &Pipeline, quad: bool) -> bool {
+        let Some(amd) = &self.amd else { return true };
+        let stages = [
+            of.compute.map(|h| (h, Stage::Compute)),
+            of.mesh.map(|h| (h, Stage::Mesh)),
+            of.vertex.map(|h| (h, Stage::Vertex)),
+            of.pixel.map(|h| (h, if quad { Stage::Quad } else { Stage::Pixel })),
+        ];
+        stages.into_iter().flatten().all(|(h, s)| {
+            (self.entry((h, s, USUAL)).is_none() && super::own::program(h, s).is_some()) || amd.is_in_memory(h, s)
+        })
+    }
+
     /// True if every shader in `of` can be resolved right now (always true on NVIDIA; on AMD,
     /// false when a non-replacement shader is neither cached on disk nor yet received from the engine,
     /// or when an oversized joined mesh+pixel pair has neither `.amdl1` nor both raw shaders yet).

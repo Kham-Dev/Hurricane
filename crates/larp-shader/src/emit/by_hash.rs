@@ -57,7 +57,7 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1, GPL-3.0), sun tiles in 2f03a2df10503cef.
+// Sun-tile pack fix for 2f03a2df10503cef:
 // s20 holds the OR reduction read at 0xbe8. Keep its low nibble before the load at
 // 0x1334 replaces s20. Nothing else uses s9 before the pack. s8 comes from s21 & 15
 // or 2 via readfirstlane, so shifting and adding cannot carry between fields.
@@ -132,7 +132,6 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
-// Ported from @challi1337's #3916, adapted from fablinoo/kelvaroq (GPL-3.0-or-later).
 // Lighting tiles are 16 pixels wide. An eight-bit column wraps at pixel 4096,
 // leaving the right edge unlit at 5120x2160. Both the native programs and
 // the replacements share the same buffer, so the nine-bit format must apply
@@ -397,7 +396,6 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 /// Optimization profile selected for a single program by hash (`PROFILES` or
 /// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
 /// rematerialization against Wave32 register pressure and occupancy.
-/// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum OptProfile {
     /// Default pressure-aware heuristic (`Balanced` / `WideLoads` / `Standard`).
@@ -1443,9 +1441,7 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
             0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c, // PPPC routes, paired after #5604 fix
-            0x20b78ee12ecdb57d, 0xf133e35efed2a48a,
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
@@ -1456,8 +1452,9 @@ mod tiled_shadow_tests {
             Some(super::Rule::LanePairs),
             "constant-cost RT local shadow classifier paired by default"
         );
-        // The translated fallback for plain Cascades stays unrouted (replaced by HLSL in pack).
-        for h in [0x191ecaed66eea3b1] {
+        // The four Checkerboard sun-shadow variants stay stripped (LanePairs produces 16x16 dark blocks
+        // on pure-skin tiles), and plain Cascades stays unrouted (replaced by HLSL in pack).
+        for h in [0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, 0x20b78ee12ecdb57d, 0xf133e35efed2a48a, 0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
@@ -1525,6 +1522,35 @@ mod wide_tiles_audit {
             }
         }
         assert_eq!(programs.len(), 34);
+    }
+
+    #[test]
+    fn slod_batches_wait_for_both_halves_of_a_group() {
+        const BARRIER: u32 = 0xbf8a_0000;
+        const PROGRAMS: [(usize, u64, usize, usize); 6] = [
+            (21376, 0x0d55_91d8_3a5a_8bcb, 0x4ee8, 0x4f30),
+            (11136, 0x0454_e1ad_b35e_9aac, 0x26c8, 0x2710),
+            (8832, 0x3038_4946_b5c4_c819, 0x1e74, 0x1eb0),
+            (8832, 0x9b23_a084_7bc3_2624, 0x1e74, 0x1eb0),
+            (19584, 0x3f88_2082_9385_7e16, 0x4808, 0x4850),
+            (19584, 0xf37f_3f88_02d6_64ce, 0x4800, 0x4848),
+        ];
+        for (len, fnv, before, after) in PROGRAMS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            let [count, read] = rules[..] else {
+                panic!("{fnv:#018x}: {} rules", rules.len());
+            };
+            assert_eq!((count.from, read.from, read.to), (before, after, after + 4), "{fnv:#018x}");
+            assert_eq!(count.to, before + 4 * count.words.len(), "{fnv:#018x}");
+            assert!(count.to <= read.from && read.to <= len, "{fnv:#018x}");
+            assert_eq!(count.words[0], BARRIER, "{fnv:#018x}");
+            assert_eq!(count.words[1] & 0xff80_ff00, 0xbe80_2400, "{fnv:#018x}: s_and_saveexec_b64");
+            assert_eq!(read.words, [BARRIER], "{fnv:#018x}");
+            assert_eq!(count.words[2] >> 16, 0xbf88, "{fnv:#018x}: s_cbranch_execz");
+            let target = before + 12 + 4 * (count.words[2] & 0xffff) as usize;
+            assert!((count.to..=read.from).contains(&target), "{fnv:#018x}: to {target:#x}");
+            assert!(!count.every_host && !read.every_host, "{fnv:#018x}");
+        }
     }
 
     #[test]

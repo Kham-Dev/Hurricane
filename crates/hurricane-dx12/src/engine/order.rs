@@ -96,6 +96,11 @@ pub(crate) fn job() -> usize {
     JOB.get()
 }
 
+/// Sets the calling thread's active job RVA when `split` owns worker execution with `beside` active.
+pub(super) fn set_job(rva: usize) {
+    JOB.set(rva);
+}
+
 /// The renderer has said how the frames since the last time went.
 pub(crate) fn stretch_ends() {
     if let Some(b) = beside::get() {
@@ -589,12 +594,12 @@ impl State {
 
 /// For a game that stands still: which of the frame's jobs wait, and for what.
 pub(crate) fn standing() -> Option<String> {
-    Some(STATE.get()?.standing())
+    STATE.get().map(State::standing).or_else(super::split::beside_standing)
 }
 
 /// How the recording of the frames since the last time went, for the log.
 pub(crate) fn line() -> Option<String> {
-    STATE.get()?.line()
+    STATE.get().and_then(State::line).or_else(super::split::beside_line)
 }
 
 /// In place of the engine's `(job, record, number, index, count)`: a job is about to be queued, as the frame's `index`th.

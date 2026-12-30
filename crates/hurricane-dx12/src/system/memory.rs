@@ -159,10 +159,34 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
     let align = if kind & (LARGE | MIDDLE) == LARGE { 2 << 20 } else { 0 };
     let new = match (by, access) {
         SHARED => Heap::new(bytes, align).map(|heap| HEAP.get_or_init(|| heap).at),
+        OTHERS if bytes as u64 == SPARE && !std::env::var("LARP_PC_SPARE_HEAP").is_ok_and(|v| v.trim() == "0") => spare(bytes, align),
         OTHERS => pieces::new(bytes, align),
         _ => range(bytes, align, kind & MEM_COMMIT.0 != 0),
     };
     new.unwrap_or(0)
+}
+
+/// Size of the general heap where only the first few dozen MiB are normally touched on PC (`LARP_PC_SPARE_HEAP=0` reverts).
+const SPARE: u64 = 0x2330_0000;
+
+/// Reserves the full heap range, backing only the first 32 MiB as a GPU-visible piece while
+/// demand-committing the remainder so untouched pages consume zero physical RAM.
+fn spare(bytes: usize, align: usize) -> Option<usize> {
+    const FIRST: usize = 32 << 20;
+    let at = range(bytes, align, false)?;
+    tracing::info!("memory: {} MiB at {at:#x} backed on demand", bytes >> 20);
+    let head = FIRST.min(bytes);
+    if !pieces::fill(at, head) {
+        return None;
+    }
+    if bytes > head {
+        let tail = bytes - head;
+        if !commit(at + head, tail) {
+            return None;
+        }
+        record_permanent(at + head, tail.next_multiple_of(PAGE));
+    }
+    Some(at)
 }
 
 // ---- The heap both processors use ----------------------------------------------------------------------------------------------------------
@@ -494,6 +518,21 @@ mod tests {
         for at in [plain, none] {
             // SAFETY: ranges of this test's.
             unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_spare_heap_is_there_to_its_end() {
+        let bytes = 100 << 20;
+        let at = spare(bytes, 2 << 20).unwrap();
+        assert!(at.is_multiple_of(2 << 20) && is_there(at + bytes - 1));
+        assert_eq!(pieces::around(at).map(|p| (p.from, p.to)), Some((at, at + (32 << 20))));
+        assert!(pieces::around(at + (32 << 20)).is_none());
+        assert!(query_committed(at + bytes - 8).is_some());
+        // SAFETY: memory allocated by this test.
+        unsafe {
+            ((at + bytes - 8) as *mut u64).write(7);
+            assert_eq!(((at + bytes - 8) as *const u64).read() + ((at + bytes / 2) as *const u64).read(), 7);
         }
     }
 

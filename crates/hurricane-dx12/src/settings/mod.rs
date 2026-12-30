@@ -128,6 +128,66 @@ fn environment(of: &Setting) -> Option<f64> {
     value
 }
 
+/// Known Classic-only and retired `settings.ini` keys that may still live in a shared
+/// user `settings.ini`. Silently ignored at `debug` level so switching between cores or
+/// upgrading from older builds does not flood startup logs with warnings, while real
+/// typos still warn.
+const LEGACY_KEYS: &[&str] = &[
+    "audio_buffer",
+    "decoration_texture_shift",
+    "exposure",
+    "film_grain",
+    "fov_aiming",
+    "fov_first_person",
+    "fov_third_person",
+    "fov_vehicle",
+    "fov_vehicle_first_person",
+    "hdr_peak_nits",
+    "hud_placement",
+    "hud_scale",
+    "keep_graphics_pipelines",
+    "language",
+    "lens_flares",
+    "neural_rendering_albedo",
+    "neural_rendering_ambient",
+    "neural_rendering_light",
+    "neural_rendering_mode",
+    "neural_rendering_quality",
+    "neural_rendering_sharpness",
+    "neural_rendering_specular",
+    "neural_rendering_sun",
+    "neural_rendering_temporal",
+    "nvapi_cvv",
+    "object_detail_distance",
+    "ped_density",
+    "people_props_texture_limit",
+    "people_texture_limit",
+    "pipeline_cache_dir",
+    "texture_distance_all",
+    "texture_distance_buildings",
+    "texture_distance_distant",
+    "texture_distance_far_1",
+    "texture_distance_far_2",
+    "texture_distance_far_3",
+    "texture_distance_far_4",
+    "texture_distance_hd_models",
+    "texture_distance_high_mat",
+    "texture_distance_lone_hd",
+    "texture_distance_low_mat",
+    "texture_distance_medium_mat",
+    "texture_distance_objects",
+    "texture_level_bias",
+    "texture_upgrades_a_frame",
+    "vehicle_density",
+    "vehicle_texture_limit",
+    "weapon_texture_limit",
+    "weather_fix",
+];
+
+fn is_legacy_key(key: &str) -> bool {
+    LEGACY_KEYS.binary_search(&key).is_ok()
+}
+
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None }).collect();
@@ -137,7 +197,11 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!("settings: {at}: nobody knows `{}`", e.key);
+            if is_legacy_key(e.key) {
+                tracing::debug!("settings: {at}: ignoring legacy/Classic-only key `{}`", e.key);
+            } else {
+                tracing::warn!("settings: {at}: nobody knows `{}`", e.key);
+            }
             continue;
         };
         match choice(o.def, e.value) {
@@ -305,7 +369,9 @@ fn tell(o: &Opt) {
         Target::RtUltra => engine::rtultra::set_mode(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u32)),
         Target::UltraGi => engine::rtultra::set_ultra_gi(value == Some(1.0)),
         Target::SunShadowDistance => engine::sun_reach::set(value),
-        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
+        Target::DrawScale => engine::draw_distance::set(value),
+        Target::SharperTextures => engine::texture_distance::sharper(value),
+        Target::TextureSharpness => engine::texture_distance::bias(value),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
         _ => {}
     }
@@ -334,6 +400,14 @@ pub(crate) fn shadow_smoothing() -> bool {
 /// (`fast_simulation` / `LARP_FAST_SIMULATION`, enabled by default).
 pub(crate) fn fast_simulation() -> bool {
     wanted(Target::FastSimulation) != Some(0.0)
+}
+
+/// Whether `async_compute_enabled` is enabled (`true` unless explicitly set `off` in `settings.ini`).
+pub(crate) fn async_compute_enabled() -> bool {
+    state()
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.key == "async_compute_enabled")?.value())
+        .is_none_or(|v| v != 0.0)
 }
 
 /// 3D tree model distance multiplier (`tree_lod_scale` / `LARP_TREE_LOD_SCALE`, default `1.0`).
@@ -1057,5 +1131,23 @@ mod tests {
         let nothing = ["frame_warp", "neural_rendering", "sync_interval", "scaling_mode"];
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
+    }
+
+    #[test]
+    fn legacy_keys_table_is_sorted_disjoint_and_preserves_typo_warnings() {
+        assert!(LEGACY_KEYS.windows(2).all(|w| w[0] < w[1]), "LEGACY_KEYS must stay sorted for binary_search");
+        for &key in LEGACY_KEYS {
+            assert!(
+                SETTINGS.iter().all(|s| s.key != key),
+                "legacy key `{key}` duplicates a live SETTINGS entry"
+            );
+            assert!(is_legacy_key(key));
+        }
+        assert!(is_legacy_key("nvapi_cvv"));
+        assert!(is_legacy_key("pipeline_cache_dir"));
+        assert!(is_legacy_key("texture_distance_all"));
+        assert!(!is_legacy_key("who"));
+        assert!(!is_legacy_key("frame_rat"));
+        assert!(!is_legacy_key("sync_interval_of_mine"));
     }
 }

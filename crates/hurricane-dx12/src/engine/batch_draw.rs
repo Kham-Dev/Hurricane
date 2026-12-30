@@ -82,10 +82,10 @@ fn enabled() -> bool {
 
 fn prof_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        ["LARP_BATCH_PROFILE", "LARP_JOB_PROFILE"].into_iter().any(|k| {
-            std::env::var(k).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        })
+    *ON.get_or_init(|| match std::env::var("LARP_BATCH_PROFILE").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => crate::env_flag_with_xray("LARP_JOB_PROFILE"),
     })
 }
 

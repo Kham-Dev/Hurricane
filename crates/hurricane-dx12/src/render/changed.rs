@@ -228,7 +228,21 @@ impl Changed {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn avx512_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::is_x86_feature_detected!("avx512f")
+            && !std::env::var("LARP_PC_AVX512")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 unsafe fn differ(from: *const u8, was: &mut [u8], put: &mut impl FnMut(usize, *const u8, usize)) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    let avx512 = avx512_opt();
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx512 = false;
     let avx2 = std::is_x86_feature_detected!("avx2");
     let (len, mut sent, mut begin) = (was.len(), 0, None);
     let mut send = |was: &[u8], a: usize, b: usize| {
@@ -239,7 +253,13 @@ unsafe fn differ(from: *const u8, was: &mut [u8], put: &mut impl FnMut(usize, *c
         let to = (at + PART).min(len);
         // SAFETY: caller guarantees `from` is readable for `len` bytes.
         let now = unsafe { std::slice::from_raw_parts(from.add(at), to - at) };
-        let equal = if avx2 && now.len() >= 128 {
+        let equal = if avx512 && now.len() >= 256 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: CPU supports AVX-512F and both slices have equal length >= 256.
+            unsafe { same_wide_avx512(now, &was[at..to]) }
+            #[cfg(not(target_arch = "x86_64"))]
+            { now == &was[at..to] }
+        } else if avx2 && now.len() >= 128 {
             // SAFETY: CPU supports AVX2 and both slices have equal length >= 128.
             unsafe { same_wide(now, &was[at..to]) }
         } else {
@@ -262,6 +282,23 @@ unsafe fn differ(from: *const u8, was: &mut [u8], put: &mut impl FnMut(usize, *c
         send(was, a, len);
     }
     sent
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn same_wide_avx512(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::x86_64::*;
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<256>(), b.as_chunks::<256>());
+    a.iter().zip(b).all(|(a, b)| {
+        let other = |n: usize| unsafe {
+            _mm512_xor_si512(
+                _mm512_loadu_si512(a.as_ptr().add(64 * n).cast()),
+                _mm512_loadu_si512(b.as_ptr().add(64 * n).cast()),
+            )
+        };
+        let any = _mm512_or_si512(_mm512_or_si512(other(0), other(1)), _mm512_or_si512(other(2), other(3)));
+        _mm512_test_epi64_mask(any, any) == 0
+    }) && a_rest == b_rest
 }
 
 #[target_feature(enable = "avx2")]

@@ -12,10 +12,13 @@
 //! HLSL replacement shaders in `shaders/replace/*.hlsl` (BVH traversal, shadow rays, sky, etc.)
 //! remain on `own.rs` / `render.pack`, matching Classic Core behavior.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
+use std::thread::JoinHandle;
+
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use larp_shader::{HwStage, RootType};
 use larp_shader::emit::{self, HostShader};
@@ -238,16 +241,73 @@ pub(super) enum AmdLookup {
     Fallback,
 }
 
+type Flight = Arc<(Mutex<bool>, Condvar)>;
+
+#[derive(Default)]
+struct PreQueue {
+    queue: VecDeque<(Stage, u64)>,
+    seen: HashSet<(Stage, u64)>,
+    stop: bool,
+}
+
+struct FlightGuard<'a> {
+    map: &'a Mutex<HashMap<(Stage, u64), Flight>>,
+    key: (Stage, u64),
+    flight: Flight,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+        let mut done = self.flight.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        self.flight.1.notify_all();
+    }
+}
+
 pub(super) struct AmdShaders {
+    weak: Weak<Self>,
     cache_dir: PathBuf,
     raw: RwLock<HashMap<(Stage, u64), Arc<[u8]>>>,
     translated: RwLock<HashMap<(Stage, u64), Option<Arc<Program>>>>,
+    in_flight: Mutex<HashMap<(Stage, u64), Flight>>,
     linked: RwLock<HashMap<(u64, u64, Stage), Option<(Code, Code)>>>,
+    pre_enabled: bool,
+    pre_started: AtomicBool,
+    pre_state: Arc<(Mutex<PreQueue>, Condvar)>,
+    pre_workers: Mutex<Vec<JoinHandle<()>>>,
     disk_hits: AtomicU64,
     translated_count: AtomicU64,
     linked_count: AtomicU64,
     fallbacks: AtomicU64,
     warn_count: AtomicU32,
+}
+
+impl Drop for AmdShaders {
+    fn drop(&mut self) {
+        {
+            let mut q = self.pre_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            q.stop = true;
+        }
+        self.pre_state.1.notify_all();
+        let me = std::thread::current().id();
+        let workers = std::mem::take(&mut *self.pre_workers.lock().unwrap_or_else(PoisonError::into_inner));
+        for handle in workers {
+            if handle.thread().id() != me {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn pretranslate_enabled() -> bool {
+    !std::env::var("LARP_AMD_PRETRANSLATE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn pretranslate_worker_count() -> usize {
+    let lps = std::thread::available_parallelism().map_or(8, usize::from);
+    (lps / 8).clamp(1, 2)
 }
 
 impl AmdShaders {
@@ -290,12 +350,19 @@ impl AmdShaders {
     pub(super) fn new(cache_root: &Path, rdna2: bool, rx9000: bool, wave64: bool) -> Arc<Self> {
         let cache_dir = Self::cache_dir_for(cache_root, rdna2, rx9000, wave64);
         let _ = std::fs::create_dir_all(&cache_dir);
-        tracing::info!(dir = %cache_dir.display(), "PC renderer: AMD-native shader cache active");
-        Arc::new(Self {
+        let pre_enabled = pretranslate_enabled();
+        tracing::info!(dir = %cache_dir.display(), pre_enabled, "PC renderer: AMD-native shader cache active");
+        Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
             cache_dir,
             raw: RwLock::default(),
             translated: RwLock::default(),
+            in_flight: Mutex::default(),
             linked: RwLock::default(),
+            pre_enabled,
+            pre_started: AtomicBool::new(false),
+            pre_state: Arc::new((Mutex::default(), Condvar::new())),
+            pre_workers: Mutex::default(),
             disk_hits: AtomicU64::new(0),
             translated_count: AtomicU64::new(0),
             linked_count: AtomicU64::new(0),
@@ -304,7 +371,46 @@ impl AmdShaders {
         })
     }
 
-    /// Records raw console bytecode when the engine creates a pipeline.
+    /// Spawns low-priority background pre-translator threads once on the first uncached shader.
+    fn ensure_pre_workers(&self) {
+        if self.pre_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let count = pretranslate_worker_count();
+        let mut workers = self.pre_workers.lock().unwrap_or_else(PoisonError::into_inner);
+        for i in 0..count {
+            let weak = self.weak.clone();
+            let state = self.pre_state.clone();
+            if let Ok(handle) = std::thread::Builder::new().name(format!("amd-pre-{i}")).spawn(move || {
+                // SAFETY: lowering this worker thread's own priority so gameplay threads always preempt it.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                loop {
+                    let item = {
+                        let mut q = state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if q.stop {
+                                return;
+                            }
+                            if let Some(item) = q.queue.pop_front() {
+                                break item;
+                            }
+                            q = state.1.wait(q).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
+                    let (stage, hash) = item;
+                    let _ = this.lookup(hash, stage);
+                }
+            }) {
+                workers.push(handle);
+            }
+        }
+    }
+
+    /// Records raw console bytecode when the engine creates a pipeline and queues background
+    /// pre-translation / cache warm-up so later draw calls find the shader already in RAM.
     pub(super) fn record_raw(&self, stage_num: u8, hash: u64, code: &[u8]) {
         if code.is_empty() || keep_pack_or_own(hash) {
             return;
@@ -317,6 +423,27 @@ impl AmdShaders {
             return;
         }
         self.raw.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::from(code));
+        if self.pre_enabled
+            && !skip_amd_translation(hash, stage)
+            && !self.translated.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+        {
+            self.ensure_pre_workers();
+            let mut q = self.pre_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if !q.stop && q.seen.insert(key) {
+                q.queue.push_back(key);
+                drop(q);
+                self.pre_state.1.notify_one();
+            }
+        }
+    }
+
+    /// Returns true if `(hash, stage)` is already resolved in RAM (replacement/AMD own override or
+    /// already cached in `self.translated`), so calling `lookup()` will do zero disk I/O or translation.
+    pub(super) fn is_in_memory(&self, hash: u64, stage: Stage) -> bool {
+        if skip_amd_translation(hash, stage) {
+            return true;
+        }
+        self.translated.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(stage, hash))
     }
 
     /// Returns true if `(hash, stage)` can be served right now without stalling on unreceived raw bytecode
@@ -352,59 +479,89 @@ impl AmdShaders {
     }
 
     /// Looks up or translates `(hash, stage)` into AMD-native DXIL + validated [`Bindings`].
+    /// Concurrent callers for the same `(stage, hash)` share a single translation via `in_flight`.
     pub(super) fn lookup(&self, hash: u64, stage: Stage) -> AmdLookup {
         if skip_amd_translation(hash, stage) {
             return AmdLookup::Skip;
         }
         let key = (stage, hash);
-        if let Some(cached) = self.translated.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return match cached {
-                Some(p) => AmdLookup::Hit((**p).clone()),
-                None => AmdLookup::Fallback,
-            };
-        }
-
-        let path = self.shader_cache_path(hash, stage);
-        if let Some(prog) = read_shader_cache(&path, stage) {
-            self.disk_hits.fetch_add(1, Relaxed);
-            let arc = Arc::new(prog.clone());
-            self.translated.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(Some(arc));
-            return AmdLookup::Hit(prog);
-        }
-
-        let raw_stage = if stage == Stage::Quad { Stage::Pixel } else { stage };
-        let Some(raw) = self.raw.read().unwrap_or_else(|e| e.into_inner()).get(&(raw_stage, hash)).cloned() else {
-            return AmdLookup::Deferred;
-        };
-
-        match translate_one(&raw, stage, hash) {
-            Ok((vsh5, prog)) => {
-                write_shader_cache(&path, &vsh5, &prog.code);
-                let count = self.translated_count.fetch_add(1, Relaxed) + 1;
-                if count == 1 || count.is_multiple_of(500) {
-                    tracing::info!(
-                        translated = count,
-                        disk_hits = self.disk_hits.load(Relaxed),
-                        fallbacks = self.fallbacks.load(Relaxed),
-                        "PC renderer: AMD-native shader translation progress"
-                    );
-                }
-                let arc = Arc::new(prog.clone());
-                self.translated.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(Some(arc));
-                AmdLookup::Hit(prog)
+        loop {
+            if let Some(cached) = self.translated.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return match cached {
+                    Some(p) => AmdLookup::Hit((**p).clone()),
+                    None => AmdLookup::Fallback,
+                };
             }
-            Err(why) => {
-                self.fallbacks.fetch_add(1, Relaxed);
-                if self.warn_count.fetch_add(1, Relaxed) < MAX_WARN_LOGS {
-                    tracing::warn!(
-                        hash = format_args!("{hash:016x}"),
-                        stage = ?stage,
-                        why,
-                        "PC renderer: AMD-native translation fell back to pack"
-                    );
+
+            let waiter = {
+                let mut flights = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(existing) = flights.get(&key) {
+                    Some(existing.clone())
+                } else {
+                    // Re-check translated under `in_flight` lock so a leader that finished right before
+                    // we locked `in_flight` cannot cause a redundant translation.
+                    if let Some(cached) = self.translated.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                        return match cached {
+                            Some(p) => AmdLookup::Hit((**p).clone()),
+                            None => AmdLookup::Fallback,
+                        };
+                    }
+                    let flight = Arc::new((Mutex::new(false), Condvar::new()));
+                    flights.insert(key, flight.clone());
+                    drop(flights);
+                    let _guard = FlightGuard { map: &self.in_flight, key, flight };
+
+                    let path = self.shader_cache_path(hash, stage);
+                    if let Some(prog) = read_shader_cache(&path, stage) {
+                        self.disk_hits.fetch_add(1, Relaxed);
+                        let arc = Arc::new(prog.clone());
+                        self.translated.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(Some(arc));
+                        return AmdLookup::Hit(prog);
+                    }
+
+                    let raw_stage = if stage == Stage::Quad { Stage::Pixel } else { stage };
+                    let Some(raw) = self.raw.read().unwrap_or_else(|e| e.into_inner()).get(&(raw_stage, hash)).cloned() else {
+                        return AmdLookup::Deferred;
+                    };
+
+                    return match translate_one(&raw, stage, hash) {
+                        Ok((vsh5, prog)) => {
+                            write_shader_cache(&path, &vsh5, &prog.code);
+                            let count = self.translated_count.fetch_add(1, Relaxed) + 1;
+                            if count == 1 || count.is_multiple_of(500) {
+                                tracing::info!(
+                                    translated = count,
+                                    disk_hits = self.disk_hits.load(Relaxed),
+                                    fallbacks = self.fallbacks.load(Relaxed),
+                                    "PC renderer: AMD-native shader translation progress"
+                                );
+                            }
+                            let arc = Arc::new(prog.clone());
+                            self.translated.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(Some(arc));
+                            AmdLookup::Hit(prog)
+                        }
+                        Err(why) => {
+                            self.fallbacks.fetch_add(1, Relaxed);
+                            if self.warn_count.fetch_add(1, Relaxed) < MAX_WARN_LOGS {
+                                tracing::warn!(
+                                    hash = format_args!("{hash:016x}"),
+                                    stage = ?stage,
+                                    why,
+                                    "PC renderer: AMD-native translation fell back to pack"
+                                );
+                            }
+                            self.translated.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(None);
+                            AmdLookup::Fallback
+                        }
+                    };
                 }
-                self.translated.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(None);
-                AmdLookup::Fallback
+            };
+
+            if let Some(flight) = waiter {
+                let mut done = flight.0.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*done {
+                    done = flight.1.wait(done).unwrap_or_else(PoisonError::into_inner);
+                }
             }
         }
     }
@@ -931,6 +1088,41 @@ mod tests {
             assert_eq!(prog.code.len(), expected_len);
         }
         assert_eq!(amd2.disk_hits.load(Relaxed) as usize, disk_samples.len());
+        drop(amd);
+        drop(amd2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_in_memory_and_single_flight_waiters_work_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("hurricane_amd_flight_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let amd = AmdShaders::new(&tmp, false, true, true);
+
+        // Replacement hashes are always fast/in-memory; unknown hashes are not.
+        assert!(amd.is_in_memory(0x002e_93a6_cc2a_a355, Stage::Compute));
+        let test_hash = 0x1111_2222_3333_4444u64;
+        assert!(!amd.is_in_memory(test_hash, Stage::Pixel));
+
+        // Simulate an active in-flight leader; a concurrent lookup must wait until the leader finishes
+        // and then observe the inserted translated cache entry without starting duplicate work.
+        let key = (Stage::Pixel, test_hash);
+        let flight: Flight = Arc::new((Mutex::new(false), Condvar::new()));
+        amd.in_flight.lock().unwrap().insert(key, flight.clone());
+
+        let amd_waiter = amd.clone();
+        let waiter = std::thread::spawn(move || amd_waiter.lookup(test_hash, Stage::Pixel));
+
+        // Give waiter a moment to park on the condvar, then publish a fallback result and release guard.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        amd.translated.write().unwrap().insert(key, None);
+        {
+            let _guard = FlightGuard { map: &amd.in_flight, key, flight };
+        }
+
+        assert!(matches!(waiter.join().unwrap(), AmdLookup::Fallback));
+        assert!(amd.is_in_memory(test_hash, Stage::Pixel));
+        drop(amd);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

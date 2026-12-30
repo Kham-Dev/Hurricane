@@ -38,6 +38,184 @@ static WAVE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static WAVE_SUM_US: AtomicU64 = AtomicU64::new(0);
 static WAVE_MAX_US: AtomicU64 = AtomicU64::new(0);
 
+// ---- Adaptive main-vs-wave priority balance (`LARP_MAIN_BALANCE=0` disables) ----
+// When the title's main/simulation side consistently outruns the DX12 recording wave
+// (`wait_flip_ema >= 2.5ms` while `wave_ema >= 4.0ms`), recording threads (`RECORDS`) hold
+// primary P-cores and even boost to `ABOVE_NORMAL (+1)` only to finish 6-8ms early and sit
+// idle in `wait_flip`, while `SysDependency` workers (`WORKS`) fight for P-cores at `NORMAL`.
+// This closed-loop controller suppresses `RECORDS` boosts and elevates `WORKS` to
+// `ABOVE_NORMAL (+1)` (strictly below `title-main` +15, audio +2/+15, and `Submission::work` +2,
+// while keeping `RECORDS` at `NORMAL 0` above background apps), with an in-wave deadline guard
+// (`3.5ms` margin) so `wave` immediately reclaims priority before it can ever overtake `main.work`.
+
+const BAL_ENTER_WAIT_FLIP_US: u32 = 2_500;
+const BAL_EXIT_WAIT_FLIP_US: u32 = 1_000;
+const BAL_ENTER_WAVE_US: u32 = 4_000;
+const BAL_EXIT_WAVE_US: u32 = 3_000;
+const BAL_DEADLINE_MARGIN_US: u64 = 3_500;
+const BAL_SAMPLE_CAP_US: u64 = 250_000;
+
+static BAL_WAVE_EMA_US: AtomicU32 = AtomicU32::new(0);
+static BAL_WAIT_FLIP_EMA_US: AtomicU32 = AtomicU32::new(0);
+static BAL_MAIN_BOUND: AtomicBool = AtomicBool::new(false);
+static BAL_WAVE_DEADLINE_US: AtomicU64 = AtomicU64::new(0);
+static BAL_WAVE_URGENT_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static BAL_MAIN_FRAMES: AtomicU64 = AtomicU64::new(0);
+static BAL_URGENT_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_main_balance_enabled(balance_env: Option<&str>, record_side_env: Option<&str>) -> bool {
+    if !asked_for(balance_env) {
+        return false;
+    }
+    if let Some(side) = record_side_env.map(str::trim)
+        && (side.eq_ignore_ascii_case("highest") || side.eq_ignore_ascii_case("above"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether adaptive main-vs-wave priority balancing is active (`LARP_MAIN_BALANCE=0` disables;
+/// also yields to explicit `LARP_RECORD_SIDE=above|highest`).
+pub(super) fn main_balance_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_main_balance_enabled(
+            std::env::var("LARP_MAIN_BALANCE").ok().as_deref(),
+            std::env::var("LARP_RECORD_SIDE").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                pool1_boost = balance_allow_pool1(),
+                "perf: adaptive main-vs-wave priority balance active (LARP_MAIN_BALANCE=0 disables)"
+            );
+        } else {
+            tracing::info!("perf: adaptive main-vs-wave priority balance disabled");
+        }
+        on
+    })
+}
+
+fn balance_allow_pool1_for_threads(fast_lps: usize) -> bool {
+    // On >= 8P / 16T CPUs (14+ fast LPs), 8 Pool 0 + 5 Pool 1 = 13 workers still leave
+    // >= 3-7 fast LPs open for `RECORDS`; on <= 6C/12T CPUs boost Pool 0 (8) only.
+    fast_lps >= 14
+}
+
+fn balance_allow_pool1() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| balance_allow_pool1_for_threads(super::placement::frame_threads()))
+}
+
+#[inline]
+fn balance_ema_step(prev: u32, sample_us: u32) -> u32 {
+    if prev == 0 {
+        sample_us
+    } else {
+        ((u64::from(prev) * 7 + u64::from(sample_us)) / 8) as u32
+    }
+}
+
+#[inline]
+fn balance_next_main_bound(prev: bool, wait_flip_ema: u32, wave_ema: u32) -> bool {
+    if prev {
+        wait_flip_ema >= BAL_EXIT_WAIT_FLIP_US && wave_ema >= BAL_EXIT_WAVE_US
+    } else {
+        wait_flip_ema >= BAL_ENTER_WAIT_FLIP_US && wave_ema >= BAL_ENTER_WAVE_US
+    }
+}
+
+#[inline]
+fn balance_deadline_offset_us(wave_ema: u32, wait_flip_ema: u32) -> u64 {
+    let total = u64::from(wave_ema).saturating_add(u64::from(wait_flip_ema));
+    total.saturating_sub(BAL_DEADLINE_MARGIN_US).max(u64::from(wave_ema) / 2)
+}
+
+/// Feeds one measured `wait_flip` duration from `frame_diag::hook_wait_flip` (1 call/frame).
+pub(super) fn record_wait_flip_us(dt_us: u64) {
+    if dt_us >= BAL_SAMPLE_CAP_US || !main_balance_enabled() {
+        return;
+    }
+    let sample = dt_us as u32;
+    let prev_wf = BAL_WAIT_FLIP_EMA_US.load(Ordering::Relaxed);
+    let next_wf = balance_ema_step(prev_wf, sample);
+    BAL_WAIT_FLIP_EMA_US.store(next_wf, Ordering::Relaxed);
+    let wave_ema = BAL_WAVE_EMA_US.load(Ordering::Relaxed);
+    let prev = BAL_MAIN_BOUND.load(Ordering::Relaxed);
+    let next = balance_next_main_bound(prev, next_wf, wave_ema);
+    if next != prev {
+        BAL_MAIN_BOUND.store(next, Ordering::Relaxed);
+    }
+    if next {
+        BAL_MAIN_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn balance_on_wave_begin(now_us: u64) {
+    BAL_WAVE_URGENT_THIS_FRAME.store(false, Ordering::Relaxed);
+    if BAL_MAIN_BOUND.load(Ordering::Relaxed) {
+        let off = balance_deadline_offset_us(
+            BAL_WAVE_EMA_US.load(Ordering::Relaxed),
+            BAL_WAIT_FLIP_EMA_US.load(Ordering::Relaxed),
+        );
+        BAL_WAVE_DEADLINE_US.store(now_us.saturating_add(off), Ordering::Relaxed);
+    } else {
+        BAL_WAVE_DEADLINE_US.store(0, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn balance_on_wave_end(dt_us: u64) {
+    // Clear the deadline as soon as the wave completes so simulation workers keep
+    // elevated priority throughout the `wait_flip` tail when `RECORDS` is idle.
+    BAL_WAVE_DEADLINE_US.store(0, Ordering::Relaxed);
+    if dt_us < BAL_SAMPLE_CAP_US {
+        let prev = BAL_WAVE_EMA_US.load(Ordering::Relaxed);
+        BAL_WAVE_EMA_US.store(balance_ema_step(prev, dt_us as u32), Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn balance_wave_urgent_at(now_us: u64, deadline: u64) -> bool {
+    deadline != 0 && now_us >= deadline
+}
+
+#[inline]
+fn balance_suppress_record_boost() -> bool {
+    if !main_balance_enabled() || !BAL_MAIN_BOUND.load(Ordering::Relaxed) {
+        return false;
+    }
+    let deadline = BAL_WAVE_DEADLINE_US.load(Ordering::Relaxed);
+    if deadline != 0 && balance_wave_urgent_at(light_prof_now_us(), deadline) {
+        if !BAL_WAVE_URGENT_THIS_FRAME.swap(true, Ordering::Relaxed) {
+            BAL_URGENT_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether a `SysDependency` worker (`Pool 0`, or `Pool 1` on `>= 14` fast-LP CPUs) should run
+/// at `ABOVE_NORMAL (+1)` ahead of `NORMAL (0)` `RECORDS` threads while `main.work` is limiting.
+#[inline]
+pub(super) fn works_should_boost(is_pool1: bool) -> bool {
+    if !main_balance_enabled() || !BAL_MAIN_BOUND.load(Ordering::Relaxed) {
+        return false;
+    }
+    if is_pool1 && !balance_allow_pool1() {
+        return false;
+    }
+    let deadline = BAL_WAVE_DEADLINE_US.load(Ordering::Relaxed);
+    if deadline != 0 && balance_wave_urgent_at(light_prof_now_us(), deadline) {
+        if !BAL_WAVE_URGENT_THIS_FRAME.swap(true, Ordering::Relaxed) {
+            BAL_URGENT_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        return false;
+    }
+    true
+}
+
 /// Key phases sampled with `QueryThreadCycleTime` vs wall time to expose core preemption directly:
 /// `0 = A1`, `1 = p78_rt`, `2 = p67`, `3 = p69`, `4 = p25`, `5 = P11A`.
 const CYCLE_SLOTS: usize = 6;
@@ -118,18 +296,22 @@ fn wave_trace_record(t0_us: u64, t1_us: u64, pid: u32, fn_rva: usize, tag: u8) {
 
 fn subrender_prof_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        ["LARP_SUBRENDER_PROF", "LARP_JOB_PROFILE"].into_iter().any(|k| {
-            std::env::var(k).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        })
+    *ON.get_or_init(|| match std::env::var("LARP_SUBRENDER_PROF").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => crate::env_flag_with_xray("LARP_JOB_PROFILE"),
     })
 }
 
 /// Before the engine queues a frame's jobs (`list`).
 pub(super) fn begin(list: usize) {
     let prof = subrender_prof_enabled();
-    let now = if prof { light_prof_now_us() } else { 0 };
+    let bal = main_balance_enabled();
+    let now = if prof || bal { light_prof_now_us() } else { 0 };
     WAVE_BEGIN_US.store(now, Ordering::Relaxed);
+    if bal && now != 0 {
+        balance_on_wave_begin(now);
+    }
     if prof && WAVE_TRACE_ARMED.load(Ordering::Relaxed) && !WAVE_TRACE_ACTIVE.load(Ordering::Relaxed) {
         WAVE_TRACE_BASE_US.store(now, Ordering::Relaxed);
         WAVE_TRACE_COUNT.store(0, Ordering::Release);
@@ -155,9 +337,18 @@ pub(super) fn begin(list: usize) {
 pub(super) fn end() {
     lpt_flush_deferred_wakes();
     lpt_flush_pending_wakes();
+    if super::beside::get().is_some() {
+        BESIDE_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
     let begun = WAVE_BEGIN_US.load(Ordering::Relaxed);
-    if begun != 0 && subrender_prof_enabled() {
+    let bal = main_balance_enabled();
+    let prof = subrender_prof_enabled();
+    if begun != 0 && (prof || bal) {
         let dt = light_prof_now_us().saturating_sub(begun);
+        if bal {
+            balance_on_wave_end(dt);
+        }
+        if prof {
         if WAVE_TRACE_ACTIVE.swap(false, Ordering::AcqRel) && (15_000..100_000).contains(&dt) {
             WAVE_TRACE_ARMED.store(false, Ordering::Relaxed);
             let total_seen = WAVE_TRACE_COUNT.load(Ordering::Acquire);
@@ -206,8 +397,17 @@ pub(super) fn end() {
             let max_ms = WAVE_MAX_US.swap(0, Ordering::Relaxed) as f64 / 1000.0;
             let ema_ms = |slot: usize| LPT_EMA_US[slot & 0x1FF].load(Ordering::Relaxed) as f64 / 1000.0;
             let norm_ms = |pid: u32, rva: usize| ema_ms(lpt_ema_slot(PhaseSeedKind::Normal, rva, pid));
+            let bal_tag = if bal {
+                let mf = BAL_MAIN_FRAMES.swap(0, Ordering::Relaxed);
+                let urg = BAL_URGENT_HITS.swap(0, Ordering::Relaxed);
+                let wf = BAL_WAIT_FLIP_EMA_US.load(Ordering::Relaxed) as f64 / 1000.0;
+                let state = if BAL_MAIN_BOUND.load(Ordering::Relaxed) { "main" } else { "wave" };
+                format!(" | bal={state}({mf}/300,wf={wf:.2}ms,urg={urg})")
+            } else {
+                String::new()
+            };
             tracing::info!(
-                "subrender wave (300fr): avg={avg_ms:.2}ms max={max_ms:.2}ms | A1={:.2} A2={:.2} B={:.2} C={:.2} P11A={:.2} P11B={:.2} P67A={:.2} P67B={:.2} | p76={:.2} p25={:.2} p78_rt={:.2} p24={:.2} p69={:.2} p67={:.2} p15={:.2}",
+                "subrender wave (300fr): avg={avg_ms:.2}ms max={max_ms:.2}ms | A1={:.2} A2={:.2} B={:.2} C={:.2} P11A={:.2} P11B={:.2} P67A={:.2} P67B={:.2} | p76={:.2} p25={:.2} p78_rt={:.2} p24={:.2} p69={:.2} p67={:.2} p15={:.2}{bal_tag}",
                 ema_ms(EMA_LIGHT_A),
                 ema_ms(EMA_LIGHT_A2),
                 ema_ms(EMA_LIGHT_B),
@@ -253,6 +453,7 @@ pub(super) fn end() {
                     list_ms(4),
                 );
             }
+        }
         }
     }
     for flag in [&SPLIT_ACTIVE_THIS_FRAME, &SPLIT_3WAY_ACTIVE_THIS_FRAME, &SPLIT_4WAY_ACTIVE_THIS_FRAME, &P11_SPLIT_ACTIVE_THIS_FRAME, &P67_SPLIT_ACTIVE_THIS_FRAME] {
@@ -2138,20 +2339,429 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
     }
 }
 
+/// Number of currently running tasks holding a lent async compute context that jumped ahead
+/// of an older async-needing task (`ACTIVE_BESIDE_PASSED + 1 < contexts` reserves 1 context
+/// for the oldest remaining async-needing task, preventing compute-allocator deadlock).
+static ACTIVE_BESIDE_PASSED: AtomicU32 = AtomicU32::new(0);
+static BESIDE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static BESIDE_LENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static BESIDE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static BESIDE_WENT_REST: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Calling worker's entry in the engine's recording-thread table (`r15` at `SITE_POP_LOCK`).
+    static TLS_WORKER_SEAT: Cell<usize> = const { Cell::new(0) };
+    /// Whether the worker was lent a second context for the task it just popped.
+    static TLS_BESIDE_LENT: Cell<bool> = const { Cell::new(false) };
+    /// Whether the lent async task jumped ahead of an older async-needing task in the ring.
+    static TLS_BESIDE_PASSED: Cell<bool> = const { Cell::new(false) };
+    /// Job number (`[task + 0x2C]`) for which this worker must call `Beside::nothing` after
+    /// `subrender_exec_task` completes without a second context.
+    static TLS_BESIDE_SPEAKS_FOR: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Maps synthetic split `StaticPhase` entries back to their source title function RVA so
+/// `Beside::needs_rva` classifies them accurately instead of treating Rust entry trampolines
+/// as unknown functions that unconditionally demand an async compute context.
+#[inline]
+fn split_source_rva(phase: usize, fn_rva: usize) -> usize {
+    if phase == PART_A2_PHASE.addr() || phase == PART_B_PHASE.addr() || phase == PART_C_PHASE.addr() {
+        0x015B_4AA0
+    } else if phase == P11_B_PHASE.addr() {
+        0x0125_8AD0
+    } else if phase == P67_B_PHASE.addr() {
+        0x00FD_2D80
+    } else {
+        fn_rva
+    }
+}
+
+/// Active split-phase addresses used to ensure a split consumer never takes a scarce async
+/// compute context while its producer is still waiting in the ring.
+#[derive(Clone, Copy)]
+struct SplitPhases {
+    light_src: usize,
+    a2: usize,
+    b: usize,
+    c: usize,
+    p11_src: usize,
+    p11_b: usize,
+}
+
+impl SplitPhases {
+    #[inline]
+    fn current() -> Self {
+        Self {
+            light_src: LIGHT_SRC_PHASE.load(Ordering::Acquire),
+            a2: PART_A2_PHASE.addr(),
+            b: PART_B_PHASE.addr(),
+            c: PART_C_PHASE.addr(),
+            p11_src: P11_SRC_PHASE.load(Ordering::Acquire),
+            p11_b: P11_B_PHASE.addr(),
+        }
+    }
+
+    #[inline]
+    fn producer_in_ring(&self, phase: usize, cands: &[BesideCand]) -> bool {
+        if phase == self.b {
+            cands.iter().any(|c| (self.light_src != 0 && c.phase == self.light_src) || c.phase == self.a2)
+        } else if phase == self.c {
+            cands.iter().any(|c| (self.light_src != 0 && c.phase == self.light_src) || c.phase == self.a2 || c.phase == self.b)
+        } else if phase == self.p11_b {
+            self.p11_src != 0 && cands.iter().any(|c| c.phase == self.p11_src)
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BesideCand {
+    phase: usize,
+    task_num: u32,
+    weight: u32,
+    ready: bool,
+    hoistable: bool,
+    needs_beside: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BesidePick {
+    Task { index: usize, hoisted: bool, passed_beside: bool },
+    Rest,
+    Later,
+}
+
+/// Pure worker-pop selector when `beside` async compute context lending is active.
+/// Guarantees deadlock freedom for any `contexts >= 1`:
+/// - Non-async tasks are always selectable (`free` irrelevant).
+/// - Async tasks require `free > 0`, no split producer still queued in `cands`, and either
+///   `may_pass_beside` or being the oldest remaining async task (`task_num == min_beside_num`).
+/// - If nothing is selectable (all remaining tasks need a context and `free == 0`), returns
+///   `Rest` when a wave NULL sentinel sits behind `cands`, else `Later` to spin briefly.
+#[allow(clippy::too_many_arguments)]
+fn pick_with_beside(
+    cands: &[BesideCand],
+    has_sentinel: bool,
+    free: u32,
+    may_pass_beside: bool,
+    credit: PopCredit,
+    dyn_pop: bool,
+    order: Option<LightingOrder>,
+    splits: SplitPhases,
+) -> BesidePick {
+    let min_all_num = cands.iter().map(|c| c.task_num).min().unwrap_or(u32::MAX);
+    let min_beside_num = cands
+        .iter()
+        .filter(|c| c.needs_beside)
+        .map(|c| c.task_num)
+        .min()
+        .unwrap_or(u32::MAX);
+    let can_pick = |j: usize| -> bool {
+        let c = &cands[j];
+        if !c.needs_beside {
+            return true;
+        }
+        if free == 0 || splits.producer_in_ring(c.phase, cands) {
+            return false;
+        }
+        may_pass_beside || c.task_num == min_beside_num
+    };
+    let Some(head_j) = (0..cands.len()).find(|&j| can_pick(j)) else {
+        return if has_sentinel { BesidePick::Rest } else { BesidePick::Later };
+    };
+    let fifo_j = (0..cands.len())
+        .filter(|&j| can_pick(j))
+        .min_by_key(|&j| cands[j].task_num)
+        .unwrap_or(head_j);
+    if credit == PopCredit::Fifo {
+        // A skipped wave-start hoist may still sit at `ring[0]` ahead of the true FIFO head.
+        // FIFO-reserve workers must always drain the smallest selectable `task_num`, and any
+        // skip past an older unpickable async task (`task_num > min_all_num`) counts as ahead
+        // (`hoisted = true`) so freed async workers are forced back to FIFO to drain `min_all_num`.
+        let c = &cands[fifo_j];
+        return BesidePick::Task {
+            index: fifo_j,
+            hoisted: c.task_num > min_all_num,
+            passed_beside: c.needs_beside && c.task_num > min_beside_num,
+        };
+    }
+    if credit != PopCredit::MayHoist || !dyn_pop {
+        let c = &cands[head_j];
+        return BesidePick::Task {
+            index: head_j,
+            hoisted: c.task_num > min_all_num,
+            passed_beside: c.needs_beside && c.task_num > min_beside_num,
+        };
+    }
+
+    let head = &cands[fifo_j];
+    let mut tail = TailPick::default();
+    let mut producer_j = None;
+    let mut a1_j = None;
+    for (j, c) in cands.iter().enumerate() {
+        if j == fifo_j || !can_pick(j) {
+            continue;
+        }
+        tail.consider(j, c.phase, c.hoistable, c.weight);
+        if c.hoistable && order.as_ref().is_some_and(|o| c.phase == o.producer) {
+            producer_j = Some(j);
+        }
+        if c.hoistable && order.as_ref().is_some_and(|o| o.a1 == Some(c.phase)) {
+            a1_j = Some(j);
+        }
+    }
+    let mut best_j = if tail.weight > 0 { tail.index } else { fifo_j };
+    if head.ready && (tail.weight < DYN_HEAVY_US || tail.weight <= head.weight) {
+        best_j = fifo_j;
+    }
+    if let Some(order) = order {
+        // Encode candidate index as `j + 1` so `0` unambiguously means `fifo_j` even when `j == 0 != fifo_j`.
+        let pick_in = if best_j == fifo_j { 0 } else { best_j + 1 };
+        let picked = order.worker_pick(
+            head.ready.then_some(head.phase),
+            tail.phase,
+            pick_in,
+            producer_j.map(|j| j + 1),
+            a1_j.map(|j| j + 1),
+        );
+        best_j = if picked == 0 { fifo_j } else { picked - 1 };
+    }
+    let chosen = &cands[best_j];
+    BesidePick::Task {
+        index: best_j,
+        hoisted: chosen.task_num > min_all_num,
+        passed_beside: chosen.needs_beside && chosen.task_num > min_beside_num,
+    }
+}
+
+/// Periodic `beside` telemetry when `split` owns the worker queue.
+pub(super) fn beside_line() -> Option<String> {
+    if !active() {
+        return None;
+    }
+    let b = super::beside::get()?;
+    let frames = BESIDE_FRAMES.swap(0, Ordering::Relaxed);
+    if frames == 0 {
+        return None;
+    }
+    let lent = BESIDE_LENT_COUNT.swap(0, Ordering::Relaxed);
+    let wait_us = BESIDE_WAIT_US.swap(0, Ordering::Relaxed);
+    let went = BESIDE_WENT_REST.swap(0, Ordering::Relaxed);
+    let stayed = b.stayed();
+    let stayed_str = if stayed == 0 {
+        String::new()
+    } else {
+        format!(" ({stayed} times general work stayed with the drawing)")
+    };
+    Some(format!(
+        "recording (split): {frames} frames; beside the drawing kinds {:#x}, {} contexts ({lent} tasks lent), {:.2} ms a frame waiting for one, {:.1} threads done for the frame without{stayed_str}",
+        b.may(),
+        b.contexts(),
+        wait_us as f64 / 1000.0 / frames as f64,
+        went as f64 / frames as f64,
+    ))
+}
+
+/// Watchdog diagnostics for `beside` when `split` owns the worker queue.
+pub(super) fn beside_standing() -> Option<String> {
+    if !active() {
+        return None;
+    }
+    Some(super::beside::get()?.standing())
+}
+
+/// Naked entry at `0x43c42ac` (`SITE_POP_LOCK`): forwards `r15` (the calling worker's entry
+/// in the engine's recording-thread table) as the second argument `seat` (`rdx`), matching
+/// `order::lock_to_take`.
+#[unsafe(naked)]
+extern "system" fn lpt_worker_lock_and_pick_entry(mutex: usize) -> usize {
+    core::arch::naked_asm!("mov rdx, r15", "jmp {inner}", inner = sym lpt_worker_lock_and_pick)
+}
+
 /// Replaces `0x43c42ac: call 0x4e9b640` (`lock(queue_mutex)` in the subrender worker pop loop).
-/// While holding `queue_mutex`, if a heavy phase whose `dep_sem` was still unready at wave start
-/// (e.g. RT BVH `phase=78`, `phase=67/69/76`, `phase=11`) has now become ready (`*dep_sem < 0`),
-/// rotates it to the ring head so this worker pops it immediately instead of leaving it stranded
-/// at the tail of FIFO. Keeps the wave's FIFO reserve (`fifo_reserve`: 2, or 1 on
-/// 5-worker / lighting waves) draining strict FIFO (`hoist_room > 0`) and never
-/// swaps across a NULL wave sentinel.
-extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
+/// While holding `queue_mutex`:
+/// - When `beside` async compute is active, returns any previously lent second context, picks
+///   the best selectable task honoring both LPT hoisting and `beside`'s reserved-context
+///   deadlock-freedom invariant, and lends a second context into `seat + table.at` (or records
+///   the job number for `Beside::nothing` after execution).
+/// - Otherwise runs the existing Dynamic LPT fast path.
+extern "system" fn lpt_worker_lock_and_pick(mutex: usize, seat: usize) -> usize {
+    TLS_WORKER_SEAT.with(|c| c.set(seat));
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + QUEUE_LOCK_RVA) };
-    let res = lock_fn(mutex);
+    let mut res = lock_fn(mutex);
 
-    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+    let beside = super::beside::get();
+    if let Some(b) = beside {
+        // SAFETY: calling thread's table entry; previous task is complete (idempotent if already returned in `lpt_exec_task`).
+        unsafe { b.take_back(seat) };
+    }
+    TLS_BESIDE_LENT.with(|c| c.set(false));
+    TLS_BESIDE_SPEAKS_FOR.with(|c| c.set(None));
+    if TLS_BESIDE_PASSED.with(|c| c.replace(false)) {
+        release_credit(&ACTIVE_BESIDE_PASSED);
+    }
+
+    if base == 0 {
+        return res;
+    }
+
+    if let Some(b) = beside.filter(|b| b.on()) {
+        // SAFETY: `base + 0x4e9b630` is the queue mutex unlock function.
+        let unlock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + QUEUE_UNLOCK_RVA) };
+        let lpt_on = lpt_mode() != LptMode::Off && CREDIT_HOOKS_READY.load(Ordering::Relaxed);
+        let dyn_pop = lpt_on && lpt_dynamic_pop_enabled();
+        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let (allow_dep, _, _) = hoist_dep_cfg();
+        let mut since: Option<std::time::Instant> = None;
+        let mut looks = 0u32;
+
+        // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
+        unsafe {
+            loop {
+                let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+                if count == 0 {
+                    break;
+                }
+                let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+                let ring = (base + 0x9C3_BA30) as *mut usize;
+                let slot0 = (read_idx + 1) & 127;
+                if ring.add(slot0).read() == 0 {
+                    break;
+                }
+
+                let pop_idx = LPT_WAVE_POPS.load(Ordering::Relaxed);
+                let credit = if lpt_on {
+                    pop_credit(
+                        pop_idx,
+                        INITIAL_HOISTS.load(Ordering::Relaxed),
+                        WAVE_WORKERS.load(Ordering::Relaxed),
+                        WAVE_FIFO_RESERVE.load(Ordering::Relaxed),
+                        ACTIVE_DYN_HOISTED.0.load(Ordering::Acquire),
+                        count,
+                    )
+                } else {
+                    PopCredit::Fifo
+                };
+                let eval_weights = credit == PopCredit::MayHoist && dyn_pop;
+
+                let mut cands = [BesideCand::default(); QUEUE_RING_LEN];
+                let mut n = 0usize;
+                let limit = count.min(QUEUE_RING_LEN);
+                while n < limit {
+                    let ptr = ring.add((read_idx + 1 + n) & 127).read();
+                    if ptr == 0 {
+                        break;
+                    }
+                    let phase = (ptr as *const usize).read();
+                    let task_num = ((ptr + 0x2C) as *const u32).read();
+                    let needs_beside = if phase != 0 {
+                        let fn_ptr = ((phase + 0x08) as *const usize).read();
+                        let fn_rva = split_source_rva(phase, fn_ptr.wrapping_sub(base));
+                        b.needs_rva(fn_rva)
+                    } else {
+                        false
+                    };
+                    let (ready, hoistable, weight) = if eval_weights {
+                        lpt_eval_phase(phase, base, use_ema, false, allow_dep)
+                    } else {
+                        (true, false, 0)
+                    };
+                    cands[n] = BesideCand { phase, task_num, weight, ready, hoistable, needs_beside };
+                    n += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+
+                let order = if eval_weights {
+                    LightingOrder::current(
+                        SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+                        SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+                    )
+                } else {
+                    None
+                };
+                let free = b.free();
+                let contexts = b.contexts();
+                let may_pass_beside = ACTIVE_BESIDE_PASSED.load(Ordering::Acquire) + 1 < contexts;
+                match pick_with_beside(
+                    &cands[..n],
+                    n < count,
+                    free,
+                    may_pass_beside,
+                    credit,
+                    dyn_pop,
+                    order,
+                    SplitPhases::current(),
+                ) {
+                    BesidePick::Rest => {
+                        // Rotate the NULL sentinel at index `n` to slot 0 so this worker sleeps for the wave.
+                        let sentinel = ring.add((read_idx + 1 + n) & 127).read();
+                        for k in (1..=n).rev() {
+                            let src = (read_idx + 1 + k - 1) & 127;
+                            let dst = (read_idx + 1 + k) & 127;
+                            ring.add(dst).write(ring.add(src).read());
+                        }
+                        ring.add(slot0).write(sentinel);
+                        BESIDE_WENT_REST.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    BesidePick::Later => {
+                        since.get_or_insert_with(std::time::Instant::now);
+                        unlock_fn(mutex);
+                        looks += 1;
+                        if looks < 64 {
+                            (0..32).for_each(|_| std::hint::spin_loop());
+                        } else {
+                            std::thread::yield_now();
+                        }
+                        res = lock_fn(mutex);
+                    }
+                    BesidePick::Task { index, hoisted, passed_beside } => {
+                        if lpt_on {
+                            LPT_WAVE_POPS.store(pop_idx.wrapping_add(1), Ordering::Relaxed);
+                            if credit == PopCredit::InheritInitial {
+                                TLS_DYN_HOISTED.with(|c| c.set(true));
+                            } else if hoisted {
+                                ACTIVE_DYN_HOISTED.0.fetch_add(1, Ordering::AcqRel);
+                                TLS_DYN_HOISTED.with(|c| c.set(true));
+                            }
+                        }
+                        if index > 0 {
+                            let chosen_ptr = ring.add((read_idx + 1 + index) & 127).read();
+                            for k in (1..=index).rev() {
+                                let src = (read_idx + 1 + k - 1) & 127;
+                                let dst = (read_idx + 1 + k) & 127;
+                                ring.add(dst).write(ring.add(src).read());
+                            }
+                            ring.add(slot0).write(chosen_ptr);
+                        }
+                        let chosen = &cands[index];
+                        if chosen.needs_beside && b.lend(seat) {
+                            BESIDE_LENT_COUNT.fetch_add(1, Ordering::Relaxed);
+                            TLS_BESIDE_LENT.with(|c| c.set(true));
+                            if passed_beside {
+                                ACTIVE_BESIDE_PASSED.fetch_add(1, Ordering::AcqRel);
+                                TLS_BESIDE_PASSED.with(|c| c.set(true));
+                            }
+                        } else {
+                            TLS_BESIDE_SPEAKS_FOR.with(|c| c.set(Some(chosen.task_num)));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(t0) = since {
+            BESIDE_WAIT_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        return res;
+    }
+
+    if lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
     }
 
@@ -4195,15 +4805,16 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let p67_heavy = p67_kind != 0
         && p67_boost_enabled()
         && ema_slot.is_some_and(|s| LPT_EMA_US[s & 0x1FF].load(Ordering::Relaxed) >= P67_BOOST_THRESHOLD_US);
-    let wants_boost = p67_heavy
-        || ((is_rt_bvh || is_lighting)
-            && boost_wanted(
-                kind,
-                tier,
-                is_lighting && lighting_boost_enabled(),
-                is_rt_bvh && rt_phase_boost_enabled(),
-                boost_scope(),
-            ));
+    let wants_boost = !balance_suppress_record_boost()
+        && (p67_heavy
+            || ((is_rt_bvh || is_lighting)
+                && boost_wanted(
+                    kind,
+                    tier,
+                    is_lighting && lighting_boost_enabled(),
+                    is_rt_bvh && rt_phase_boost_enabled(),
+                    boost_scope(),
+                )));
     let prev_prio = if wants_boost {
         boost_current_thread_priority()
     } else {
@@ -4278,10 +4889,35 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         (0, 0)
     };
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
+    let beside = super::beside::get();
+    if beside.is_some() {
+        super::order::set_job(trace_rva);
+    }
     crate::render::cached::enter_deferred_wc();
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
     let res = exec(task, gctx, async_ctx);
     crate::render::cached::exit_deferred_wc();
+    if let Some(b) = beside {
+        super::order::set_job(0);
+        if async_ctx == 0 {
+            if let Some(number) = TLS_BESIDE_SPEAKS_FOR.with(|c| c.take()) {
+                // SAFETY: `subrender_exec_task` finished without a second context; advance `PLACES` once.
+                unsafe { b.nothing(number) };
+            }
+        } else {
+            TLS_BESIDE_SPEAKS_FOR.with(|c| c.set(None));
+        }
+        if TLS_BESIDE_LENT.with(|c| c.replace(false)) {
+            let seat = TLS_WORKER_SEAT.with(Cell::get);
+            if seat != 0 {
+                // SAFETY: `subrender_exec_task` has finished and no longer uses `async_ctx`.
+                unsafe { b.take_back(seat) };
+            }
+        }
+        if TLS_BESIDE_PASSED.with(|c| c.replace(false)) {
+            release_credit(&ACTIVE_BESIDE_PASSED);
+        }
+    }
     if let Some(pslot) = rprof_slot {
         let dw = crate::render::prof::now().saturating_sub(rprof_w0);
         let dr = crate::render::prof::thread_render_ticks().saturating_sub(rprof_r0);
@@ -4479,11 +5115,17 @@ pub(super) fn install(blake3_hex: &str, s: &Subrender, base: usize, threads: usi
             tracing::warn!("subrender wake: wave hooks missing, workers wake as the title wakes them");
         }
 
-        if lpt_wave_ok {
-            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick as *const () as usize))]) {
-                Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
+        if exec_ok && (lpt_wave_ok || super::beside::get().is_some()) {
+            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick_entry as *const () as usize))]) {
+                Ok(()) => {
+                    if lpt_wave_ok {
+                        CREDIT_HOOKS_READY.store(true, Ordering::Release);
+                    }
+                }
                 Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
             }
+        }
+        if lpt_wave_ok {
             if unlock_wake_enabled() {
                 // Both unlocks or neither: a wave whose wakes wait for an
                 // unhooked unlock would only be woken at the frame's end.
@@ -4657,8 +5299,9 @@ pub(super) fn install(blake3_hex: &str, s: &Subrender, base: usize, threads: usi
         }
 
         tracing::info!(
-            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} p67_boost={} p67_split={} defer_wake={}",
+            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} beside={} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} p67_boost={} p67_split={} defer_wake={}",
             CREDIT_HOOKS_READY.load(Ordering::Relaxed) && lpt_dynamic_pop_enabled(),
+            super::beside::get().map_or(0, super::beside::Beside::contexts),
             p67_boost_enabled(),
             P67_SPLIT_INSTALLED.load(Ordering::Relaxed),
             DEFER_WAKE_READY.load(Ordering::Relaxed),
@@ -6948,5 +7591,222 @@ mod unlock_wake_tests {
         let flushed = std::cell::Cell::new(false);
         WakeAfterUnlock::current().at_lock(|| flushed.set(true));
         assert!(flushed.get());
+    }
+
+    #[test]
+    fn split_source_rva_maps_injected_parts_for_beside() {
+        let b = super::super::beside::tests::fake(0x1_4000_0000, vec![]);
+        let t = b.table_for_test();
+        assert_eq!(split_source_rva(PART_A2_PHASE.addr(), 0xDEAD), 0x015B_4AA0);
+        assert_eq!(split_source_rva(PART_B_PHASE.addr(), 0xDEAD), 0x015B_4AA0);
+        assert_eq!(split_source_rva(PART_C_PHASE.addr(), 0xDEAD), 0x015B_4AA0);
+        assert_eq!(split_source_rva(P11_B_PHASE.addr(), 0xDEAD), 0x0125_8AD0);
+        assert_eq!(split_source_rva(P67_B_PHASE.addr(), 0xDEAD), 0x00FD_2D80);
+        assert_eq!(split_source_rva(0x1234, 0x93_CD10), 0x93_CD10);
+
+        // Under default `good_kinds` (0x5C43): Lighting A1/A2/B/C and P67-B need NO async context,
+        // while RT BVH (0x93_CD10) and Phase 11 A/B (0x125_8AD0) DO need one.
+        b.set_kinds_for_test([t.good_kinds; 2]);
+        assert!(!b.needs_rva(split_source_rva(PART_A2_PHASE.addr(), 0xDEAD)));
+        assert!(!b.needs_rva(split_source_rva(PART_B_PHASE.addr(), 0xDEAD)));
+        assert!(!b.needs_rva(split_source_rva(PART_C_PHASE.addr(), 0xDEAD)));
+        assert!(!b.needs_rva(split_source_rva(P67_B_PHASE.addr(), 0xDEAD)));
+        assert!(b.needs_rva(split_source_rva(P11_B_PHASE.addr(), 0xDEAD)));
+        assert!(b.needs_rva(0x93_CD10));
+
+        // Under `all_kinds` (0xDE4F): Lighting split parts also report needing a context.
+        b.set_kinds_for_test([t.all_kinds; 2]);
+        assert!(b.needs_rva(split_source_rva(PART_A2_PHASE.addr(), 0xDEAD)));
+        assert!(b.needs_rva(split_source_rva(PART_B_PHASE.addr(), 0xDEAD)));
+        assert!(b.needs_rva(split_source_rva(PART_C_PHASE.addr(), 0xDEAD)));
+        assert!(!b.needs_rva(split_source_rva(P67_B_PHASE.addr(), 0xDEAD)));
+    }
+
+    #[test]
+    fn beside_context_lending_deadlock_free_with_lighting_split() {
+        let mut seed = 0x51A7_9E37u32;
+        let mut any = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        let (p_a1, p_a2, p_b, p_c, p_p11a, p_p11b) = (0xA100, 0xA200, 0xB000, 0xC000, 0x11A0, 0x11B0);
+        let splits = SplitPhases { light_src: p_a1, a2: p_a2, b: p_b, c: p_c, p11_src: p_p11a, p11_b: p_p11b };
+
+        for round in 0..2_000u32 {
+            let contexts = 1 + (round % 5);
+            let light_needs = round % 2 == 0; // Tests both `good_kinds` (false) and `all_kinds` (true).
+            let b = super::super::beside::tests::fake(0, (0..contexts as usize).map(|k| 0x10_0000 + k * 0x1000).collect());
+
+            let n_tasks = 10 + any(40) as usize;
+            let light_at = 1 + any((n_tasks - 6) as u32) as usize;
+            let p11_at = if light_at + 5 < n_tasks { light_at + 4 } else { 0 };
+            let mut ring: Vec<BesideCand> = Vec::with_capacity(n_tasks);
+            for i in 0..n_tasks {
+                let (phase, needs) = if i == light_at {
+                    (p_a1, light_needs)
+                } else if i == light_at + 1 {
+                    (p_a2, light_needs)
+                } else if i == light_at + 2 {
+                    (p_b, light_needs)
+                } else if i == light_at + 3 {
+                    (p_c, light_needs)
+                } else if p11_at != 0 && i == p11_at {
+                    (p_p11a, true)
+                } else if p11_at != 0 && i == p11_at + 1 {
+                    (p_p11b, true)
+                } else {
+                    (0x1000 + i * 0x40, any(10) < (1 + round % 9))
+                };
+                let weight = if any(4) == 0 { 3_000 + any(9_000) } else { 200 + any(2_500) };
+                ring.push(BesideCand { phase, task_num: i as u32, weight, ready: true, hoistable: true, needs_beside: needs });
+            }
+            // Simulate worst-case LPT wave reordering (hoisting a few late heavy tasks to the front).
+            let mut hoisted_n = 0usize;
+            for _ in 0..any(4) as usize {
+                if ring.len() > 4 {
+                    let pick = 1 + any((ring.len() - 1) as u32) as usize;
+                    let item = ring.remove(pick);
+                    ring.insert(0, item);
+                    hoisted_n += 1;
+                }
+            }
+
+            // Simulate 8 workers with worst-case strict-order completion + split producer/consumer dependencies,
+            // enforcing the same `pop_credit` FIFO reserve (reserve = 2) and `beside` 1-context reserve.
+            let mut free = contexts;
+            let mut passed = 0u32;
+            let mut active_hoisted = hoisted_n as u32;
+            let mut done = vec![false; n_tasks];
+            // None = resting for wave; Some(None) = idle; Some(Some((cand, was_passed, was_hoisted))) = running
+            let mut active: [Option<Option<(BesideCand, bool, bool)>>; 8] = [Some(None); 8];
+            let mut pops = 0u32;
+            let mut nothing_calls = vec![0u32; n_tasks];
+            while active.iter().any(Option::is_some) {
+                let mut moved = false;
+                for w in 0..8 {
+                    let Some(slot) = active[w] else { continue };
+                    if let Some((cand, was_passed, was_hoisted)) = slot {
+                        // Worst-case completion: requires all older tasks done AND split producers done.
+                        let num = cand.task_num as usize;
+                        let older_done = !done[..num].contains(&false);
+                        let producer_done = if cand.phase == p_b {
+                            done[light_at] && done[light_at + 1]
+                        } else if cand.phase == p_c {
+                            done[light_at] && done[light_at + 1] && done[light_at + 2]
+                        } else if cand.phase == p_p11b {
+                            done[p11_at]
+                        } else {
+                            true
+                        };
+                        if !(older_done && producer_done) {
+                            continue;
+                        }
+                        done[num] = true;
+                        moved = true;
+                        if was_hoisted {
+                            active_hoisted -= 1;
+                        }
+                        if cand.needs_beside {
+                            free += 1;
+                            if was_passed {
+                                passed -= 1;
+                            }
+                            // Engine's second context marks PLACES done.
+                            unsafe { b.nothing(cand.task_num) };
+                        } else {
+                            nothing_calls[num] += 1;
+                            unsafe { b.nothing(cand.task_num) };
+                        }
+                        active[w] = Some(None);
+                    }
+                    if ring.is_empty() {
+                        active[w] = None;
+                        moved = true;
+                        continue;
+                    }
+                    let credit = pop_credit(pops, hoisted_n as u32, 8, 2, active_hoisted, ring.len());
+                    match pick_with_beside(&ring, true, free, passed + 1 < contexts, credit, true, None, splits) {
+                        BesidePick::Rest => {
+                            active[w] = None;
+                            moved = true;
+                        }
+                        BesidePick::Later => {}
+                        BesidePick::Task { index, hoisted, passed_beside } => {
+                            let cand = ring.remove(index);
+                            pops += 1;
+                            let takes_hoist_credit = if credit == PopCredit::InheritInitial {
+                                true
+                            } else if hoisted {
+                                active_hoisted += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            if cand.needs_beside {
+                                assert!(free > 0);
+                                free -= 1;
+                                if passed_beside {
+                                    passed += 1;
+                                }
+                            }
+                            active[w] = Some(Some((cand, passed_beside, takes_hoist_credit)));
+                            moved = true;
+                        }
+                    }
+                }
+                assert!(
+                    moved,
+                    "deadlock on round {round} (contexts={contexts}, free={free}, passed={passed}, active_hoisted={active_hoisted}, hoisted_n={hoisted_n}, pops={pops}, light_needs={light_needs}, remaining={})\nactive={:?}\nring_head={:?}",
+                    ring.len(),
+                    active.iter().map(|s| s.map(|x| x.map(|(c, p, h)| (c.task_num, c.needs_beside, p, h)))).collect::<Vec<_>>(),
+                    ring.iter().take(10).map(|c| (c.task_num, c.needs_beside)).collect::<Vec<_>>(),
+                );
+            }
+            assert!(ring.is_empty(), "round {round}: {} tasks left in ring", ring.len());
+            assert!(done.iter().all(|&d| d), "round {round}: incomplete tasks");
+            assert_eq!((free, passed, active_hoisted), (contexts, 0, 0), "round {round}: leaked credit");
+            assert!(super::super::beside::tests::frame_ends(b, n_tasks as u32), "round {round}: PLACES did not advance past all {n_tasks} jobs");
+            for (i, &c) in nothing_calls.iter().enumerate() {
+                assert!(c <= 1, "round {round}: duplicate nothing() on task {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_main_balance_hysteresis_deadline_and_topology_gate() {
+        assert!(parse_main_balance_enabled(None, None));
+        assert!(!parse_main_balance_enabled(Some("0"), None));
+        assert!(!parse_main_balance_enabled(Some("off"), None));
+        assert!(!parse_main_balance_enabled(None, Some("above")));
+        assert!(!parse_main_balance_enabled(None, Some("highest")));
+        assert!(parse_main_balance_enabled(None, Some("0")));
+
+        // Menus/loading (wave < 4ms) never engage main-bound mode even with high wait_flip.
+        assert!(!balance_next_main_bound(false, 8_000, 1_500));
+        assert!(!balance_next_main_bound(false, 2_400, 16_000));
+        // Gameplay with >= 2.5ms wait_flip and >= 4ms wave engages.
+        assert!(balance_next_main_bound(false, 2_500, 16_000));
+        // Hysteresis holds between 1.0ms and 2.5ms without oscillating.
+        assert!(balance_next_main_bound(true, 1_500, 16_000));
+        assert!(balance_next_main_bound(true, 1_000, 3_000));
+        // Drops out cleanly when wave catches up (< 1.0ms) or enters menu (< 3.0ms).
+        assert!(!balance_next_main_bound(true, 999, 16_000));
+        assert!(!balance_next_main_bound(true, 5_000, 2_999));
+
+        // Deadline calculation leaves a 3.5ms safety margin and respects half-wave floor.
+        assert_eq!(balance_deadline_offset_us(16_000, 8_000), 20_500);
+        assert_eq!(balance_deadline_offset_us(18_000, 2_000), 16_500);
+        assert_eq!(balance_deadline_offset_us(10_000, 0), 6_500);
+        assert_eq!(balance_deadline_offset_us(4_000, 0), 2_000);
+
+        // Urgent trigger respects cleared deadline (0 during wait_flip tail).
+        assert!(!balance_wave_urgent_at(999_999, 0));
+        assert!(!balance_wave_urgent_at(19_999, 20_000));
+        assert!(balance_wave_urgent_at(20_000, 20_000));
+
+        // Pool 1 boost requires >= 14 fast LPs (8C/16T+); 6C/12T boosts Pool 0 only.
+        assert!(balance_allow_pool1_for_threads(16));
+        assert!(balance_allow_pool1_for_threads(14));
+        assert!(!balance_allow_pool1_for_threads(12));
     }
 }

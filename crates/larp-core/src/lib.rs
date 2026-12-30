@@ -7,6 +7,7 @@
 
 pub mod audio_downmix;
 pub mod config;
+pub mod large_pages;
 pub mod logging;
 pub mod optiscaler;
 pub mod pad;

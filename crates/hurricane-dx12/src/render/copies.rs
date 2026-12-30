@@ -51,15 +51,23 @@ impl Row {
         self.waits.push_back(Bytes { n: self.n, address, len, space });
     }
 
-    /// Pops the oldest queued copy unless an earlier overlapping copy is currently in flight.
+    /// Pops the oldest queued copy that neither overlaps any in-flight copy nor any earlier queued
+    /// copy, letting disjoint large uploads run concurrently across workers while strictly
+    /// preserving FIFO ordering on overlapping address ranges.
     fn next(&mut self) -> Option<Bytes> {
-        let first = self.waits.front()?;
-        if self.under_way.iter().any(|&(_, address, len)| first.touches(address, len)) {
-            return None;
+        for i in 0..self.waits.len() {
+            let cand = &self.waits[i];
+            if self.under_way.iter().any(|&(_, address, len)| cand.touches(address, len)) {
+                continue;
+            }
+            if self.waits.iter().take(i).any(|prev| cand.touches(prev.address, prev.len)) {
+                continue;
+            }
+            let chosen = self.waits.remove(i)?;
+            self.under_way.push((chosen.n, chosen.address, chosen.len));
+            return Some(chosen);
         }
-        let first = self.waits.pop_front()?;
-        self.under_way.push((first.n, first.address, first.len));
-        Some(first)
+        None
     }
 
     fn made(&mut self, n: u64) {
@@ -89,7 +97,15 @@ static HELPED: AtomicU64 = AtomicU64::new(0);
 static STOOD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Starts the background copy worker thread unless `LARP_PC_RENDER_COPIES=0`.
+fn worker_count() -> usize {
+    if crate::engine::placement::overflow_affinity_mask().is_some_and(|m| m.count_ones() >= 4) {
+        return 2;
+    }
+    let total = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if total >= 12 { 2 } else { 1 }
+}
+
+/// Starts background copy worker thread(s) unless `LARP_PC_RENDER_COPIES=0`.
 pub(super) fn start() -> std::io::Result<()> {
     if std::env::var("LARP_PC_RENDER_COPIES").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
         tracing::info!("PC renderer: async large-buffer copy offload disabled (LARP_PC_RENDER_COPIES=0)");
@@ -98,13 +114,16 @@ pub(super) fn start() -> std::io::Result<()> {
     if ON.swap(true, AcqRel) {
         return Ok(());
     }
-    std::thread::Builder::new().name("pc-copies".into()).spawn(work)?;
-    tracing::info!("PC renderer: async large-buffer copy offload ready (>=256 KiB, LARP_PC_RENDER_COPIES=0 disables)");
+    let workers = worker_count();
+    for i in 0..workers {
+        std::thread::Builder::new().name(format!("pc-copies-{i}")).spawn(move || work(i))?;
+    }
+    tracing::info!(workers, "PC renderer: async large-buffer copy offload ready (>=256 KiB, LARP_PC_RENDER_COPIES=0 disables)");
     Ok(())
 }
 
-fn work() {
-    let mode = if let Some(mask) = crate::engine::placement::overflow_affinity_mask() {
+fn work(id: usize) {
+    let overflow_pinned = if let Some(mask) = crate::engine::placement::overflow_affinity_mask() {
         // SAFETY: pins this helper thread to overflow/E-cores so it never preempts hot P-core workers.
         let ok = unsafe {
             windows_sys::Win32::System::Threading::SetThreadAffinityMask(
@@ -113,20 +132,25 @@ fn work() {
             ) != 0
         };
         if ok {
-            format!("pinned_mask={mask:#x} prio=normal")
+            tracing::info!(worker = id, placement = %format!("pinned_mask={mask:#x} prio=normal"), "PC renderer: pc-copies worker configured");
+            true
         } else {
             // SAFETY: falls back to below-normal priority if affinity pinning fails.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-            format!("pinned_failed={mask:#x} prio=below_normal")
+            tracing::info!(worker = id, placement = %format!("pinned_failed={mask:#x} prio=below_normal"), "PC renderer: pc-copies worker configured");
+            false
         }
     } else {
-        // SAFETY: homogeneous CPU fallback — avoid preempting simulation/recording workers.
+        // SAFETY: homogeneous / dual-CCD fallback — avoid preempting simulation/recording workers.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-        "unpinned prio=below_normal".to_string()
+        tracing::info!(worker = id, placement = "behind/below_normal", "PC renderer: pc-copies worker configured");
+        false
     };
-    tracing::info!(placement = %mode, "PC renderer: pc-copies worker configured");
     let mut row = lock(&ROW);
     loop {
+        if !overflow_pinned {
+            crate::engine::placement::behind(true);
+        }
         row = match row.next() {
             Some(bytes) => make(row, bytes),
             None => CHANGED.wait(row).unwrap_or_else(|e| e.into_inner()),
@@ -233,17 +257,39 @@ mod tests {
 
     #[test]
     fn row_orders_overlapping_copies_and_allows_disjoint_parallel() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
         let mut row = Row::new();
-        let touches = |a: (u64, u64), b: (u64, u64)| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
-        assert!(touches((100, 50), (149, 10)));
-        assert!(!touches((100, 50), (150, 10)));
-        row.under_way.push((1, 1000, 512));
-        assert!(row.left_in(1200, 64));
-        assert!(!row.left_in(1512, 64));
-        assert!(row.left(1));
-        assert!(!row.left(0));
-        row.made(1);
-        assert!(!row.left_in(1200, 64));
-        assert!(!row.left(1));
+        row.add(1000, 512, space.clone()); // n=1
+        row.add(1200, 256, space.clone()); // n=2 (overlaps n=1)
+        row.add(3000, 512, space.clone()); // n=3 (disjoint)
+        row.add(1400, 128, space.clone()); // n=4 (overlaps n=2)
+
+        // Worker 1 takes n=1; worker 2 skips overlapping n=2 and runs disjoint n=3 in parallel.
+        let a = row.next().expect("n=1");
+        assert_eq!(a.n, 1);
+        let c = row.next().expect("n=3 runs concurrently while n=2 waits on n=1");
+        assert_eq!(c.n, 3);
+        assert!(row.next().is_none(), "n=2 blocked by active n=1; n=4 blocked by earlier n=2");
+        assert!(row.left(1) && row.left(2) && row.left(3));
+        assert!(row.left_in(1200, 64) && row.left_in(3100, 64));
+
+        // Finish n=3: n=2 still blocked by n=1.
+        row.made(c.n);
+        assert!(!row.left_in(3100, 64));
+        assert!(row.next().is_none());
+
+        // Finish n=1: n=2 unblocks, while n=4 still waits on n=2.
+        row.made(a.n);
+        let b = row.next().expect("n=2");
+        assert_eq!(b.n, 2);
+        assert!(row.next().is_none());
+        row.made(b.n);
+
+        let d = row.next().expect("n=4");
+        assert_eq!(d.n, 4);
+        row.made(d.n);
+        assert!(!row.left(4));
+        assert!(!row.left_in(1000, 4000));
     }
 }

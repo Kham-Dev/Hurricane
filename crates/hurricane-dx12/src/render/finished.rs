@@ -11,10 +11,12 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use super::compiled::{HEAD, Name};
-use super::driver::{Beside, Place};
+use super::driver::{self, Beside, Place};
 
 const TAG: &[u8; 8] = b"HPCDONE1";
 const EACH: usize = size_of::<Name>();
@@ -96,6 +98,115 @@ impl Finished {
     }
 }
 
+// ---- One-shot auto-heal when Windows silently evicts D3DSCache entries -------------------------------------------------------------------
+
+/// Actual CPU work duration of a "from disk" pipeline load that indicates Windows silently evicted
+/// the driver's compiled entry while keeping the `.dxcache` file on disk.
+const SLOW: Duration = Duration::from_millis(50);
+/// Threshold in a single session before scheduling a one-shot prepare verification for this cache file.
+const MANY: u32 = 6;
+const LOST_TAG: &[u8; 8] = b"HPCLOST1";
+
+static GAME: OnceLock<(PathBuf, [u8; HEAD])> = OnceLock::new();
+
+fn auto_heal_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_LOST_PIPELINES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Registers the pipeline cache folder and card/driver header so slow from-disk loads during play
+/// can schedule a one-shot repair pass on the next start.
+pub(super) fn game_in(folder: &Path, head: &[u8; HEAD]) {
+    if auto_heal_enabled() {
+        let _ = GAME.set((folder.to_owned(), *head));
+    }
+}
+
+/// Per-`Place` one-shot repair markers (`lost-<place>.bin` -> `mended-<place>.bin`).
+struct Mark {
+    lost: PathBuf,
+    mended: PathBuf,
+    names: PathBuf,
+    says: Vec<u8>,
+}
+
+impl Mark {
+    fn new(folder: &Path, head: &[u8; HEAD], place: &Place) -> Mark {
+        let [lost, mended, names] = ["lost", "mended", "finished"].map(|what| folder.join(format!("{what}-{}.bin", place.name)));
+        Mark { lost, mended, names, says: [&LOST_TAG[..], head, &place.made.to_le_bytes()].concat() }
+    }
+
+    fn stands(&self, file: &Path) -> bool {
+        std::fs::read(file).is_ok_and(|have| have == self.says)
+    }
+
+    /// Marks this cache file as needing one repair pass unless it was already repaired once.
+    fn leaves(&self) -> std::io::Result<bool> {
+        if self.stands(&self.mended) {
+            return Ok(false);
+        }
+        std::fs::write(&self.lost, &self.says).map(|()| true)
+    }
+
+    /// Consumes a pending repair marker by renaming `lost -> mended` first (preventing loops)
+    /// and deleting `finished-<place>.bin` so prepare re-verifies and refills evicted entries.
+    fn settles(&self) -> std::io::Result<bool> {
+        if !self.stands(&self.lost) {
+            return Ok(false);
+        }
+        std::fs::rename(&self.lost, &self.mended)?;
+        match std::fs::remove_file(&self.names) {
+            Err(why) if why.kind() != std::io::ErrorKind::NotFound => Err(why),
+            _ => Ok(true),
+        }
+    }
+}
+
+/// True when the prior session recorded silent D3DSCache evictions for `place` that have not yet been settled.
+pub(super) fn has_lost(folder: &Path, head: &[u8; HEAD], place: &Place) -> bool {
+    if !auto_heal_enabled() || place.name.is_empty() {
+        return false;
+    }
+    let mark = Mark::new(folder, head, place);
+    mark.stands(&mark.lost)
+}
+
+/// Called by the pipeline prepare process before opening `Finished`: clears stale `finished-*.bin`
+/// once per cache file if the prior gameplay session observed silent Windows cache evictions.
+pub(super) fn settles(folder: &Path, head: &[u8; HEAD], place: &Place) {
+    match if auto_heal_enabled() { Mark::new(folder, head, place).settles() } else { Ok(false) } {
+        Ok(true) => tracing::info!("PC renderer: Windows had lost some of what was finished: every pipeline is asked for once more, and only what is gone is made"),
+        Ok(false) => {}
+        Err(why) => tracing::warn!("PC renderer: Windows had lost some of what was finished, and the names of it stay: {why}"),
+    }
+}
+
+/// Records CPU work time of a draw-blocking "from disk" PSO load. Once `MANY` slow loads occur in
+/// a session, schedules a one-shot repair pass on a background thread (never blocking the worker).
+pub(super) fn loaded(work: Duration) {
+    static SLOW_ONES: AtomicU32 = AtomicU32::new(0);
+    let Some((folder, head)) = GAME.get() else { return };
+    if work < SLOW || SLOW_ONES.fetch_add(1, Relaxed) + 1 != MANY {
+        return;
+    }
+    let (folder, head) = (folder.clone(), *head);
+    let _ = std::thread::Builder::new().name("pc-lost-cache".into()).spawn(move || {
+        let Some(place) = Place::among(&driver::files()) else { return };
+        match Mark::new(&folder, &head, &place).leaves() {
+            Ok(true) => tracing::warn!(
+                "PC renderer: {MANY} cached pipelines took >= {} ms of driver work (silent cache eviction): the next start will verify and refill missing entries once",
+                SLOW.as_millis()
+            ),
+            Ok(false) => tracing::info!("PC renderer: slow cached pipeline loads occurred again after one auto-repair; leaving the cache as is"),
+            Err(why) => tracing::warn!("PC renderer: could not record cache repair marker: {why}"),
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +265,32 @@ mod tests {
         open(&gone).add(7);
         std::fs::write(at.join("driver-files-5b2c.txt"), "").unwrap();
         assert!(open(&gone).has(7));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn lost_cache_marker_repairs_once_per_file_and_resets_when_cache_is_recreated() {
+        let at = folder("lost-mark");
+        std::fs::create_dir_all(&at).unwrap();
+        let head = [3u8; HEAD];
+        let place = Place { name: "5b2c".into(), made: 100, ..Place::default() };
+        Finished::open(&at, &head, &place).unwrap().add(42);
+        let mark = Mark::new(&at, &head, &place);
+        assert!(!has_lost(&at, &head, &place));
+        assert!(mark.leaves().unwrap());
+        assert!(has_lost(&at, &head, &place));
+        // Settling renames lost -> mended and removes finished-*.bin.
+        assert!(mark.settles().unwrap());
+        assert!(!has_lost(&at, &head, &place));
+        assert!(!at.join("finished-5b2c.bin").exists());
+        // Already mended once for this cache file: leaves() refuses to loop.
+        assert!(!mark.leaves().unwrap());
+        assert!(!mark.settles().unwrap());
+        // A newly recreated D3DSCache file (different `made` timestamp) gets a fresh one-shot repair budget.
+        let newer = Place { name: "5b2c".into(), made: 101, ..Place::default() };
+        let newer_mark = Mark::new(&at, &head, &newer);
+        assert!(newer_mark.leaves().unwrap());
+        assert!(newer_mark.settles().unwrap());
         let _ = std::fs::remove_dir_all(&at);
     }
 }
